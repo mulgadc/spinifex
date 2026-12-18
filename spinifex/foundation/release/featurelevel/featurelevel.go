@@ -13,7 +13,7 @@ import (
 
 // Build is the highest level this binary supports. Any change that adds an
 // N-only semantic raises it and declares the level below.
-const Build = 4
+const Build = 5
 
 // Level names one N-only semantic.
 type Level struct {
@@ -38,11 +38,17 @@ const TransitGateways = 3
 // both fields when it rewrites the record.
 const InterfaceRoutes = 4
 
+// GatewayLoadBalancers is level 5: Gateway Load Balancers, GENEVE target
+// groups, endpoint services, their endpoints, and routes and edge associations
+// naming one. An older release cannot run or remove any of them.
+const GatewayLoadBalancers = 5
+
 var declared = []Level{
 	{N: Baseline, Name: "baseline"},
 	{N: GatewayEndpoints, Name: "vpc-gateway-endpoints"},
 	{N: TransitGateways, Name: "transit-gateways"},
 	{N: InterfaceRoutes, Name: "interface-routes"},
+	{N: GatewayLoadBalancers, Name: "gateway-load-balancers"},
 }
 
 // Levels returns every declared level in ascending order.

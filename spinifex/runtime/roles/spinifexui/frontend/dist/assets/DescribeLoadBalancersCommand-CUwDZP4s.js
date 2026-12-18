@@ -1,1 +1,0 @@
-import{n as e,r as t,t as n}from"./commandBuilder-YoLmkW5q.js";import{bn as r}from"./aws-client-DOvm4mSe.js";var i=class extends t(n,e,`DescribeLoadBalancers`,r){};export{i as t};

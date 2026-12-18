@@ -113,7 +113,7 @@ func TestReconcile_PortSuppressDHCP(t *testing.T) {
 	if dhcpLSP == nil {
 		t.Fatal("ordinary ENI port not created")
 	}
-	if dhcpLSP.DHCPv4Options == nil {
+	if dhcpLSP.Dhcpv4Options == nil {
 		t.Errorf("ordinary ENI's LSP must carry dhcpv4_options")
 	}
 
@@ -121,8 +121,8 @@ func TestReconcile_PortSuppressDHCP(t *testing.T) {
 	if staticLSP == nil {
 		t.Fatal("static ENI port not created")
 	}
-	if staticLSP.DHCPv4Options != nil {
-		t.Errorf("SuppressDHCP ENI's LSP must not carry dhcpv4_options, got %q", *staticLSP.DHCPv4Options)
+	if staticLSP.Dhcpv4Options != nil {
+		t.Errorf("SuppressDHCP ENI's LSP must not carry dhcpv4_options, got %q", *staticLSP.Dhcpv4Options)
 	}
 }
 
@@ -153,7 +153,7 @@ func TestReconcile_ExistingPortRelinkedToRecreatedDHCPOptions(t *testing.T) {
 		t.Fatalf("DeleteDHCPOptions: %v", err)
 	}
 	portName := "port-" + intent.Ports["eni-a"].PortID
-	m.Ports[portName].DHCPv4Options = nil
+	m.Ports[portName].Dhcpv4Options = nil
 
 	if err := rec.Reconcile(ctx, intent); err != nil {
 		t.Fatalf("Reconcile #2: %v", err)
@@ -166,10 +166,10 @@ func TestReconcile_ExistingPortRelinkedToRecreatedDHCPOptions(t *testing.T) {
 	if cur.UUID == old.UUID {
 		t.Fatalf("DHCP options row was not recreated")
 	}
-	if got := m.Ports[portName].DHCPv4Options; got == nil || *got != cur.UUID {
+	if got := m.Ports[portName].Dhcpv4Options; got == nil || *got != cur.UUID {
 		t.Errorf("existing LSP dhcpv4_options = %v, want %s", got, cur.UUID)
 	}
-	if got := m.Ports["port-eni-static"].DHCPv4Options; got != nil {
+	if got := m.Ports["port-eni-static"].Dhcpv4Options; got != nil {
 		t.Errorf("SuppressDHCP LSP must stay unlinked, got %q", *got)
 	}
 }
@@ -1027,7 +1027,7 @@ func TestReconcile_ApplySGs_SparesMidPassSecurityGroup(t *testing.T) {
 		return fresh, nil
 	}
 
-	if err := r.reconcile(ctx, freshIntent(t), true, nil); err != nil {
+	if err := r.reconcile(ctx, freshIntent(t), true); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 
@@ -1072,7 +1072,7 @@ func TestReconcile_PruneOrphanPorts_SparesMidPassENI(t *testing.T) {
 	r, m := newTestReconciler(t)
 	ctx := context.Background()
 
-	if err := r.reconcile(ctx, freshIntent(t), false, nil); err != nil {
+	if err := r.reconcile(ctx, freshIntent(t), false); err != nil {
 		t.Fatalf("reconcile (seed): %v", err)
 	}
 	for _, eniID := range []string{"eni-fresh", "eni-dead"} {
@@ -1115,7 +1115,7 @@ func TestReconcile_PruneOrphanPorts_SkipsOnReloadError(t *testing.T) {
 	r, m := newTestReconciler(t)
 	ctx := context.Background()
 
-	if err := r.reconcile(ctx, freshIntent(t), false, nil); err != nil {
+	if err := r.reconcile(ctx, freshIntent(t), false); err != nil {
 		t.Fatalf("reconcile (seed): %v", err)
 	}
 	orphan := &nbdb.LogicalSwitchPort{
@@ -1178,7 +1178,7 @@ func TestReconcile_PruneOrphanPorts_ReloadsAfterListing(t *testing.T) {
 	r, m := newTestReconciler(t)
 	ctx := context.Background()
 
-	if err := r.reconcile(ctx, freshIntent(t), false, nil); err != nil {
+	if err := r.reconcile(ctx, freshIntent(t), false); err != nil {
 		t.Fatalf("reconcile (seed): %v", err)
 	}
 	racing := &racingOVN{Client: m}

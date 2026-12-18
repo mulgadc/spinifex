@@ -39,6 +39,7 @@ func serveLambdaSubjects(t *testing.T, nc *nats.Conn, svc *lambdafunction.MetaSe
 // request must fail as a retryable transport error and change nothing, and the
 // existing Get path must read a record an upgraded daemon has updated.
 func TestLambdaCodeUpdate_PreviousDaemonRefusesWithoutMutation(t *testing.T) {
+	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	svc := lambdafunction.NewMetaService(js)
 	svc.SetReadiness(func(context.Context, lambdafunction.Record) error { return nil })
@@ -92,6 +93,7 @@ func TestLambdaCodeUpdate_PreviousDaemonRefusesWithoutMutation(t *testing.T) {
 // A daemon without the configuration subject refuses the update as a
 // retryable transport error and changes nothing; once served, it commits.
 func TestLambdaConfigurationUpdate_PreviousDaemonRefusesWithoutMutation(t *testing.T) {
+	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	svc := lambdafunction.NewMetaService(js)
 	svc.SetReadiness(func(context.Context, lambdafunction.Record) error { return nil })

@@ -348,13 +348,13 @@ func conformAddressSetAndNATExemption(t *testing.T, cli ovn.Client, ctx context.
 	require.NoError(t, cli.SetNATExemptedExtIPs(ctx, "lr-ex", "snat", "10.0.0.0/16", &uuid))
 	nat, err := cli.FindNATByLogicalIP(ctx, "lr-ex", "snat", "10.0.0.0/16")
 	require.NoError(t, err)
-	require.NotNil(t, nat.ExemptedExtIps)
-	assert.Equal(t, uuid, *nat.ExemptedExtIps)
+	require.NotNil(t, nat.ExemptedExtIPs)
+	assert.Equal(t, uuid, *nat.ExemptedExtIPs)
 
 	require.NoError(t, cli.SetNATExemptedExtIPs(ctx, "lr-ex", "snat", "10.0.0.0/16", nil))
 	nat, err = cli.FindNATByLogicalIP(ctx, "lr-ex", "snat", "10.0.0.0/16")
 	require.NoError(t, err)
-	assert.Nil(t, nat.ExemptedExtIps, "nil must clear the ref")
+	assert.Nil(t, nat.ExemptedExtIPs, "nil must clear the ref")
 
 	err = cli.SetNATExemptedExtIPs(ctx, "lr-ex", "snat", "10.9.0.0/16", &uuid)
 	assert.ErrorIs(t, err, ovn.ErrNATNotFound)
@@ -570,7 +570,7 @@ func conformGatewayChassis(t *testing.T, cli ovn.Client, ctx context.Context) {
 
 func conformDHCPOptions(t *testing.T, cli ovn.Client, ctx context.Context) {
 	uuid, err := cli.CreateDHCPOptions(ctx, &nbdb.DHCPOptions{
-		CIDR:        "10.0.1.0/24",
+		Cidr:        "10.0.1.0/24",
 		Options:     map[string]string{"server_id": "10.0.1.1", "lease_time": "3600"},
 		ExternalIDs: map[string]string{"spinifex:subnet_id": "subnet-1"},
 	})
@@ -580,7 +580,7 @@ func conformDHCPOptions(t *testing.T, cli ovn.Client, ctx context.Context) {
 	byExtID, err := cli.FindDHCPOptionsByExternalID(ctx, "spinifex:subnet_id", "subnet-1")
 	require.NoError(t, err)
 	assert.Equal(t, uuid, byExtID.UUID)
-	assert.Equal(t, "10.0.1.0/24", byExtID.CIDR)
+	assert.Equal(t, "10.0.1.0/24", byExtID.Cidr)
 	assert.Equal(t, "10.0.1.1", byExtID.Options["server_id"])
 
 	require.NoError(t, cli.UpdateDHCPOptionsOptions(ctx, uuid, map[string]string{

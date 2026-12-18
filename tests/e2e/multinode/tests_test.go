@@ -47,6 +47,12 @@ func TestMultinodeVolumeDurability(t *testing.T) {
 	runVolumeDurability(t, requireMultiNodeFixture(t))
 }
 
+// TestMultinodeDetachedSnapshotThenCrossNodeAttach is sequential: it attaches
+// to the same trio instances as VolumeDurability, at the same device.
+func TestMultinodeDetachedSnapshotThenCrossNodeAttach(t *testing.T) {
+	runDetachedSnapshotThenCrossNodeAttach(t, requireMultiNodeFixture(t))
+}
+
 // TestMultinodePublicIPReuseAfterTerminate is sequential: it needs the pool to
 // hand a just-released address to its next launch, with no other launch between.
 func TestMultinodePublicIPReuseAfterTerminate(t *testing.T) {

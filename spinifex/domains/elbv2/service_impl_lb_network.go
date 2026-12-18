@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
+	resourcearn "github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
@@ -84,6 +85,11 @@ func (s *ELBv2ServiceImpl) SetSecurityGroups(ctx context.Context, input *elbv2.S
 			"SetSecurityGroups is not supported for load balancer %s with realization %q.", lb.LoadBalancerID, lb.Realization)
 	}
 
+	if lb.Type == LoadBalancerTypeGateway {
+		return nil, awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
+			"SetSecurityGroups is not supported for load balancers of type 'gateway'")
+	}
+
 	// SGs are fixed at create time on NLBs: they can be replaced on an NLB created
 	// with SGs, but not added to one created without (it carries the managed SG
 	// instead). ALBs always allow SetSecurityGroups. The empty-input case is
@@ -155,6 +161,12 @@ func (s *ELBv2ServiceImpl) SetSubnets(ctx context.Context, input *elbv2.SetSubne
 	if lb.Realization != "" {
 		return nil, awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
 			"SetSubnets is not supported for load balancer %s with realization %q.", lb.LoadBalancerID, lb.Realization)
+	}
+
+	if lb.Type == LoadBalancerTypeGateway {
+		if err := s.refuseGatewaySetSubnets(ctx, lb, desired, accountID); err != nil {
+			return nil, err
+		}
 	}
 
 	current := subnetENIMap(lb)
@@ -276,7 +288,7 @@ func (s *ELBv2ServiceImpl) SetSubnets(ctx context.Context, input *elbv2.SetSubne
 		}
 	}
 
-	launch := s.launchLBVM(ctx, lb.LoadBalancerID, lb.Scheme, newENIs, desired, accountID, lb.CrossAccountENIs)
+	launch := s.launchLBVM(ctx, lb.LoadBalancerID, lb.Scheme, newENIs, desired, accountID, lb.CrossAccountENIs, gatewayTrunk(lb.Type, lb.LoadBalancerID))
 	availZones := rebuildAvailZones(desired, lb.AvailZones, newAZBySubnet)
 	if launch.publicIP != "" && len(availZones) > 0 {
 		availZones[0].PublicIP = launch.publicIP
@@ -350,11 +362,16 @@ func subnetENIMap(lb *LoadBalancerRecord) map[string]string {
 	return m
 }
 
+// lbENIDescription is the AWS description of a load balancer's interface.
+func lbENIDescription(arnPathSegment, name, lbID string) string {
+	return fmt.Sprintf("ELB %s/%s/%s", arnPathSegment, name, lbID)
+}
+
 // createLBENI creates a managed ENI in the given subnet, returning the ENI ID and AZ.
 func (s *ELBv2ServiceImpl) createLBENI(ctx context.Context, subnetID string, lb *LoadBalancerRecord, accountID string) (eniID, az string, err error) {
 	eniIn := &ec2.CreateNetworkInterfaceInput{
 		SubnetId:    aws.String(subnetID),
-		Description: aws.String(fmt.Sprintf("ELB %s/%s", lb.Name, lb.LoadBalancerID)),
+		Description: aws.String(lbENIDescription(resourcearn.ELBv2LBPathSegment(lb.Type), lb.Name, lb.LoadBalancerID)),
 		TagSpecifications: []*ec2.TagSpecification{
 			{
 				ResourceType: aws.String("network-interface"),
@@ -368,7 +385,7 @@ func (s *ELBv2ServiceImpl) createLBENI(ctx context.Context, subnetID string, lb 
 	if groups := lbENIGroups(lb); len(groups) > 0 {
 		eniIn.Groups = aws.StringSlice(groups)
 	}
-	out, err := s.VPCService.CreateNetworkInterface(ctx, eniIn, accountID)
+	out, err := s.createLBInterface(ctx, eniIn, lb.Type, accountID)
 	if err != nil {
 		return "", "", err
 	}

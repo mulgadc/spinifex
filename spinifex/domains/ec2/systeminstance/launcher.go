@@ -20,6 +20,26 @@ var ErrSystemInstanceNotSystem = errors.New("sysinstance: not a system instance"
 // stop and retry, never treat it as the VM being gone.
 var ErrSystemInstanceOwnershipUnknown = errors.New("sysinstance: instance ownership unknown")
 
+// ErrSystemInstanceNotLaunched matches a launch that this call refused before it
+// could start a guest. Only the in-process launcher sets it; a launch error
+// without it may still have started a VM.
+var ErrSystemInstanceNotLaunched = errors.New("sysinstance: instance not launched")
+
+// NotLaunched marks err as ErrSystemInstanceNotLaunched. The text and the cause
+// stay those of err, so callers that read the error code see no change.
+func NotLaunched(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &notLaunchedError{err: err}
+}
+
+type notLaunchedError struct{ err error }
+
+func (e *notLaunchedError) Error() string        { return e.err.Error() }
+func (e *notLaunchedError) Unwrap() error        { return e.err }
+func (e *notLaunchedError) Is(target error) bool { return target == ErrSystemInstanceNotLaunched }
+
 // Ownership says who an instance ID belongs to.
 type Ownership string
 
@@ -105,8 +125,11 @@ type SystemInstanceInput struct {
 	HostfwdPorts []int `json:"hostfwd_ports,omitempty"`
 
 	// NICs defines the network interfaces for a BootDirect microVM. Index 0 is
-	// the primary VPC ENI, index 1 the mgmt NIC, index 2+ extra ENIs.
+	// the primary VPC ENI, index 1 the mgmt NIC, index 2+ extra ENIs, then the trunk.
 	NICs []NICConfig `json:"nics,omitempty"`
+
+	// Trunk is a NIC with no address after the extra ENIs; nil for no trunk.
+	Trunk *TrunkInput `json:"trunk,omitempty"`
 
 	// LBAgentEnv is a KEY=value blob written to /etc/conf.d/lb-agent inside a
 	// BootDirect guest via fw_cfg.
@@ -156,6 +179,13 @@ type ExtraENIInput struct {
 	// being renewed). Zero/empty keeps the DHCP path.
 	ENICIDRPrefix int    `json:"eni_cidr_prefix,omitempty"`
 	Gateway       string `json:"gateway,omitempty"`
+}
+
+// TrunkInput is a NIC with no address whose tap binds the OVN port Port.
+// OVN delivers the port's child ports to it with their VLAN tags.
+type TrunkInput struct {
+	Port string `json:"port"`
+	MAC  string `json:"mac"`
 }
 
 // NICConfig describes a single network interface for a BootDirect microVM.

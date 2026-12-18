@@ -857,7 +857,7 @@ func handleExpandVolume(ctx context.Context, cfg *Config, msg *nats.Msg) {
 		return
 	}
 
-	vb, lease, err := openVolumeVB(ctx, cfg, req.VolumeID)
+	vb, lease, err := openDetachedVolumeVB(ctx, cfg, req.VolumeID)
 	if err != nil {
 		if errors.Is(err, viperblock.ErrStateNotFound) {
 			respondProvider(ctx, msg, ebsprovider.ExpandVolumeResponse{Versioned: v, Error: notFoundError("volume %s not found", req.VolumeID)})
@@ -872,41 +872,50 @@ func handleExpandVolume(ctx context.Context, cfg *Config, msg *nats.Msg) {
 		respondProvider(ctx, msg, ebsprovider.ExpandVolumeResponse{Versioned: v, Error: internalError("open volume: %v", err)})
 		return
 	}
+	// The engine closes and the lease is released before the reply, so an
+	// attach sent on the reply does not meet this expand's lease.
+	resp := expandOpenVolume(ctx, cfg, vb, lease, req.VolumeID, req.CapacityRange.RequiredBytes)
+	resp.Versioned = v
+	respondProvider(ctx, msg, resp)
+}
+
+// expandOpenVolume grows the detached volume vb to requiredBytes, then closes
+// vb and releases lease before it returns the reply.
+func expandOpenVolume(ctx context.Context, cfg *Config, vb *viperblock.VB, lease *volumeLease, volumeID string, requiredBytes int64) ebsprovider.ExpandVolumeResponse {
 	defer func() {
 		vb.Detach()
 		cfg.releaseVolumeLease(ctx, lease)
 	}()
 
 	currentBytes := safecast.Uint64ToInt64(vb.GetVolumeSize())
-	if req.CapacityRange.RequiredBytes < currentBytes {
-		respondProvider(ctx, msg, ebsprovider.ExpandVolumeResponse{Versioned: v, Error: invalidArgumentError("volume expansion is grow-only")})
-		return
+	if requiredBytes < currentBytes {
+		return ebsprovider.ExpandVolumeResponse{Error: invalidArgumentError("volume expansion is grow-only")}
 	}
 
 	vc := vb.VolumeConfig
-	vc.VolumeMetadata.SizeGiB = safecast.Int64ToUint64(req.CapacityRange.RequiredBytes) / bytesPerGiB
+	vc.VolumeMetadata.SizeGiB = safecast.Int64ToUint64(requiredBytes) / bytesPerGiB
 	rawConfig, err := json.Marshal(vc)
 	if err != nil {
-		slog.Error("ebs.provider.volume.expand: marshal volume config failed", "volume", req.VolumeID, "err", err)
-		respondProvider(ctx, msg, ebsprovider.ExpandVolumeResponse{Versioned: v, Error: internalError("marshal volume config: %v", err)})
-		return
+		slog.Error("ebs.provider.volume.expand: marshal volume config failed", "volume", volumeID, "err", err)
+		return ebsprovider.ExpandVolumeResponse{Error: internalError("marshal volume config: %v", err)}
 	}
 	if err := applyConfigUpdate(ctx, vb, rawConfig); err != nil {
-		slog.Error("ebs.provider.volume.expand: apply config update failed", "volume", req.VolumeID, "err", err)
-		respondProvider(ctx, msg, ebsprovider.ExpandVolumeResponse{Versioned: v, Error: internalError("apply config update: %v", err)})
-		return
+		slog.Error("ebs.provider.volume.expand: apply config update failed", "volume", volumeID, "err", err)
+		return ebsprovider.ExpandVolumeResponse{Error: internalError("apply config update: %v", err)}
+	}
+	if cfg.expandOpen != nil {
+		cfg.expandOpen(volumeID)
 	}
 
-	slog.Info("ebs.provider.volume.expand: expanded", "volume", req.VolumeID, "capacityBytes", req.CapacityRange.RequiredBytes)
-	respondProvider(ctx, msg, ebsprovider.ExpandVolumeResponse{
-		Versioned: v,
+	slog.Info("ebs.provider.volume.expand: expanded", "volume", volumeID, "capacityBytes", requiredBytes)
+	return ebsprovider.ExpandVolumeResponse{
 		Volume: &ebsprovider.Volume{
-			ID:            req.VolumeID,
+			ID:            volumeID,
 			CapacityBytes: safecast.Uint64ToInt64(vb.GetVolumeSize()),
 			State:         ebsprovider.VolumeStateAvailable,
-			Handle:        volumeHandle(req.VolumeID),
+			Handle:        volumeHandle(volumeID),
 		},
-	})
+	}
 }
 
 // ownerProbeTimeout bounds the wait for a volume's owner subject to answer.
@@ -1159,7 +1168,7 @@ func copySnapshotOnVolume(ctx context.Context, cfg *Config, volumeID, srcSnapsho
 		return copySnapshotMetaWithVB(mv.VB, volumeID, srcSnapshotID, dstSnapshotID)
 	}
 
-	vb, lease, err := openVolumeVB(ctx, cfg, volumeID)
+	vb, lease, err := openDetachedVolumeVB(ctx, cfg, volumeID)
 	if err != nil {
 		return nil, err
 	}
@@ -1336,7 +1345,7 @@ func snapshotVolumeEngine(ctx context.Context, cfg *Config, volumeID, snapshotID
 	// The lease refuses a volume another node holds. It is reentrant here, so
 	// an export this node runs but has not registered is excluded or drained
 	// separately, and the engine opens only once that is settled.
-	lease, err := cfg.acquireVolumeLease(ctx, volumeID)
+	lease, err := cfg.acquireDetachedOpLease(ctx, volumeID)
 	if err != nil {
 		return nil, err
 	}
@@ -2173,11 +2182,11 @@ func tearDownPublication(ctx context.Context, cfg *Config, req ebsprovider.Unpub
 	}
 	unmountResp, err := unmountVolume(ctx, cfg, req.VolumeID)
 	if err != nil {
-		// Nothing mounted here is already the state unpublish asks for, so a
-		// retry after a request that completed server-side converges rather
-		// than erroring.
+		// Nothing mounted here is already the state unpublish asks for. A reaped
+		// unregistered export was only signalled, never closed through the
+		// registry, so it is no proof of a close.
 		if unmountResp.NotFound {
-			return unmountResp.Reaped, nil
+			return false, nil
 		}
 		return false, err
 	}

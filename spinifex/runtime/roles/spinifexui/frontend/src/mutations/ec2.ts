@@ -5,6 +5,8 @@ import {
   type RequestLaunchTemplateData,
   type Tag,
   type TagSpecification,
+  type UnsuccessfulItem,
+  AcceptVpcEndpointConnectionsCommand,
   AcceptVpcPeeringConnectionCommand,
   AllocateAddressCommand,
   AssociateAddressCommand,
@@ -33,6 +35,7 @@ import {
   CreateVolumeCommand,
   CreateVpcCommand,
   CreateVpcEndpointCommand,
+  CreateVpcEndpointServiceConfigurationCommand,
   CreateVpcPeeringConnectionCommand,
   DeleteInternetGatewayCommand,
   DeleteKeyPairCommand,
@@ -49,6 +52,7 @@ import {
   DeleteTransitGatewayVpcAttachmentCommand,
   DeleteVolumeCommand,
   DeleteVpcCommand,
+  DeleteVpcEndpointServiceConfigurationsCommand,
   DeleteVpcEndpointsCommand,
   DeleteVpcPeeringConnectionCommand,
   DetachInternetGatewayCommand,
@@ -63,9 +67,12 @@ import {
   ModifyLaunchTemplateCommand,
   ModifySubnetAttributeCommand,
   ModifyVpcEndpointCommand,
+  ModifyVpcEndpointServiceConfigurationCommand,
+  ModifyVpcEndpointServicePermissionsCommand,
   ModifyVolumeCommand,
   RebootInstancesCommand,
   RegisterImageCommand,
+  RejectVpcEndpointConnectionsCommand,
   RejectVpcPeeringConnectionCommand,
   ResourceType,
   RevokeSecurityGroupEgressCommand,
@@ -1544,9 +1551,13 @@ export function useCreateVpcEndpoint() {
 
   return useMutation({
     mutationFn: async (params: {
+      endpointType: "Gateway" | "GatewayLoadBalancer"
       vpcId: string
       serviceName: string
+      // Gateway type only.
       routeTableIds: string[]
+      // GatewayLoadBalancer type only.
+      subnetIds: string[]
       // Left out for the default full-access policy.
       policyDocument?: string
       name?: string
@@ -1555,11 +1566,12 @@ export function useCreateVpcEndpoint() {
     }) => {
       const command = new CreateVpcEndpointCommand({
         ClientToken: params.clientToken,
-        VpcEndpointType: "Gateway",
+        VpcEndpointType: params.endpointType,
         VpcId: params.vpcId,
         ServiceName: params.serviceName,
         RouteTableIds:
           params.routeTableIds.length > 0 ? params.routeTableIds : undefined,
+        SubnetIds: params.subnetIds.length > 0 ? params.subnetIds : undefined,
         PolicyDocument: params.policyDocument,
         TagSpecifications: buildTagSpec(
           ResourceType.vpc_endpoint,
@@ -1797,6 +1809,7 @@ export function useCreateRoute() {
       natGatewayId?: string
       vpcPeeringConnectionId?: string
       transitGatewayId?: string
+      vpcEndpointId?: string
     }) => {
       const command = new CreateRouteCommand({
         RouteTableId: params.routeTableId,
@@ -1805,6 +1818,7 @@ export function useCreateRoute() {
         NatGatewayId: params.natGatewayId,
         VpcPeeringConnectionId: params.vpcPeeringConnectionId,
         TransitGatewayId: params.transitGatewayId,
+        VpcEndpointId: params.vpcEndpointId,
       })
 
       return await getEc2Client().send(command)
@@ -1840,10 +1854,16 @@ export function useAssociateRouteTable() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async (params: { routeTableId: string; subnetId: string }) => {
+    // A subnet association, or an edge association with an internet gateway.
+    mutationFn: async (
+      params:
+        | { routeTableId: string; subnetId: string }
+        | { routeTableId: string; gatewayId: string },
+    ) => {
       const command = new AssociateRouteTableCommand({
         RouteTableId: params.routeTableId,
-        SubnetId: params.subnetId,
+        SubnetId: "subnetId" in params ? params.subnetId : undefined,
+        GatewayId: "gatewayId" in params ? params.gatewayId : undefined,
       })
 
       return await getEc2Client().send(command)
@@ -2274,6 +2294,200 @@ export function useCreateVpcWizard() {
       void queryClient.invalidateQueries({ queryKey: ["ec2", "routeTables"] })
       void queryClient.invalidateQueries({ queryKey: ["ec2", "natGateways"] })
       void queryClient.invalidateQueries({ queryKey: ["ec2", "addresses"] })
+    },
+  })
+}
+
+// A service's connections and permissions sit under its key, and a consumer
+// endpoint in this account changes state with its connection.
+function invalidateEndpointServices(queryClient: QueryClient) {
+  void queryClient.invalidateQueries({
+    queryKey: ["ec2", "vpcEndpointServiceConfigurations"],
+  })
+  void queryClient.invalidateQueries({ queryKey: ["ec2", "vpcEndpoints"] })
+}
+
+// Each refused item by its resource ID, with AWS's reason.
+function refusals(
+  items: readonly UnsuccessfulItem[] | undefined,
+): ReadonlyMap<string, string> {
+  return new Map(
+    (items ?? []).map((item) => [
+      item.ResourceId ?? "",
+      item.Error?.Message ?? item.Error?.Code ?? "Refused",
+    ]),
+  )
+}
+
+export function useCreateVpcEndpointServiceConfiguration() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (params: {
+      gatewayLoadBalancerArns: string[]
+      acceptanceRequired: boolean
+      name?: string
+      tags: Tag[]
+      // The same for every retry of one request, so a replay creates nothing.
+      clientToken: string
+    }) => {
+      const command = new CreateVpcEndpointServiceConfigurationCommand({
+        ClientToken: params.clientToken,
+        GatewayLoadBalancerArns: params.gatewayLoadBalancerArns,
+        AcceptanceRequired: params.acceptanceRequired,
+        TagSpecifications: buildTagSpec(
+          ResourceType.vpc_endpoint_service,
+          params.name,
+          params.tags,
+        ),
+      })
+
+      return await getEc2Client().send(command)
+    },
+    onSuccess: () => {
+      invalidateEndpointServices(queryClient)
+    },
+  })
+}
+
+export function useModifyVpcEndpointServiceConfiguration() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (params: {
+      serviceId: string
+      acceptanceRequired?: boolean
+      addGatewayLoadBalancerArns?: string[]
+      removeGatewayLoadBalancerArns?: string[]
+    }) => {
+      const command = new ModifyVpcEndpointServiceConfigurationCommand({
+        ServiceId: params.serviceId,
+        AcceptanceRequired: params.acceptanceRequired,
+        AddGatewayLoadBalancerArns: params.addGatewayLoadBalancerArns?.length
+          ? params.addGatewayLoadBalancerArns
+          : undefined,
+        RemoveGatewayLoadBalancerArns: params.removeGatewayLoadBalancerArns
+          ?.length
+          ? params.removeGatewayLoadBalancerArns
+          : undefined,
+      })
+
+      return await getEc2Client().send(command)
+    },
+    onSuccess: () => {
+      invalidateEndpointServices(queryClient)
+    },
+  })
+}
+
+// One call deletes many services and names each it refused, with AWS's reason.
+async function deleteVpcEndpointServiceConfigurations(
+  ids: readonly string[],
+): Promise<ReadonlyMap<string, string>> {
+  const result = await getEc2Client().send(
+    new DeleteVpcEndpointServiceConfigurationsCommand({ ServiceIds: [...ids] }),
+  )
+
+  return refusals(result.Unsuccessful)
+}
+
+export function useDeleteVpcEndpointServiceConfigurations() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: deleteVpcEndpointServiceConfigurations,
+    onSettled: () => {
+      invalidateEndpointServices(queryClient)
+    },
+  })
+}
+
+// The panel's delete: the same call, with a refusal raised as an error.
+export function useDeleteVpcEndpointServiceConfiguration() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (serviceId: string) => {
+      const refused = await deleteVpcEndpointServiceConfigurations([serviceId])
+      const reason = refused.get(serviceId)
+
+      if (reason !== undefined) {
+        throw new Error(reason)
+      }
+    },
+    onSettled: () => {
+      invalidateEndpointServices(queryClient)
+    },
+  })
+}
+
+export function useModifyVpcEndpointServicePermissions() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (params: {
+      serviceId: string
+      add?: string[]
+      remove?: string[]
+    }) => {
+      const command = new ModifyVpcEndpointServicePermissionsCommand({
+        ServiceId: params.serviceId,
+        AddAllowedPrincipals: params.add?.length ? params.add : undefined,
+        RemoveAllowedPrincipals: params.remove?.length
+          ? params.remove
+          : undefined,
+      })
+
+      return await getEc2Client().send(command)
+    },
+    onSuccess: () => {
+      invalidateEndpointServices(queryClient)
+    },
+  })
+}
+
+interface ConnectionChange {
+  serviceId: string
+  endpointIds: readonly string[]
+}
+
+// Accept and reject answer with the endpoints they refused, by endpoint ID.
+export function useAcceptVpcEndpointConnections() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async ({ serviceId, endpointIds }: ConnectionChange) => {
+      const result = await getEc2Client().send(
+        new AcceptVpcEndpointConnectionsCommand({
+          ServiceId: serviceId,
+          VpcEndpointIds: [...endpointIds],
+        }),
+      )
+
+      return refusals(result.Unsuccessful)
+    },
+    onSettled: () => {
+      invalidateEndpointServices(queryClient)
+    },
+  })
+}
+
+export function useRejectVpcEndpointConnections() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async ({ serviceId, endpointIds }: ConnectionChange) => {
+      const result = await getEc2Client().send(
+        new RejectVpcEndpointConnectionsCommand({
+          ServiceId: serviceId,
+          VpcEndpointIds: [...endpointIds],
+        }),
+      )
+
+      return refusals(result.Unsuccessful)
+    },
+    onSettled: () => {
+      invalidateEndpointServices(queryClient)
     },
   })
 }

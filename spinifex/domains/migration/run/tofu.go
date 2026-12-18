@@ -21,6 +21,13 @@ type Runner interface {
 	Run(ctx context.Context, dir string, env []string, line func(string), args ...string) error
 }
 
+// ErrWorkersRemain means a process that OpenTofu started may still run, so
+// the work is not joined and its admission must stay held.
+var ErrWorkersRemain = errors.New("a process that OpenTofu started did not stop")
+
+// groupKillWait bounds the wait for a killed process group to go.
+const groupKillWait = 10 * time.Second
+
 // ErrNoTofu means no OpenTofu binary is installed on this node.
 var ErrNoTofu = errors.New("OpenTofu is not installed on this node: install the tofu binary in /usr/local/bin or /usr/bin")
 
@@ -63,6 +70,9 @@ func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line fun
 		return ErrNoTofu
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
+	// Its own process group holds every provider it starts, so the run can
+	// end only when all of them have gone.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = cmp.Or(r.StopWait, tofuStopWait)
 	cmd.Dir = dir
@@ -106,9 +116,13 @@ func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line fun
 	go read(outR, false)
 	go read(errR, true)
 	waitErr := cmd.Wait()
+	groupErr := joinGroup(cmd.Process.Pid, cmd.WaitDelay)
 	_ = outW.Close()
 	_ = errW.Close()
 	wg.Wait()
+	if groupErr != nil {
+		return fmt.Errorf("tofu %s: %w", args[0], errors.Join(groupErr, waitErr))
+	}
 	if waitErr != nil {
 		return fmt.Errorf("tofu %s: %w: %s", args[0], waitErr, strings.Join(tail, " "))
 	}
@@ -116,6 +130,36 @@ func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line fun
 		return fmt.Errorf("tofu %s: read output: %w", args[0], scanErr)
 	}
 	return nil
+}
+
+// joinGroup waits until the group has no process. A process that outlived
+// OpenTofu gets SIGTERM, then SIGKILL after wait, and fails the run. A group
+// that is still there after the kill is ErrWorkersRemain.
+func joinGroup(pgid int, wait time.Duration) error {
+	if groupGone(pgid) {
+		return nil
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	if !awaitGroup(pgid, wait) {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		if !awaitGroup(pgid, groupKillWait) {
+			return fmt.Errorf("%w: process group %d", ErrWorkersRemain, pgid)
+		}
+	}
+	return errors.New("a process that OpenTofu started outlived it and was stopped")
+}
+
+func groupGone(pgid int) bool { return errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) }
+
+func awaitGroup(pgid int, wait time.Duration) bool {
+	deadline := time.Now().Add(wait)
+	for !groupGone(pgid) {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
 }
 
 // event is the part of an OpenTofu machine-readable line the job reads.

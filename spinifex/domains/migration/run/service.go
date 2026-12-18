@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v1sts "github.com/aws/aws-sdk-go/service/sts"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -69,9 +70,15 @@ type Service struct {
 	Now         func() time.Time
 	// NodeID names this gateway. A migration records it as the node that applies.
 	NodeID string
+	// Seals proves an account deletion before this node removes its work directory.
+	Seals SealProver
 
 	// Background bounds every job; the gateway cancels it on exit.
 	Background context.Context
+
+	// Admissions admits each write and job for an account that is not sealed.
+	// Nil admits nothing.
+	Admissions accounttermination.Admitter
 
 	mu sync.Mutex
 	// held are the caller sessions that this process opened for its applies.
@@ -81,12 +88,22 @@ type Service struct {
 	applyCancel context.CancelCauseFunc
 	draining    bool
 	applies     sync.WaitGroup
+	// accounts are the running jobs of each account, so a seal stops them.
+	accounts map[string]*accountJobs
 	// dirs are the project directories with a run in this process.
 	dirs map[string]struct{}
 	// results writes the results snapshots of the migrations that this gateway applies.
 	results *resultsWriter
 	// resultsEvery overrides the time between two snapshots of a migration.
 	resultsEvery time.Duration
+}
+
+// admit takes the account's migration admission for one write or job.
+func (s *Service) admit(ctx context.Context, accountID, action string) (accounttermination.Release, error) {
+	if s.Admissions == nil {
+		return nil, fmt.Errorf("%w: no admission gate", accounttermination.ErrUnknown)
+	}
+	return s.Admissions.Admit(ctx, accountID, action)
 }
 
 // ErrRefused means the request is not valid for the job's state.
@@ -207,6 +224,16 @@ func localConfigOf(c Config, lc localCredentials) aws.Config {
 
 // StartAssessment records a discovery and runs it in the background.
 func (s *Service) StartAssessment(ctx context.Context, p Principal, connectionID, selector, clientToken string) (string, error) {
+	release, err := s.admit(ctx, p.AccountID, "start-assessment")
+	if err != nil {
+		return "", err
+	}
+	running := false
+	defer func() {
+		if !running {
+			release()
+		}
+	}()
 	rec, err := s.activeConnection(ctx, p.AccountID, connectionID)
 	if err != nil {
 		return "", err
@@ -238,17 +265,24 @@ func (s *Service) StartAssessment(ctx context.Context, p Principal, connectionID
 	if err := s.Store.CreateAssessment(ctx, a); err != nil {
 		return "", err
 	}
-	go s.runAssessment(a, rec, sel, lc)
+	running = true
+	go s.runAssessment(a, rec, sel, lc, release)
 	return id, nil
 }
 
-func (s *Service) runAssessment(a *Assessment, rec connect.Record, sel discover.Selector, lc localCredentials) {
-	ctx, cancel := context.WithTimeout(s.background(), 30*time.Minute)
+// runAssessment holds the request's admission until its last write.
+func (s *Service) runAssessment(a *Assessment, rec connect.Record, sel discover.Selector, lc localCredentials, release accounttermination.Release) {
+	defer release()
+	base, cancel := context.WithTimeout(s.background(), 30*time.Minute)
 	defer cancel()
+	ctx, untrack := s.track(base, a.AccountID)
+	defer untrack()
 	fail := func(err error) {
 		slog.WarnContext(ctx, "migration assessment failed", "assessmentId", a.AssessmentID, "err", err)
-		a.Status, a.StatusMessage = StatusFailed, err.Error()
-		_ = s.Store.PutAssessment(ctx, a)
+		a.Status, a.StatusMessage = StatusFailed, stoppedMessage(ctx, err)
+		wctx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer done()
+		_ = s.Store.PutAssessment(wctx, a)
 	}
 	var mu sync.Mutex
 	last := time.Time{}

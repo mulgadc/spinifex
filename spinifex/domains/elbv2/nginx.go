@@ -125,10 +125,13 @@ type nginxServer struct {
 }
 
 // engineForType reports the data-plane engine for a load balancer type: nginx
-// for NLBs (L4), HAProxy for everything else (ALB / L7).
+// for NLBs (L4), the GENEVE forwarder for gateways, HAProxy for ALBs.
 func engineForType(lbType string) string {
-	if lbType == LoadBalancerTypeNetwork {
+	switch lbType {
+	case LoadBalancerTypeNetwork:
 		return EngineNginx
+	case LoadBalancerTypeGateway:
+		return EngineGWLB
 	}
 	return EngineHAProxy
 }
@@ -328,6 +331,11 @@ func parseLeafCert(combinedPEM string) *x509.Certificate {
 func buildNLBHealthTargets(tgByArn map[string]*TargetGroupRecord) []HealthTargetSpec {
 	var out []HealthTargetSpec
 	for _, tg := range tgByArn {
+		// An NLB probe still passes any code below 400; only a GENEVE group sends its matcher.
+		var matcher string
+		if tg.Protocol == ProtocolGENEVE {
+			matcher = tg.HealthCheck.Matcher
+		}
 		for _, t := range tg.Targets {
 			// Unhealthy targets stay probed so they can recover.
 			if t.PrivateIP == "" || t.HealthState == TargetHealthDraining {
@@ -338,6 +346,7 @@ func buildNLBHealthTargets(tgByArn map[string]*TargetGroupRecord) []HealthTarget
 				Address:    fmt.Sprintf("%s:%d", t.PrivateIP, nlbHealthCheckPort(tg, t)),
 				Protocol:   nlbHealthCheckProtocol(tg),
 				Path:       tg.HealthCheck.Path,
+				Matcher:    matcher,
 			})
 		}
 	}

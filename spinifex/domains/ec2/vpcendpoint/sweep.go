@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,8 @@ func (s *Store) Sweep(ctx context.Context) (SweepResult, error) {
 		}
 		if table, ok := rtbFromClaimKey(key); ok {
 			err = s.sweepClaim(ctx, key, table, &res)
+		} else if strings.HasPrefix(key, "token.") {
+			err = s.sweepToken(ctx, key, &res)
 		} else {
 			err = s.sweepRecord(ctx, key, &res)
 		}
@@ -48,7 +51,8 @@ func (s *Store) Sweep(ctx context.Context) (SweepResult, error) {
 // pending record past the grace with the claims it took.
 func (s *Store) sweepRecord(ctx context.Context, key string, res *SweepResult) error {
 	rec, rev, err := getJSON[EndpointRecord](ctx, s.kv, key)
-	if err != nil || rec == nil || rec.ID == "" {
+	// The gateway load balancer endpoint reaper owns that type's delete.
+	if err != nil || rec == nil || rec.ID == "" || rec.isGWLB() {
 		return err
 	}
 	switch {
@@ -109,6 +113,15 @@ func (s *Store) removeKey(ctx context.Context, key string, rev uint64, res *Swee
 	res.Keys++
 	slog.DebugContext(ctx, "VPC endpoint sweep removed an orphaned key", "key", key)
 	return nil
+}
+
+// sweepToken removes a ClientToken pin past its lifetime.
+func (s *Store) sweepToken(ctx context.Context, key string, res *SweepResult) error {
+	t, rev, err := getJSON[tokenRecord](ctx, s.kv, key)
+	if err != nil || t == nil || s.now().Sub(t.CreatedAt) < tokenTTL {
+		return err
+	}
+	return s.removeKey(ctx, key, rev, res)
 }
 
 // SweepInterval is how often the cluster leader scans the bucket.

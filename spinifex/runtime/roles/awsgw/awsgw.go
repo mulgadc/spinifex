@@ -12,6 +12,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/zoneid"
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
+	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/mulgadc/spinifex/spinifex/operator/consolebranding"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/accountadmission"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/credverify"
@@ -31,6 +32,7 @@ import (
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/bluebottle/pkg/ratelimit"
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	acmawsapi "github.com/mulgadc/spinifex/spinifex/domains/acm/awsapi"
 	admissionquota "github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
@@ -48,6 +50,8 @@ import (
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
 	lambdaawsapi "github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
 	lambdafunction "github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
+	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
 	ochreawsapi "github.com/mulgadc/spinifex/spinifex/domains/ochre/awsapi"
@@ -757,14 +761,31 @@ func launchService(config *config.ClusterConfig) error {
 		Vector:      bedrockAgentVector,
 		Quota:       quotaSvc,
 	})
-	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnv{
+	migrationEnvironment := migrationEnv{
 		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,
 		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
 		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
 		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
 		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
 		Objects:            objStore, Bucket: nodeConfig.Predastore.Bucket,
-	})
+		Roster: capability.Roster{Gateways: config.NodesRunning("awsgw"), Daemons: config.NodesRunning("daemon")},
+	}
+	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnvironment)
+	migrationCleanup := startMigrationCleanup(janitorCtx, js, migrationDeps, migrationEnvironment)
+	// Served whatever the gateway's [migration] setting, so a disabled gateway
+	// still answers the probe of an enabled one.
+	migrationCapSub, err := capability.Serve(natsConn, migrationv1.RoleGateway, config.Node,
+		migrationGatewayWiring(nodeConfig.Migration.Enabled, migrationDeps, migrationCleanup).For(migrationv1.RoleGateway))
+	if err != nil {
+		return fmt.Errorf("subscribe migration capability: %w", err)
+	}
+	if migrationCapSub != nil {
+		defer func() {
+			if err := migrationCapSub.Unsubscribe(); err != nil {
+				slog.Warn("Migration capability: unsubscribe failed", "err", err)
+			}
+		}()
+	}
 	stsDeps := stsawsapi.Deps{STS: stsService, IAM: iamService}
 	stsControlPlane := stsawsapi.NewRegistration(stsDeps)
 	// The relay hands queued SQS work to the worker polling this gateway; the
@@ -875,19 +896,49 @@ func launchService(config *config.ClusterConfig) error {
 	stopSignals := make(chan os.Signal, 1)
 	signal.Notify(stopSignals, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(stopSignals)
-	go func() {
-		sig := <-stopSignals
-		slog.Info("AWS Gateway stopping", "signal", sig.String())
-		drainMigrations(migrationDeps, migrationDrainTimeout)
-		_ = server.Close()
-	}()
 
 	slog.Info("AWS Gateway listening", "addr", nodeConfig.AWSGW.Host)
-	if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := serveUntilStopped(server, stopSignals, migrationDeps, gatewayExitWait); err != nil {
 		slog.Error("Failed to start TLS listener", "err", err)
 		os.Exit(1)
 	}
 
+	return nil
+}
+
+// gatewayExitWait bounds the wait for the migration exit after the listener
+// closes. It is longer than the exit's own 10 s bound.
+const gatewayExitWait = 20 * time.Second
+
+// gatewayServer is the listener serveUntilStopped runs.
+type gatewayServer interface {
+	ListenAndServeTLS(certFile, keyFile string) error
+	Close() error
+}
+
+var _ gatewayServer = (*http.Server)(nil)
+
+// serveUntilStopped serves until a stop signal, then drains, closes the
+// listener and records the migration exit. It returns after that exit, bounded
+// by wait, so the caller's NATS connection is still open while it is written.
+func serveUntilStopped(server gatewayServer, stop <-chan os.Signal, deps migrationawsapi.Deps, wait time.Duration) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sig := <-stop
+		slog.Info("AWS Gateway stopping", "signal", sig.String())
+		drainMigrations(deps, migrationDrainTimeout)
+		_ = server.Close()
+		exitMigrations(deps)
+	}()
+	if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	select {
+	case <-done:
+	case <-time.After(wait):
+		slog.Warn("AWS migration exit not finished before the gateway stopped", "wait_ms", otelsetup.Millis(wait))
+	}
 	return nil
 }
 

@@ -279,3 +279,5 @@ func StubPreflightChecks(full, assets func() []preflight.Result) func() {
 	checkHost, checkHostAssets = full, assets
 	return func() { checkHost, checkHostAssets = origFull, origAssets }
 }
+
+var PrintLoadPlan = printLoadPlan

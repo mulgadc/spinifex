@@ -21,7 +21,6 @@ type stubEndpointProvisioner struct {
 	mu sync.Mutex
 
 	ensured []provisionerCall
-	deleted []provisionerCall
 
 	// state maps "accountID/modelID" to the endpoint state EndpointState
 	// reports; an absent entry reports "" (ABSENT), matching
@@ -29,11 +28,6 @@ type stubEndpointProvisioner struct {
 	state map[string]string
 
 	ensureErr error
-	deleteErr error
-
-	// afterEndpointState runs after EndpointState answers, so a test can land
-	// a concurrent writer between that read and the caller's next step.
-	afterEndpointState func()
 }
 
 type provisionerCall struct {
@@ -70,12 +64,8 @@ func (s *stubEndpointProvisioner) EnsurePinned(_ context.Context, accountID, mod
 
 func (s *stubEndpointProvisioner) EndpointState(_ context.Context, accountID, modelID string) (string, error) {
 	s.mu.Lock()
-	state, hook := s.state[provisionerStateKey(accountID, modelID)], s.afterEndpointState
-	s.mu.Unlock()
-	if hook != nil {
-		hook()
-	}
-	return state, nil
+	defer s.mu.Unlock()
+	return s.state[provisionerStateKey(accountID, modelID)], nil
 }
 
 func (s *stubEndpointProvisioner) stateOf(accountID, modelID string) string {
@@ -84,27 +74,10 @@ func (s *stubEndpointProvisioner) stateOf(accountID, modelID string) string {
 	return s.state[provisionerStateKey(accountID, modelID)]
 }
 
-func (s *stubEndpointProvisioner) DeletePinned(_ context.Context, accountID, modelID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.deleted = append(s.deleted, provisionerCall{accountID: accountID, modelID: modelID})
-	if s.deleteErr != nil {
-		return s.deleteErr
-	}
-	delete(s.state, provisionerStateKey(accountID, modelID))
-	return nil
-}
-
 func (s *stubEndpointProvisioner) ensureCalls() []provisionerCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]provisionerCall(nil), s.ensured...)
-}
-
-func (s *stubEndpointProvisioner) deleteCalls() []provisionerCall {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]provisionerCall(nil), s.deleted...)
 }
 
 var _ EndpointProvisioner = (*stubEndpointProvisioner)(nil)
@@ -323,10 +296,9 @@ func TestUpdateProvisionedModelThroughput_AcceptsNameChange(t *testing.T) {
 	assert.Equal(t, "new-name", aws.StringValue(getOut.ProvisionedModelName))
 }
 
-// TestDeleteProvisionedModelThroughput_RemovesEndpointAndRecord covers both
-// halves of Delete: the daemon call for the right account+model, and the KV
-// record actually going away (a subsequent Get reads not-found).
-func TestDeleteProvisionedModelThroughput_RemovesEndpointAndRecord(t *testing.T) {
+// TestDeleteProvisionedModelThroughput_RemovesRecordOnly covers Delete: the
+// KV record goes away (a subsequent Get reads not-found) and the endpoint stays.
+func TestDeleteProvisionedModelThroughput_RemovesRecordOnly(t *testing.T) {
 	t.Parallel()
 	stub := newStubEndpointProvisioner()
 	store := newProvisionedTestStore(t, stub)
@@ -341,11 +313,6 @@ func TestDeleteProvisionedModelThroughput_RemovesEndpointAndRecord(t *testing.T)
 	_, err = DeleteProvisionedModelThroughput(ctx, ptCallerAccount, store,
 		&bedrock.DeleteProvisionedModelThroughputInput{ProvisionedModelId: aws.String(parsed.ID)})
 	require.NoError(t, err)
-
-	deletes := stub.deleteCalls()
-	require.Len(t, deletes, 1)
-	assert.Equal(t, ptCallerAccount, deletes[0].accountID)
-	assert.Equal(t, selfHostTestModel, deletes[0].modelID)
 
 	_, err = GetProvisionedModelThroughput(ctx, ptCallerAccount, store,
 		&bedrock.GetProvisionedModelThroughputInput{ProvisionedModelId: aws.String(parsed.ID)})
@@ -364,7 +331,6 @@ func TestDeleteProvisionedModelThroughput_AbsentIsNoop(t *testing.T) {
 	_, err := DeleteProvisionedModelThroughput(context.Background(), ptCallerAccount, store,
 		&bedrock.DeleteProvisionedModelThroughputInput{ProvisionedModelId: aws.String("never-created")})
 	require.NoError(t, err)
-	assert.Empty(t, stub.deleteCalls(), "an absent record must never reach the endpoint lifecycle")
 }
 
 // TestCommittedModelUnits_RejectsAnUndecodableRecord asserts a corrupt record
@@ -416,4 +382,44 @@ func TestProvisionedStore_UpdateRejectsAStaleRevision(t *testing.T) {
 	got, _, _, err := store.getRevision(ctx, key)
 	require.NoError(t, err)
 	assert.Equal(t, "first-writer", got.ProvisionedModelName, "the loser must not have clobbered the winner")
+}
+
+// A commitment is the customer's; its endpoint is the platform's. Deleting a
+// commitment whose launch left the endpoint STARTING removes only the record.
+func TestDeleteProvisionedModelThroughput_KeptStartingEndpointLeftInPlace(t *testing.T) {
+	t.Parallel()
+	stub := newStubEndpointProvisioner()
+	store := newProvisionedTestStore(t, stub)
+
+	out, err := CreateProvisionedModelThroughput(context.Background(), ptCallerAccount, store,
+		createInput(selfHostTestModel, "kept-pt", 1))
+	require.NoError(t, err)
+	require.Equal(t, endpointStateStarting, stub.stateOf(ptCallerAccount, selfHostTestModel), "fixture: the endpoint is kept STARTING")
+
+	require.NoError(t, deleteCommitment(store, ptCallerAccount, aws.StringValue(out.ProvisionedModelArn)))
+	parsed, err := ParseProvisionedModelARN(aws.StringValue(out.ProvisionedModelArn), ptTestRegion, ptCallerAccount)
+	require.NoError(t, err)
+	assert.False(t, commitmentExists(t, store, ptCallerAccount, parsed.ID), "the commitment record is gone")
+	assert.Equal(t, endpointStateStarting, stub.stateOf(ptCallerAccount, selfHostTestModel), "the endpoint record stays")
+}
+
+// Two commitments on one READY endpoint: deleting one keeps the endpoint.
+func TestDeleteProvisionedModelThroughput_SharedReadyEndpointKept(t *testing.T) {
+	t.Parallel()
+	stub := newStubEndpointProvisioner()
+	store := newProvisionedTestStore(t, stub)
+
+	first, err := CreateProvisionedModelThroughput(context.Background(), ptCallerAccount, store,
+		createInput(selfHostTestModel, "pt-a", 1))
+	require.NoError(t, err)
+	second, err := CreateProvisionedModelThroughput(context.Background(), ptCallerAccount, store,
+		createInput(selfHostTestModel, "pt-b", 1))
+	require.NoError(t, err)
+	stub.setState(ptCallerAccount, selfHostTestModel, string(StateReady))
+
+	require.NoError(t, deleteCommitment(store, ptCallerAccount, aws.StringValue(first.ProvisionedModelArn)))
+	assert.Equal(t, string(StateReady), stub.stateOf(ptCallerAccount, selfHostTestModel))
+	parsed, err := ParseProvisionedModelARN(aws.StringValue(second.ProvisionedModelArn), ptTestRegion, ptCallerAccount)
+	require.NoError(t, err)
+	assert.True(t, commitmentExists(t, store, ptCallerAccount, parsed.ID), "the other commitment stays")
 }

@@ -65,6 +65,7 @@ func parsedTemplate(t *testing.T) yaml.Node {
 }
 
 func TestTemplate_DeclaresParameters(t *testing.T) {
+	t.Parallel()
 	doc := parsedTemplate(t)
 	declared := find(t, &doc, "Parameters")
 	var names []string
@@ -92,6 +93,7 @@ func TestTemplate_DeclaresParameters(t *testing.T) {
 
 // Nothing per connection is written into the template body.
 func TestTemplate_IsGeneric(t *testing.T) {
+	t.Parallel()
 	params, ca, _ := testParameters(t)
 	body := connect.TemplateBody()
 	assert.NotContains(t, body, testConnectionID)
@@ -100,11 +102,13 @@ func TestTemplate_IsGeneric(t *testing.T) {
 }
 
 func TestTemplate_SubjectConditions(t *testing.T) {
+	t.Parallel()
 	doc := parsedTemplate(t)
 
 	// Both roles trust only this connection's certificate through this anchor.
 	for _, role := range []string{"DiscoveryRole", "DataRole"} {
 		t.Run(role, func(t *testing.T) {
+			t.Parallel()
 			stmt := find(t, &doc, "Resources", role, "Properties", "AssumeRolePolicyDocument", "Statement").Content[0]
 			assert.Equal(t, "rolesanywhere.amazonaws.com", find(t, stmt, "Principal", "Service").Value)
 			var actions []string
@@ -156,6 +160,7 @@ func TestTemplate_SubjectConditions(t *testing.T) {
 // The data role may read snapshots and objects, and may create and delete only
 // the snapshots tagged with its own connection ID.
 func TestRenderTemplate_DataRolePolicy(t *testing.T) {
+	t.Parallel()
 	doc := parsedTemplate(t)
 	stmts := find(t, &doc, "Resources", "DataRole", "Properties", "Policies").Content[0]
 	stmts = find(t, stmts, "PolicyDocument", "Statement")
@@ -211,6 +216,7 @@ func TestRenderTemplate_DataRolePolicy(t *testing.T) {
 // A certificate from the issuer carries the subject in the parameters, and
 // chains to the CA that the parameters hold.
 func TestParameters_MatchIssuedCertificate(t *testing.T) {
+	t.Parallel()
 	params, ca, _ := testParameters(t)
 	iss, err := issuer.New(ca.Cert, ca.Key(), ca.ClusterID, nil)
 	require.NoError(t, err)
@@ -234,6 +240,7 @@ func TestParameters_MatchIssuedCertificate(t *testing.T) {
 }
 
 func TestParameters_Refuses(t *testing.T) {
+	t.Parallel()
 	ca := newTestCA(t)
 	subject := issuer.Subject{ClusterID: ca.ClusterID, AccountID: testSpinifexAccount, ConnectionID: testConnectionID}
 
@@ -252,6 +259,7 @@ func TestParameters_Refuses(t *testing.T) {
 const testTemplateURL = "https://spinifex-templates.s3.ap-southeast-2.amazonaws.com/connect/spinifex-migration-connection.yaml"
 
 func TestQuickCreateURL(t *testing.T) {
+	t.Parallel()
 	params, _, _ := testParameters(t)
 	got, err := connect.QuickCreateURL(testTemplateURL, "eu-west-1", testConnectionID, params)
 	require.NoError(t, err)
@@ -276,6 +284,7 @@ func TestQuickCreateURL(t *testing.T) {
 }
 
 func TestQuickCreateURL_EncodesHostileValues(t *testing.T) {
+	t.Parallel()
 	got, err := connect.QuickCreateURL(testTemplateURL, "us-east-2", "conn-1", []connect.Parameter{{Name: "X", Value: "a&b=c#d e+/="}})
 	require.NoError(t, err)
 	_, query, _ := strings.Cut(got, "#/stacks/quickcreate?")
@@ -285,6 +294,7 @@ func TestQuickCreateURL_EncodesHostileValues(t *testing.T) {
 }
 
 func TestQuickCreateURL_Refuses(t *testing.T) {
+	t.Parallel()
 	empty, err := connect.QuickCreateURL("", "eu-west-1", testConnectionID, nil)
 	require.NoError(t, err)
 	assert.Empty(t, empty, "no hosted template means no link")

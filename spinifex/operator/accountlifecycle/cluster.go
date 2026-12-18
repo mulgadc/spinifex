@@ -65,16 +65,17 @@ func NewClusterEngine(
 	// Managed services first: their teardown stops the tasks and releases the
 	// ENIs riding on instances the EC2 reaper is about to terminate, and their
 	// compute does not always belong to the tenant, so the instance reaper
-	// cannot see it.
-	reapers := BedrockReapers(nc)
-	reapers = append(reapers, ECSReapers(nc)...)
+	// cannot see it. Model endpoints are platform-owned and have no reaper.
+	reapers := ECSReapers(nc)
 	reapers = append(reapers, EKSReapers(nc)...)
 	reapers = append(reapers, RDSReapers(nc)...)
 
 	// Before EC2, and the order matters within each stage because the sort that
-	// groups reapers by stage is stable. Load balancers and NAT gateways hold
+	// groups reapers by stage is stable. An endpoint service holds its gateway
+	// load balancer, and load balancers and NAT gateways hold
 	// the subnets, security groups and addresses EC2's reapers delete, and a
 	// live spot request launches a replacement for anything already terminated.
+	reapers = append(reapers, EndpointServiceReapers(nc)...)
 	reapers = append(reapers, ELBv2Reapers(nc)...)
 	reapers = append(reapers, EC2ExtraReapers(nc)...)
 	reapers = append(reapers, TransitGatewayReapers(nc)...)
@@ -92,7 +93,15 @@ func NewClusterEngine(
 	reapers = append(reapers, QuotaOverrideSealReapers(nc, nodes.GatewayIDs)...)
 	reapers = append(reapers, AccountReapers(svc, names, usage)...)
 
+	// The record's participants that declare themselves run before every
+	// legacy stage. One that is not bound yet adds no phase and no refusal.
+	participants, err := ComposeParticipants(nc, recordDeclarations(ClassificationRecord()))
+	if err != nil {
+		return nil, fmt.Errorf("compose the record's participants: %w", err)
+	}
+
 	engine := NewEngine(NewIAMAccounts(svc), reapers...)
+	engine.Participants = participants
 	engine.ec2Inventory = newEC2PlatformInventoryClient(nc)
 	// May be nil: a dry run needs no cleanup, and Teardown and Exercise refuse
 	// to start without it.

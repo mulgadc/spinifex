@@ -8,157 +8,137 @@ tags:
   - single node
   - quickstart
 resources:
+  - title: "Multi-Node Install"
+    url: "/docs/install-multi-node"
+  - title: "Air-Gapped Install"
+    url: "/docs/install-airgapped"
+  - title: "Setting Up Your Cluster"
+    url: "/docs/setting-up-your-cluster"
   - title: "Spinifex Repository"
     url: "https://github.com/mulgadc/spinifex"
-  - title: "Predastore (S3 API)"
-    url: "https://github.com/mulgadc/predastore"
-  - title: "Viperblock"
-    url: "https://github.com/mulgadc/viperblock"
 ---
 
-# Installing Spinifex
-
-> Install Spinifex on a single server using the binary installer.
-
-## Table of Contents
-
-- [Overview](#overview)
-- [Prerequisites](#prerequisites)
-- [Instructions](#instructions)
-- [Troubleshooting](#troubleshooting)
-
----
+# Single-Node Install
 
 ## Overview
 
-Spinifex is an open-source infrastructure platform that brings core AWS services to bare-metal, edge, and on-prem environments.
+Spinifex is an open-source infrastructure platform that brings core AWS services (EC2, S3, EBS, VPC and EKS) to bare-metal, edge and on-prem deployments. It exposes an AWS-compatible API, so standard tools such as the `aws` CLI and Terraform work against Spinifex with only a change of profile and endpoint.
 
-This guide installs Spinifex on a single server using the binary installer. For multi-server clusters, see [Multi-Node Install](/docs/install-multi-node). To build from source, see [Source Install](/docs/install-source).
+This guide installs Spinifex on one server. A single node is the fastest way to start, and it suits development, edge sites and evaluation.
 
-**Supported Operating Systems:**
-
-| Operating system | Architecture |
-|---|---|
-| Ubuntu 26.04 | x86_64, arm64 |
-| Ubuntu 24.04 | x86_64, arm64 |
-| Debian 13 | x86_64 |
-| Oracle Linux 10.2, on UEK R8 | x86_64. Prepare the host with [Oracle Linux Hosts](/docs/install-oracle-linux) first. |
-
-**What Gets Installed:**
-
-- Spinifex daemon and CLI
-- QEMU/KVM for virtual machine management
-- OVN/Open vSwitch for VPC networking
-- [Predastore](https://github.com/mulgadc/predastore) (S3-compatible object storage)
-- [Viperblock](https://github.com/mulgadc/viperblock) (EBS-compatible block storage)
-- AWS CLI v2
+A single node has no redundancy: if the server stops, the services stop. For a highly available cluster that continues to operate when a server fails, use [Multi-Node Install](/docs/install-multi-node).
 
 ## Prerequisites
 
-> [!NOTE]
-> **The installer sets up the WAN bridge.**
->
-> Guests on a public subnet reach the network through a Linux bridge named `br-wan` on the host's wired uplink. On a new install, the installer moves the uplink's address to `br-wan`, with the same MAC address and routes, and checks the result. If a check fails, it puts back the old network config on its own. If it cannot make the change safely, it changes nothing and tells you why.
->
-> To leave the host network as it is, set `INSTALL_SPINIFEX_BRIDGE=0`. See [Host Network Setup → Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring) for what the installer does and how to make the bridge by hand.
+### Operating system
 
-### Disk
+| Operating system | Architecture |
+| --- | --- |
+| Ubuntu 26.04 | x86_64, arm64 |
+| Ubuntu 24.04 | x86_64, arm64 |
+| Debian 13 | x86_64 |
+| Oracle Linux 10.2 or later, on the UEK R8 kernel | x86_64 |
 
-Use an SSD, or best an NVMe drive. An HDD works, but writes are slower.
+You need root or `sudo` access on the server.
+
+### Hardware
+
+| | Minimum | Recommended |
+| --- | --- | --- |
+| CPU | 4 cores | 8 cores or more |
+| Memory | 4 GB | 16 GB or more |
+| Disk | Hard disk drive | NVMe or SSD |
+
+The minimum is enough to try Spinifex on a small board such as a Raspberry Pi 5. Each instance you launch uses CPU and memory from the server, so more resources let you run more instances.
+
+**Bare metal is recommended.** You can also install Spinifex in a virtual machine with the recommended resources. The hypervisor must have **nested virtualization** turned on, so that the VM can use the CPU's virtualization extensions (Intel VT-x or AMD-V).
+
+### Network
+
+**A wired network interface is recommended.** Spinifex gives each instance on a public subnet its own IP address on your network. It gets the address from your network's DHCP server, the same way a physical computer does, or from a range of addresses that you define in the Spinifex configuration. This works only on a wired interface.
+
+**On Wi-Fi or a cellular connection, use NAT mode.** These connections accept traffic for one device only, so Spinifex cannot give instances their own address. In NAT mode, instances connect out to the internet through the host's address, and you connect to instances from the host. Step 2 and Step 3 show the commands for NAT mode.
+
+**The installer needs internet access** to download Spinifex and its packages. To install on a server with no internet access, use [Air-Gapped Install](/docs/install-airgapped).
 
 ## Instructions
 
 ## Step 1. Install Spinifex
 
+Run the installer:
+
 ```bash
 curl -fsSL https://install.mulgadc.com | bash
 ```
 
-The installer downloads the Spinifex binary and bootstraps all dependencies (QEMU, OVN/OVS, AWS CLI).
+The installer downloads Spinifex and installs the packages it needs: QEMU/KVM for virtual machines, Open vSwitch and OVN for VPC networking, and the AWS CLI.
 
-This installs the latest release. To try the newest development build instead, set the channel — it carries unreleased work and has not been through release testing, so use it to evaluate a fix or a new feature rather than for anything you depend on.
+On a wired interface, the installer also moves the host's IP address to a bridge named `br-wan`, so that instances can use the same network. The address, MAC address and routes stay the same. If the installer cannot make this change safely, it changes nothing and tells you why.
 
-```bash
-curl -fsSL https://install.mulgadc.com -o /tmp/spx-install.sh
-sudo INSTALL_SPINIFEX_CHANNEL=dev bash /tmp/spx-install.sh
-```
+## Step 2. Set up networking
 
-## Step 2. Setup OVN Networking
-
-`setup-ovn.sh` finds `br-wan` from the default route:
+On a wired interface, run:
 
 ```bash
 sudo /usr/local/share/spinifex/setup-ovn.sh --management
 ```
 
-If the installer did not create `br-wan`, it printed the reason. Create the bridge by hand ([Bridge Setup](/docs/host-network-setup#bridge-setup-physical-network-wiring)), or, for a dedicated WAN NIC that does not carry your SSH session:
+On Wi-Fi or a cellular connection, run this command instead:
 
 ```bash
-sudo /usr/local/share/spinifex/setup-ovn.sh --management --wan-bridge=br-wan --wan-iface=eth1
+sudo /usr/local/share/spinifex/setup-ovn.sh --management --nat-uplink
 ```
 
-**Separating VPC tunnel traffic from WAN:** If you want Geneve tunnel traffic (inter-VM east-west for VPC traffic) to use a dedicated interface instead of the WAN IP, add `--encap-ip=<IP>` to specify the tunnel endpoint address:
+This configures OVN, the software network that your VPCs use.
 
-```bash
-sudo /usr/local/share/spinifex/setup-ovn.sh --management --encap-ip=10.0.0.1
-```
+## Step 3. Initialize Spinifex
 
-This is recommended for production and required in multi-node deployments. See [Multi-Node Install](/docs/install-multi-node) for details.
-
-## Step 3. Initialize
+On a wired interface, run:
 
 ```bash
 sudo spx admin init --node node1 --nodes 1
 ```
 
-This auto-detects your network topology, generates configuration and TLS certificates, installs the CA into the system trust store, and configures AWS CLI credentials (saved in `~/.aws/credentials`)
+On Wi-Fi or a cellular connection, run this command instead:
 
-## Step 4. Start Services
+```bash
+sudo spx admin init --node node1 --nodes 1 --external-mode=nat
+```
+
+`--node` is the name of this server and `--nodes 1` tells Spinifex that the cluster has one server.
+
+This command creates the configuration and TLS certificates, and adds the Spinifex certificate authority to the system trust store. It also writes AWS CLI credentials to the `spinifex` profile in `~/.aws/credentials`.
+
+## Step 4. Start Spinifex
 
 ```bash
 sudo systemctl start spinifex.target
 ```
 
-## Step 5. Verify
+## Step 5. Verify the install
 
 ```bash
 export AWS_PROFILE=spinifex
 aws ec2 describe-instance-types
 ```
 
-If this returns a list of available instance types, your installation is working.
+The command shows a list of instance types. This means the Spinifex API is running and accepts your credentials.
 
-**Congratulations! Spinifex is installed.**
+## Conclusion
 
-## Step 6. Set Up Your Cluster
+You now have Spinifex on your own hardware: a complete AWS-compatible stack with EC2, S3, EBS and VPC, controlled through the same AWS CLI, SDKs and Terraform that you use on AWS. Your own AWS cloud runs on your infrastructure, whether that is a server in your rack, an edge device or a neocloud provider.
 
-Spinifex is running, but it holds nothing yet — no machine images, no networks, no instances.
-
-Continue to [Setting Up Your Cluster](/docs/setting-up-your-cluster) to import an AMI, create an SSH key pair, create a VPC with a public subnet, and launch your first instance.
+The cluster is empty. Continue to [Setting Up Your Cluster](/docs/setting-up-your-cluster) to import a machine image, create a VPC and launch your first instance.
 
 ## Troubleshooting
 
-### NVIDIA Jetson
+### Setup stops with "cannot be bridged" or "Cannot auto-create a bridge"
 
-The NVIDIA L4T kernel on a Jetson is built without the `openvswitch`, `geneve` and `vhost_net` modules, which the VPC datapath needs. The installer checks the running kernel before it installs anything, and stops with this message on an L4T kernel. Boot a kernel built from the NVIDIA L4T source with these modules turned on, then run the installer again. Spinifex does not publish such a kernel yet.
+The server connects through Wi-Fi or a cellular connection, so it needs NAT mode. Run Step 2 again with `--nat-uplink`, then Step 3 with `--external-mode=nat`.
 
+### AWS CLI shows a certificate error
 
-### spx Command Not Found
-
-The installer puts `spx` in `/usr/local/bin`.
-Where `sudo`'s `secure_path` leaves that directory out, as on Oracle Linux, the installer also links `/usr/bin/spx` to it, so `sudo spx` works; changing `PATH` in your shell does not reach commands run with `sudo`.
-Check both:
-
-```bash
-ls -l /usr/local/bin/spx /usr/bin/spx
-sudo sh -c 'command -v spx'
-```
-
-If `sudo` still finds no `spx`, run the installer again, or call `sudo /usr/local/bin/spx` meanwhile.
-
-### CA Certificate Not Trusted
-
-`sudo spx admin init` installs the CA automatically. If you need to re-install it manually on Debian or Ubuntu:
+The system does not trust the Spinifex certificate authority. `spx admin init` adds it, but you can add it again. On Debian or Ubuntu:
 
 ```bash
 sudo cp /etc/spinifex/ca.pem /usr/local/share/ca-certificates/spinifex-ca.crt
@@ -172,9 +152,16 @@ sudo cp /etc/spinifex/ca.pem /etc/pki/ca-trust/source/anchors/spinifex-ca.crt
 sudo update-ca-trust
 ```
 
-### OVN Services Not Starting
+### sudo cannot find spx
+
+The command fails with `sudo: spx: command not found`. The installer puts `spx` in `/usr/local/bin`, and some systems do not include that directory in the path that `sudo` uses. Run the command with the full path, for example `sudo /usr/local/bin/spx admin init`, or run the installer again.
+
+### Instances are very slow in a virtual machine
+
+The VM does not have nested virtualization, so instances run in software emulation. To check, run this in the VM:
 
 ```bash
-sudo systemctl is-active ovn-controller
-journalctl -u ovn-controller --no-pager -n 20
+ls /dev/kvm
 ```
+
+If it shows `No such file or directory`, turn on nested virtualization in your hypervisor and restart the VM. Then restart Spinifex with `sudo systemctl restart spinifex.target`.

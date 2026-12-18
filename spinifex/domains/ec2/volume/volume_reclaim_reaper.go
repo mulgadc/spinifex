@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
@@ -83,6 +84,12 @@ func (r *VolumeReclaimReaper) Sweep(ctx context.Context) (int, error) {
 			continue
 		}
 
+		if err := r.removeCloneIntent(ctx, meta.TenantID, meta.VolumeID); err != nil {
+			slog.WarnContext(ctx, "volume-reclaim: clone intent not removed, retrying next sweep",
+				"volumeId", meta.VolumeID, "accountId", meta.TenantID, "err", err)
+			continue
+		}
+
 		// Removing the record is the last step by design: while it exists the
 		// obligation is readable, so a sweep interrupted anywhere above resumes
 		// rather than leaving objects nobody is accountable for.
@@ -99,4 +106,14 @@ func (r *VolumeReclaimReaper) Sweep(ctx context.Context) (int, error) {
 		reclaimed++
 	}
 	return reclaimed, nil
+}
+
+// removeCloneIntent clears a platform weights clone's intent before its record
+// goes, so a reclaimed clone cannot keep its source snapshot in use. Only the
+// platform account makes weights clones.
+func (r *VolumeReclaimReaper) removeCloneIntent(ctx context.Context, accountID, volumeID string) error {
+	if accountID != awsidentifiers.GlobalAccountID {
+		return nil
+	}
+	return r.svc.metadata.DeleteCloneIntent(ctx, accountID, volumeID)
 }

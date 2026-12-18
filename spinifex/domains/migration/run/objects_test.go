@@ -69,6 +69,7 @@ func bigMap() *discover.Map {
 }
 
 func TestAssessmentMapLargerThanAKVValueIsStoredInPages(t *testing.T) {
+	t.Parallel()
 	st, objs := countedStore(t)
 	ctx := t.Context()
 	m := bigMap()
@@ -109,6 +110,7 @@ func TestAssessmentMapLargerThanAKVValueIsStoredInPages(t *testing.T) {
 }
 
 func TestAssessmentEntryAboveTheLimitFails(t *testing.T) {
+	t.Parallel()
 	st, _ := countedStore(t)
 	m := &discover.Map{Resources: []discover.Resource{{AwsID: "i-huge", Kind: discover.KindInstance, Evidence: []string{strings.Repeat("x", maxMapEntry)}}}}
 
@@ -122,6 +124,7 @@ func TestAssessmentEntryAboveTheLimitFails(t *testing.T) {
 // A 5 MiB archive is read in parts of at most 1 MiB, and the joined parts
 // equal the archive.
 func TestProjectFileIsReadInRangedParts(t *testing.T) {
+	t.Parallel()
 	st, objs := countedStore(t)
 	ctx := t.Context()
 	big := make([]byte, 5<<20)

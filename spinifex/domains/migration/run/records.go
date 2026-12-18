@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strconv"
@@ -131,6 +132,10 @@ type VolumeCopy struct {
 	Reason string `json:"reason,omitempty"`
 	// ExportOpen is true from before the publish until a node confirms that it closed the export.
 	ExportOpen bool `json:"exportOpen,omitempty"`
+	// PublishDone is true when the node answered the publish of the open
+	// export, so no publish request of it is still pending. It is reset in
+	// the write that sets ExportOpen, before each publish.
+	PublishDone bool `json:"publishDone,omitempty"`
 }
 
 // BucketCopy is the progress of one bucket.
@@ -318,12 +323,21 @@ func (s *Store) get(ctx context.Context, key string, v any) error {
 		return fmt.Errorf("read %s: %w", key, err)
 	}
 	if err := json.Unmarshal(e.Value(), v); err != nil {
-		return fmt.Errorf("decode %s: %w", key, err)
+		return fmt.Errorf("%w %s: %w", errUndecodable, key, err)
 	}
 	return nil
 }
 
+// errUndecodable marks a stored record that is not valid JSON for its type.
+var errUndecodable = errors.New("decode")
+
 func list[T any](ctx context.Context, s *Store, prefix string) ([]T, error) {
+	return listRecords[T](ctx, s, prefix, false)
+}
+
+// listRecords reads the records under prefix. With skip, a record that does
+// not decode is logged by key and left out; otherwise it fails the list.
+func listRecords[T any](ctx context.Context, s *Store, prefix string, skip bool) ([]T, error) {
 	filter := prefix + ".*"
 	if prefix == "mig" {
 		filter = "mig.>"
@@ -341,6 +355,10 @@ func list[T any](ctx context.Context, s *Store, prefix string) ([]T, error) {
 		var v T
 		if err := s.get(ctx, key, &v); err != nil {
 			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if skip && errors.Is(err, errUndecodable) {
+				slog.WarnContext(ctx, "migration record unreadable; skipped", "key", key)
 				continue
 			}
 			return nil, err
@@ -638,6 +656,17 @@ func (s *Store) CreateMigration(ctx context.Context, m *Migration) error {
 // sees the newest record. If fn returns an error, nothing is written and the
 // error comes back. A lost race reads the record again and calls fn again.
 func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
+	return s.updateMigration(ctx, accountID, id, fn, true)
+}
+
+// updateRecord is UpdateMigration with no status write. A writer that holds
+// no admission uses it, so a drain that sees the record sees its last write.
+// It refuses a record with a field this build does not know, and keeps it.
+func (s *Store) updateRecord(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
+	return s.updateMigration(ctx, accountID, id, fn, false)
+}
+
+func (s *Store) updateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error, status bool) (*Migration, error) {
 	key := migrationKey(accountID, id)
 	for range casAttempts {
 		e, err := s.KV.Get(ctx, key)
@@ -648,7 +677,12 @@ func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn fu
 			return nil, fmt.Errorf("read %s: %w", key, err)
 		}
 		var m Migration
-		if err := json.Unmarshal(e.Value(), &m); err != nil {
+		if status {
+			err = json.Unmarshal(e.Value(), &m)
+		} else if err = strict(e.Value(), &m); err != nil {
+			err = fmt.Errorf("%w: %w", ErrRecordShape, err)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("decode %s: %w", key, err)
 		}
 		if err := fn(&m); err != nil {
@@ -666,7 +700,9 @@ func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn fu
 			}
 			return nil, fmt.Errorf("write %s: %w", key, err)
 		}
-		s.writeStatus(ctx, &m, rev)
+		if status {
+			s.writeStatus(ctx, &m, rev)
+		}
 		return &m, nil
 	}
 	return nil, fmt.Errorf("write %s: %w", key, ErrConflict)
@@ -682,8 +718,10 @@ func isRevisionConflict(err error) bool {
 }
 
 // ListAllMigrations reads every migration record of every account.
+// A record that does not decode is skipped, so it does not stop the cleanup
+// of other accounts.
 func (s *Store) ListAllMigrations(ctx context.Context) ([]Migration, error) {
-	return list[Migration](ctx, s, "mig")
+	return listRecords[Migration](ctx, s, "mig", true)
 }
 
 // RevisedMigration is a migration record and its KV revision.

@@ -49,6 +49,27 @@ func MgmtTapName(instanceID string) string {
 	return name
 }
 
+// TrunkTapName returns the Linux TAP device name for a trunk NIC.
+func TrunkTapName(instanceID string) string {
+	name := "tk" + strings.TrimPrefix(instanceID, "i-")
+	if len(name) > 15 {
+		name = name[:15]
+	}
+	return name
+}
+
+// TrunkTapSpec returns the TapSpec for a trunk NIC's tap on br-int, bound to
+// its OVN port.
+func TrunkTapSpec(instanceID string, t *TrunkNIC, mtu int) TapSpec {
+	return TapSpec{
+		Name:        TrunkTapName(instanceID),
+		Bridge:      "br-int",
+		Queues:      1,
+		MTU:         mtu,
+		ExternalIDs: map[string]string{"iface-id": t.Port, "attached-mac": t.MAC},
+	}
+}
+
 // OVSIfaceID returns the OVS external_ids:iface-id value for an ENI.
 // This must match the OVN LogicalSwitchPort name for ovn-controller binding.
 func OVSIfaceID(eniID string) string {

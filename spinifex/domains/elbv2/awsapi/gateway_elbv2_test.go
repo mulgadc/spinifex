@@ -6,6 +6,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/elbv2"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 )
@@ -255,21 +256,21 @@ func TestDescribeListenerAttributes_EmptyArn(t *testing.T) {
 }
 
 func TestModifyListenerAttributes_NilInput(t *testing.T) {
-	_, err := ModifyListenerAttributes(nil, "123456789012")
+	_, err := ModifyListenerAttributes(context.Background(), nil, nil, "123456789012")
 	assert.EqualError(t, err, awserrors.ErrorInvalidParameterValue)
 }
 
 func TestModifyListenerAttributes_MissingArn(t *testing.T) {
-	_, err := ModifyListenerAttributes(&ModifyListenerAttributesInput{}, "123456789012")
+	_, err := ModifyListenerAttributes(context.Background(), &ModifyListenerAttributesInput{}, nil, "123456789012")
 	assert.EqualError(t, err, awserrors.ErrorMissingParameter)
 }
 
 func TestModifyListenerAttributes_EchoesAttributes(t *testing.T) {
 	attrs := []ListenerAttribute{{Key: aws.String("k"), Value: aws.String("v")}}
-	out, err := ModifyListenerAttributes(&ModifyListenerAttributesInput{
+	out, err := ModifyListenerAttributes(context.Background(), &ModifyListenerAttributesInput{
 		ListenerArn: aws.String("arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/app/lb/abc/def"),
 		Attributes:  attrs,
-	}, "123456789012")
+	}, nil, "123456789012")
 	assert.NoError(t, err)
 	assert.Equal(t, attrs, out.Attributes)
 }
@@ -289,4 +290,12 @@ func TestModifyTargetGroup_EmptyArn(t *testing.T) {
 		TargetGroupArn: aws.String(""),
 	}, nil, "123456789012")
 	assert.EqualError(t, err, awserrors.ErrorMissingParameter)
+}
+
+// The listener attribute route stores only a gateway listener's attributes, so
+// it must recognise the ARN that the domain builds for one.
+func TestIsGatewayListenerArn_MatchesTheBuiltArn(t *testing.T) {
+	assert.True(t, isGatewayListenerArn(arn.FormatELBv2Listener("ap-southeast-2", "111111111111", "gw", "lb1", "l1", "gateway")))
+	assert.False(t, isGatewayListenerArn(arn.FormatELBv2Listener("ap-southeast-2", "111111111111", "nlb", "lb2", "l2", "network")))
+	assert.False(t, isGatewayListenerArn(arn.FormatELBv2Listener("ap-southeast-2", "111111111111", "alb", "lb3", "l3", "application")))
 }

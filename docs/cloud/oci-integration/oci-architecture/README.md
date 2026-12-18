@@ -68,7 +68,7 @@ resources:
 | **RAM**         | 32 GB                 | 128 GB+                                                           |
 | **Data volume** | 256 GiB block volume  | 1 TB+ NVMe-backed                                                 |
 | **VNICs**       | 2                     | 2                                                                 |
-| **Nodes**       | 1                     | 3, see [Cluster sizing](/docs/install-multi-node#cluster-sizing)  |
+| **Nodes**       | 1                     | 3, see [Cluster sizing](/docs/multi-node-architecture#cluster-sizing)  |
 
 ## How it fits together
 

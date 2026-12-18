@@ -10,6 +10,8 @@ import (
 	"github.com/aws/aws-sdk-go/service/ec2"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 )
 
@@ -183,6 +185,11 @@ func (r *eniOrphanReaper) sweepStaleAttachments(ctx context.Context) (int, error
 		if known[candidate.Record.InstanceId] {
 			continue
 		}
+		if bedrockServingENI(candidate.AccountID, &candidate.Record) {
+			slog.DebugContext(ctx, "eni-orphan: leaving a Bedrock serving ENI to the teardown path that verifies port withdrawal",
+				"eniId", candidate.Record.NetworkInterfaceId, "instanceId", candidate.Record.InstanceId)
+			continue
+		}
 
 		eniID := candidate.Record.NetworkInterfaceId
 		key := staleAttachment{candidate.AccountID, eniID, candidate.Record.AttachmentId}
@@ -206,7 +213,10 @@ func (r *eniOrphanReaper) sweepStaleAttachments(ctx context.Context) (int, error
 // does, a kept interface is detached and any other is deleted, only while the
 // record holds the attachment and the flag the sweep listed.
 func (r *eniOrphanReaper) reapStale(ctx context.Context, candidate ec2vpc.AccountENI) bool {
-	holds := listedAttachment(&candidate.Record)
+	listed := listedAttachment(&candidate.Record)
+	holds := func(rec *ec2vpc.ENIRecord) bool {
+		return listed(rec) && !bedrockServingENI(candidate.AccountID, rec)
+	}
 	if !candidate.Record.DeletesOnTermination() {
 		return r.detachStale(ctx, candidate, holds)
 	}
@@ -276,6 +286,12 @@ func listedAttachment(listed *ec2vpc.ENIRecord) func(*ec2vpc.ENIRecord) bool {
 	return func(rec *ec2vpc.ENIRecord) bool {
 		return same(rec) && rec.DeletesOnTermination() == deletes
 	}
+}
+
+// bedrockServingENI reports a platform-account Bedrock serving ENI. The legacy
+// sweep leaves it to the teardown path that verifies port withdrawal.
+func bedrockServingENI(accountID string, rec *ec2vpc.ENIRecord) bool {
+	return accountID == awsidentifiers.GlobalAccountID && rec.Tags[tags.ManagedByKey] == tags.ManagedByBedrock
 }
 
 // releaseEIP drops any EIP association held on eniID, after the interface is

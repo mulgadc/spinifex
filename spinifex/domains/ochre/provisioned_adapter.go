@@ -33,10 +33,3 @@ func (a *ProvisionedEndpointAdapter) EndpointState(ctx context.Context, accountI
 	}
 	return string(out.Endpoint.State), nil
 }
-
-// DeletePinned tears down (accountID, modelID)'s pinned endpoint. Idempotent:
-// an already-absent endpoint is a success.
-func (a *ProvisionedEndpointAdapter) DeletePinned(ctx context.Context, accountID, modelID string) error {
-	_, err := a.svc.Delete(ctx, &DeleteEndpointInput{ModelID: modelID, AccountID: accountID}, accountID)
-	return err
-}

@@ -18,6 +18,7 @@ import (
 // A workload of few resources can still make a record above the limit:
 // each generated entry counts, not each assessed resource.
 func TestSizesCountEveryGeneratedEntry(t *testing.T) {
+	t.Parallel()
 	m := &discover.Map{}
 	attachments := &generate.Project{}
 	for tg := range 60 {
@@ -41,6 +42,7 @@ func TestSizesCountEveryGeneratedEntry(t *testing.T) {
 // The size of a record that a full copy and apply write stays inside the
 // size that the assessment computed.
 func TestSizesCoverAFinishedRecord(t *testing.T) {
+	t.Parallel()
 	m := discovertest.Shop()
 	sum := discover.Assess(m, discover.Destination{AccountID: testAccount, AvailabilityZones: []string{"ap-southeast-2a"}})
 	a := &Assessment{AccountID: testAccount, Map: m, Summary: &sum}
@@ -79,6 +81,7 @@ func TestSizesCoverAFinishedRecord(t *testing.T) {
 }
 
 func TestBoundTextCutsEachTextOnACharacterBoundary(t *testing.T) {
+	t.Parallel()
 	m := &Migration{StatusMessage: strings.Repeat("é", 400), Log: []string{strings.Repeat("x", 2000)},
 		Differences: []string{strings.Repeat("y", 600)}, Buckets: []BucketCopy{{Error: strings.Repeat("z", 513)}}}
 	boundText(m)
@@ -91,6 +94,7 @@ func TestBoundTextCutsEachTextOnACharacterBoundary(t *testing.T) {
 
 // A stored log line longer than the limit is stored cut.
 func TestStoredLogLineIsCut(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
@@ -102,12 +106,14 @@ func TestStoredLogLineIsCut(t *testing.T) {
 }
 
 func TestStartRefusesAnAssessmentAboveTheSizeLimits(t *testing.T) {
+	t.Parallel()
 	for name, sizes := range map[string]*JobSizes{
 		"record":  {RecordBytes: maxRecordBytes + 1, ProjectBytes: 1},
 		"project": {RecordBytes: recordFixed, ProjectBytes: maxProjectBytes + 1},
 		"none":    nil,
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-1", AccountID: testAccount, ConnectionID: "conn-1",
 				Status: StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{Verdict: discover.VerdictReady}, Sizes: sizes}))

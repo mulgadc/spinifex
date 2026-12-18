@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/s3"
+	accountlifecyclev1 "github.com/mulgadc/spinifex/contracts/accountlifecycle/v1"
 	admissionv1 "github.com/mulgadc/spinifex/contracts/admission/v1"
 	ec2v1 "github.com/mulgadc/spinifex/contracts/ec2/v1"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -46,7 +48,14 @@ const sealCapabilitySubjectPrefix = "ec2.v1.AccountSettingsSealCapability."
 // exercises the job record rather than the reapers.
 func newDeleteAccountGateway(t *testing.T) Deps {
 	t.Helper()
-	_, nc, _ := testutil.StartTestJetStream(t)
+	return newDeleteAccountCluster(t, serveCleanMigration)
+}
+
+// newDeleteAccountCluster is newDeleteAccountGateway with the migration
+// participant that migration serves on the cluster's bus.
+func newDeleteAccountCluster(t *testing.T, migration func(*testing.T, *nats.Conn, jetstream.JetStream)) Deps {
+	t.Helper()
+	_, nc, js := testutil.StartTestJetStream(t)
 
 	masterKey, err := iamdomain.GenerateMasterKey()
 	require.NoError(t, err)
@@ -130,6 +139,8 @@ func newDeleteAccountGateway(t *testing.T) Deps {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = quotaSealSub.Unsubscribe() })
 
+	migration(t, nc, js)
+
 	quotaCapSub, err := nc.Subscribe(admissionv1.AccountQuotaOverrideSealCapabilitySubject("node-1"), func(msg *nats.Msg) {
 		data, _ := json.Marshal(admissionv1.AccountQuotaOverrideSealCapabilityReply{Node: "node-1", CapabilityVersion: admissionv1.AccountQuotaOverrideSealCapabilityVersion})
 		reply := nats.NewMsg(msg.Reply)
@@ -153,6 +164,36 @@ func newDeleteAccountGateway(t *testing.T) Deps {
 		ComputeCleaner:  emptyCompute{},
 		StorageCleaner:  emptyStorage{},
 		teardownOptions: []accountteardown.ClusterOption{shortTeardownWaits},
+	}
+}
+
+// serveCleanMigration answers for a tenant that never used migration: the
+// participant reports every class clean.
+func serveCleanMigration(t *testing.T, nc *nats.Conn, _ jetstream.JetStream) {
+	t.Helper()
+	migration := migrationv1.Declaration()
+	for _, subject := range []string{accountlifecyclev1.InventorySubject(migration.Name), accountlifecyclev1.TerminateSubject(migration.Name)} {
+		sub, err := nc.Subscribe(subject, func(msg *nats.Msg) {
+			var req accountlifecyclev1.InventoryRequest
+			if json.Unmarshal(msg.Data, &req) != nil {
+				return
+			}
+			reply := accountlifecyclev1.TerminateReply{
+				AccountID: req.AccountID, Participant: migration.Name,
+				DeclarationVersion: migration.DeclarationVersion, ContractVersion: accountlifecyclev1.ContractVersion,
+			}
+			for _, class := range migration.Classes {
+				reply.Classes = append(reply.Classes, accountlifecyclev1.ClassReport{Class: class, Status: accountlifecyclev1.StatusClean})
+			}
+			data, _ := json.Marshal(reply)
+			if req.Bounded {
+				data, _ = json.Marshal(accountlifecyclev1.InventoryReply{AccountID: reply.AccountID, Participant: reply.Participant,
+					DeclarationVersion: reply.DeclarationVersion, ContractVersion: reply.ContractVersion, Bounded: true, Classes: reply.Classes})
+			}
+			_ = msg.Respond(data)
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sub.Unsubscribe() })
 	}
 }
 

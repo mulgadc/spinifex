@@ -10,15 +10,9 @@ const (
 	SubjectDeleteEndpoint   = "bedrock.endpoint.delete"
 )
 
-// EnsureEndpointInput requests that modelID have a running (or starting)
-// serving endpoint. Idempotent: a model already STARTING or READY returns its
-// current record without launching a second VM.
-//
-// AccountID scopes the endpoint to a tenant; empty resolves to
-// awsidentifiers.GlobalAccountID, the shared platform endpoint every caller used
-// before per-account endpoints existed. Pinned marks a created endpoint
-// exempt from idle reaping and eviction; OperatorReserved, with Pinned,
-// records that an operator made that pin.
+// EnsureEndpointInput idempotently requests a STARTING or READY endpoint for
+// ModelID. An empty AccountID is the shared platform account. Pinned and
+// OperatorReserved record the reservation and whether an operator made it.
 type EnsureEndpointInput struct {
 	ModelID          string `json:"model_id"`
 	AccountID        string `json:"account_id,omitempty"`

@@ -327,7 +327,8 @@ func TestVolumeLease_AStaleReaderDoesNotHideTheLease(t *testing.T) {
 // stored write wins, so the holder sees its acknowledgement and not the
 // refusal; when both refuse, the refusal stands.
 func TestVolumeLease_AStaleRefusalDoesNotHideAStoredWrite(t *testing.T) {
-	t.Parallel()
+	// The late answer must come inside the grace, so this test keeps the real one.
+	overrideWait(t, &leaseReplyGrace, productionLeaseReplyGrace)
 
 	_, natsURL := setupEmbeddedNATS(t)
 	nc, err := nats.Connect(natsURL)
@@ -366,7 +367,7 @@ func TestVolumeLease_AStaleRefusalDoesNotHideAStoredWrite(t *testing.T) {
 // caller set no deadline, as a mount does, and whose reply is lost, ends after
 // leaseRequestTimeout rather than holding later mounts for ever.
 func TestVolumeLease_ALostReplyEndsAtTheDefaultDeadline(t *testing.T) {
-	t.Parallel()
+	overrideWait(t, &leaseRequestTimeout, 200*time.Millisecond)
 
 	_, natsURL := setupEmbeddedNATS(t)
 	nc, err := nats.Connect(natsURL)

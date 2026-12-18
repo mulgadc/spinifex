@@ -929,10 +929,10 @@ func TestUnmountVolume_ReapsAnUnregisteredExport(t *testing.T) {
 		"unmount must leave no nbdkit serving the volume it just removed")
 }
 
-// TestUnpublishVolume_ReportsAReapedUnregisteredExport carries the reap to the
-// contract reply: an unpublish that killed an export with no registry entry
-// tore something down, so it must not answer as a no-op.
-func TestUnpublishVolume_ReportsAReapedUnregisteredExport(t *testing.T) {
+// TestUnpublishVolume_AReapedUnregisteredExportIsNotTornDown: the unpublish
+// still reaps the export, but a signal to a process the registry does not
+// know is no acknowledged close, so the reply gives no proof of one.
+func TestUnpublishVolume_AReapedUnregisteredExportIsNotTornDown(t *testing.T) {
 	const volumeName = "vol-unreg0006-efi"
 	cfg, pid, _ := unregisteredFixture(t, volumeName)
 	cfg.MountedVolumes = []MountedVolume{}
@@ -942,7 +942,7 @@ func TestUnpublishVolume_ReportsAReapedUnregisteredExport(t *testing.T) {
 		VolumeID:  volumeName,
 	})
 	require.NoError(t, err, "nothing registered here is already the state unpublish asks for")
-	assert.True(t, tornDown, "the export the unpublish reaped must be reported torn down")
+	assert.False(t, tornDown, "a reaped export with no registry entry is no proof of a close")
 	require.Eventually(t, func() bool { return !hostprocess.ProcessAlive(pid) }, 2*time.Second, 20*time.Millisecond,
 		"unpublish must leave no nbdkit serving the volume")
 }

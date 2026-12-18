@@ -173,12 +173,12 @@ type Config struct {
 	// MarkPeeringCleaned reports that a deleted connection's rows are gone.
 	// Optional: nil leaves the cleanup obligation recorded.
 	MarkPeeringCleaned func(ctx context.Context, pcxID string) error
+	// MarkGWLBPortReleased reports that a deleting endpoint's child port is
+	// gone. Optional: nil leaves the endpoint's ENI and VLAN held.
+	MarkGWLBPortReleased func(ctx context.Context, accountID, endpointID string) error
 	// TransitGateways reports Transit Gateway realization. Optional: the zero
 	// value changes no record and lets every link deliver.
 	TransitGateways TransitGatewayHooks
-	// NLB is the network load balancer stage of an elected drift pass.
-	// Optional: nil runs no such stage.
-	NLB *NLBStage
 }
 
 type reconciler struct {
@@ -201,12 +201,12 @@ type reconciler struct {
 	datapathIP   policy.DatapathResolver
 	bindGateway  func(ctx context.Context, externalIP, vpcID string) error
 
-	peeringRoutes      policy.PeeringRouteManager
-	flowsBarrier       func() error
-	markPeeringActive  func(ctx context.Context, pcxID string, generation int64) error
-	markPeeringCleaned func(ctx context.Context, pcxID string) error
-	tgwHooks           TransitGatewayHooks
-	nlb                *NLBStage
+	peeringRoutes        policy.PeeringRouteManager
+	flowsBarrier         func() error
+	markPeeringActive    func(ctx context.Context, pcxID string, generation int64) error
+	markPeeringCleaned   func(ctx context.Context, pcxID string) error
+	markGWLBPortReleased func(ctx context.Context, accountID, endpointID string) error
+	tgwHooks             TransitGatewayHooks
 
 	// Guest ports that burned their convergence deadline, so a port whose guest
 	// is gone stops paying the full nudge sequence every cycle.
@@ -248,10 +248,6 @@ func New(cfg Config) (Reconciler, error) {
 		return nil, errors.New("reconcile: Topology manager required")
 	case cfg.NodeHostname == "":
 		return nil, errors.New("reconcile: NodeHostname required")
-	case cfg.NLB != nil && (cfg.NLB.Source == nil || (cfg.NLB.Observer == nil && cfg.NLB.Writer == nil)):
-		return nil, errors.New("reconcile: NLB stage needs a source and an observer or a writer")
-	case cfg.NLB != nil && (cfg.NLB.Withdrawals == nil) != (cfg.NLB.Unpublisher == nil):
-		return nil, errors.New("reconcile: NLB withdrawal needs both a withdrawal source and an unpublisher")
 	}
 	dnsServer := cfg.DNSServer
 	if dnsServer == "" {
@@ -285,12 +281,12 @@ func New(cfg Config) (Reconciler, error) {
 		datapathIP:   datapathIP,
 		bindGateway:  cfg.BindGatewayVPC,
 
-		peeringRoutes:      peeringRoutes,
-		flowsBarrier:       cfg.FlowsBarrier,
-		markPeeringActive:  cfg.MarkPeeringActive,
-		markPeeringCleaned: cfg.MarkPeeringCleaned,
-		tgwHooks:           cfg.TransitGateways,
-		nlb:                cfg.NLB,
+		peeringRoutes:        peeringRoutes,
+		flowsBarrier:         cfg.FlowsBarrier,
+		markPeeringActive:    cfg.MarkPeeringActive,
+		markPeeringCleaned:   cfg.MarkPeeringCleaned,
+		markGWLBPortReleased: cfg.MarkGWLBPortReleased,
+		tgwHooks:             cfg.TransitGateways,
 	}, nil
 }
 
@@ -356,18 +352,19 @@ const (
 	classTGWRoute     = "tgw_route"
 	classSDGuard      = "source_dest_guard"
 	classENIRoute     = "eni_route"
+	classGWLBPort     = "gwlb_port"
 )
 
 // Reconcile diffs intent vs. actual OVN state and applies in topological order.
 // Per-stage errors are logged and the pass continues; a scan failure is returned
 // as-is and an unconverged resource surfaces as ErrPassIncomplete.
 func (r *reconciler) Reconcile(ctx context.Context, intent IntentState) error {
-	return r.reconcile(ctx, intent, true, nil)
+	return r.reconcile(ctx, intent, true)
 }
 
 // ReconcileApplyOnly is documented on the Reconciler interface.
 func (r *reconciler) ReconcileApplyOnly(ctx context.Context, intent IntentState) error {
-	return r.reconcile(ctx, intent, false, nil)
+	return r.reconcile(ctx, intent, false)
 }
 
 // ReconcileHostEIPs is documented on the Reconciler interface. Intent is
@@ -395,7 +392,7 @@ func (r *reconciler) ReconcileHostEIPs(ctx context.Context) error {
 // fire-and-forget vpc.delete-nat both miss a change, so it is exactly the pass
 // that must repair one — and skipping it leaves a released public address still
 // delivering to a guest until the resync.
-func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTopology bool, auth *passAuthority) error {
+func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTopology bool) error {
 	// Partial intent lacks resources that exist, and every stage can remove or
 	// replace live state from what is missing, so no stage runs until it heals.
 	if partial := intent.TopologyIncomplete; partial != nil {
@@ -428,7 +425,7 @@ func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTop
 	)
 
 	res := &passResult{}
-	r.applyStages(ctx, intent, actual, pruneTopology, auth, res)
+	r.applyStages(ctx, intent, actual, pruneTopology, res)
 	if res.halted {
 		slog.Error("reconcile: a re-read failed or found intent incomplete; the pass stopped", res.summaryKV()...)
 		return fmt.Errorf("reconcile: stopped mid-pass: %w", ErrPassIncomplete)
@@ -445,7 +442,7 @@ func (r *reconciler) reconcile(ctx context.Context, intent IntentState, pruneTop
 // applyStages runs the pass in order. Only the SG, port and EIP sweeps re-read
 // intent, and a failed re-read halts the pass, so each of them is followed by a
 // check that keeps every later stage from changing live state.
-func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual ActualState, pruneTopology bool, auth *passAuthority, res *passResult) {
+func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual ActualState, pruneTopology bool, res *passResult) {
 	r.applyVPCs(ctx, intent, actual, res)
 	r.applySubnets(ctx, intent, actual, res)
 	if r.applySGs(ctx, intent, actual, pruneTopology, res); res.halted {
@@ -455,6 +452,7 @@ func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual
 	if r.applyPorts(ctx, intent, actual, guarded, pruneTopology, res); res.halted {
 		return
 	}
+	r.applyGWLBPorts(ctx, intent, actual, res)
 	r.applyIGWs(ctx, intent, actual, res)
 	r.applyEIPs(ctx, intent, actual, res)
 	if r.pruneOrphanEIPs(ctx, intent, res); res.halted {
@@ -475,5 +473,4 @@ func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual
 	}
 	r.applyDropGates(ctx, intent, actual, res)
 	r.applyPublicInstanceEgress(ctx, intent, actual, res)
-	r.applyNLB(ctx, auth, res)
 }

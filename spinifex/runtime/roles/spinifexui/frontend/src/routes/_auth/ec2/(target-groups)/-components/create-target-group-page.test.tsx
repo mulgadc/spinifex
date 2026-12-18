@@ -108,6 +108,54 @@ describe("CreateTargetGroupPage", () => {
     expect(input.Matcher).toBeUndefined()
   })
 
+  it("creates a GENEVE target group on port 6081 with the chosen health check", async () => {
+    const user = userEvent.setup()
+    sdk.setHandler("CreateTargetGroupCommand", () => ({
+      TargetGroups: [{ TargetGroupArn: "arn:tg:geneve" }],
+    }))
+
+    setup()
+
+    await user.type(await screen.findByLabelText("Name"), "appliances")
+    await user.click(screen.getByLabelText("Protocol"))
+    await user.click(await screen.findByRole("option", { name: "GENEVE" }))
+    expect(screen.getByLabelText("Port")).toHaveValue(6081)
+
+    await user.click(
+      screen.getByRole("button", { name: "Health check settings" }),
+    )
+    await user.click(screen.getByLabelText("Health check protocol"))
+    await user.click(await screen.findByRole("option", { name: "HTTPS" }))
+    await user.click(
+      screen.getByRole("button", { name: "Create Target Group" }),
+    )
+
+    await waitFor(() => {
+      expect(sdk.send).toHaveBeenCalledOnce()
+    })
+
+    // SAFETY: the one send is the CreateTargetGroupCommand the form submits.
+    const input = sdk.send.mock.calls[0]?.[0].input as {
+      Protocol: string
+      Port: number
+      HealthCheckProtocol: string
+      HealthCheckPort: string
+      HealthCheckIntervalSeconds: number
+      HealthCheckPath?: string
+      Matcher?: { HttpCode: string }
+    }
+
+    expect(input).toMatchObject({
+      Protocol: "GENEVE",
+      Port: 6081,
+      HealthCheckProtocol: "HTTPS",
+      HealthCheckPort: "80",
+      HealthCheckIntervalSeconds: 10,
+      HealthCheckPath: "/",
+      Matcher: { HttpCode: "200-399" },
+    })
+  })
+
   it("blocks submit and shows a validation error when the name is empty", async () => {
     const user = userEvent.setup()
     setup()

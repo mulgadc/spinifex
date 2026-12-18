@@ -1,0 +1,1 @@
+import{Ms as e,Ys as t,sn as n}from"./aws-client-DsnyJ11C.js";var r=e(n,`AWSIdentityManagementV20100508`,`IAMClient`,t),i={},a=(e,t,n,r)=>[];export{a as n,r,i as t};

@@ -28,6 +28,7 @@ import {
   Network,
   Package,
   Plug,
+  PlugZap,
   Route,
   Router,
   Server,
@@ -297,6 +298,20 @@ export const NAV: readonly NavGroup[] = [
         to: "/ec2/describe-vpc-endpoints",
         create: { label: "Create endpoint", to: "/ec2/create-vpc-endpoint" },
         match: ["/ec2/describe-vpc-endpoints", "/ec2/create-vpc-endpoint"],
+      },
+      {
+        label: "Endpoint Services",
+        tooltip: "VPC endpoint services",
+        icon: PlugZap,
+        to: "/ec2/describe-vpc-endpoint-service-configurations",
+        create: {
+          label: "Create endpoint service",
+          to: "/ec2/create-vpc-endpoint-service-configuration",
+        },
+        match: [
+          "/ec2/describe-vpc-endpoint-service-configurations",
+          "/ec2/create-vpc-endpoint-service-configuration",
+        ],
       },
     ],
   },

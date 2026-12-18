@@ -215,6 +215,18 @@ func TestTapNameForNIC_ExtraENI_OutOfRange(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf("tap-unknown-%d", 2), got)
 }
 
+// The trunk follows the extra interfaces and gets its own tap, not an ENI's.
+func TestTapNameForNIC_TrunkAfterExtraENIs(t *testing.T) {
+	t.Parallel()
+	input := &elbv2domain.SystemInstanceInput{
+		ENIID:     "eni-primary",
+		ExtraENIs: []elbv2domain.ExtraENIInput{{ENIID: "eni-extra0"}},
+		Trunk:     &elbv2domain.TrunkInput{Port: "trunk-lb1", MAC: "02:00:00:00:00:99"},
+	}
+	assert.Equal(t, vm.TrunkTapName("i-inst"), tapNameForNIC(3, elbv2domain.NICConfig{}, "i-inst", input))
+	assert.Equal(t, "tap-unknown-4", tapNameForNIC(4, elbv2domain.NICConfig{}, "i-inst", input))
+}
+
 // ---------------------------------------------------------------------------
 // buildNICNetdevs
 // ---------------------------------------------------------------------------

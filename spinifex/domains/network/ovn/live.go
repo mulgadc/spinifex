@@ -172,7 +172,9 @@ func (c *LiveClient) Connect(ctx context.Context) error {
 		return fmt.Errorf("failed to connect to OVN NB DB at %s: %w", c.endpoint, err)
 	}
 
-	_, err = ovn.MonitorAll(ctx)
+	monitor := ovn.NewMonitor()
+	monitor.Tables = modelledTableMonitors(dbModel)
+	_, err = ovn.Monitor(ctx, monitor)
 	if err != nil {
 		ovn.Close()
 		return fmt.Errorf("failed to monitor OVN NB DB: %w", err)
@@ -181,6 +183,24 @@ func (c *LiveClient) Connect(ctx context.Context) error {
 	c.client = ovn
 	slog.Info("Connected to OVN NB DB", "endpoint", c.endpoint)
 	return nil
+}
+
+// modelledTableMonitors names each model column in the monitor. A server
+// column outside the model fails the cache update of its row and of the
+// rows after it, so the server must never send one.
+func modelledTableMonitors(dbModel model.ClientDBModel) []client.TableMonitor {
+	tables := make([]client.TableMonitor, 0, len(dbModel.Types()))
+	for name, typ := range dbModel.Types() {
+		var columns []string
+		for f := range typ.Elem().Fields() {
+			if column := f.Tag.Get("ovsdb"); column != "" && column != "_uuid" {
+				columns = append(columns, column)
+			}
+		}
+		slices.Sort(columns)
+		tables = append(tables, client.TableMonitor{Table: name, Fields: columns})
+	}
+	return tables
 }
 
 func (c *LiveClient) Close() {
@@ -438,7 +458,12 @@ func (c *LiveClient) UpdateLogicalSwitchPort(ctx context.Context, lsp *nbdb.Logi
 		}
 		lsp.UUID = existing.UUID
 	}
-	ops, err := c.client.Where(lsp).Update(lsp)
+	// A whole-row update writes every set column back. Leave out the columns
+	// that this client never sets, as OVN daemons own some of them.
+	row := *lsp
+	row.Dhcpv6Options, row.DynamicAddresses, row.HaChassisGroup = nil, nil, nil
+	row.Tag, row.MirrorRules = nil, nil
+	ops, err := c.client.Where(&row).Update(&row)
 	if err != nil {
 		return fmt.Errorf("update logical switch port ops: %w", err)
 	}
@@ -652,7 +677,11 @@ func (c *LiveClient) UpdateLogicalRouterPort(ctx context.Context, lrp *nbdb.Logi
 		}
 		lrp.UUID = existing.UUID
 	}
-	ops, err := c.client.Where(lrp).Update(lrp)
+	// A whole-row update writes every set column back. Leave out the columns
+	// that this client never sets, as OVN daemons own some of them.
+	row := *lrp
+	row.Enabled, row.HaChassisGroup, row.Ipv6Prefix, row.Ipv6RaConfigs, row.Status = nil, nil, nil, nil, nil
+	ops, err := c.client.Where(&row).Update(&row)
 	if err != nil {
 		return fmt.Errorf("update logical router port ops: %w", err)
 	}
@@ -936,7 +965,7 @@ func (c *LiveClient) AddNAT(ctx context.Context, routerName string, nat *nbdb.NA
 	}
 
 	mutateOps, err := c.client.Where(lr).Mutate(lr, model.Mutation{
-		Field:   &lr.NAT,
+		Field:   &lr.Nat,
 		Mutator: "insert",
 		Value:   []string{nat.UUID},
 	})
@@ -976,7 +1005,7 @@ func (c *LiveClient) deleteRouterNATs(ctx context.Context, routerName string, pr
 	if err != nil {
 		return fmt.Errorf("get logical router for NAT delete: %w", err)
 	}
-	routerNATs := uuidSet(lr.NAT)
+	routerNATs := uuidSet(lr.Nat)
 
 	var nats []nbdb.NAT
 	err = c.client.WhereCache(func(n *nbdb.NAT) bool {
@@ -996,7 +1025,7 @@ func (c *LiveClient) deleteRouterNATs(ctx context.Context, routerName string, pr
 	for i := range nats {
 		nat := &nats[i]
 		mutateOps, mErr := c.client.Where(lr).Mutate(lr, model.Mutation{
-			Field:   &lr.NAT,
+			Field:   &lr.Nat,
 			Mutator: "delete",
 			Value:   []string{nat.UUID},
 		})
@@ -1043,12 +1072,12 @@ func (c *LiveClient) DeleteAllNATsByExternalIP(ctx context.Context, natType, ext
 	var allOps []ovsdb.Operation
 	for i := range routers {
 		lr := &routers[i]
-		for _, natUUID := range lr.NAT {
+		for _, natUUID := range lr.Nat {
 			if _, stale := staleUUIDs[natUUID]; !stale {
 				continue
 			}
 			ops, err := c.client.Where(lr).Mutate(lr, model.Mutation{
-				Field: &lr.NAT, Mutator: "delete", Value: []string{natUUID},
+				Field: &lr.Nat, Mutator: "delete", Value: []string{natUUID},
 			})
 			if err != nil {
 				return 0, fmt.Errorf("mutate router %s: %w", lr.Name, err)
@@ -1100,7 +1129,7 @@ func (c *LiveClient) FindNATByLogicalIP(ctx context.Context, routerName, natType
 	if err != nil {
 		return nil, fmt.Errorf("get logical router for NAT lookup: %w", err)
 	}
-	owned := uuidSet(lr.NAT)
+	owned := uuidSet(lr.Nat)
 	var nats []nbdb.NAT
 	if err := c.client.WhereCache(func(n *nbdb.NAT) bool {
 		if _, ok := owned[n.UUID]; !ok {
@@ -1126,8 +1155,8 @@ func (c *LiveClient) SetNATExemptedExtIPs(ctx context.Context, routerName, natTy
 	if nat == nil {
 		return fmt.Errorf("NAT %s %s on %s: %w", natType, logicalIP, routerName, ErrNATNotFound)
 	}
-	nat.ExemptedExtIps = addressSetUUID
-	ops, err := c.client.Where(nat).Update(nat, &nat.ExemptedExtIps)
+	nat.ExemptedExtIPs = addressSetUUID
+	ops, err := c.client.Where(nat).Update(nat, &nat.ExemptedExtIPs)
 	if err != nil {
 		return fmt.Errorf("set NAT exempted_ext_ips ops: %w", err)
 	}

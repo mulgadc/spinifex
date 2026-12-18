@@ -363,6 +363,12 @@ The workbooks form a ladder. **eks-quickstart** is a NodePort demo; **eks-https-
 
 **Existing clusters keep the old behaviour.** A cluster created before this change keeps registering its control planes as tainted Nodes until it is recreated. Recreate the cluster to adopt the new behaviour: automatic control-plane replacement does not currently work when the replacement reuses the failed member's IP, so it is not a supported way to upgrade.
 
+**Moving to a new node image.** A running node keeps the kernel and packages it booted with. When a new `spinifex-eks-node` image is published, for example with a kernel security fix, import it when every publish job for it has succeeded (`spx admin images import --name spinifex-eks-node --force`, or `spinifex-eks-node-arm64`).
+
+- **Worker node groups.** Spinifex has no `UpdateNodegroupVersion`. Create a node group on the new image with `aws eks create-nodegroup` and wait until its nodes are `Ready`. Then drain each node of the old group with `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data`, and check that your workloads run healthy on the new nodes. Remove the old group with `aws eks delete-nodegroup` only after that: Spinifex terminates its workers without draining them first, while Amazon EKS drains them.
+- **Control planes.** No operation replaces the control planes of an existing cluster, so they keep the kernel of the image the cluster was created with. On a cluster created before control-plane hosts stopped registering as Nodes, a pod that tolerates `CriticalAddonsOnly` can run on a control plane, so a fix in a new image does not reach that kernel until you recreate the cluster.
+- **Recreating a cluster.** A new cluster starts with an empty etcd. Before you delete the old cluster, export the Kubernetes objects you need, and set the reclaim policy of each EBS-backed persistent volume to `Retain` so that its volume is not deleted.
+
 ## Troubleshooting
 
 **Cluster stuck in `CREATING`.** The control plane is still booting. Check `aws eks describe-cluster --name <name> --query 'cluster.health'` for reported issues. The control plane needs egress to bootstrap, so confirm its subnet has an Internet Gateway route.

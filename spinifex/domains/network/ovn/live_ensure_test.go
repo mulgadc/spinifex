@@ -197,16 +197,16 @@ func TestSetNATExemptedExtIPs_Live(t *testing.T) {
 	if err != nil || nat == nil {
 		t.Fatalf("FindNATByLogicalIP: nat=%v err=%v", nat, err)
 	}
-	if nat.ExemptedExtIps == nil || *nat.ExemptedExtIps != setUUID {
-		t.Fatalf("ExemptedExtIps = %v, want %q", nat.ExemptedExtIps, setUUID)
+	if nat.ExemptedExtIPs == nil || *nat.ExemptedExtIPs != setUUID {
+		t.Fatalf("ExemptedExtIPs = %v, want %q", nat.ExemptedExtIPs, setUUID)
 	}
 
 	if err := cli.SetNATExemptedExtIPs(ctx, "vpc-r1", "snat", "10.0.0.0/16", nil); err != nil {
 		t.Fatalf("clear: %v", err)
 	}
 	nat, _ = cli.FindNATByLogicalIP(ctx, "vpc-r1", "snat", "10.0.0.0/16")
-	if nat.ExemptedExtIps != nil {
-		t.Fatalf("ExemptedExtIps not cleared: %v", *nat.ExemptedExtIps)
+	if nat.ExemptedExtIPs != nil {
+		t.Fatalf("ExemptedExtIPs not cleared: %v", *nat.ExemptedExtIPs)
 	}
 
 	err = cli.SetNATExemptedExtIPs(ctx, "vpc-r1", "snat", "10.99.0.0/16", &setUUID)

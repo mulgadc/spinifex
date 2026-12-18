@@ -65,6 +65,51 @@ func TestProbeOne_HTTP(t *testing.T) {
 	}
 }
 
+// A configured matcher decides which codes pass; without one, any code below 400 passes.
+func TestProbeOne_HTTPMatcher(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+
+	for _, tc := range []struct {
+		matcher string
+		want    bool
+	}{
+		{"", true},
+		{"200", false},
+		{"200,204", true},
+		{"200-299", true},
+		{"300-399", false},
+	} {
+		got := probeOne(HealthTarget{ServerName: "srv_i-m", Address: addr, Protocol: "HTTP", Matcher: tc.matcher})
+		if got != tc.want {
+			t.Errorf("204 against matcher %q = %v, want %v", tc.matcher, got, tc.want)
+		}
+	}
+}
+
+// With a matcher the probe judges the redirect itself, not the page it points to.
+func TestProbeOne_HTTPMatcherDoesNotFollowRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/moved" {
+			http.Redirect(w, r, "/ok", http.StatusMovedPermanently)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+
+	if probeOne(HealthTarget{ServerName: "srv_i-r", Address: addr, Protocol: "HTTP", Path: "/moved", Matcher: "200"}) {
+		t.Error("301 against matcher 200 probed UP, want DOWN")
+	}
+	if !probeOne(HealthTarget{ServerName: "srv_i-r", Address: addr, Protocol: "HTTP", Path: "/moved", Matcher: "200-399"}) {
+		t.Error("301 against matcher 200-399 probed DOWN, want UP")
+	}
+}
+
 func TestProbeHealthTargets_ReportsServerName(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

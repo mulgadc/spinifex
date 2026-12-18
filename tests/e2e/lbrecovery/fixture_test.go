@@ -61,7 +61,8 @@ type albFixture struct {
 	ENIID, SysInstanceID            string
 	Host                            harness.Node
 
-	TargetIDs []string
+	TargetIDs   []string
+	TargetHosts []harness.Node
 }
 
 // setupALBFixture builds the VPC, the ALB, and then the targets — in that order
@@ -89,6 +90,9 @@ func setupALBFixture(t *testing.T, fix *Fixture) *albFixture {
 
 	lbrLaunchTargetsAvoiding(t, fix, f)
 	lbrRegisterTargets(t, fix.AWS, f)
+	// The health checks cross from the ALB's node to each target's node, so their
+	// budget must not also time the IPsec SAs those legs need.
+	harness.RequireCrossHostSAs(t, f.Host, f.TargetHosts...)
 	harness.WaitForTargetsHealthy(t, fix.AWS, f.TGArn, lbrTargets, "ALB targets", targetsHealthyBudget)
 
 	return f
@@ -424,6 +428,7 @@ func lbrLaunchTargetsAvoiding(t *testing.T, fix *Fixture, f *albFixture) {
 			if host != nil && host.Name != f.Host.Name {
 				harness.Detail(t, "target", id, "target_node", host.Name)
 				f.TargetIDs = append(f.TargetIDs, id)
+				f.TargetHosts = append(f.TargetHosts, *host)
 				placed = true
 				continue
 			}

@@ -74,10 +74,9 @@ func (s *endpointStore) getRevision(ctx context.Context, key string) (EndpointRe
 	return *rec, rev, true, nil
 }
 
-// list returns every endpoint record under accountID's key prefix. Used by the
-// reaper and eviction candidate search, both of which only ever act on the
-// shared platform account's endpoints; listAll is the cross-account view an
-// operator listing needs instead.
+// list returns every endpoint record under accountID's key prefix. The reaper
+// uses it to observe the shared platform account's endpoints; listAll is the
+// cross-account view an operator listing needs instead.
 func (s *endpointStore) list(ctx context.Context, accountID string) ([]EndpointRecord, error) {
 	return s.listPrefix(ctx, endpointsPrefix(accountID))
 }

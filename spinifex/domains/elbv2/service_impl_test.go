@@ -1061,6 +1061,9 @@ func TestRegisterTargets(t *testing.T) {
 	assert.Equal(t, "i-aaa111", *health.TargetHealthDescriptions[0].Target.Id)
 	assert.Equal(t, int64(80), *health.TargetHealthDescriptions[0].Target.Port)
 	assert.Equal(t, "unused", *health.TargetHealthDescriptions[0].TargetHealth.State)
+	assert.Equal(t, "Target.NotInUse", aws.StringValue(health.TargetHealthDescriptions[0].TargetHealth.Reason))
+	assert.Equal(t, "Target group is not configured to receive traffic from the load balancer",
+		aws.StringValue(health.TargetHealthDescriptions[0].TargetHealth.Description))
 
 	// Second target should use override port
 	assert.Equal(t, "i-bbb222", *health.TargetHealthDescriptions[1].Target.Id)
@@ -2496,7 +2499,7 @@ func TestGetLBConfig_HealthTargetsWireShape(t *testing.T) {
 		ConfigText:     "stream {}\n",
 		ConfigHash:     "w1",
 		HealthTargets: []HealthTargetSpec{
-			{ServerName: "srv_i-1", Address: "10.0.0.1:80", Protocol: ProtocolHTTP, Path: "/healthz"},
+			{ServerName: "srv_i-1", Address: "10.0.0.1:80", Protocol: ProtocolHTTP, Path: "/healthz", Matcher: "200-299"},
 		},
 	}))
 
@@ -2504,7 +2507,7 @@ func TestGetLBConfig_HealthTargetsWireShape(t *testing.T) {
 	require.NoError(t, err)
 
 	// Confirm the marshalled member shape matches what the lb-agent parses
-	// (GetLBConfigResult>HealthTargets>member>{ServerName,Address,Protocol,Path}).
+	// (GetLBConfigResult>HealthTargets>member>{ServerName,Address,Protocol,Path,Matcher}).
 	payload := awsxml.QueryResponsePayload("GetLBConfig", "", *out)
 	xmlBytes, err := awsxml.Marshal(payload)
 	require.NoError(t, err)
@@ -2514,6 +2517,7 @@ func TestGetLBConfig_HealthTargetsWireShape(t *testing.T) {
 			Address    string `xml:"Address"`
 			Protocol   string `xml:"Protocol"`
 			Path       string `xml:"Path"`
+			Matcher    string `xml:"Matcher"`
 		} `xml:"GetLBConfigResult>HealthTargets>member"`
 	}
 	require.NoError(t, xml.Unmarshal(xmlBytes, &parsed))
@@ -2522,6 +2526,7 @@ func TestGetLBConfig_HealthTargetsWireShape(t *testing.T) {
 	assert.Equal(t, "10.0.0.1:80", parsed.Members[0].Address)
 	assert.Equal(t, ProtocolHTTP, parsed.Members[0].Protocol)
 	assert.Equal(t, "/healthz", parsed.Members[0].Path)
+	assert.Equal(t, "200-299", parsed.Members[0].Matcher)
 }
 
 func TestGetLBConfig_NoHealthTargetsForALB(t *testing.T) {

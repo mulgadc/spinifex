@@ -198,133 +198,32 @@ func (s *VolumeServiceImpl) DiscardVolumePreparation(ctx context.Context, accoun
 	return nil
 }
 
+// volumeCreatePlan is a validated create request with its chosen volume ID.
+type volumeCreatePlan struct {
+	volumeID         string
+	az               string
+	size             int64
+	volumeType       string
+	iops             int
+	throughput       int
+	snapshotID       string
+	sourceVolumeName string
+	tags             map[string]string
+	params           json.RawMessage
+}
+
 func (s *VolumeServiceImpl) createVolume(ctx context.Context, input *ec2.CreateVolumeInput, accountID string, initialState ebsprovider.VolumeState) (*ec2.Volume, error) {
-	if input == nil {
-		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-
-	// The owning account is a key segment, so an untenanted volume has nowhere
-	// to be written. Refuse at the boundary rather than in the key builder.
-	if accountID == "" {
-		return nil, errors.New(awserrors.ErrorAuthFailure)
-	}
-
-	if input.VolumeType != nil {
-		if err := ebspolicy.ValidateVolumeType(*input.VolumeType); err != nil {
-			return nil, err
-		}
-	}
-	volumeType := ebspolicy.VolumeTypeGP3
-
-	// Validate availability zone matches this node's AZ
-	if input.AvailabilityZone == nil || *input.AvailabilityZone == "" {
-		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-	if *input.AvailabilityZone != s.config.AZ {
-		return nil, errors.New(awserrors.ErrorInvalidAvailabilityZone)
-	}
-
-	// If creating from snapshot, read snapshot metadata to get defaults
-	var snapshotID string
-	var sourceVolumeName string
-	var snapshotSizeGiB int64
-
-	if input.SnapshotId != nil && *input.SnapshotId != "" {
-		snapshotID = *input.SnapshotId
-		// The ownership check is the key: a snapshot outside the caller's prefix
-		// is not found, so the endpoint never confirms another account's IDs.
-		snapMeta, err := s.metadata.GetSnapshot(ctx, accountID, snapshotID)
-		if err != nil && !ebsmetadata.IsAbsent(err) {
-			slog.ErrorContext(ctx, "CreateVolume: snapshot read failed", "snapshotId", snapshotID, "err", err)
-			return nil, errors.New(awserrors.ErrorServerInternal)
-		}
-		if err != nil || snapMeta.Hidden() {
-			slog.ErrorContext(ctx, "CreateVolume: snapshot not found", "snapshotId", snapshotID, "err", err)
-			return nil, errors.New(awserrors.ErrorInvalidSnapshotNotFound)
-		}
-		// A pending snapshot's contents are not readable yet, and an errored
-		// one's never are.
-		if !snapMeta.Ready() {
-			return nil, snapMeta.NotReadyError()
-		}
-		sourceVolumeName = snapMeta.VolumeID
-		snapshotSizeGiB = snapMeta.VolumeSize
-	}
-
-	// Validate size (1-16384 GiB). When creating from snapshot, size can be
-	// omitted (defaults to snapshot size) or must be >= snapshot size.
-	var size int64
-	if input.Size != nil {
-		if *input.Size < 1 || *input.Size > 16384 {
-			return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-		}
-		if snapshotSizeGiB > 0 && *input.Size < snapshotSizeGiB {
-			slog.ErrorContext(ctx, "CreateVolume: requested size smaller than snapshot", "size", *input.Size, "snapshotSize", snapshotSizeGiB)
-			return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-		}
-		size = *input.Size
-	} else if snapshotSizeGiB > 0 {
-		size = snapshotSizeGiB
-	} else {
-		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-
-	now := time.Now()
-	volumeID := awsidentifiers.GenerateResourceID("vol")
-
-	// Honor caller-supplied Iops for gp3, else the 3000 baseline. The ceiling is
-	// min(16000, 500*size) but never below the free baseline, so small volumes
-	// still get 3000.
-	iops := ebspolicy.DefaultGP3IOPS
-	if input.Iops != nil {
-		iops = int(*input.Iops)
-	}
-	maxIOPS := min(max(int(size)*ebspolicy.GP3IOPSPerGiB, ebspolicy.DefaultGP3IOPS), ebspolicy.MaxGP3IOPS)
-	if iops < ebspolicy.DefaultGP3IOPS || iops > maxIOPS {
-		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-
-	// Honor caller-supplied Throughput for gp3, else the 125 MiB/s baseline.
-	// Range is flat (125-1000), unlike Iops it does not scale with size.
-	throughput := ebspolicy.DefaultGP3Throughput
-	if input.Throughput != nil {
-		throughput = int(*input.Throughput)
-	}
-	if throughput < ebspolicy.DefaultGP3Throughput || throughput > ebspolicy.MaxGP3Throughput {
-		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-
-	slog.InfoContext(ctx, "CreateVolume", "volumeId", volumeID, "size", size, "type", volumeType,
-		"az", *input.AvailabilityZone, "snapshotId", snapshotID)
-
-	tags := awstags.Extract(input.TagSpecifications, "volume")
-
-	if err := s.requireProvider(ctx, "CreateVolume"); err != nil {
+	p, err := s.planVolumeCreate(ctx, input, accountID)
+	if err != nil {
 		return nil, err
 	}
-
-	params, err := ebsprovider.NewVolumeParameters(volumeType)
-	if err != nil {
-		slog.ErrorContext(ctx, "CreateVolume: encode provider parameters failed", "volumeId", volumeID, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	if err := s.metadata.CheckVolumeCreate(accountID, volumeID); err != nil {
-		slog.ErrorContext(ctx, "CreateVolume: the volume document cannot be written", "volumeId", volumeID, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
+	volumeID, size, volumeType := p.volumeID, p.size, p.volumeType
+	now := time.Now()
 
 	// SourceVolumeName must travel with the snapshot ID: a clone resolves its
 	// base blocks against the source volume's prefix, and the provider rejects
 	// a snapshot source without it.
-	created, err := s.provider.CreateVolume(ctx, ebsprovider.CreateVolumeRequest{
-		Versioned:              ebsprovider.NewVersioned(),
-		VolumeID:               volumeID,
-		CapacityRange:          ebsprovider.CapacityRange{RequiredBytes: size * 1024 * 1024 * 1024},
-		AvailabilityZone:       *input.AvailabilityZone,
-		SourceSnapshotID:       snapshotID,
-		SourceSnapshotVolumeID: sourceVolumeName,
-		Parameters:             params,
-	})
+	created, err := s.provider.CreateVolume(ctx, p.providerRequest())
 	if err != nil {
 		slog.ErrorContext(ctx, "CreateVolume: provider allocation failed", "volumeId", volumeID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -341,12 +240,7 @@ func (s *VolumeServiceImpl) createVolume(ctx context.Context, input *ec2.CreateV
 		_ = s.provider.DeleteVolume(ctx, ebsprovider.DeleteVolumeRequest{Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, Handle: created.Handle})
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if err := s.metadata.CreateVolume(ctx, ebsmetadata.Volume{
-		VolumeID: volumeID, TenantID: accountID, CapacityGiB: uint64(size), State: string(initialState),
-		CreatedAt: now, AvailabilityZone: *input.AvailabilityZone, VolumeType: volumeType,
-		IOPS: iops, Throughput: throughput, SnapshotID: snapshotID, Tags: tags, ProviderHandle: created.Handle,
-		Encrypted: encrypted,
-	}); err != nil {
+	if err := s.metadata.CreateVolume(ctx, p.document(accountID, initialState, now, created.Handle, encrypted)); err != nil {
 		slog.ErrorContext(ctx, "CreateVolume: failed to persist provider metadata", "volumeId", volumeID, "err", err)
 		// A failed write may still land later, so the provider volume stays; the
 		// orphan listing shows it if no document ever names it.
@@ -354,11 +248,158 @@ func (s *VolumeServiceImpl) createVolume(ctx context.Context, input *ec2.CreateV
 	}
 
 	slog.InfoContext(ctx, "CreateVolume completed", "volumeId", volumeID, "size", size, "type", volumeType)
+	return p.output(initialState, now, encrypted), nil
+}
 
-	return &ec2.Volume{VolumeId: aws.String(volumeID), Size: aws.Int64(size), VolumeType: aws.String(volumeType),
-		State: aws.String(string(initialState)), AvailabilityZone: input.AvailabilityZone, CreateTime: aws.Time(now),
-		Iops: aws.Int64(int64(iops)), Throughput: aws.Int64(int64(throughput)), Encrypted: aws.Bool(encrypted),
-		SnapshotId: aws.String(snapshotID), MultiAttachEnabled: aws.Bool(false), Tags: awstags.MapToEC2(tags)}, nil
+func (p volumeCreatePlan) providerRequest() ebsprovider.CreateVolumeRequest {
+	return ebsprovider.CreateVolumeRequest{
+		Versioned:              ebsprovider.NewVersioned(),
+		VolumeID:               p.volumeID,
+		CapacityRange:          ebsprovider.CapacityRange{RequiredBytes: p.size * 1024 * 1024 * 1024},
+		AvailabilityZone:       p.az,
+		SourceSnapshotID:       p.snapshotID,
+		SourceSnapshotVolumeID: p.sourceVolumeName,
+		Parameters:             p.params,
+	}
+}
+
+func (p volumeCreatePlan) document(accountID string, state ebsprovider.VolumeState, now time.Time, handle string, encrypted bool) ebsmetadata.Volume {
+	return ebsmetadata.Volume{
+		VolumeID: p.volumeID, TenantID: accountID, CapacityGiB: safecast.Int64ToUint64(p.size), State: string(state),
+		CreatedAt: now, AvailabilityZone: p.az, VolumeType: p.volumeType,
+		IOPS: p.iops, Throughput: p.throughput, SnapshotID: p.snapshotID, Tags: p.tags, ProviderHandle: handle,
+		Encrypted: encrypted,
+	}
+}
+
+func (p volumeCreatePlan) output(state ebsprovider.VolumeState, now time.Time, encrypted bool) *ec2.Volume {
+	return &ec2.Volume{VolumeId: aws.String(p.volumeID), Size: aws.Int64(p.size), VolumeType: aws.String(p.volumeType),
+		State: aws.String(string(state)), AvailabilityZone: aws.String(p.az), CreateTime: aws.Time(now),
+		Iops: aws.Int64(int64(p.iops)), Throughput: aws.Int64(int64(p.throughput)), Encrypted: aws.Bool(encrypted),
+		SnapshotId: aws.String(p.snapshotID), MultiAttachEnabled: aws.Bool(false), Tags: awstags.MapToEC2(p.tags)}
+}
+
+// planVolumeCreate validates a create request and chooses its volume ID. It
+// makes no provider call and writes nothing.
+func (s *VolumeServiceImpl) planVolumeCreate(ctx context.Context, input *ec2.CreateVolumeInput, accountID string) (volumeCreatePlan, error) {
+	if input == nil {
+		return volumeCreatePlan{}, errors.New(awserrors.ErrorInvalidParameterValue)
+	}
+
+	// The owning account is a key segment, so an untenanted volume has nowhere
+	// to be written. Refuse at the boundary rather than in the key builder.
+	if accountID == "" {
+		return volumeCreatePlan{}, errors.New(awserrors.ErrorAuthFailure)
+	}
+
+	if input.VolumeType != nil {
+		if err := ebspolicy.ValidateVolumeType(*input.VolumeType); err != nil {
+			return volumeCreatePlan{}, err
+		}
+	}
+	volumeType := ebspolicy.VolumeTypeGP3
+
+	// Validate availability zone matches this node's AZ
+	if input.AvailabilityZone == nil || *input.AvailabilityZone == "" {
+		return volumeCreatePlan{}, errors.New(awserrors.ErrorInvalidParameterValue)
+	}
+	if *input.AvailabilityZone != s.config.AZ {
+		return volumeCreatePlan{}, errors.New(awserrors.ErrorInvalidAvailabilityZone)
+	}
+
+	// If creating from snapshot, read snapshot metadata to get defaults
+	var snapshotID string
+	var sourceVolumeName string
+	var snapshotSizeGiB int64
+
+	if input.SnapshotId != nil && *input.SnapshotId != "" {
+		snapshotID = *input.SnapshotId
+		// The ownership check is the key: a snapshot outside the caller's prefix
+		// is not found, so the endpoint never confirms another account's IDs.
+		snapMeta, err := s.metadata.GetSnapshot(ctx, accountID, snapshotID)
+		if err != nil && !ebsmetadata.IsAbsent(err) {
+			slog.ErrorContext(ctx, "CreateVolume: snapshot read failed", "snapshotId", snapshotID, "err", err)
+			return volumeCreatePlan{}, errors.New(awserrors.ErrorServerInternal)
+		}
+		if err != nil || snapMeta.Hidden() {
+			slog.ErrorContext(ctx, "CreateVolume: snapshot not found", "snapshotId", snapshotID, "err", err)
+			return volumeCreatePlan{}, errors.New(awserrors.ErrorInvalidSnapshotNotFound)
+		}
+		// A pending snapshot's contents are not readable yet, and an errored
+		// one's never are.
+		if !snapMeta.Ready() {
+			return volumeCreatePlan{}, snapMeta.NotReadyError()
+		}
+		sourceVolumeName = snapMeta.VolumeID
+		snapshotSizeGiB = snapMeta.VolumeSize
+	}
+
+	// Validate size (1-16384 GiB). When creating from snapshot, size can be
+	// omitted (defaults to snapshot size) or must be >= snapshot size.
+	var size int64
+	if input.Size != nil {
+		if *input.Size < 1 || *input.Size > 16384 {
+			return volumeCreatePlan{}, errors.New(awserrors.ErrorInvalidParameterValue)
+		}
+		if snapshotSizeGiB > 0 && *input.Size < snapshotSizeGiB {
+			slog.ErrorContext(ctx, "CreateVolume: requested size smaller than snapshot", "size", *input.Size, "snapshotSize", snapshotSizeGiB)
+			return volumeCreatePlan{}, errors.New(awserrors.ErrorInvalidParameterValue)
+		}
+		size = *input.Size
+	} else if snapshotSizeGiB > 0 {
+		size = snapshotSizeGiB
+	} else {
+		return volumeCreatePlan{}, errors.New(awserrors.ErrorInvalidParameterValue)
+	}
+
+	volumeID := awsidentifiers.GenerateResourceID("vol")
+
+	// Honor caller-supplied Iops for gp3, else the 3000 baseline. The ceiling is
+	// min(16000, 500*size) but never below the free baseline, so small volumes
+	// still get 3000.
+	iops := ebspolicy.DefaultGP3IOPS
+	if input.Iops != nil {
+		iops = int(*input.Iops)
+	}
+	maxIOPS := min(max(int(size)*ebspolicy.GP3IOPSPerGiB, ebspolicy.DefaultGP3IOPS), ebspolicy.MaxGP3IOPS)
+	if iops < ebspolicy.DefaultGP3IOPS || iops > maxIOPS {
+		return volumeCreatePlan{}, errors.New(awserrors.ErrorInvalidParameterValue)
+	}
+
+	// Honor caller-supplied Throughput for gp3, else the 125 MiB/s baseline.
+	// Range is flat (125-1000), unlike Iops it does not scale with size.
+	throughput := ebspolicy.DefaultGP3Throughput
+	if input.Throughput != nil {
+		throughput = int(*input.Throughput)
+	}
+	if throughput < ebspolicy.DefaultGP3Throughput || throughput > ebspolicy.MaxGP3Throughput {
+		return volumeCreatePlan{}, errors.New(awserrors.ErrorInvalidParameterValue)
+	}
+
+	slog.InfoContext(ctx, "CreateVolume", "volumeId", volumeID, "size", size, "type", volumeType,
+		"az", *input.AvailabilityZone, "snapshotId", snapshotID)
+
+	tags := awstags.Extract(input.TagSpecifications, "volume")
+
+	if err := s.requireProvider(ctx, "CreateVolume"); err != nil {
+		return volumeCreatePlan{}, err
+	}
+
+	params, err := ebsprovider.NewVolumeParameters(volumeType)
+	if err != nil {
+		slog.ErrorContext(ctx, "CreateVolume: encode provider parameters failed", "volumeId", volumeID, "err", err)
+		return volumeCreatePlan{}, errors.New(awserrors.ErrorServerInternal)
+	}
+	if err := s.metadata.CheckVolumeCreate(accountID, volumeID); err != nil {
+		slog.ErrorContext(ctx, "CreateVolume: the volume document cannot be written", "volumeId", volumeID, "err", err)
+		return volumeCreatePlan{}, errors.New(awserrors.ErrorServerInternal)
+	}
+
+	return volumeCreatePlan{
+		volumeID: volumeID, az: *input.AvailabilityZone, size: size, volumeType: volumeType,
+		iops: iops, throughput: throughput, snapshotID: snapshotID, sourceVolumeName: sourceVolumeName,
+		tags: tags, params: params,
+	}, nil
 }
 
 // requireProvider fails the call when no EBS provider is wired. Every write

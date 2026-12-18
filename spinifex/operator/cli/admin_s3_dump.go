@@ -33,9 +33,14 @@ var s3LoadCmd = &cobra.Command{
 	Use:   "load [<file>|-]",
 	Short: "Write the objects of an archive into the object store",
 	Long: `Write the objects of an archive, from a file or stdin, into the object store.
-Load creates missing buckets and never replaces or deletes an object. It checks
-every target key before the first write. On failure it writes a JSON report of the
-buckets it created and the objects it wrote.`,
+Load creates missing buckets and never deletes an object. It replaces an object
+only in the multipart window below. It checks every target key before the first write. On failure it writes a JSON report of the
+buckets it created, the objects it wrote and the multipart uploads it left open.
+
+Load writes an object above 5 GiB with a multipart upload. It checks the target key
+again just before the complete. If another client writes that key after this check
+and before the store publishes the completed object, load replaces that client's
+object. The store can take minutes to complete a large object.`,
 	Args:          cobra.MaximumNArgs(1),
 	RunE:          runS3Load,
 	SilenceUsage:  true,
@@ -246,6 +251,9 @@ func s3Load(cmd *cobra.Command, args []string) error {
 		if len(rep.Uncertain) > 0 {
 			fmt.Fprintf(stderr, "%d writes failed with no answer from the store; the report lists them, so check each one.\n", len(rep.Uncertain))
 		}
+		if len(rep.OpenUploads) > 0 {
+			fmt.Fprintf(stderr, "%d multipart uploads can still hold parts; the report lists them, so abort each one after you check it.\n", len(rep.OpenUploads))
+		}
 		if rep.ReportPath != "" {
 			fmt.Fprintf(stderr, "Report: %s\n", rep.ReportPath)
 		}
@@ -261,7 +269,11 @@ func printLoadPlan(w io.Writer, plan *s3dump.LoadPlan) error {
 		fmt.Fprintf(w, "Create bucket: %s\n", b)
 	}
 	for _, o := range plan.Write {
-		fmt.Fprintf(w, "Write: s3://%s/%s (%d bytes)\n", o.Bucket, o.Key, o.Size)
+		multipart := ""
+		if o.Size > s3dump.MaxSinglePut {
+			multipart = " (multipart)"
+		}
+		fmt.Fprintf(w, "Write: s3://%s/%s (%d bytes)%s\n", o.Bucket, o.Key, o.Size, multipart)
 	}
 	for _, o := range plan.Skip {
 		fmt.Fprintf(w, "Skip: s3://%s/%s (the target object exists)\n", o.Bucket, o.Key)

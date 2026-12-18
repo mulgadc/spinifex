@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
@@ -82,6 +83,40 @@ func CountLive(ctx context.Context, js jetstream.JetStream, now time.Time) (int,
 			return 0, err
 		}
 		if rec != nil && s.live(rec) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// CountGatewayLoadBalancerEndpoints counts every account's gateway load
+// balancer endpoints in any state, for the operator's rollback drain only. A
+// missing bucket holds none, and the scan never creates it.
+func CountGatewayLoadBalancerEndpoints(ctx context.Context, js jetstream.JetStream) (int, error) {
+	kv, err := js.KeyValue(ctx, KVBucketVpcEndpoints)
+	if errors.Is(err, jetstream.ErrBucketNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", KVBucketVpcEndpoints, err)
+	}
+	keys, err := kvstore.Keys(ctx, kv)
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("list %s: %w", KVBucketVpcEndpoints, err)
+	}
+	n := 0
+	for _, key := range keys {
+		if _, isClaim := rtbFromClaimKey(key); isClaim || key == kvstore.VersionKey || strings.HasPrefix(key, "token.") {
+			continue
+		}
+		rec, _, err := getJSON[EndpointRecord](ctx, kv, key)
+		if err != nil {
+			return 0, err
+		}
+		if rec != nil && rec.isGWLB() {
 			n++
 		}
 	}

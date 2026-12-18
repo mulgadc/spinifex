@@ -202,11 +202,12 @@ func (l *endpointLoop) probeGate(ctx context.Context, mgmt string) {
 // or the first peer running Predastore.
 func (l *endpointLoop) gateAddr(mgmt string) (netip.Addr, bool) {
 	if l.ownGate {
-		return localServiceAddr(l.cluster, mgmt)
+		addr, ok := localServiceAddr(l.cluster, mgmt)
+		return config.GateRelayAddr(l.cluster, mgmt, addr), ok
 	}
 	for _, ep := range config.ServiceEndpoints(l.cluster, mgmt) {
 		if ep.Node != l.cluster.Node && ep.Addr.Is4() && l.cluster.Nodes[ep.Node].HasService("predastore") {
-			return ep.Addr, true
+			return config.GateRelayAddr(l.cluster, mgmt, ep.Addr), true
 		}
 	}
 	return netip.Addr{}, false
@@ -478,6 +479,14 @@ func newEndpointDialer(certFile, keyFile, caFile string, port uint16) (guestmeta
 	}, nil
 }
 
+// relayToClusterPlane dials the gate of the node the guest addressed at that
+// node's cluster-plane address, so relayed traffic stays off its advertise one.
+func relayToClusterPlane(dial guestmetadata.EndpointDialFunc, cc *config.ClusterConfig, mgmtIP func() string) guestmetadata.EndpointDialFunc {
+	return func(ctx context.Context, addr netip.Addr) (net.Conn, error) {
+		return dial(ctx, config.GateRelayAddr(cc, mgmtIP(), addr))
+	}
+}
+
 // unavailableDialer refuses every session, for a node whose certificate could
 // not be loaded: its proxy resets every connection and its gate never reads ready.
 func unavailableDialer(cause error) guestmetadata.EndpointDialFunc {
@@ -583,7 +592,7 @@ func setupEndpointProxy(cfg *Config, js jetstream.JetStream, imds *guestmetadata
 	proxy, err := guestmetadata.NewEndpointProxy(guestmetadata.EndpointProxyConfig{
 		Port:   host.EndpointProxyPort,
 		Egress: securityGroupEgress(js, grant.lists()),
-		Dial:   dial,
+		Dial:   relayToClusterPlane(dial, cfg.Cluster, mgmtIP),
 		// Twice the resync, so only a loop that has stopped passing stops admitting.
 		MaxAge: 2 * reconciler.DefaultResync,
 	})

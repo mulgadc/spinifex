@@ -85,13 +85,13 @@ func TestClient_DeleteAllNATsByExternalIP(t *testing.T) {
 	}
 
 	r1, _ := m.GetLogicalRouter(ctx, "vpc-r1")
-	if len(r1.NAT) != 1 {
-		t.Errorf("r1 should retain 1 unrelated NAT, got %d", len(r1.NAT))
+	if len(r1.Nat) != 1 {
+		t.Errorf("r1 should retain 1 unrelated NAT, got %d", len(r1.Nat))
 	}
 
 	r2, _ := m.GetLogicalRouter(ctx, "vpc-r2")
-	if len(r2.NAT) != 0 {
-		t.Errorf("r2 should have 0 NAT rules, got %d", len(r2.NAT))
+	if len(r2.Nat) != 0 {
+		t.Errorf("r2 should have 0 NAT rules, got %d", len(r2.Nat))
 	}
 
 	removed, err = m.DeleteAllNATsByExternalIP(ctx, "dnat_and_snat", "192.168.1.50")
@@ -122,12 +122,12 @@ func TestClient_DeleteNAT_RemovesAllMatches(t *testing.T) {
 	}
 
 	r1, _ := m.GetLogicalRouter(ctx, "vpc-r1")
-	if len(r1.NAT) != 1 {
-		t.Errorf("r1 should retain 1 unrelated NAT, got %d", len(r1.NAT))
+	if len(r1.Nat) != 1 {
+		t.Errorf("r1 should retain 1 unrelated NAT, got %d", len(r1.Nat))
 	}
 	r2, _ := m.GetLogicalRouter(ctx, "vpc-r2")
-	if len(r2.NAT) != 1 {
-		t.Errorf("r2 NAT must be untouched, got %d", len(r2.NAT))
+	if len(r2.Nat) != 1 {
+		t.Errorf("r2 NAT must be untouched, got %d", len(r2.Nat))
 	}
 
 	if err := m.DeleteNAT(ctx, "vpc-r1", "snat", "172.31.16.0/20"); err == nil {
@@ -537,16 +537,16 @@ func TestSetNATExemptedExtIPs(t *testing.T) {
 	if err != nil || nat == nil {
 		t.Fatalf("FindNATByLogicalIP: nat=%v err=%v", nat, err)
 	}
-	if nat.ExemptedExtIps == nil || *nat.ExemptedExtIps != setUUID {
-		t.Fatalf("ExemptedExtIps = %v, want %q", nat.ExemptedExtIps, setUUID)
+	if nat.ExemptedExtIPs == nil || *nat.ExemptedExtIPs != setUUID {
+		t.Fatalf("ExemptedExtIPs = %v, want %q", nat.ExemptedExtIPs, setUUID)
 	}
 
 	if err := m.SetNATExemptedExtIPs(ctx, "vpc-r1", "snat", "10.0.0.0/16", nil); err != nil {
 		t.Fatalf("clear: %v", err)
 	}
 	nat, _ = m.FindNATByLogicalIP(ctx, "vpc-r1", "snat", "10.0.0.0/16")
-	if nat.ExemptedExtIps != nil {
-		t.Fatalf("ExemptedExtIps not cleared: %v", *nat.ExemptedExtIps)
+	if nat.ExemptedExtIPs != nil {
+		t.Fatalf("ExemptedExtIPs not cleared: %v", *nat.ExemptedExtIPs)
 	}
 
 	err = m.SetNATExemptedExtIPs(ctx, "vpc-r1", "snat", "10.99.0.0/16", &setUUID)

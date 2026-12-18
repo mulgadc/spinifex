@@ -36,6 +36,7 @@ import { Route as AuthEc2transitGatewayAttachmentsCreateTransitGatewayVpcAttachm
 import { Route as AuthEc2transitGatewaysCreateTransitGatewayRouteImport } from './routes/_auth/ec2/(transit-gateways)/create-transit-gateway'
 import { Route as AuthEc2volumesCreateVolumeRouteImport } from './routes/_auth/ec2/(volumes)/create-volume'
 import { Route as AuthEc2vpcCreateVpcRouteImport } from './routes/_auth/ec2/(vpc)/create-vpc'
+import { Route as AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRouteImport } from './routes/_auth/ec2/(vpc-endpoint-services)/create-vpc-endpoint-service-configuration'
 import { Route as AuthEc2vpcEndpointsCreateVpcEndpointRouteImport } from './routes/_auth/ec2/(vpc-endpoints)/create-vpc-endpoint'
 import { Route as AuthEc2vpcPeeringConnectionsCreateVpcPeeringConnectionRouteImport } from './routes/_auth/ec2/(vpc-peering-connections)/create-vpc-peering-connection'
 import { Route as AuthEcsclustersCreateServiceRouteImport } from './routes/_auth/ecs/(clusters)/create-service'
@@ -100,6 +101,8 @@ import { Route as AuthEc2volumesDescribeVolumesIdRouteImport } from './routes/_a
 import { Route as AuthEc2volumesModifyVolumeIdRouteImport } from './routes/_auth/ec2/(volumes)/modify-volume/$id'
 import { Route as AuthEc2vpcDescribeVpcsIndexRouteImport } from './routes/_auth/ec2/(vpc)/describe-vpcs/index'
 import { Route as AuthEc2vpcDescribeVpcsIdRouteImport } from './routes/_auth/ec2/(vpc)/describe-vpcs/$id'
+import { Route as AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRouteImport } from './routes/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/index'
+import { Route as AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRouteImport } from './routes/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/$id'
 import { Route as AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRouteImport } from './routes/_auth/ec2/(vpc-endpoints)/describe-vpc-endpoints/index'
 import { Route as AuthEc2vpcEndpointsDescribeVpcEndpointsIdRouteImport } from './routes/_auth/ec2/(vpc-endpoints)/describe-vpc-endpoints/$id'
 import { Route as AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIndexRouteImport } from './routes/_auth/ec2/(vpc-peering-connections)/describe-vpc-peering-connections/index'
@@ -290,6 +293,14 @@ const AuthEc2vpcCreateVpcRoute = AuthEc2vpcCreateVpcRouteImport.update({
   path: '/ec2/create-vpc',
   getParentRoute: () => AuthRouteRoute,
 } as any)
+const AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRoute =
+  AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRouteImport.update(
+    {
+      id: '/ec2/(vpc-endpoint-services)/create-vpc-endpoint-service-configuration',
+      path: '/ec2/create-vpc-endpoint-service-configuration',
+      getParentRoute: () => AuthRouteRoute,
+    } as any,
+  )
 const AuthEc2vpcEndpointsCreateVpcEndpointRoute =
   AuthEc2vpcEndpointsCreateVpcEndpointRouteImport.update({
     id: '/ec2/(vpc-endpoints)/create-vpc-endpoint',
@@ -673,6 +684,22 @@ const AuthEc2vpcDescribeVpcsIdRoute =
     path: '/ec2/describe-vpcs/$id',
     getParentRoute: () => AuthRouteRoute,
   } as any)
+const AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRoute =
+  AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRouteImport.update(
+    {
+      id: '/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/',
+      path: '/ec2/describe-vpc-endpoint-service-configurations/',
+      getParentRoute: () => AuthRouteRoute,
+    } as any,
+  )
+const AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRoute =
+  AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRouteImport.update(
+    {
+      id: '/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/$id',
+      path: '/ec2/describe-vpc-endpoint-service-configurations/$id',
+      getParentRoute: () => AuthRouteRoute,
+    } as any,
+  )
 const AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRoute =
   AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRouteImport.update({
     id: '/ec2/(vpc-endpoints)/describe-vpc-endpoints/',
@@ -934,6 +961,7 @@ export interface FileRoutesByFullPath {
   '/ec2/create-transit-gateway': typeof AuthEc2transitGatewaysCreateTransitGatewayRoute
   '/ec2/create-volume': typeof AuthEc2volumesCreateVolumeRoute
   '/ec2/create-vpc': typeof AuthEc2vpcCreateVpcRoute
+  '/ec2/create-vpc-endpoint-service-configuration': typeof AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRoute
   '/ec2/create-vpc-endpoint': typeof AuthEc2vpcEndpointsCreateVpcEndpointRoute
   '/ec2/create-vpc-peering-connection': typeof AuthEc2vpcPeeringConnectionsCreateVpcPeeringConnectionRoute
   '/ecs/create-service': typeof AuthEcsclustersCreateServiceRoute
@@ -974,6 +1002,7 @@ export interface FileRoutesByFullPath {
   '/ec2/describe-volumes/$id': typeof AuthEc2volumesDescribeVolumesIdRoute
   '/ec2/modify-volume/$id': typeof AuthEc2volumesModifyVolumeIdRoute
   '/ec2/describe-vpcs/$id': typeof AuthEc2vpcDescribeVpcsIdRoute
+  '/ec2/describe-vpc-endpoint-service-configurations/$id': typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRoute
   '/ec2/describe-vpc-endpoints/$id': typeof AuthEc2vpcEndpointsDescribeVpcEndpointsIdRoute
   '/ec2/describe-vpc-peering-connections/$id': typeof AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIdRoute
   '/ecr/list-repositories/$id': typeof AuthEcrrepositoriesListRepositoriesIdRoute
@@ -1015,6 +1044,7 @@ export interface FileRoutesByFullPath {
   '/ec2/describe-transit-gateways/': typeof AuthEc2transitGatewaysDescribeTransitGatewaysIndexRoute
   '/ec2/describe-volumes/': typeof AuthEc2volumesDescribeVolumesIndexRoute
   '/ec2/describe-vpcs/': typeof AuthEc2vpcDescribeVpcsIndexRoute
+  '/ec2/describe-vpc-endpoint-service-configurations/': typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRoute
   '/ec2/describe-vpc-endpoints/': typeof AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRoute
   '/ec2/describe-vpc-peering-connections/': typeof AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIndexRoute
   '/ecr/list-repositories/': typeof AuthEcrrepositoriesListRepositoriesIndexRoute
@@ -1063,6 +1093,7 @@ export interface FileRoutesByTo {
   '/ec2/create-transit-gateway': typeof AuthEc2transitGatewaysCreateTransitGatewayRoute
   '/ec2/create-volume': typeof AuthEc2volumesCreateVolumeRoute
   '/ec2/create-vpc': typeof AuthEc2vpcCreateVpcRoute
+  '/ec2/create-vpc-endpoint-service-configuration': typeof AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRoute
   '/ec2/create-vpc-endpoint': typeof AuthEc2vpcEndpointsCreateVpcEndpointRoute
   '/ec2/create-vpc-peering-connection': typeof AuthEc2vpcPeeringConnectionsCreateVpcPeeringConnectionRoute
   '/ecs/create-service': typeof AuthEcsclustersCreateServiceRoute
@@ -1103,6 +1134,7 @@ export interface FileRoutesByTo {
   '/ec2/describe-volumes/$id': typeof AuthEc2volumesDescribeVolumesIdRoute
   '/ec2/modify-volume/$id': typeof AuthEc2volumesModifyVolumeIdRoute
   '/ec2/describe-vpcs/$id': typeof AuthEc2vpcDescribeVpcsIdRoute
+  '/ec2/describe-vpc-endpoint-service-configurations/$id': typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRoute
   '/ec2/describe-vpc-endpoints/$id': typeof AuthEc2vpcEndpointsDescribeVpcEndpointsIdRoute
   '/ec2/describe-vpc-peering-connections/$id': typeof AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIdRoute
   '/ecr/list-repositories/$id': typeof AuthEcrrepositoriesListRepositoriesIdRoute
@@ -1144,6 +1176,7 @@ export interface FileRoutesByTo {
   '/ec2/describe-transit-gateways': typeof AuthEc2transitGatewaysDescribeTransitGatewaysIndexRoute
   '/ec2/describe-volumes': typeof AuthEc2volumesDescribeVolumesIndexRoute
   '/ec2/describe-vpcs': typeof AuthEc2vpcDescribeVpcsIndexRoute
+  '/ec2/describe-vpc-endpoint-service-configurations': typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRoute
   '/ec2/describe-vpc-endpoints': typeof AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRoute
   '/ec2/describe-vpc-peering-connections': typeof AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIndexRoute
   '/ecr/list-repositories': typeof AuthEcrrepositoriesListRepositoriesIndexRoute
@@ -1195,6 +1228,7 @@ export interface FileRoutesById {
   '/_auth/ec2/(transit-gateways)/create-transit-gateway': typeof AuthEc2transitGatewaysCreateTransitGatewayRoute
   '/_auth/ec2/(volumes)/create-volume': typeof AuthEc2volumesCreateVolumeRoute
   '/_auth/ec2/(vpc)/create-vpc': typeof AuthEc2vpcCreateVpcRoute
+  '/_auth/ec2/(vpc-endpoint-services)/create-vpc-endpoint-service-configuration': typeof AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRoute
   '/_auth/ec2/(vpc-endpoints)/create-vpc-endpoint': typeof AuthEc2vpcEndpointsCreateVpcEndpointRoute
   '/_auth/ec2/(vpc-peering-connections)/create-vpc-peering-connection': typeof AuthEc2vpcPeeringConnectionsCreateVpcPeeringConnectionRoute
   '/_auth/ecs/(clusters)/create-service': typeof AuthEcsclustersCreateServiceRoute
@@ -1235,6 +1269,7 @@ export interface FileRoutesById {
   '/_auth/ec2/(volumes)/describe-volumes/$id': typeof AuthEc2volumesDescribeVolumesIdRoute
   '/_auth/ec2/(volumes)/modify-volume/$id': typeof AuthEc2volumesModifyVolumeIdRoute
   '/_auth/ec2/(vpc)/describe-vpcs/$id': typeof AuthEc2vpcDescribeVpcsIdRoute
+  '/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/$id': typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRoute
   '/_auth/ec2/(vpc-endpoints)/describe-vpc-endpoints/$id': typeof AuthEc2vpcEndpointsDescribeVpcEndpointsIdRoute
   '/_auth/ec2/(vpc-peering-connections)/describe-vpc-peering-connections/$id': typeof AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIdRoute
   '/_auth/ecr/(repositories)/list-repositories/$id': typeof AuthEcrrepositoriesListRepositoriesIdRoute
@@ -1276,6 +1311,7 @@ export interface FileRoutesById {
   '/_auth/ec2/(transit-gateways)/describe-transit-gateways/': typeof AuthEc2transitGatewaysDescribeTransitGatewaysIndexRoute
   '/_auth/ec2/(volumes)/describe-volumes/': typeof AuthEc2volumesDescribeVolumesIndexRoute
   '/_auth/ec2/(vpc)/describe-vpcs/': typeof AuthEc2vpcDescribeVpcsIndexRoute
+  '/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/': typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRoute
   '/_auth/ec2/(vpc-endpoints)/describe-vpc-endpoints/': typeof AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRoute
   '/_auth/ec2/(vpc-peering-connections)/describe-vpc-peering-connections/': typeof AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIndexRoute
   '/_auth/ecr/(repositories)/list-repositories/': typeof AuthEcrrepositoriesListRepositoriesIndexRoute
@@ -1327,6 +1363,7 @@ export interface FileRouteTypes {
     | '/ec2/create-transit-gateway'
     | '/ec2/create-volume'
     | '/ec2/create-vpc'
+    | '/ec2/create-vpc-endpoint-service-configuration'
     | '/ec2/create-vpc-endpoint'
     | '/ec2/create-vpc-peering-connection'
     | '/ecs/create-service'
@@ -1367,6 +1404,7 @@ export interface FileRouteTypes {
     | '/ec2/describe-volumes/$id'
     | '/ec2/modify-volume/$id'
     | '/ec2/describe-vpcs/$id'
+    | '/ec2/describe-vpc-endpoint-service-configurations/$id'
     | '/ec2/describe-vpc-endpoints/$id'
     | '/ec2/describe-vpc-peering-connections/$id'
     | '/ecr/list-repositories/$id'
@@ -1408,6 +1446,7 @@ export interface FileRouteTypes {
     | '/ec2/describe-transit-gateways/'
     | '/ec2/describe-volumes/'
     | '/ec2/describe-vpcs/'
+    | '/ec2/describe-vpc-endpoint-service-configurations/'
     | '/ec2/describe-vpc-endpoints/'
     | '/ec2/describe-vpc-peering-connections/'
     | '/ecr/list-repositories/'
@@ -1456,6 +1495,7 @@ export interface FileRouteTypes {
     | '/ec2/create-transit-gateway'
     | '/ec2/create-volume'
     | '/ec2/create-vpc'
+    | '/ec2/create-vpc-endpoint-service-configuration'
     | '/ec2/create-vpc-endpoint'
     | '/ec2/create-vpc-peering-connection'
     | '/ecs/create-service'
@@ -1496,6 +1536,7 @@ export interface FileRouteTypes {
     | '/ec2/describe-volumes/$id'
     | '/ec2/modify-volume/$id'
     | '/ec2/describe-vpcs/$id'
+    | '/ec2/describe-vpc-endpoint-service-configurations/$id'
     | '/ec2/describe-vpc-endpoints/$id'
     | '/ec2/describe-vpc-peering-connections/$id'
     | '/ecr/list-repositories/$id'
@@ -1537,6 +1578,7 @@ export interface FileRouteTypes {
     | '/ec2/describe-transit-gateways'
     | '/ec2/describe-volumes'
     | '/ec2/describe-vpcs'
+    | '/ec2/describe-vpc-endpoint-service-configurations'
     | '/ec2/describe-vpc-endpoints'
     | '/ec2/describe-vpc-peering-connections'
     | '/ecr/list-repositories'
@@ -1587,6 +1629,7 @@ export interface FileRouteTypes {
     | '/_auth/ec2/(transit-gateways)/create-transit-gateway'
     | '/_auth/ec2/(volumes)/create-volume'
     | '/_auth/ec2/(vpc)/create-vpc'
+    | '/_auth/ec2/(vpc-endpoint-services)/create-vpc-endpoint-service-configuration'
     | '/_auth/ec2/(vpc-endpoints)/create-vpc-endpoint'
     | '/_auth/ec2/(vpc-peering-connections)/create-vpc-peering-connection'
     | '/_auth/ecs/(clusters)/create-service'
@@ -1627,6 +1670,7 @@ export interface FileRouteTypes {
     | '/_auth/ec2/(volumes)/describe-volumes/$id'
     | '/_auth/ec2/(volumes)/modify-volume/$id'
     | '/_auth/ec2/(vpc)/describe-vpcs/$id'
+    | '/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/$id'
     | '/_auth/ec2/(vpc-endpoints)/describe-vpc-endpoints/$id'
     | '/_auth/ec2/(vpc-peering-connections)/describe-vpc-peering-connections/$id'
     | '/_auth/ecr/(repositories)/list-repositories/$id'
@@ -1668,6 +1712,7 @@ export interface FileRouteTypes {
     | '/_auth/ec2/(transit-gateways)/describe-transit-gateways/'
     | '/_auth/ec2/(volumes)/describe-volumes/'
     | '/_auth/ec2/(vpc)/describe-vpcs/'
+    | '/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/'
     | '/_auth/ec2/(vpc-endpoints)/describe-vpc-endpoints/'
     | '/_auth/ec2/(vpc-peering-connections)/describe-vpc-peering-connections/'
     | '/_auth/ecr/(repositories)/list-repositories/'
@@ -1884,6 +1929,13 @@ declare module '@tanstack/react-router' {
       path: '/ec2/create-vpc'
       fullPath: '/ec2/create-vpc'
       preLoaderRoute: typeof AuthEc2vpcCreateVpcRouteImport
+      parentRoute: typeof AuthRouteRoute
+    }
+    '/_auth/ec2/(vpc-endpoint-services)/create-vpc-endpoint-service-configuration': {
+      id: '/_auth/ec2/(vpc-endpoint-services)/create-vpc-endpoint-service-configuration'
+      path: '/ec2/create-vpc-endpoint-service-configuration'
+      fullPath: '/ec2/create-vpc-endpoint-service-configuration'
+      preLoaderRoute: typeof AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRouteImport
       parentRoute: typeof AuthRouteRoute
     }
     '/_auth/ec2/(vpc-endpoints)/create-vpc-endpoint': {
@@ -2334,6 +2386,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthEc2vpcDescribeVpcsIdRouteImport
       parentRoute: typeof AuthRouteRoute
     }
+    '/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/': {
+      id: '/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/'
+      path: '/ec2/describe-vpc-endpoint-service-configurations'
+      fullPath: '/ec2/describe-vpc-endpoint-service-configurations/'
+      preLoaderRoute: typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRouteImport
+      parentRoute: typeof AuthRouteRoute
+    }
+    '/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/$id': {
+      id: '/_auth/ec2/(vpc-endpoint-services)/describe-vpc-endpoint-service-configurations/$id'
+      path: '/ec2/describe-vpc-endpoint-service-configurations/$id'
+      fullPath: '/ec2/describe-vpc-endpoint-service-configurations/$id'
+      preLoaderRoute: typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRouteImport
+      parentRoute: typeof AuthRouteRoute
+    }
     '/_auth/ec2/(vpc-endpoints)/describe-vpc-endpoints/': {
       id: '/_auth/ec2/(vpc-endpoints)/describe-vpc-endpoints/'
       path: '/ec2/describe-vpc-endpoints'
@@ -2682,6 +2748,7 @@ interface AuthRouteRouteChildren {
   AuthEc2transitGatewaysCreateTransitGatewayRoute: typeof AuthEc2transitGatewaysCreateTransitGatewayRoute
   AuthEc2volumesCreateVolumeRoute: typeof AuthEc2volumesCreateVolumeRoute
   AuthEc2vpcCreateVpcRoute: typeof AuthEc2vpcCreateVpcRoute
+  AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRoute: typeof AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRoute
   AuthEc2vpcEndpointsCreateVpcEndpointRoute: typeof AuthEc2vpcEndpointsCreateVpcEndpointRoute
   AuthEc2vpcPeeringConnectionsCreateVpcPeeringConnectionRoute: typeof AuthEc2vpcPeeringConnectionsCreateVpcPeeringConnectionRoute
   AuthEcsclustersCreateServiceRoute: typeof AuthEcsclustersCreateServiceRoute
@@ -2719,6 +2786,7 @@ interface AuthRouteRouteChildren {
   AuthEc2volumesDescribeVolumesIdRoute: typeof AuthEc2volumesDescribeVolumesIdRoute
   AuthEc2volumesModifyVolumeIdRoute: typeof AuthEc2volumesModifyVolumeIdRoute
   AuthEc2vpcDescribeVpcsIdRoute: typeof AuthEc2vpcDescribeVpcsIdRoute
+  AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRoute: typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRoute
   AuthEc2vpcEndpointsDescribeVpcEndpointsIdRoute: typeof AuthEc2vpcEndpointsDescribeVpcEndpointsIdRoute
   AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIdRoute: typeof AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIdRoute
   AuthEcrrepositoriesListRepositoriesIdRoute: typeof AuthEcrrepositoriesListRepositoriesIdRoute
@@ -2754,6 +2822,7 @@ interface AuthRouteRouteChildren {
   AuthEc2transitGatewaysDescribeTransitGatewaysIndexRoute: typeof AuthEc2transitGatewaysDescribeTransitGatewaysIndexRoute
   AuthEc2volumesDescribeVolumesIndexRoute: typeof AuthEc2volumesDescribeVolumesIndexRoute
   AuthEc2vpcDescribeVpcsIndexRoute: typeof AuthEc2vpcDescribeVpcsIndexRoute
+  AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRoute: typeof AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRoute
   AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRoute: typeof AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRoute
   AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIndexRoute: typeof AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIndexRoute
   AuthEcrrepositoriesListRepositoriesIndexRoute: typeof AuthEcrrepositoriesListRepositoriesIndexRoute
@@ -2810,6 +2879,8 @@ const AuthRouteRouteChildren: AuthRouteRouteChildren = {
     AuthEc2transitGatewaysCreateTransitGatewayRoute,
   AuthEc2volumesCreateVolumeRoute: AuthEc2volumesCreateVolumeRoute,
   AuthEc2vpcCreateVpcRoute: AuthEc2vpcCreateVpcRoute,
+  AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRoute:
+    AuthEc2vpcEndpointServicesCreateVpcEndpointServiceConfigurationRoute,
   AuthEc2vpcEndpointsCreateVpcEndpointRoute:
     AuthEc2vpcEndpointsCreateVpcEndpointRoute,
   AuthEc2vpcPeeringConnectionsCreateVpcPeeringConnectionRoute:
@@ -2868,6 +2939,8 @@ const AuthRouteRouteChildren: AuthRouteRouteChildren = {
   AuthEc2volumesDescribeVolumesIdRoute: AuthEc2volumesDescribeVolumesIdRoute,
   AuthEc2volumesModifyVolumeIdRoute: AuthEc2volumesModifyVolumeIdRoute,
   AuthEc2vpcDescribeVpcsIdRoute: AuthEc2vpcDescribeVpcsIdRoute,
+  AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRoute:
+    AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIdRoute,
   AuthEc2vpcEndpointsDescribeVpcEndpointsIdRoute:
     AuthEc2vpcEndpointsDescribeVpcEndpointsIdRoute,
   AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIdRoute:
@@ -2931,6 +3004,8 @@ const AuthRouteRouteChildren: AuthRouteRouteChildren = {
   AuthEc2volumesDescribeVolumesIndexRoute:
     AuthEc2volumesDescribeVolumesIndexRoute,
   AuthEc2vpcDescribeVpcsIndexRoute: AuthEc2vpcDescribeVpcsIndexRoute,
+  AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRoute:
+    AuthEc2vpcEndpointServicesDescribeVpcEndpointServiceConfigurationsIndexRoute,
   AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRoute:
     AuthEc2vpcEndpointsDescribeVpcEndpointsIndexRoute,
   AuthEc2vpcPeeringConnectionsDescribeVpcPeeringConnectionsIndexRoute:

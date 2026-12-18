@@ -16,6 +16,18 @@ import (
 	objectprovider "github.com/mulgadc/spinifex/spinifex/providers/object"
 )
 
+// MaxSinglePut is the largest object that one PutObject writes on S3 and on
+// Predastore. Load writes a larger object with a multipart upload.
+const MaxSinglePut int64 = 5 << 30
+
+// Multipart limits of S3, and the part size that load starts from.
+const (
+	maxPartSize  int64 = 5 << 30
+	maxParts           = 10_000
+	minPartSize  int64 = 64 << 20
+	abortTimeout       = 2 * time.Minute
+)
+
 // ErrConflict is returned when a target key exists and SkipExisting is off.
 var ErrConflict = errors.New("target objects exist")
 
@@ -38,6 +50,39 @@ type LoadOptions struct {
 	// DropsTrailingSlash is set for a store that can write the key "dir/" as
 	// "dir". Load then refuses a selected key that ends in "/".
 	DropsTrailingSlash bool
+
+	// Tests set these to small values, so that no test writes 5 GiB. Zero
+	// uses MaxSinglePut, minPartSize and completeDeadline.
+	multipartAbove int64
+	minPart        int64
+	deadline       func(size int64) time.Duration
+}
+
+func (o LoadOptions) multipartLimit() int64 {
+	if o.multipartAbove > 0 {
+		return o.multipartAbove
+	}
+	return MaxSinglePut
+}
+
+func (o LoadOptions) minPartSize() int64 {
+	if o.minPart > 0 {
+		return o.minPart
+	}
+	return minPartSize
+}
+
+func (o LoadOptions) completeDeadline(size int64) time.Duration {
+	if o.deadline != nil {
+		return o.deadline(size)
+	}
+	return completeDeadline(size)
+}
+
+// completeDeadline bounds the wait for a complete: a store can write the whole
+// object again before it replies, so the bound grows with the size.
+func completeDeadline(size int64) time.Duration {
+	return 2*time.Minute + time.Duration(ceilDiv(size, 1<<30))*time.Minute
 }
 
 // LoadPlan is the result of pass 1: what pass 2 creates, writes and skips.
@@ -68,6 +113,9 @@ type LoadReport struct {
 	// Uncertain lists the writes that failed with no definite refusal. The
 	// store can hold them, but an entry does not prove that load wrote it.
 	Uncertain []UncertainKey `json:"uncertain"`
+	// OpenUploads lists the multipart uploads that load could not close. An
+	// entry with no upload ID is a create whose reply did not come.
+	OpenUploads []OpenUpload `json:"open_uploads"`
 	// ReportPath is the file that the report was written to, if any.
 	ReportPath string `json:"-"`
 }
@@ -84,6 +132,13 @@ type WrittenObject struct {
 type UncertainKey struct {
 	Bucket string `json:"bucket"`
 	Key    string `json:"key"`
+}
+
+// OpenUpload is one multipart upload that can still hold parts.
+type OpenUpload struct {
+	Bucket   string `json:"bucket"`
+	Key      string `json:"key"`
+	UploadID string `json:"upload_id,omitempty"`
 }
 
 // SkippedKey is one selected object that the load did not write.
@@ -301,7 +356,7 @@ func RunLoad(ctx context.Context, store objectprovider.ObjectStore, ar *Reader, 
 	if opts.Now != nil {
 		now = opts.Now
 	}
-	rep := &LoadReport{CreatedBuckets: []string{}, Written: []WrittenObject{}, Skipped: []SkippedKey{}, Uncertain: []UncertainKey{}}
+	rep := &LoadReport{CreatedBuckets: []string{}, Written: []WrittenObject{}, Skipped: []SkippedKey{}, Uncertain: []UncertainKey{}, OpenUploads: []OpenUpload{}}
 	err := RedactError(runLoad(ctx, store, ar, plan, opts, rep))
 	rep.Time = now().UTC()
 	if err == nil {
@@ -391,6 +446,9 @@ func loadObject(ctx context.Context, store objectprovider.ObjectStore, obj *Obje
 	if err != nil {
 		return err
 	}
+	if rec.Size > opts.multipartLimit() {
+		return loadMultipart(ctx, store, spool, rec, p, opts, rep)
+	}
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
@@ -417,6 +475,113 @@ func loadObject(ctx context.Context, store objectprovider.ObjectStore, obj *Obje
 	default:
 		rep.Uncertain = append(rep.Uncertain, UncertainKey{Bucket: p.Bucket, Key: p.Key})
 		return fmt.Errorf("put %s/%s: %w", p.Bucket, p.Key, err)
+	}
+}
+
+// partSize is the smallest part size, at least minPart, that writes size bytes
+// in at most maxParts parts. A size that needs a part above maxPartSize is
+// larger than any store accepts.
+func partSize(size, minPart int64) (int64, error) {
+	ps := minPart
+	if need := ceilDiv(size, maxParts); need > ps {
+		ps = ceilDiv(need, 1<<20) << 20
+	}
+	if ps > maxPartSize {
+		return 0, fmt.Errorf("%w: %d bytes need parts above 5 GiB, which no store accepts", objectprovider.ErrInvalidArgument, size)
+	}
+	return ps, nil
+}
+
+func ceilDiv(a, b int64) int64 {
+	return (a + b - 1) / b
+}
+
+// loadMultipart writes a verified spool file in parts. A key that exists
+// before the complete is left as it is; a write by another client between that
+// check and the end of the complete is replaced, because it has no condition.
+func loadMultipart(ctx context.Context, store objectprovider.ObjectStore, spool *os.File, rec *ObjectRecord, p PlannedObject, opts LoadOptions, rep *LoadReport) error {
+	size, err := partSize(rec.Size, opts.minPartSize())
+	if err != nil {
+		return fmt.Errorf("put %s/%s: %w", p.Bucket, p.Key, err)
+	}
+	created, err := store.CreateMultipartUpload(ctx, objectprovider.CreateMultipartUploadRequest{
+		Bucket: p.Bucket, Key: p.Key, ContentType: rec.ContentType, Metadata: rec.Metadata,
+	})
+	if err != nil {
+		if !refused(err) {
+			rep.OpenUploads = append(rep.OpenUploads, OpenUpload{Bucket: p.Bucket, Key: p.Key})
+		}
+		return fmt.Errorf("start upload of %s/%s: %w", p.Bucket, p.Key, err)
+	}
+	id := created.UploadID
+	// abort runs after an interrupt too, and cannot hang the exit. An upload
+	// that it cannot close goes in the report.
+	abort := func(cause error) error {
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+		defer cancel()
+		err := store.AbortMultipartUpload(actx, objectprovider.AbortMultipartUploadRequest{Bucket: p.Bucket, Key: p.Key, UploadID: id})
+		if err == nil {
+			return cause
+		}
+		rep.OpenUploads = append(rep.OpenUploads, OpenUpload{Bucket: p.Bucket, Key: p.Key, UploadID: id})
+		if cause == nil {
+			return fmt.Errorf("abort upload %s of %s/%s: %w", id, p.Bucket, p.Key, err)
+		}
+		// RedactError rewrites only the first S3 error, so each one is redacted.
+		return fmt.Errorf("%w (and the abort of upload %s failed: %w)", RedactError(cause), id, RedactError(err))
+	}
+
+	parts := make([]objectprovider.CompletedPart, 0, ceilDiv(rec.Size, size))
+	for n, off := int32(1), int64(0); off < rec.Size; n, off = n+1, off+size {
+		if err := ctx.Err(); err != nil {
+			return abort(err)
+		}
+		length := min(size, rec.Size-off)
+		resp, err := store.UploadPart(ctx, objectprovider.UploadPartRequest{
+			Bucket: p.Bucket, Key: p.Key, UploadID: id, PartNumber: n, Body: io.NewSectionReader(spool, off, length), Size: length,
+		})
+		if err != nil {
+			return abort(fmt.Errorf("put part %d of %s/%s: %w", n, p.Bucket, p.Key, err))
+		}
+		parts = append(parts, objectprovider.CompletedPart{PartNumber: n, ETag: resp.ETag})
+	}
+
+	_, err = store.HeadObject(ctx, objectprovider.HeadObjectRequest{Bucket: p.Bucket, Key: p.Key})
+	switch {
+	case err == nil && opts.SkipExisting:
+		if err := abort(nil); err != nil {
+			return err
+		}
+		rep.Skipped = append(rep.Skipped, SkippedKey{Bucket: p.Bucket, Key: p.Key, Reason: "another client wrote the target object during the load"})
+		return nil
+	case err == nil:
+		return abort(fmt.Errorf("put %s/%s: another client wrote it during the load: %w", p.Bucket, p.Key, objectprovider.ErrPreconditionFailed))
+	case !errors.Is(err, objectprovider.ErrNoSuchKey):
+		return abort(fmt.Errorf("check %s/%s before the complete: %w", p.Bucket, p.Key, err))
+	}
+
+	if err := ctx.Err(); err != nil {
+		return abort(err)
+	}
+	cctx, cancel := context.WithTimeout(ctx, opts.completeDeadline(rec.Size))
+	defer cancel()
+	resp, err := store.CompleteMultipartUpload(cctx, objectprovider.CompleteMultipartUploadRequest{
+		Bucket: p.Bucket, Key: p.Key, UploadID: id, Parts: parts,
+	})
+	switch {
+	case err == nil:
+		rep.Written = append(rep.Written, WrittenObject{Bucket: p.Bucket, Key: p.Key, ETag: resp.ETag, VersionID: resp.VersionID})
+		return nil
+	case errors.Is(err, objectprovider.ErrNoSuchUpload):
+		// Another client closed the upload, so nothing is written and nothing is open.
+		return fmt.Errorf("complete %s/%s: %w", p.Bucket, p.Key, err)
+	case refused(err):
+		return abort(fmt.Errorf("complete %s/%s: %w", p.Bucket, p.Key, err))
+	default:
+		// The complete can have landed, so an abort could remove the object.
+		rep.Uncertain = append(rep.Uncertain, UncertainKey{Bucket: p.Bucket, Key: p.Key})
+		rep.OpenUploads = append(rep.OpenUploads, OpenUpload{Bucket: p.Bucket, Key: p.Key, UploadID: id})
+		return fmt.Errorf("complete %s/%s: %w", p.Bucket, p.Key, err)
 	}
 }
 

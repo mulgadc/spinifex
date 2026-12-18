@@ -52,6 +52,12 @@ func validateTransition(from, to EndpointState) error {
 	return fmt.Errorf("%w: %s -> %s", ErrIllegalTransition, from, to)
 }
 
+// PendingENI is an acknowledged interface ID and its system subnet.
+type PendingENI struct {
+	ID       string `json:"id"`
+	SubnetID string `json:"subnet_id"`
+}
+
 // EndpointRecord is the KV-persisted state of one model's serving endpoint.
 // JSON tags are explicit as this struct crosses NATS subjects (DescribeEndpoint).
 type EndpointRecord struct {
@@ -75,6 +81,10 @@ type EndpointRecord struct {
 	ENIID           string `json:"eni_id,omitempty"`
 	WeightsVolumeID string `json:"weights_volume_id,omitempty"`
 
+	// PendingENI names a serving interface the VPC owner acknowledged before it
+	// allocated anything. The full inventory write replaces it with ENIID.
+	PendingENI *PendingENI `json:"pending_eni,omitempty"`
+
 	// PrivateIP is the bundle's shared serving VM's own system-VPC address.
 	// Every member listens here, at its own Members[modelID].Port.
 	PrivateIP string `json:"private_ip,omitempty"`
@@ -89,22 +99,15 @@ type EndpointRecord struct {
 	CreatedAt time.Time `json:"created_at,omitzero"`
 	ReadyAt   time.Time `json:"ready_at,omitzero"`
 
-	// Pinned exempts this endpoint from the idle-reclaim sweep and from eviction.
+	// Pinned is the recorded reservation for this endpoint.
 	Pinned bool `json:"pinned,omitempty"`
 	// OperatorReserved marks a pin an operator made explicitly, as opposed to
 	// one a provisioned-throughput commitment made on the same key.
 	OperatorReserved bool `json:"operator_reserved,omitempty"`
 
-	// The reaper's last observation of this endpoint. Persisted rather than kept
-	// in the reaper's memory because an eviction decision runs on whichever
-	// replica the queue group picked, not necessarily the reaper's leader, and
-	// because a leader change must not reset the idle clock or the failure count.
-	//
-	// LastActiveAt is the last sweep at which the endpoint was observed serving,
-	// seeded from ReadyAt; it is the LRU ordering key. InFlight and SuccessTotal
-	// are the last successful scrape's queue depth and completed-request count,
-	// the latter being idleness's "unchanged since the previous tick" comparison
-	// point. ScrapeFailures counts consecutive failed scrapes.
+	// The reaper's persisted observation, kept across leader changes: the last
+	// sweep that saw work, the last scrape's queue depth and completed-request
+	// count, and the run of consecutive failed scrapes.
 	LastActiveAt   time.Time `json:"last_active_at,omitzero"`
 	InFlight       int       `json:"in_flight,omitempty"`
 	SuccessTotal   float64   `json:"success_total,omitempty"`
@@ -116,11 +119,9 @@ type EndpointRecord struct {
 	Generation uint64 `json:"generation"`
 }
 
-// LastActive is the instant this endpoint was last known to be doing work: the
-// last sweep that saw it serving, or when it became READY if no sweep ever
-// has. Both the idle clock and the LRU eviction order are measured from here,
-// so they cannot drift apart. The ReadyAt fallback is what stops an endpoint
-// that has been quiet since launch reading as idle since the zero time.
+// LastActive is the last sweep that saw this endpoint serving, or ReadyAt if
+// none has. The fallback stops an endpoint quiet since launch reading as idle
+// since the zero time.
 func (r EndpointRecord) LastActive() time.Time {
 	if !r.LastActiveAt.IsZero() {
 		return r.LastActiveAt

@@ -98,6 +98,44 @@ type ENIRecord struct {
 	// SourceDestCheck is nil for the default, true. Only false is stored, so a
 	// record from before this field reads as enabled.
 	SourceDestCheck *bool `json:"source_dest_check,omitempty"`
+	// InterfaceType is empty for "interface". A service sets another AWS type,
+	// such as gateway_load_balancer, through CreateManagedNetworkInterface.
+	InterfaceType string `json:"interface_type,omitempty"`
+}
+
+// Interface types a service can create and a customer cannot.
+const (
+	InterfaceTypeGatewayLoadBalancer         = "gateway_load_balancer"
+	InterfaceTypeGatewayLoadBalancerEndpoint = "gateway_load_balancer_endpoint"
+)
+
+// hidesGroups reports an interface type that AWS shows with no security groups.
+// The port keeps its managed group, because a port in no group is unrestricted.
+func (r *ENIRecord) hidesGroups() bool {
+	return r.InterfaceType == InterfaceTypeGatewayLoadBalancer || r.InterfaceType == InterfaceTypeGatewayLoadBalancerEndpoint
+}
+
+// ManagedInterface sets the create-time attributes of a service-managed
+// interface that CreateNetworkInterface does not accept.
+type ManagedInterface struct {
+	InterfaceType           string
+	SourceDestCheckDisabled bool
+	// ID pins the interface ID, so a repeated create returns the first one.
+	ID string
+	// ChildPort marks an interface whose port the network reconciler builds as
+	// a child of a load balancer node's trunk: it has no security group and no
+	// port of its own here.
+	ChildPort bool
+	// Attachment, when set, is written with the interface.
+	Attachment *ManagedAttachment
+}
+
+// ManagedAttachment is the attachment of an interface that a service holds
+// with no instance.
+type ManagedAttachment struct {
+	ID              string
+	DeviceIndex     int64
+	InstanceOwnerID string
 }
 
 // SourceDestCheckEnabled reports the interface's source/destination check.
@@ -120,8 +158,45 @@ func (r *ENIRecord) LiveAttachment() bool {
 	return r.Status == "in-use" || r.InstanceId != "" || r.AttachmentId != ""
 }
 
+// ErrENINotAllocated marks an acknowledged create that made no VPC effects:
+// no IP allocation, ENI record or port.
+var ErrENINotAllocated = errors.New("network interface not allocated")
+
+type eniNotAllocatedError struct{ err error }
+
+func (e *eniNotAllocatedError) Error() string        { return e.err.Error() }
+func (e *eniNotAllocatedError) Unwrap() error        { return e.err }
+func (e *eniNotAllocatedError) Is(target error) bool { return target == ErrENINotAllocated }
+
+// ENINotAllocated lets a consumer detect the mark without importing vpc.
+func (e *eniNotAllocatedError) ENINotAllocated() bool { return true }
+
 // CreateNetworkInterface creates a new ENI in the specified subnet.
 func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string) (*ec2.CreateNetworkInterfaceOutput, error) {
+	return s.createNetworkInterface(ctx, input, accountID, ManagedInterface{}, nil)
+}
+
+// CreateManagedNetworkInterface creates an ENI for a service with the type and
+// check that m sets. The caller holds the feature level that admits them.
+func (s *VPCServiceImpl) CreateManagedNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, m ManagedInterface) (*ec2.CreateNetworkInterfaceOutput, error) {
+	return s.createNetworkInterface(ctx, input, accountID, m, nil)
+}
+
+// CreateNetworkInterfaceAcknowledged calls ack with the new ID and validated
+// subnet before any VPC effect; an ack error stops the create. Only an
+// ErrENINotAllocated error proves the create made no VPC effects.
+func (s *VPCServiceImpl) CreateNetworkInterfaceAcknowledged(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, ack func(ctx context.Context, eniID, subnetID string) error) (*ec2.CreateNetworkInterfaceOutput, error) {
+	if ack == nil {
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	return s.createNetworkInterface(ctx, input, accountID, ManagedInterface{}, ack)
+}
+
+func (s *VPCServiceImpl) createNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, m ManagedInterface, ack func(ctx context.Context, eniID, subnetID string) error) (*ec2.CreateNetworkInterfaceOutput, error) {
+	// An acknowledged create has no managed attributes; refuse the combination.
+	if ack != nil && m != (ManagedInterface{}) {
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 	if input.SubnetId == nil || *input.SubnetId == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)
 	}
@@ -145,7 +220,14 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 			sgIdsIn = append(sgIdsIn, *id)
 		}
 	}
-	if len(sgIdsIn) == 0 {
+	if m.ID != "" {
+		if existing, err := s.getENIRecord(ctx, accountID, m.ID); err == nil {
+			return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: s.eniRecordToEC2(&existing, accountID, map[string]string{}, false)}, nil
+		} else if !awserrors.IsNotFound(err) {
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
+	if len(sgIdsIn) == 0 && !m.ChildPort {
 		// AWS attaches the per-VPC default SG when the caller omits Groups.
 		defaultSGId, err := s.findDefaultSGForVPC(ctx, accountID, subnet.VpcId)
 		if err != nil || defaultSGId == "" {
@@ -153,11 +235,18 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 		}
 		sgIdsIn = []string{defaultSGId}
 	}
-	if err := s.validateSGAttachment(ctx, accountID, sgIdsIn, subnet.VpcId); err != nil {
-		return nil, err
+	if !m.ChildPort {
+		if err := s.validateSGAttachment(ctx, accountID, sgIdsIn, subnet.VpcId); err != nil {
+			return nil, err
+		}
 	}
 
-	eniId := awsidentifiers.GenerateResourceID("eni")
+	eniId := cmp.Or(m.ID, awsidentifiers.GenerateResourceID("eni"))
+	if ack != nil {
+		if err := ack(ctx, eniId, subnetId); err != nil {
+			return nil, &eniNotAllocatedError{fmt.Errorf("acknowledge network interface %s: %w", eniId, err)}
+		}
+	}
 
 	// Allocate IP from subnet, or claim the caller's requested address.
 	var privateIP string
@@ -175,8 +264,16 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 		}
 		privateIP = ip
 	} else {
-		ip, err := s.ipam.AllocateIP(ctx, subnetId, subnet.CidrBlock, PurposeENIPrimary, eniId)
+		allocate := s.ipam.AllocateIP
+		if ack != nil {
+			allocate = s.ipam.allocateIPOnce
+		}
+		ip, err := allocate(ctx, subnetId, subnet.CidrBlock, PurposeENIPrimary, eniId)
 		if err != nil {
+			if ack != nil && errors.Is(err, ErrSubnetExhausted) {
+				slog.WarnContext(ctx, "CreateNetworkInterface: subnet exhausted", "eniId", eniId, "subnetId", subnetId, "err", err)
+				return nil, &eniNotAllocatedError{errors.New(awserrors.ErrorServerInternal)}
+			}
 			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
 		privateIP = ip
@@ -210,6 +307,18 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 		Tags:               eniTags,
 		CreatedAt:          time.Now(),
 		SuppressDHCP:       suppressDHCP,
+		InterfaceType:      m.InterfaceType,
+	}
+	if m.SourceDestCheckDisabled {
+		record.SourceDestCheck = aws.Bool(false)
+	}
+	if a := m.Attachment; a != nil {
+		record.Status = "in-use"
+		record.AttachmentId = a.ID
+		record.DeviceIndex = a.DeviceIndex
+		record.InstanceOwnerId = a.InstanceOwnerID
+		record.AttachTime = record.CreatedAt.UTC()
+		record.DeleteOnTermination = aws.Bool(false)
 	}
 
 	data, err := json.Marshal(record)
@@ -228,6 +337,9 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 	// caller. Fire-and-forget would let CreateNetworkInterface return success
 	// while the LSP joins zero port groups (NATS hiccup or vpcd OVSDB error),
 	// leaving the port unrestricted until the 30s reconciler heals it.
+	if m.ChildPort {
+		return &ec2.CreateNetworkInterfaceOutput{NetworkInterface: s.eniRecordToEC2(&record, accountID, map[string]string{}, false)}, nil
+	}
 	if err := s.requestPortEvent(eniId, subnetId, subnet.VpcId, privateIP, macAddr, sgIdsIn, record.SuppressDHCP); err != nil {
 		slog.ErrorContext(ctx, "CreateNetworkInterface: vpcd create-port failed", "eniId", eniId, "err", err)
 		return nil, err
@@ -517,7 +629,8 @@ func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, in
 		slog.ErrorContext(ctx, "ModifyNetworkInterfaceAttribute: corrupted ENI record", "eniId", eniId, "accountID", accountID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if input.SourceDestCheck != nil && isRequesterManaged(&record) {
+	// A gateway interface carries no security group, so its groups stay as they are.
+	if (input.SourceDestCheck != nil && isRequesterManaged(&record)) || (len(input.Groups) > 0 && record.hidesGroups()) {
 		return nil, awserrors.Errorf(awserrors.ErrorAuthFailure, "You do not have permission to access the specified resource.")
 	}
 
@@ -762,7 +875,7 @@ func eniMatchesFilters(record *ENIRecord, filters map[string][]string) bool {
 				return false
 			}
 		case "group-id":
-			if !slices.ContainsFunc(record.SecurityGroupIds, func(sgId string) bool {
+			if record.hidesGroups() || !slices.ContainsFunc(record.SecurityGroupIds, func(sgId string) bool {
 				return awsfilters.MatchesAny(values, sgId)
 			}) {
 				return false
@@ -1311,7 +1424,7 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		Status:             aws.String(record.Status),
 		OwnerId:            aws.String(accountID),
 		RequesterManaged:   aws.Bool(requesterManaged),
-		InterfaceType:      aws.String("interface"),
+		InterfaceType:      aws.String(cmp.Or(record.InterfaceType, "interface")),
 		SourceDestCheck:    aws.Bool(record.SourceDestCheckEnabled()),
 		PrivateIpAddresses: []*ec2.NetworkInterfacePrivateIpAddress{
 			{
@@ -1322,7 +1435,7 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		Groups: []*ec2.GroupIdentifier{},
 	}
 
-	if len(record.SecurityGroupIds) > 0 {
+	if len(record.SecurityGroupIds) > 0 && !record.hidesGroups() {
 		groups := make([]*ec2.GroupIdentifier, 0, len(record.SecurityGroupIds))
 		for _, sgId := range record.SecurityGroupIds {
 			group := &ec2.GroupIdentifier{GroupId: aws.String(sgId)}
@@ -1356,7 +1469,6 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		}
 		eni.Attachment = &ec2.NetworkInterfaceAttachment{
 			AttachmentId:        aws.String(record.AttachmentId),
-			InstanceId:          aws.String(record.InstanceId),
 			InstanceOwnerId:     aws.String(instanceOwner),
 			DeviceIndex:         aws.Int64(record.DeviceIndex),
 			NetworkCardIndex:    aws.Int64(0),
@@ -1365,6 +1477,10 @@ func (s *VPCServiceImpl) eniRecordToEC2(record *ENIRecord, accountID string, gro
 		}
 		if !record.AttachTime.IsZero() {
 			eni.Attachment.AttachTime = aws.Time(record.AttachTime)
+		}
+		// A service attachment names no instance, as on AWS.
+		if record.InstanceId != "" {
+			eni.Attachment.InstanceId = aws.String(record.InstanceId)
 		}
 	}
 

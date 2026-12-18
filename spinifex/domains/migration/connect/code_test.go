@@ -26,6 +26,7 @@ func testCode() connect.Code {
 }
 
 func TestDecodeCode(t *testing.T) {
+	t.Parallel()
 	valid := testCode()
 
 	mixed := testCode()
@@ -63,6 +64,7 @@ func TestDecodeCode(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got, err := connect.DecodeCode(tc.code)
 			if tc.wantErr != "" {
 				require.ErrorIs(t, err, connect.ErrInvalidCode)
@@ -79,6 +81,7 @@ func TestDecodeCode(t *testing.T) {
 // The stack output is a CloudFormation Fn::Base64 of this exact JSON shape,
 // with both role ARNs.
 func TestDecodeCode_StackOutputShape(t *testing.T) {
+	t.Parallel()
 	c := testCode()
 	c.DataRoleARN = "arn:aws:iam::" + testAWSAccount + ":role/" + connect.DataRolePrefix + testConnectionID
 	body := `{"r":"` + c.Region + `","ta":"` + c.TrustAnchorARN + `","p":"` + c.ProfileARN + `","d":"` + c.DiscoveryRoleARN + `","x":"` + c.DataRoleARN + `"}`

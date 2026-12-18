@@ -904,3 +904,48 @@ func TestPublishVolume_OrphanUnstoppable(t *testing.T) {
 	assert.Same(t, pub, p.published[volumeID], "the entry must stay while its process may still write")
 	assert.Empty(t, fr.callsSnapshot(), "no second qemu-nbd may start beside one that would not stop")
 }
+
+// An unpublish confirms the close only when qemu-nbd has exited: a survivor
+// is still a writer, so its export stays recorded and no close is reported.
+func TestUnpublishVolume_SurvivorKeepsTheExport(t *testing.T) {
+	p, _ := newTestProvider(t)
+	p.stopWait = 50 * time.Millisecond
+	const volumeID = "vol-unpub-stuck"
+	require.NoError(t, os.WriteFile(p.socketPath(volumeID), nil, 0o600))
+	pub := &publication{nodeID: "node-1", socketPath: p.socketPath(volumeID), pid: unstoppableExport(t)}
+	p.published[volumeID] = pub
+
+	out, err := p.UnpublishVolume(context.Background(), ebsprovider.UnpublishVolumeRequest{Versioned: versioned(), VolumeID: volumeID, NodeID: "node-1"})
+	require.ErrorIs(t, err, ebsprovider.ErrUnavailable)
+	assert.Nil(t, out, "no teardown is reported while the process may write")
+	assert.Same(t, pub, p.published[volumeID])
+	assert.False(t, pub.stopping)
+	assert.FileExists(t, p.socketPath(volumeID))
+}
+
+// A qemu-nbd that exits on SIGTERM is gone before the close is reported.
+func TestUnpublishVolume_ReportsTheCloseAfterTheExit(t *testing.T) {
+	p, _ := newTestProvider(t)
+	const volumeID = "vol-unpub-live"
+	pid := runningExport(t)
+	p.published[volumeID] = &publication{nodeID: "node-1", socketPath: p.socketPath(volumeID), pid: pid}
+
+	out, err := p.UnpublishVolume(context.Background(), ebsprovider.UnpublishVolumeRequest{Versioned: ebsprovider.NewLatestVersioned(), VolumeID: volumeID, NodeID: "node-1"})
+	require.NoError(t, err)
+	assert.True(t, out.TornDown)
+	assert.False(t, hostprocess.ProcessAlive(pid), "the process exited before the close was reported")
+	assert.NotContains(t, p.published, volumeID)
+}
+
+// A republish while an unpublish waits for the exit is refused, so it cannot
+// hand out the socket of a process that is stopping.
+func TestPublishVolume_RefusedWhileTheExportStops(t *testing.T) {
+	p, fr := newTestProvider(t)
+	const volumeID = "vol-unpub-race"
+	require.NoError(t, os.WriteFile(p.volumePath(volumeID), nil, 0o640))
+	p.published[volumeID] = &publication{nodeID: "node-1", socketPath: p.socketPath(volumeID), pid: os.Getpid(), stopping: true}
+
+	_, err := p.PublishVolume(context.Background(), ebsprovider.PublishVolumeRequest{Versioned: versioned(), VolumeID: volumeID, NodeID: "node-1"})
+	require.ErrorIs(t, err, ebsprovider.ErrUnavailable)
+	assert.Empty(t, fr.callsSnapshot())
+}

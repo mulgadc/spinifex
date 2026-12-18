@@ -1,1 +1,0 @@
-import"./aws-client-DOvm4mSe.js";export{t as EventStreamSerde,r as eventStreamSerdeProvider}from"./index.browser-BoZTp5R3.js";

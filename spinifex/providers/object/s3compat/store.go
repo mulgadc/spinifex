@@ -66,9 +66,13 @@ type Config struct {
 type Store struct {
 	client        *s3.Client
 	region        string
-	endpoint      string
+	endpoint      string // scheme and host only: the path can hold a token
 	idleTimeout   time.Duration
 	statusTimeout time.Duration
+
+	// completeClient has no response-header timeout. Only
+	// CompleteMultipartUpload uses it, and its caller sets the deadline.
+	completeClient *http.Client
 }
 
 var _ objectprovider.ObjectStore = (*Store)(nil)
@@ -86,7 +90,7 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	awsCfg, err := loadAWSConfig(ctx, cfg)
+	awsCfg, completeClient, err := loadAWSConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -108,11 +112,12 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	if header <= 0 {
 		header = DefaultResponseHeaderTimeout
 	}
-	return &Store{client: client, region: cfg.Region, endpoint: endpoint, idleTimeout: idle, statusTimeout: header + idle}, nil
+	return &Store{client: client, completeClient: completeClient, region: cfg.Region, endpoint: schemeAndHost(endpoint), idleTimeout: idle, statusTimeout: header + idle}, nil
 }
 
-// normaliseEndpoint adds https to an endpoint with no scheme. It refuses user
-// information, a query and a fragment, because Status shows the endpoint.
+// normaliseEndpoint adds https to an endpoint with no scheme. It refuses a
+// scheme other than http or https, user information, a query and a fragment,
+// because they can hold a credential.
 func normaliseEndpoint(endpoint string) (string, error) {
 	if endpoint == "" {
 		return "", nil
@@ -124,16 +129,31 @@ func normaliseEndpoint(endpoint string) (string, error) {
 	if err != nil || u.Host == "" {
 		return "", fmt.Errorf("%w: the endpoint is not a URL", objectprovider.ErrInvalidArgument)
 	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return "", fmt.Errorf("%w: the endpoint scheme must be http or https", objectprovider.ErrInvalidArgument)
+	}
 	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", fmt.Errorf("%w: the endpoint URL must not hold user information, a query or a fragment", objectprovider.ErrInvalidArgument)
 	}
 	return endpoint, nil
 }
 
+// schemeAndHost drops the path of a URL, which can hold a proxy token.
+func schemeAndHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "endpoint"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 // loadAWSConfig reads no environment or shared file for static credentials.
 // The checksum settings keep bodies plain: with the SDK default, it sends
 // aws-chunked bodies with trailing checksums that not every provider accepts.
-func loadAWSConfig(ctx context.Context, cfg Config) (aws.Config, error) {
+// It also returns a copy of the HTTP client with no response-header timeout.
+func loadAWSConfig(ctx context.Context, cfg Config) (aws.Config, *http.Client, error) {
 	headerTimeout := cfg.ResponseHeaderTimeout
 	if headerTimeout <= 0 {
 		headerTimeout = DefaultResponseHeaderTimeout
@@ -165,24 +185,30 @@ func loadAWSConfig(ctx context.Context, cfg Config) (aws.Config, error) {
 		}
 		var err error
 		if awsCfg, err = awsconfig.LoadDefaultConfig(ctx, opts...); err != nil {
-			return aws.Config{}, fmt.Errorf("load AWS configuration: %w", err)
+			return aws.Config{}, nil, fmt.Errorf("load AWS configuration: %w", err)
 		}
 	}
 
 	transport, err := finalTransport(awsCfg.HTTPClient, cfg.CABundle)
 	if err != nil {
-		return aws.Config{}, err
+		return aws.Config{}, nil, err
 	}
-	// No http.Client.Timeout: it includes the body read, so it fails a large
-	// transfer that makes progress. No redirect is followed, because it would
-	// send the signed headers to another origin. A span only with a trace.
-	awsCfg.HTTPClient = &http.Client{
+	noHeaderTimeout := transport.Clone()
+	noHeaderTimeout.ResponseHeaderTimeout = 0
+	awsCfg.HTTPClient = httpClient(transport)
+	return awsCfg, httpClient(noHeaderTimeout), nil
+}
+
+// httpClient has no http.Client.Timeout: it includes the body read, so it
+// fails a large transfer that makes progress. No redirect is followed, because
+// it would send the signed headers to another origin. A span only with a trace.
+func httpClient(transport *http.Transport) *http.Client {
+	return &http.Client{
 		Transport: otelhttp.NewTransport(transport, otelhttp.WithFilter(func(r *http.Request) bool {
 			return trace.SpanFromContext(r.Context()).SpanContext().IsValid()
 		})),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return awsCfg, nil
 }
 
 // finalTransport takes the transport of the loaded client, with any CA bundle
@@ -314,6 +340,93 @@ func (s *Store) PutObject(ctx context.Context, req objectprovider.PutObjectReque
 		return nil, errNoETag
 	}
 	return &objectprovider.PutObjectResponse{ETag: aws.ToString(out.ETag), VersionID: aws.ToString(out.VersionId)}, nil
+}
+
+// CreateMultipartUpload never retries: a retry of a create that landed opens
+// a second upload that no caller knows of.
+func (s *Store) CreateMultipartUpload(ctx context.Context, req objectprovider.CreateMultipartUploadRequest) (*objectprovider.CreateMultipartUploadResponse, error) {
+	if err := objectprovider.CheckObject(req.Bucket, req.Key); err != nil {
+		return nil, err
+	}
+	out, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket:      aws.String(req.Bucket),
+		Key:         aws.String(req.Key),
+		ContentType: optional(req.ContentType),
+		Metadata:    req.Metadata,
+	}, noRetry)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	if aws.ToString(out.UploadId) == "" {
+		return nil, errNoUploadID
+	}
+	return &objectprovider.CreateMultipartUploadResponse{UploadID: aws.ToString(out.UploadId)}, nil
+}
+
+// UploadPart keeps the SDK retry, because a part replaces the part of the
+// same number in the same upload. Over plain http Body must be an
+// io.ReadSeeker, as for PutObject.
+func (s *Store) UploadPart(ctx context.Context, req objectprovider.UploadPartRequest) (*objectprovider.UploadPartResponse, error) {
+	if err := objectprovider.CheckObject(req.Bucket, req.Key); err != nil {
+		return nil, err
+	}
+	if req.Size < 0 {
+		return nil, fmt.Errorf("%w: negative size %d", objectprovider.ErrInvalidArgument, req.Size)
+	}
+	out, err := s.client.UploadPart(ctx, &s3.UploadPartInput{
+		Bucket:        aws.String(req.Bucket),
+		Key:           aws.String(req.Key),
+		UploadId:      aws.String(req.UploadID),
+		PartNumber:    aws.Int32(req.PartNumber),
+		Body:          req.Body,
+		ContentLength: aws.Int64(req.Size),
+	})
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	if aws.ToString(out.ETag) == "" {
+		return nil, errNoETag
+	}
+	return &objectprovider.UploadPartResponse{ETag: aws.ToString(out.ETag)}, nil
+}
+
+// CompleteMultipartUpload never retries, as PutObject. It has no
+// response-header timeout, because a store can write the whole object before
+// it replies; the caller bounds the wait with ctx.
+func (s *Store) CompleteMultipartUpload(ctx context.Context, req objectprovider.CompleteMultipartUploadRequest) (*objectprovider.PutObjectResponse, error) {
+	if err := objectprovider.CheckObject(req.Bucket, req.Key); err != nil {
+		return nil, err
+	}
+	parts := make([]types.CompletedPart, len(req.Parts))
+	for i, p := range req.Parts {
+		parts[i] = types.CompletedPart{PartNumber: aws.Int32(p.PartNumber), ETag: aws.String(p.ETag)}
+	}
+	out, err := s.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:          aws.String(req.Bucket),
+		Key:             aws.String(req.Key),
+		UploadId:        aws.String(req.UploadID),
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+	}, noRetry, func(o *s3.Options) { o.HTTPClient = s.completeClient })
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	if aws.ToString(out.ETag) == "" {
+		return nil, errNoETag
+	}
+	return &objectprovider.PutObjectResponse{ETag: aws.ToString(out.ETag), VersionID: aws.ToString(out.VersionId)}, nil
+}
+
+// AbortMultipartUpload keeps the SDK retry, because an abort is idempotent.
+func (s *Store) AbortMultipartUpload(ctx context.Context, req objectprovider.AbortMultipartUploadRequest) error {
+	if err := objectprovider.CheckObject(req.Bucket, req.Key); err != nil {
+		return err
+	}
+	_, err := s.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+		Bucket:   aws.String(req.Bucket),
+		Key:      aws.String(req.Key),
+		UploadId: aws.String(req.UploadID),
+	})
+	return mapError(ctx, err)
 }
 
 // DeleteObject treats NoSuchKey as success: S3 answers 204 for an absent key,
@@ -505,6 +618,9 @@ var errNoListing = errors.New("the store answered with no listing")
 // errNoETag is a 2xx PutObject reply with no ETag, so the write is not known
 // to have reached the store.
 var errNoETag = errors.New("the store answered the write with no ETag")
+
+// errNoUploadID is a 2xx CreateMultipartUpload reply with no upload ID.
+var errNoUploadID = errors.New("the store answered the create with no upload ID")
 
 // errReadNoETag is a 2xx GetObject reply with no ETag, so the body is not
 // known to be the object.

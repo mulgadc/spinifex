@@ -187,6 +187,7 @@ func TestBuildNLBHealthTargets_ExplicitHCPortAndHTTP(t *testing.T) {
 	tg.HealthCheck.Protocol = ProtocolHTTP
 	tg.HealthCheck.Port = "9000"
 	tg.HealthCheck.Path = "/healthz"
+	tg.HealthCheck.Matcher = "200"
 	tgByArn := map[string]*TargetGroupRecord{tgArn: tg}
 
 	got := buildNLBHealthTargets(tgByArn)
@@ -194,6 +195,12 @@ func TestBuildNLBHealthTargets_ExplicitHCPortAndHTTP(t *testing.T) {
 	assert.Equal(t, "10.0.0.9:9000", got[0].Address) // explicit numeric HC port wins
 	assert.Equal(t, ProtocolHTTP, got[0].Protocol)
 	assert.Equal(t, "/healthz", got[0].Path)
+	assert.Empty(t, got[0].Matcher, "an NLB probe keeps the below-400 rule")
+
+	tg.Protocol = ProtocolGENEVE
+	got = buildNLBHealthTargets(tgByArn)
+	require.Len(t, got, 1)
+	assert.Equal(t, "200", got[0].Matcher)
 }
 
 // tlsListenerWithCerts is a TLS NLB listener whose first certificate is the

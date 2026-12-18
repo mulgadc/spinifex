@@ -50,6 +50,17 @@ const ALB: LoadBalancer = {
   SecurityGroups: ["sg-1"],
 }
 
+// AWS projects a Gateway Load Balancer with no DNS name, scheme or groups.
+const GWLB: LoadBalancer = {
+  LoadBalancerArn: LB_ARN,
+  LoadBalancerName: "inspection",
+  Type: "gateway",
+  IpAddressType: "ipv4",
+  VpcId: "vpc-aaa",
+  State: { Code: "active" },
+  AvailabilityZones: [{ ZoneName: "az-1", SubnetId: "subnet-a" }],
+}
+
 function seed(lbs: LoadBalancer[] = [ALB]) {
   const qc = createTestQueryClient()
   qc.setQueryData(["elbv2", "loadBalancers", LB_ARN], { LoadBalancers: lbs })
@@ -187,6 +198,39 @@ describe("load-balancer detail route", () => {
       screen.findByRole("button", { name: "Subnets" }),
     ).resolves.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Security groups" })).toBeNull()
+  })
+
+  it("shows no DNS name or scheme for a Gateway Load Balancer", async () => {
+    renderDetails(GWLB, "overview")
+
+    await expect(
+      screen.findByRole("link", { name: "subnet-a (10.0.1.0/24)" }),
+    ).resolves.toBeInTheDocument()
+    expect(screen.queryByText("DNS name")).toBeNull()
+    expect(screen.queryByText("Scheme")).toBeNull()
+  })
+
+  it("offers no subnet or security group change on a Gateway Load Balancer", async () => {
+    renderDetails(GWLB, "settings")
+
+    await expect(
+      screen.findByRole("button", { name: "Delete load balancer" }),
+    ).resolves.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Subnets" })).toBeNull()
+    expect(screen.queryByRole("switch", { name: "Subnet subnet-a" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Security groups" })).toBeNull()
+  })
+
+  it("edits only the two Gateway Load Balancer attributes", async () => {
+    renderDetails(GWLB, "attributes")
+
+    await expect(
+      screen.findByRole("switch", { name: "Cross-zone load balancing" }),
+    ).resolves.toBeInTheDocument()
+    expect(
+      screen.getByRole("switch", { name: "Deletion protection" }),
+    ).toBeInTheDocument()
+    expect(screen.queryByLabelText("Idle timeout (s)")).toBeNull()
   })
 
   it("deletes only after the dialog is confirmed", async () => {

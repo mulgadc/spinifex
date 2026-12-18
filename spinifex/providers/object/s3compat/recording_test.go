@@ -356,6 +356,13 @@ func TestNewRefusesCredentialsInEndpoint(t *testing.T) {
 	}
 }
 
+func TestNewRefusesUnsupportedScheme(t *testing.T) {
+	for _, endpoint := range []string{"ftp://s3.example.test", "s3://bucket.example.test"} {
+		_, err := s3compat.New(t.Context(), s3compat.Config{Endpoint: endpoint, Region: "r", AccessKey: "AKID", SecretKey: "s"})
+		require.ErrorIs(t, err, objectprovider.ErrInvalidArgument, endpoint)
+	}
+}
+
 func TestPutObjectIsNeverRetried(t *testing.T) {
 	rec, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
 		s3Error(w, http.StatusServiceUnavailable, "ServiceUnavailable")
@@ -532,4 +539,93 @@ func TestGetObjectWithNoETagIsNotTheObject(t *testing.T) {
 	_, err := store.GetObject(t.Context(), objectprovider.GetObjectRequest{Bucket: "b", Key: "k"})
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, objectprovider.ErrNoSuchKey, "dump must stop, not skip the key")
+}
+
+const completeResult = `<?xml version="1.0" encoding="UTF-8"?>
+<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>b</Bucket><Key>k</Key><ETag>"abc-2"</ETag></CompleteMultipartUploadResult>`
+
+var twoParts = []objectprovider.CompletedPart{{PartNumber: 1, ETag: `"p1"`}, {PartNumber: 2, ETag: `"p2"`}}
+
+// TestCompleteHasNoResponseHeaderTimeout holds the complete reply until a
+// HeadObject on the same store has failed its header timeout, so the complete
+// is known to wait longer than that timeout.
+func TestCompleteHasNoResponseHeaderTimeout(t *testing.T) {
+	arrived, release := make(chan struct{}), make(chan struct{})
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("uploadId") {
+			close(arrived)
+			<-release
+			_, _ = io.WriteString(w, completeResult)
+			return
+		}
+		<-r.Context().Done()
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{ResponseHeaderTimeout: 20 * time.Millisecond})
+
+	done := make(chan error, 1)
+	var resp *objectprovider.PutObjectResponse
+	go func() {
+		var err error
+		resp, err = store.CompleteMultipartUpload(t.Context(), objectprovider.CompleteMultipartUploadRequest{Bucket: "b", Key: "k", UploadID: "u1", Parts: twoParts})
+		done <- err
+	}()
+	<-arrived
+	_, err := store.HeadObject(t.Context(), objectprovider.HeadObjectRequest{Bucket: "b", Key: "k"})
+	require.ErrorIs(t, err, objectprovider.ErrUnavailable, "the other operations keep the header timeout")
+	close(release)
+	require.NoError(t, <-done)
+	assert.Equal(t, `"abc-2"`, resp.ETag)
+}
+
+func TestCompleteAndCreateAreNeverRetried(t *testing.T) {
+	rec, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+		s3Error(w, http.StatusServiceUnavailable, "ServiceUnavailable")
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+	_, err := store.CreateMultipartUpload(t.Context(), objectprovider.CreateMultipartUploadRequest{Bucket: "b", Key: "k"})
+	require.ErrorIs(t, err, objectprovider.ErrUnavailable)
+	assert.Len(t, rec.all(), 1, "a retried create that landed opens an upload that no caller knows of")
+
+	_, err = store.CompleteMultipartUpload(t.Context(), objectprovider.CompleteMultipartUploadRequest{Bucket: "b", Key: "k", UploadID: "u1", Parts: twoParts})
+	require.ErrorIs(t, err, objectprovider.ErrUnavailable)
+	assert.Len(t, rec.all(), 2, "a retried complete that landed can replace a newer write of the same key")
+}
+
+func TestCompleteSendsThePartsInOrder(t *testing.T) {
+	rec, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, completeResult)
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+	_, err := store.CompleteMultipartUpload(t.Context(), objectprovider.CompleteMultipartUploadRequest{Bucket: "b", Key: "k", UploadID: "u1", Parts: twoParts})
+	require.NoError(t, err)
+	reqs := rec.all()
+	require.Len(t, reqs, 1)
+	assert.Equal(t, "u1", reqs[0].query.Get("uploadId"))
+	first, second := strings.Index(reqs[0].body, "<PartNumber>1<"), strings.Index(reqs[0].body, "<PartNumber>2<")
+	assert.True(t, first >= 0 && second > first, "parts in order: %s", reqs[0].body)
+}
+
+func TestMultipartRepliesWithNoIdentityAreNotSuccess(t *testing.T) {
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Has("uploads") {
+			_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key></InitiateMultipartUploadResult>`)
+			return
+		}
+		_, _ = io.WriteString(w, `<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>k</Key></CompleteMultipartUploadResult>`)
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+	_, err := store.CreateMultipartUpload(t.Context(), objectprovider.CreateMultipartUploadRequest{Bucket: "b", Key: "k"})
+	require.Error(t, err, "a create with no upload ID")
+	_, err = store.CompleteMultipartUpload(t.Context(), objectprovider.CompleteMultipartUploadRequest{Bucket: "b", Key: "k", UploadID: "u1", Parts: twoParts})
+	require.Error(t, err, "a complete with no ETag")
+}
+
+func TestAbortOfUnknownUploadIsNoSuchUpload(t *testing.T) {
+	_, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
+		s3Error(w, http.StatusNotFound, "NoSuchUpload")
+	})
+	store := newStore(t, endpoint, "eu-west-1", s3compat.Config{})
+	err := store.AbortMultipartUpload(t.Context(), objectprovider.AbortMultipartUploadRequest{Bucket: "b", Key: "k", UploadID: "gone"})
+	require.ErrorIs(t, err, objectprovider.ErrNoSuchUpload)
 }

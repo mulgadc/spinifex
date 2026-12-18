@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"strings"
+
+	networkids "github.com/mulgadc/spinifex/spinifex/domains/network/identifiers"
 )
 
 // OVN object names form a stable contract; changes require a reconciliation migration.
@@ -24,6 +26,13 @@ func SubnetSwitchRouterPort(subnetID string) string { return "rtr-port-" + subne
 
 // Port is the OVN logical switch port name for an ENI.
 func Port(portID string) string { return "port-" + portID }
+
+// TrunkPort is the OVN logical switch port of a gateway load balancer node's
+// trunk NIC. Each endpoint is a child port of it with its own VLAN tag.
+func TrunkPort(lbID string) string { return "trunk-" + lbID }
+
+// TrunkMAC is the MAC of a gateway load balancer node's trunk NIC.
+func TrunkMAC(lbID string) string { return networkids.HashMAC("trunk:" + lbID) }
 
 // GatewayRouterPort is the OVN LRP name for the VPC's uplink/gateway port.
 func GatewayRouterPort(vpcID string) string { return "gw-" + vpcID }
@@ -78,24 +87,3 @@ func TransitSwitch(azID, vpcID string) string { return "ts-" + azID + "-" + vpcI
 
 // TransitRouterPort is the OVN-IC transit router port name.
 func TransitRouterPort(azID, vpcID string) string { return "trp-" + azID + "-" + vpcID }
-
-// NLBServiceRouter is the isolated OVN router that holds one internal NLB
-// mapping's load balancer. The name scopes it to the account, VPC, subnet and VIP.
-func NLBServiceRouter(accountID, vpcID, subnetID, vip string) string {
-	return "nlb-" + accountID + "-" + vpcID + "-" + subnetID + "-" + vip
-}
-
-// NLBTransitSwitch joins a mapping's tenant router to its service router.
-func NLBTransitSwitch(scope string) string { return scope + "-transit" }
-
-// NLBTenantTransitPort is the tenant router's port on the transit switch.
-func NLBTenantTransitPort(scope string) string { return scope + "-ten" }
-
-// NLBServiceTransitPort is the service router's port on the transit switch.
-func NLBServiceTransitPort(scope string) string { return scope + "-svc" }
-
-// NLBServiceTargetPort is the service router's port on the target switch.
-func NLBServiceTargetPort(scope string) string { return scope + "-tgt" }
-
-// NLBSwitchPort is the router-type switch port that peers routerPort.
-func NLBSwitchPort(routerPort string) string { return "lsp-" + routerPort }

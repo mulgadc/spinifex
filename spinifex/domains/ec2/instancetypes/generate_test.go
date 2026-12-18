@@ -108,9 +108,9 @@ func TestDetectAndGenerate_IncludesSystemTypes(t *testing.T) {
 
 func TestGenerateInstanceTypes_IntelIceLake(t *testing.T) {
 	types := generateForGeneration(genIntelIceLake, "x86_64")
-	// Native Intel families: t3(7) + c6i(8) + m6i(8) + r6i(8) = 31
-	// Vendor siblings (AMD): t3a(7) + c6a(8) + m6a(8) + r6a(8) = 31
-	assert.Len(t, types, 62)
+	// Native Intel families: t3(8) + c6i(8) + m6i(8) + r6i(8) = 32
+	// Vendor siblings (AMD): t3a(8) + c6a(8) + m6a(8) + r6a(8) = 32
+	assert.Len(t, types, 64)
 
 	for _, prefix := range []string{"t3.", "c6i.", "m6i.", "r6i.", "t3a.", "c6a.", "m6a.", "r6a."} {
 		assert.True(t, hasFamily(types, prefix), "expected Ice Lake (with AMD siblings) to include %s family", prefix)
@@ -137,9 +137,9 @@ func TestGenerateInstanceTypes_IntelBroadwell(t *testing.T) {
 
 func TestGenerateInstanceTypes_IntelSkylake(t *testing.T) {
 	types := generateForGeneration(genIntelSkylake, "x86_64")
-	// Native Intel families: t3(7) + c5(8) + m5(8) + r5(8) = 31
-	// Vendor siblings (AMD): t3a(7) + c5a(8) + m5a(8) + r5a(8) = 31
-	assert.Len(t, types, 62)
+	// Native Intel families: t3(8) + c5(8) + m5(8) + r5(8) = 32
+	// Vendor siblings (AMD): t3a(8) + c5a(8) + m5a(8) + r5a(8) = 32
+	assert.Len(t, types, 64)
 
 	for _, prefix := range []string{"t3.", "c5.", "m5.", "r5.", "t3a.", "c5a.", "m5a.", "r5a."} {
 		assert.True(t, hasFamily(types, prefix), "expected Skylake (with AMD siblings) to include %s family", prefix)
@@ -148,9 +148,9 @@ func TestGenerateInstanceTypes_IntelSkylake(t *testing.T) {
 
 func TestGenerateInstanceTypes_IntelSapphireRapids(t *testing.T) {
 	types := generateForGeneration(genIntelSapphireRapids, "x86_64")
-	// Native Intel families: t3(7) + c7i(8) + m7i(8) + r7i(8) = 31
-	// Vendor siblings (AMD): t3a(7) + c7a(8) + m7a(8) + r7a(8) = 31
-	assert.Len(t, types, 62)
+	// Native Intel families: t3(8) + c7i(8) + m7i(8) + r7i(8) = 32
+	// Vendor siblings (AMD): t3a(8) + c7a(8) + m7a(8) + r7a(8) = 32
+	assert.Len(t, types, 64)
 
 	for _, prefix := range []string{"t3.", "c7i.", "m7i.", "r7i.", "t3a.", "c7a.", "m7a.", "r7a."} {
 		assert.True(t, hasFamily(types, prefix), "expected Sapphire Rapids (with AMD siblings) to include %s family", prefix)
@@ -159,9 +159,9 @@ func TestGenerateInstanceTypes_IntelSapphireRapids(t *testing.T) {
 
 func TestGenerateInstanceTypes_IntelGraniteRapids(t *testing.T) {
 	types := generateForGeneration(genIntelGraniteRapids, "x86_64")
-	// Native Intel families: t3(7) + c8i(8) + m8i(8) + r8i(8) = 31
-	// Vendor siblings (AMD): t3a(7) + c8a(8) + m8a(8) + r8a(8) = 31
-	assert.Len(t, types, 62)
+	// Native Intel families: t3(8) + c8i(8) + m8i(8) + r8i(8) = 32
+	// Vendor siblings (AMD): t3a(8) + c8a(8) + m8a(8) + r8a(8) = 32
+	assert.Len(t, types, 64)
 
 	for _, prefix := range []string{"t3.", "c8i.", "m8i.", "r8i.", "t3a.", "c8a.", "m8a.", "r8a."} {
 		assert.True(t, hasFamily(types, prefix), "expected Granite Rapids (with AMD siblings) to include %s family", prefix)
@@ -170,9 +170,9 @@ func TestGenerateInstanceTypes_IntelGraniteRapids(t *testing.T) {
 
 func TestGenerateInstanceTypes_AMDZen(t *testing.T) {
 	types := generateForGeneration(genAMDZen, "x86_64")
-	// Native AMD families: t3a(7) + c5a(8) + m5a(8) + r5a(8) = 31
-	// Vendor siblings (Intel): t3(7) + c5(8) + m5(8) + r5(8) = 31
-	assert.Len(t, types, 62)
+	// Native AMD families: t3a(8) + c5a(8) + m5a(8) + r5a(8) = 32
+	// Vendor siblings (Intel): t3(8) + c5(8) + m5(8) + r5(8) = 32
+	assert.Len(t, types, 64)
 
 	for _, prefix := range []string{"t3a.", "c5a.", "m5a.", "r5a.", "t3.", "c5.", "m5.", "r5."} {
 		assert.True(t, hasFamily(types, prefix), "expected Zen (with Intel siblings) to include %s family", prefix)
@@ -181,9 +181,9 @@ func TestGenerateInstanceTypes_AMDZen(t *testing.T) {
 
 func TestGenerateInstanceTypes_AMDZen4(t *testing.T) {
 	types := generateForGeneration(genAMDZen4, "x86_64")
-	// Native AMD families: t3a(7) + c7a(8) + m7a(8) + r7a(8) = 31
-	// Vendor siblings (Intel): t3(7) + c7i(8) + m7i(8) + r7i(8) = 31
-	assert.Len(t, types, 62)
+	// Native AMD families: t3a(8) + c7a(8) + m7a(8) + r7a(8) = 32
+	// Vendor siblings (Intel): t3(8) + c7i(8) + m7i(8) + r7i(8) = 32
+	assert.Len(t, types, 64)
 
 	for _, prefix := range []string{"t3a.", "c7a.", "m7a.", "r7a.", "t3.", "c7i.", "m7i.", "r7i."} {
 		assert.True(t, hasFamily(types, prefix), "expected Zen 4 (with Intel siblings) to include %s family", prefix)
@@ -200,9 +200,9 @@ func TestGenerateInstanceTypes_AMDZen4(t *testing.T) {
 
 func TestGenerateInstanceTypes_AMDZen3(t *testing.T) {
 	types := generateForGeneration(genAMDZen3, "x86_64")
-	// Native AMD families: t3a(7) + c6a(8) + m6a(8) + r6a(8) = 31
-	// Vendor siblings (Intel): t3(7) + c6i(8) + m6i(8) + r6i(8) = 31
-	assert.Len(t, types, 62)
+	// Native AMD families: t3a(8) + c6a(8) + m6a(8) + r6a(8) = 32
+	// Vendor siblings (Intel): t3(8) + c6i(8) + m6i(8) + r6i(8) = 32
+	assert.Len(t, types, 64)
 
 	for _, prefix := range []string{"t3a.", "c6a.", "m6a.", "r6a.", "t3.", "c6i.", "m6i.", "r6i."} {
 		assert.True(t, hasFamily(types, prefix), "expected Zen 3 (with Intel siblings) to include %s family", prefix)
@@ -211,9 +211,9 @@ func TestGenerateInstanceTypes_AMDZen3(t *testing.T) {
 
 func TestGenerateInstanceTypes_AMDZen5(t *testing.T) {
 	types := generateForGeneration(genAMDZen5, "x86_64")
-	// Native AMD families: t3a(7) + c8a(8) + m8a(8) + r8a(8) = 31
-	// Vendor siblings (Intel): t3(7) + c8i(8) + m8i(8) + r8i(8) = 31
-	assert.Len(t, types, 62)
+	// Native AMD families: t3a(8) + c8a(8) + m8a(8) + r8a(8) = 32
+	// Vendor siblings (Intel): t3(8) + c8i(8) + m8i(8) + r8i(8) = 32
+	assert.Len(t, types, 64)
 
 	for _, prefix := range []string{"t3a.", "c8a.", "m8a.", "r8a.", "t3.", "c8i.", "m8i.", "r8i."} {
 		assert.True(t, hasFamily(types, prefix), "expected Zen 5 (with Intel siblings) to include %s family", prefix)
@@ -224,7 +224,7 @@ func TestGenerateInstanceTypes_VendorSiblingResourcesMatch(t *testing.T) {
 	// t3 + t3a must carry identical vCPU / memory shape — alias is meaningful
 	// only if the schedule decisions are identical.
 	types := generateForGeneration(genIntelSkylake, "x86_64")
-	for _, size := range []string{"nano", "micro", "small", "medium", "large", "xlarge", "2xlarge"} {
+	for _, size := range []string{"pico", "nano", "micro", "small", "medium", "large", "xlarge", "2xlarge"} {
 		intel, intelOK := types["t3."+size]
 		amd, amdOK := types["t3a."+size]
 		require.True(t, intelOK, "missing t3.%s", size)
@@ -238,8 +238,8 @@ func TestGenerateInstanceTypes_VendorSiblingResourcesMatch(t *testing.T) {
 
 func TestGenerateInstanceTypes_ARMV1(t *testing.T) {
 	types := generateForGeneration(genARMNeoverseV1, "arm64")
-	// t4g(7) + c7g(6) + m7g(6) + r7g(6) = 25
-	assert.Len(t, types, 25)
+	// t4g(8) + c7g(6) + m7g(6) + r7g(6) = 26
+	assert.Len(t, types, 26)
 
 	for _, prefix := range []string{"t4g.", "c7g.", "m7g.", "r7g."} {
 		assert.True(t, hasFamily(types, prefix), "expected V1 types to include %s family", prefix)
@@ -248,8 +248,8 @@ func TestGenerateInstanceTypes_ARMV1(t *testing.T) {
 
 func TestGenerateInstanceTypes_ARMN1(t *testing.T) {
 	types := generateForGeneration(genARMNeoverseN1, "arm64")
-	// t4g(7) + c6g(6) + m6g(6) + r6g(6) = 25
-	assert.Len(t, types, 25)
+	// t4g(8) + c6g(6) + m6g(6) + r6g(6) = 26
+	assert.Len(t, types, 26)
 
 	for _, prefix := range []string{"t4g.", "c6g.", "m6g.", "r6g."} {
 		assert.True(t, hasFamily(types, prefix), "expected N1 types to include %s family", prefix)
@@ -264,8 +264,8 @@ func TestGenerateInstanceTypes_ARMN1(t *testing.T) {
 
 func TestGenerateInstanceTypes_ARMV2(t *testing.T) {
 	types := generateForGeneration(genARMNeoverseV2, "arm64")
-	// t4g(7) + c8g(6) + m8g(6) + r8g(6) = 25
-	assert.Len(t, types, 25)
+	// t4g(8) + c8g(6) + m8g(6) + r8g(6) = 26
+	assert.Len(t, types, 26)
 
 	for _, prefix := range []string{"t4g.", "c8g.", "m8g.", "r8g."} {
 		assert.True(t, hasFamily(types, prefix), "expected V2 types to include %s family", prefix)
@@ -273,26 +273,26 @@ func TestGenerateInstanceTypes_ARMV2(t *testing.T) {
 }
 
 func TestGenerateInstanceTypes_UnknownFallback(t *testing.T) {
-	// Unknown Intel: t3 (7) + vendor sibling t3a (7) = 14 types
+	// Unknown Intel: t3 (8) + vendor sibling t3a (8) = 16 types
 	types := generateForGeneration(genUnknownIntel, "x86_64")
-	assert.Len(t, types, 14)
+	assert.Len(t, types, 16)
 	assert.True(t, hasFamily(types, "t3."), "unknown Intel should have t3")
 	assert.True(t, hasFamily(types, "t3a."), "unknown Intel should have t3a sibling")
 
-	// Unknown AMD: t3a (7) + vendor sibling t3 (7) = 14 types
+	// Unknown AMD: t3a (8) + vendor sibling t3 (8) = 16 types
 	types = generateForGeneration(genUnknownAMD, "x86_64")
-	assert.Len(t, types, 14)
+	assert.Len(t, types, 16)
 	assert.True(t, hasFamily(types, "t3a."), "unknown AMD should have t3a")
 	assert.True(t, hasFamily(types, "t3."), "unknown AMD should have t3 sibling")
 
 	// ARM has no sibling — single-family.
 	types = generateForGeneration(genUnknownARM, "arm64")
-	assert.Len(t, types, 7)
+	assert.Len(t, types, 8)
 	assert.True(t, hasFamily(types, "t4g."), "unknown ARM should have t4g")
 
 	// Generic fallback: same as unknown Intel.
 	types = generateForGeneration(genUnknown, "x86_64")
-	assert.Len(t, types, 14)
+	assert.Len(t, types, 16)
 	assert.True(t, hasFamily(types, "t3."), "completely unknown should have t3")
 	assert.True(t, hasFamily(types, "t3a."), "completely unknown should have t3a sibling")
 }
@@ -304,6 +304,7 @@ func TestGenerateInstanceTypes_VerifyBurstableSizes(t *testing.T) {
 		vcpus int64
 		memMB int64
 	}{
+		"t3.pico":    {1, 512},
 		"t3.nano":    {2, 512},
 		"t3.micro":   {2, 1024},
 		"t3.small":   {2, 2048},
@@ -607,5 +608,28 @@ func TestEveryTypeCarriesTheBlocksTerraformReads(t *testing.T) {
 		assert.NotNil(t, it.PlacementGroupInfo, "%s PlacementGroupInfo", name)
 		assert.NotNil(t, it.ProcessorInfo, "%s ProcessorInfo", name)
 		assert.NotNil(t, it.VCpuInfo, "%s VCpuInfo", name)
+	}
+}
+
+func TestGenerateInstanceTypes_PicoOnlyOnCurrentBurstable(t *testing.T) {
+	for _, tc := range []struct {
+		gen  cpuGeneration
+		arch string
+		want []string
+	}{
+		{genIntelIceLake, "x86_64", []string{"t3.pico", "t3a.pico"}},
+		{genAMDZen4, "x86_64", []string{"t3.pico", "t3a.pico"}},
+		{genARMNeoverseV2, "arm64", []string{"t4g.pico"}},
+		{genIntelBroadwell, "x86_64", nil},
+	} {
+		var got []string
+		for name, it := range generateForGeneration(tc.gen, tc.arch) {
+			if strings.HasSuffix(name, ".pico") {
+				got = append(got, name)
+				assert.Equal(t, int64(1), *it.VCpuInfo.DefaultVCpus, "%s vCPUs", name)
+				assert.Equal(t, int64(512), *it.MemoryInfo.SizeInMiB, "%s memory", name)
+			}
+		}
+		assert.ElementsMatch(t, tc.want, got, tc.gen.name)
 	}
 }

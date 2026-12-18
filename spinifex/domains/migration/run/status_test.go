@@ -15,7 +15,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 )
@@ -72,12 +74,21 @@ func (p *pageWrites) snapshots() int {
 
 func statusStore(t *testing.T) (*Store, *keyReadKV, *pageWrites) {
 	t.Helper()
-	_, _, js := testutil.StartTestJetStream(t)
+	st, reads, objs, _ := statusStoreGate(t)
+	return st, reads, objs
+}
+
+// statusStoreGate is statusStore with a real admission gate on its bus.
+func statusStoreGate(t *testing.T) (*Store, *keyReadKV, *pageWrites, *accounttermination.Gate) {
+	t.Helper()
+	_, nc, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
 	reads := &keyReadKV{KeyValue: kv}
 	objs := &pageWrites{MemoryObjectStore: objectstore.NewMemoryObjectStore(), revs: map[string]bool{}}
-	return &Store{KV: reads, Objects: objs, Bucket: "spinifex-platform"}, reads, objs
+	gate := &accounttermination.Gate{NC: nc, JS: js, KV: kv, Bucket: connect.Bucket, Node: "gw-1", Instance: "inst-1",
+		Role: migrationv1.RoleGateway}
+	return &Store{KV: reads, Objects: objs, Bucket: "spinifex-platform"}, reads, objs, gate
 }
 
 func bigMigration(id string, applied int) *Migration {
@@ -98,6 +109,7 @@ func bigMigration(id string, applied int) *Migration {
 // The status record of a large migration stays small, and a describe
 // reads status records only.
 func TestDescribeReadsOnlySmallStatusRecords(t *testing.T) {
+	t.Parallel()
 	st, reads, _ := statusStore(t)
 	ctx := t.Context()
 	for i := range 3 {
@@ -129,6 +141,7 @@ func TestDescribeReadsOnlySmallStatusRecords(t *testing.T) {
 
 // A status of an older revision never replaces a newer one.
 func TestStatusOfOlderRevisionDoesNotReplaceNewer(t *testing.T) {
+	t.Parallel()
 	st, _, _ := statusStore(t)
 	ctx := t.Context()
 	m := bigMigration("mig-1", 1)
@@ -147,7 +160,8 @@ func TestStatusOfOlderRevisionDoesNotReplaceNewer(t *testing.T) {
 
 // The watcher scan rewrites a status that is missing or older than its record.
 func TestWatcherScanRepairsStatus(t *testing.T) {
-	st, _, _ := statusStore(t)
+	t.Parallel()
+	st, _, _, gate := statusStoreGate(t)
 	ctx := t.Context()
 	require.NoError(t, st.CreateMigration(ctx, bigMigration("mig-1", 1)))
 	require.NoError(t, st.CreateMigration(ctx, bigMigration("mig-2", 1)))
@@ -158,7 +172,7 @@ func TestWatcherScanRepairsStatus(t *testing.T) {
 	_, err = st.KV.Put(ctx, migrationKey(testAccount, "mig-2"), raw)
 	require.NoError(t, err)
 
-	svc := &Service{Store: st, NodeID: "gw-other"}
+	svc := &Service{Store: st, NodeID: "gw-other", Admissions: gate}
 	svc.scanApplies(ctx, false)
 
 	_, err = st.GetMigrationStatus(ctx, testAccount, "mig-1")
@@ -186,6 +200,7 @@ func readAllResults(t *testing.T, st *Store, id string) (*ResultsPage, int) {
 // Each results request reads one bounded page object, and the pages of one
 // read come from one snapshot.
 func TestResultsPagesAreBoundedAndStable(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
@@ -245,11 +260,14 @@ func (c *stepClock) now() time.Time {
 // Only the apply node writes snapshots, a burst of changes writes one
 // snapshot per interval, and a final change writes at once.
 func TestResultsSnapshotsAreThrottled(t *testing.T) {
-	st, _, objs := statusStore(t)
+	t.Parallel()
+	st, _, objs, gate := statusStoreGate(t)
 	ctx := t.Context()
 	clk := &stepClock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 	svc := func(node string) *Service {
-		return &Service{Store: st, NodeID: node, results: &resultsWriter{store: st, now: clk.now, interval: time.Hour, ctx: ctx, jobs: map[string]*resultsJob{}}}
+		s := &Service{Store: st, NodeID: node, Admissions: gate}
+		s.results = &resultsWriter{store: st, now: clk.now, interval: time.Hour, ctx: ctx, jobs: map[string]*resultsJob{}, admit: s.admit}
+		return s
 	}
 	apply, other := svc("gw-1"), svc("gw-2")
 	m := bigMigration("mig-1", 10)
@@ -278,6 +296,7 @@ func TestResultsSnapshotsAreThrottled(t *testing.T) {
 // Missing records count against the page size of a job page, so they
 // cannot make one page read on.
 func TestJobPageCountsMissingRecords(t *testing.T) {
+	t.Parallel()
 	st, reads, _ := statusStore(t)
 	ctx := t.Context()
 	require.NoError(t, st.CreateMigration(ctx, bigMigration("mig-0", 1)))

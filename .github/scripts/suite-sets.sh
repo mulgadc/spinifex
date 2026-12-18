@@ -64,7 +64,10 @@ E2E_SUITES_SINGLE="single iam cert eks ecs storagegrowth partialblock rds quota 
 # replicated rather than sitting on one node, so it runs before the pair that
 # take a node away — a cluster whose buckets are already wrong should report
 # that, not report a recovery failing.
-E2E_SUITES_MULTI="multinode lb cert quota route53 kvquorum lbrecovery instancerecovery storagefault"
+#
+# gwlb is multi-only: its appliances, node and consumer client spread across
+# nodes, and the CI underlay makes its large packets fragment on the way.
+E2E_SUITES_MULTI="multinode lb gwlb cert quota route53 kvquorum lbrecovery instancerecovery storagefault"
 
 # grep -xE alternation form, for narrowing a requested set to the eligible one.
 E2E_SUITES_SINGLE_RE="$(printf '%s' "${E2E_SUITES_SINGLE}" | tr ' ' '|')"
@@ -196,10 +199,10 @@ e2e_suite_timeout() {
     # budget on a node stopping and starting: seven units down, a raft election,
     # and the whole service stack back up with every stream caught up.
     kvquorum) echo "40m" ;;
-    # single is the broadest suite and finishes, it does not hang: it took 34m on
-    # Debian before cross-account peering added six more, and an Ubuntu host ran
-    # out at 40m on its last three tests, each of them only just started.
-    single) echo "55m" ;;
+    # single finishes, it does not hang: the 2026-12-17 nightly measured 52-53m on
+    # the shared single-node nightly hypervisor, and two cells that started at load
+    # average 42 ran out at 55m in their last test. 70m is about 30% over a pass.
+    single) echo "70m" ;;
     # uefistore's prune test has to outwait the 10-minute prune age and a GC
     # sweep after its last write-back, on top of three stop/starts and a boot.
     # A pass is estimated at 40 minutes, unmeasured; the rest is the watch's cap.

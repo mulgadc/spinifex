@@ -4,6 +4,7 @@ package accountlifecycle
 // what this asserts is that both surfaces get the full set of them.
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/mulgadc/spinifex/internal/testkit"
@@ -64,6 +65,29 @@ func TestNewClusterEngineRegistersTheEC2SettingsSealReaper(t *testing.T) {
 		kinds = append(kinds, reaper.Kind())
 	}
 	assert.Contains(t, kinds, "ec2-account-settings")
+}
+
+// An endpoint service holds its gateway load balancer, so its reaper runs
+// first in the stage both share.
+func TestNewClusterEngineReapsEndpointServicesBeforeLoadBalancers(t *testing.T) {
+	_, nc, _ := testutil.StartTestJetStream(t)
+
+	masterKey, err := iamdomain.GenerateMasterKey()
+	require.NoError(t, err)
+	svc, err := iamdomain.NewIAMServiceImpl(t.Context(), nc, masterKey)
+	require.NoError(t, err)
+
+	engine, err := NewClusterEngine(t.Context(), nc, testClusterNodes(), svc, newFakeBuckets(), &stubCleaner{})
+	require.NoError(t, err)
+
+	var kinds []string
+	for _, reaper := range engine.reapersFor(StageNetwork) {
+		kinds = append(kinds, reaper.Kind())
+	}
+	services, balancers := slices.Index(kinds, "vpc-endpoint-service"), slices.Index(kinds, "load-balancer")
+	require.NotEqual(t, -1, services)
+	require.NotEqual(t, -1, balancers)
+	assert.Less(t, services, balancers)
 }
 
 // The quota seal reaper must be registered in StageAccount on every surface,

@@ -25,10 +25,11 @@ import (
 // readiness probe on /v1/models and the reaper's scrape on /metrics. One
 // transport serves both because the Service uses one HTTP client for both.
 type vllmTransport struct {
-	mu      sync.Mutex
-	body    string
-	fail    bool
-	scrapes int
+	mu         sync.Mutex
+	body       string
+	fail       bool
+	failHealth bool
+	scrapes    int
 }
 
 func (v *vllmTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -44,6 +45,9 @@ func (v *vllmTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			Body:       io.NopCloser(strings.NewReader(v.body)),
 			Header:     make(http.Header),
 		}, nil
+	}
+	if v.failHealth && strings.HasSuffix(req.URL.Path, "/health") {
+		return nil, errors.New("connection refused")
 	}
 	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
 }
@@ -61,6 +65,12 @@ func (v *vllmTransport) breakScrapes() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.fail = true
+}
+
+func (v *vllmTransport) setHealthFailing(failing bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.failHealth = failing
 }
 
 func (v *vllmTransport) scrapeCount() int {
@@ -162,39 +172,24 @@ func (f *reaperFixture) current(t *testing.T) (EndpointRecord, bool) {
 	return rec, found
 }
 
-func TestReaper_ReapsIdleEndpointPastTTL(t *testing.T) {
+// A freshly READY endpoint that has not yet served its first request is kept.
+func TestReaper_FreshQuietEndpointIsKept(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Minute})
-	rec := f.ready(t)
-	f.age(t, 10*time.Minute, 10*time.Minute)
-
-	require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
-
-	_, found := f.current(t)
-	assert.False(t, found, "a reaped endpoint's record must be purged, not left DRAINING")
-	assert.Contains(t, f.harness.launcher.terminated, rec.InstanceID, "the GPU is only released by tearing the VM down")
-}
-
-// The rule that is not implied by the idle clock: an endpoint must not be
-// reclaimed in the window between reaching READY and the request that
-// launched it arriving.
-func TestReaper_NeverReapsWithinIdleTTLOfReadyAt(t *testing.T) {
-	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Hour})
+	f := newReaperFixture(t, ReaperDeps{})
 	f.ready(t)
-	// Idle for far longer than the TTL, but only just became READY.
 	f.age(t, time.Second, 24*time.Hour)
 
 	require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
 
-	_, found := f.current(t)
-	assert.True(t, found, "a freshly READY endpoint must survive its first sweep")
-	assert.Empty(t, f.harness.launcher.terminated)
+	got, found := f.current(t)
+	require.True(t, found, "a freshly READY endpoint must survive its first sweep")
+	assert.Equal(t, StateReady, got.State)
+	assertNothingTornDown(t, f.harness)
 }
 
 func TestReaper_NeverReapsPinnedEndpoint(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Minute})
+	f := newReaperFixture(t, ReaperDeps{})
 	f.ready(t)
 	f.age(t, time.Hour, time.Hour)
 
@@ -210,45 +205,13 @@ func TestReaper_NeverReapsPinnedEndpoint(t *testing.T) {
 	got, found := f.current(t)
 	require.True(t, found)
 	assert.True(t, got.Pinned)
-	assert.Empty(t, f.harness.launcher.terminated)
+	assertNothingTornDown(t, f.harness)
 }
 
-// TestReaper_ShouldReap_SkipsRecordCreatedPinnedViaEnsure is .7.7's exemption
-// guarded against a regression from the new pinned-create path: a record
-// Ensure actually wrote with Pinned:true (not just hand-set on a struct) must
-// still fail shouldReap once idle past the TTL, while an identical unpinned
-// one is reapable.
-func TestReaper_ShouldReap_SkipsRecordCreatedPinnedViaEnsure(t *testing.T) {
-	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Minute})
-
-	_, err := f.svc.Ensure(t.Context(), &EnsureEndpointInput{
-		ModelID: testModelID, AccountID: testAccountID, Pinned: true,
-	}, "")
-	require.NoError(t, err)
-	f.svc.WaitLaunches()
-
-	desc, err := f.svc.Describe(t.Context(), &DescribeEndpointInput{ModelID: testModelID, AccountID: testAccountID}, "")
-	require.NoError(t, err)
-	pinned := desc.Endpoint
-	require.True(t, pinned.Pinned)
-
-	now := time.Now().UTC()
-	pinned.ReadyAt = now.Add(-time.Hour)
-	pinned.LastActiveAt = now.Add(-time.Hour)
-
-	unpinned := pinned
-	unpinned.Pinned = false
-
-	assert.False(t, f.reaper.shouldReap(pinned, now), "the endpoint Ensure created pinned must never be reaped")
-	assert.True(t, f.reaper.shouldReap(unpinned, now), "an identical unpinned record must still be reapable")
-}
-
-// A busy endpoint's LastActiveAt is refreshed rather than left to age out,
-// which is both what stops the reap and what orders eviction later.
+// A busy endpoint's LastActiveAt is refreshed rather than left to age out.
 func TestReaper_BusyEndpointStampsLastActive(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Minute})
+	f := newReaperFixture(t, ReaperDeps{})
 	f.ready(t)
 	f.age(t, time.Hour, time.Hour)
 	f.transport.serve(2, 1, 5)
@@ -266,7 +229,7 @@ func TestReaper_BusyEndpointStampsLastActive(t *testing.T) {
 // completed between sweeps, which is activity, not idleness.
 func TestReaper_AdvancedCounterCountsAsActivity(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Minute})
+	f := newReaperFixture(t, ReaperDeps{})
 	f.ready(t)
 	f.age(t, time.Hour, time.Hour)
 	f.transport.serve(0, 0, 12)
@@ -277,36 +240,94 @@ func TestReaper_AdvancedCounterCountsAsActivity(t *testing.T) {
 	require.True(t, found)
 	assert.WithinDuration(t, time.Now(), got.LastActiveAt, time.Minute)
 
-	// Once that activity has aged out, the same unchanged counter is what makes
-	// the next sweep read the endpoint as idle.
-	f.age(t, time.Hour, time.Hour)
+	// Once that activity has aged out, the same unchanged counter reads as
+	// idle: the clock is not refreshed and the endpoint is kept.
+	aged := f.age(t, time.Hour, time.Hour)
 	require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
-	_, found = f.current(t)
-	assert.False(t, found)
+	got, found = f.current(t)
+	require.True(t, found)
+	assert.True(t, got.LastActiveAt.Equal(aged.LastActiveAt), "an idle sample does not refresh the clock")
+	assertNothingTornDown(t, f.harness)
 }
 
-func TestReaper_ScrapeFailuresEscalateToRelaunch(t *testing.T) {
+// repeatedFailedSweeps is past the count at which the reaper once escalated.
+const repeatedFailedSweeps = maxScrapeFailures + 2
+
+// TestReaper_ADR0003S7_RepeatedFailedScrapesRetainGenerativeEndpoint: a VM
+// that has run is kept through any number of failed scrapes while the reaper
+// leads. The count is persisted and nothing is terminated or replaced.
+func TestReaper_ADR0003S7_RepeatedFailedScrapesRetainGenerativeEndpoint(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Hour})
+	f := newReaperFixture(t, ReaperDeps{})
 	rec := f.ready(t)
+	lead(t, f.reaper)
 	f.transport.breakScrapes()
 
-	for range maxScrapeFailures - 1 {
-		require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
+	for i := 1; i <= repeatedFailedSweeps; i++ {
+		f.reaper.tick(t.Context())
+		f.svc.WaitLaunches()
 		got, found := f.current(t)
-		require.True(t, found, "an unreachable endpoint is unknown, never idle")
-		assert.Empty(t, f.harness.launcher.terminated)
-		assert.Positive(t, got.ScrapeFailures)
+		require.True(t, found, "sweep %d removed the endpoint", i)
+		assert.Equal(t, StateReady, got.State)
+		assert.Equal(t, rec.InstanceID, got.InstanceID)
+		assert.Equal(t, i, got.ScrapeFailures, "sweep %d must persist the failure count", i)
 	}
+	assertNothingTornDown(t, f.harness)
+	assert.EqualValues(t, 1, f.harness.launcher.launchCount.Load(), "no replacement launch")
 
-	// The escalating sweep tears the wedged VM down and asks for it back.
 	f.transport.serve(0, 0, 0)
-	f.transport.breakScrapes()
-	require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
-	f.svc.WaitLaunches()
+	f.reaper.tick(t.Context())
+	got, found := f.current(t)
+	require.True(t, found)
+	assert.Zero(t, got.ScrapeFailures, "a healthy sample clears the count")
+	assert.Equal(t, rec.InstanceID, got.InstanceID)
+	assert.Empty(t, f.harness.launcher.terminations())
+}
 
-	assert.Contains(t, f.harness.launcher.terminated, rec.InstanceID)
-	assert.EqualValues(t, 2, f.harness.launcher.launchCount.Load(), "the endpoint must be relaunched, not just removed")
+// TestReaper_ADR0003S7_RepeatedFailedHealthProbesRetainServiceOnlyEndpoint is
+// the same invariant for a service-only group, which is health-probed.
+func TestReaper_ADR0003S7_RepeatedFailedHealthProbesRetainServiceOnlyEndpoint(t *testing.T) {
+	t.Parallel()
+	f := newReaperFixture(t, ReaperDeps{})
+	const embedModelID = "embed-only-bundle"
+	key := resolveKey(awsidentifiers.GlobalAccountID, embedModelID)
+	rec := EndpointRecord{
+		AccountID:  awsidentifiers.GlobalAccountID,
+		ModelID:    embedModelID,
+		State:      StateReady,
+		InstanceID: "i-embed",
+		ENIID:      "eni-embed",
+		BaseURL:    "http://10.0.0.1:8001",
+		PrivateIP:  "10.0.0.1",
+		Members:    map[string]MemberEndpoint{embedModelID: {Port: 8001, Family: FamilyTEI, WeightsVolumeID: "vol-embed"}},
+		ReadyAt:    time.Now().Add(-time.Hour),
+		Generation: 1,
+	}
+	_, err := f.store.Create(t.Context(), key, &rec)
+	require.NoError(t, err)
+	lead(t, f.reaper)
+	f.transport.setHealthFailing(true)
+
+	for i := 1; i <= repeatedFailedSweeps; i++ {
+		f.reaper.tick(t.Context())
+		f.svc.WaitLaunches()
+		got, found, err := f.store.get(t.Context(), key)
+		require.NoError(t, err)
+		require.True(t, found, "sweep %d removed the endpoint", i)
+		assert.Equal(t, StateReady, got.State)
+		assert.Equal(t, "i-embed", got.InstanceID)
+		assert.Equal(t, i, got.ScrapeFailures, "sweep %d must persist the failure count", i)
+	}
+	assertNothingTornDown(t, f.harness)
+	assert.Zero(t, f.harness.launcher.launchCount.Load(), "no replacement launch")
+
+	f.transport.setHealthFailing(false)
+	f.reaper.tick(t.Context())
+	got, found, err := f.store.get(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Zero(t, got.ScrapeFailures, "a healthy probe clears the count")
+	assert.Empty(t, f.harness.launcher.terminations())
 }
 
 // A pinned endpoint is operator/commitment-managed: a persistent scrape
@@ -314,7 +335,7 @@ func TestReaper_ScrapeFailuresEscalateToRelaunch(t *testing.T) {
 // idle-reclaims one.
 func TestReaper_PinnedEndpointNotReapedOnScrapeFailure(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Hour})
+	f := newReaperFixture(t, ReaperDeps{})
 	f.ready(t)
 
 	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
@@ -337,12 +358,10 @@ func TestReaper_PinnedEndpointNotReapedOnScrapeFailure(t *testing.T) {
 }
 
 // A service-only bundle (no generative vLLM member) exposes no vLLM load
-// metrics, so it is liveness-probed on /health and kept warm rather than
-// idle-scraped and reaped — even with an aggressive idle TTL and aged
-// timestamps that would reap a vLLM endpoint instantly.
+// metrics, so it is liveness-probed on /health rather than scraped.
 func TestReaper_ServiceOnlyBundleLivenessProbedNotReaped(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Nanosecond})
+	f := newReaperFixture(t, ReaperDeps{})
 
 	const embedModelID = "embed-only-bundle"
 	key := resolveKey(awsidentifiers.GlobalAccountID, embedModelID)
@@ -364,8 +383,8 @@ func TestReaper_ServiceOnlyBundleLivenessProbedNotReaped(t *testing.T) {
 
 	rec, rev, found, err := f.store.getRevision(t.Context(), key)
 	require.NoError(t, err)
-	require.True(t, found, "a warm service bundle is never idle-reaped")
-	assert.Empty(t, f.harness.launcher.terminated)
+	require.True(t, found, "a warm service bundle is kept")
+	assertNothingTornDown(t, f.harness)
 	assert.Zero(t, f.transport.scrapeCount(), "a service-only bundle is never scraped for vLLM metrics")
 	assert.Zero(t, rec.ScrapeFailures, "a healthy /health probe leaves no failures")
 	_ = rev
@@ -373,7 +392,7 @@ func TestReaper_ServiceOnlyBundleLivenessProbedNotReaped(t *testing.T) {
 
 func TestReaper_SuccessfulScrapeResetsFailureCount(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Hour})
+	f := newReaperFixture(t, ReaperDeps{})
 	f.ready(t)
 
 	f.transport.breakScrapes()
@@ -392,7 +411,7 @@ func TestReaper_SuccessfulScrapeResetsFailureCount(t *testing.T) {
 // failure mode being guarded against.
 func TestReaper_UnchangedObservationWritesNothing(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Hour})
+	f := newReaperFixture(t, ReaperDeps{})
 	f.ready(t)
 
 	before, _ := f.current(t)
@@ -409,7 +428,7 @@ func TestReaper_UnchangedObservationWritesNothing(t *testing.T) {
 // scrapes neither, so a launch in progress cannot be torn down under it.
 func TestReaper_SkipsNonReadyRecords(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Nanosecond})
+	f := newReaperFixture(t, ReaperDeps{})
 	key := resolveKey(awsidentifiers.GlobalAccountID, testModelID)
 	rec := EndpointRecord{
 		AccountID: awsidentifiers.GlobalAccountID, ModelID: testModelID, State: StateStarting, Generation: 1,
@@ -439,7 +458,7 @@ func TestReaper_LeaseAdmitsOneLeader(t *testing.T) {
 }
 
 // Releasing on shutdown is what makes a rolling restart cost seconds rather
-// than a full lease TTL of no reclaim.
+// than a full lease TTL of no observation.
 func TestReaper_ReleaseFreesTheLeaseImmediately(t *testing.T) {
 	t.Parallel()
 	f := newReaperFixture(t, ReaperDeps{})
@@ -453,11 +472,10 @@ func TestReaper_ReleaseFreesTheLeaseImmediately(t *testing.T) {
 	assert.True(t, other.IsLeader())
 }
 
-// A node that lost the election does no work at all, so a leaderless gap
-// delays a reclaim rather than duplicating one.
+// A node that lost the election does no work at all.
 func TestReaper_NonLeaderSweepsNothing(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{IdleTTL: time.Nanosecond})
+	f := newReaperFixture(t, ReaperDeps{})
 	f.ready(t)
 	f.age(t, time.Hour, time.Hour)
 
@@ -468,12 +486,11 @@ func TestReaper_NonLeaderSweepsNothing(t *testing.T) {
 	f.reaper.tick(t.Context())
 
 	_, found := f.current(t)
-	assert.True(t, found, "a non-leader must not reap")
+	assert.True(t, found, "a non-leader must not act")
 	assert.Zero(t, f.transport.scrapeCount())
 }
 
-// LastActive is the one definition both the idle clock and the LRU eviction
-// order read, so they cannot drift apart.
+// LastActive falls back to ReadyAt for an endpoint never sampled busy.
 func TestEndpointRecord_LastActive(t *testing.T) {
 	t.Parallel()
 	ready := time.Now().UTC().Add(-time.Hour)
@@ -505,21 +522,22 @@ func TestReaper_RunReleasesLeaseOnShutdown(t *testing.T) {
 	other.lease.Unlock(t.Context(), tok)
 }
 
-// A reaper whose lease is taken over must stop reclaiming at once, or two
-// nodes would tear the same endpoint down; re-elected, it reclaims again.
-func TestReaper_LosingTheLeaseStopsReclaimUntilReElection(t *testing.T) {
+// A reaper whose lease is taken over stops observing at once; re-elected, it
+// observes again and still keeps the endpoint.
+func TestReaper_LosingTheLeaseStopsObservationUntilReElection(t *testing.T) {
 	t.Parallel()
-	f := newReaperFixture(t, ReaperDeps{Interval: 5 * time.Millisecond, IdleTTL: time.Minute})
+	f := newReaperFixture(t, ReaperDeps{Interval: 5 * time.Millisecond})
 	syncKV := f.shortLease(t)
 	f.ready(t)
 	lead(t, f.reaper)
 	f.stealLease(t, syncKV)
 
-	// Idle from here on, so only the lost lease keeps it from being reaped.
-	f.age(t, 10*time.Minute, 10*time.Minute)
+	f.age(t, 2*time.Hour, 2*time.Hour)
+	f.transport.serve(1, 0, 0)
 	f.reaper.tick(t.Context())
-	_, found := f.current(t)
-	assert.True(t, found, "a reaper that lost the lease must not reclaim")
+	got, found := f.current(t)
+	require.True(t, found)
+	assert.Zero(t, got.InFlight, "a reaper that lost the lease must not record an observation")
 	assert.Zero(t, f.transport.scrapeCount(), "a reaper that lost the lease must not even scrape")
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -527,6 +545,39 @@ func TestReaper_LosingTheLeaseStopsReclaimUntilReElection(t *testing.T) {
 	go func() { defer close(done); f.reaper.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 	require.NoError(t, syncKV.Delete(t.Context(), KeyReaper))
-	require.Eventually(t, func() bool { _, found := f.current(t); return !found }, 5*time.Second, 5*time.Millisecond,
-		"re-elected, the reaper reclaims the idle endpoint")
+	require.Eventually(t, func() bool { got, found := f.current(t); return found && got.InFlight == 1 },
+		5*time.Second, 5*time.Millisecond, "re-elected, the reaper records the observation")
+	cancel()
+	<-done
+	got, found = f.current(t)
+	require.True(t, found)
+	assert.Equal(t, StateReady, got.State)
+	assertNothingTornDown(t, f.harness)
+}
+
+// The leading idle sweep, with quiet metrics and no owner decision, keeps the
+// aged READY bundle and every child.
+// Verifies: ADR-0003:S7.
+func TestS7_IdleSweepWithoutDecisionKeepsServingBundle(t *testing.T) {
+	t.Parallel()
+	f := newReaperFixture(t, ReaperDeps{})
+	rec := f.ready(t)
+	require.NotEmpty(t, rec.InstanceID, "fixture: a VM")
+	require.NotEmpty(t, rec.ENIID, "fixture: an ENI")
+	require.NotEmpty(t, rec.Members, "fixture: member weights volumes")
+	f.age(t, 2*time.Hour, 2*time.Hour)
+	lead(t, f.reaper)
+	launches := f.harness.launcher.launchCount.Load()
+
+	require.NoError(t, f.reaper.sweepOnce(t.Context(), nil))
+
+	got, found := f.current(t)
+	if assert.True(t, found, "ADR-0003:S7: an idle sweep keeps the endpoint record") {
+		assert.Equal(t, StateReady, got.State, "ADR-0003:S7: the endpoint stays READY")
+		assert.Equal(t, rec.InstanceID, got.InstanceID, "ADR-0003:S7: the serving VM is kept")
+		assert.Equal(t, rec.ENIID, got.ENIID, "ADR-0003:S7: the serving ENI is kept")
+		assert.Equal(t, rec.Members, got.Members, "ADR-0003:S7: each member keeps its own weights volume")
+	}
+	assertNothingTornDown(t, f.harness)
+	assert.Equal(t, launches, f.harness.launcher.launchCount.Load(), "no replacement launch")
 }

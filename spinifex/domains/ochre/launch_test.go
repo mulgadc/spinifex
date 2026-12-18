@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,8 +20,10 @@ import (
 // Service.runLaunch actually builds from LookupCoServeGroup.
 func bundleLaunchInput() LaunchInput {
 	return LaunchInput{
-		GroupID:      "ochre-demo-bundle",
-		InstanceType: "g5.xlarge",
+		GroupID:            "ochre-demo-bundle",
+		InstanceType:       "g5.xlarge",
+		AcknowledgeWeights: acceptWeights,
+		WeightsParent:      "test-parent",
 		Members: []LaunchMemberInput{
 			{ModelID: "nomic-embed-text-v1.5", Family: FamilyTEI},
 			{ModelID: testModelID, Family: FamilyMeta, VLLMArgs: []string{"--dtype=bfloat16", "--gpu-memory-utilization=0.45"}},
@@ -107,28 +111,154 @@ func TestLaunchServingVM_RejectsIncompleteInput(t *testing.T) {
 	}
 }
 
-func TestLaunchServingVM_RollsBackOnVMLaunchFailure(t *testing.T) {
+// A marked refusal releases the weights volume but keeps the confirmed serving
+// ENI, which it returns alone with the pending-fence error.
+func TestLaunchServingVM_MarkedRefusalKeepsServingENI(t *testing.T) {
 	h := newLaunchHarness()
-	h.launcher.failLaunch = errors.New("no capacity")
+	h.launcher.failLaunch = systeminstance.NotLaunched(errors.New("no capacity"))
 
-	_, err := LaunchServingVM(t.Context(), h.deps(), testLaunchInput())
-	require.Error(t, err)
-
-	// The ENI and the cloned weights volume must not outlive the failed launch.
-	assert.NotEmpty(t, h.vpc.deleted)
-	assert.NotEmpty(t, h.volumes.deleted)
+	out, err := LaunchServingVM(t.Context(), h.deps(), testLaunchInput())
+	require.ErrorIs(t, err, systeminstance.ErrSystemInstanceNotLaunched)
+	require.ErrorIs(t, err, errENIFencePending)
+	require.NotNil(t, out)
+	assert.Equal(t, LaunchOutput{ENIID: "eni-2", PrivateIP: "10.244.1.3"}, *out)
+	assert.Empty(t, h.vpc.detached)
+	assert.Empty(t, h.vpc.deleted)
+	assert.Len(t, h.volumes.deleted, 1)
 }
 
-func TestLaunchServingVM_RollsBackOnAttachFailure(t *testing.T) {
+// An unmarked launcher error leaves the outcome unknown: nothing is removed
+// and the known inventory is returned.
+func TestLaunchServingVM_UnmarkedLaunchErrorRetainsInventory(t *testing.T) {
 	h := newLaunchHarness()
-	h.attacher = &fakeAttacher{failErr: errors.New("no free hot-plug port")}
+	h.launcher.failLaunch = errors.New("did not reach running state")
 
-	_, err := LaunchServingVM(t.Context(), h.deps(), testLaunchInput())
-	require.Error(t, err)
+	out, err := LaunchServingVM(t.Context(), h.deps(), bundleLaunchInput())
+	require.ErrorContains(t, err, "did not reach running state")
+	require.NotNil(t, out)
+	assert.Empty(t, out.InstanceID)
+	assert.Equal(t, "eni-2", out.ENIID)
+	assert.Len(t, out.Members, 3)
+	assert.Empty(t, h.vpc.deleted)
+	assert.Empty(t, h.volumes.deleted)
+}
 
-	assert.NotEmpty(t, h.launcher.terminated, "a VM with nothing to serve must not be left running")
-	assert.NotEmpty(t, h.vpc.deleted)
-	assert.NotEmpty(t, h.volumes.deleted)
+// Stage sees the inventory before the launcher is called, and its error stops
+// the launch before dispatch.
+func TestLaunchServingVM_StageRunsBeforeDispatch(t *testing.T) {
+	h := newLaunchHarness()
+	in := bundleLaunchInput()
+	var staged LaunchOutput
+	var launchesAtStage int32
+	in.Stage = func(_ context.Context, known *LaunchOutput) error {
+		staged = *known
+		launchesAtStage = h.launcher.launchCount.Load()
+		return nil
+	}
+
+	_, err := LaunchServingVM(t.Context(), h.deps(), in)
+	require.NoError(t, err)
+	assert.Zero(t, launchesAtStage, "staging comes before dispatch")
+	assert.Equal(t, "eni-2", staged.ENIID)
+	assert.Empty(t, staged.InstanceID)
+	assert.Len(t, staged.Members, 3)
+}
+
+func TestLaunchServingVM_StageErrorPreventsDispatch(t *testing.T) {
+	h := newLaunchHarness()
+	in := bundleLaunchInput()
+	in.Stage = func(context.Context, *LaunchOutput) error {
+		return fmt.Errorf("revision conflict: %w", kvstore.ErrConflict)
+	}
+
+	out, err := LaunchServingVM(t.Context(), h.deps(), in)
+	require.ErrorContains(t, err, "revision conflict")
+	require.ErrorIs(t, err, errENIFencePending)
+	require.NotNil(t, out)
+	assert.Equal(t, "eni-2", out.ENIID)
+	assert.Empty(t, out.Members, "released volumes are not returned")
+	assert.Zero(t, h.launcher.launchCount.Load())
+	assert.Empty(t, h.vpc.deleted, "the serving ENI is kept")
+	assert.Len(t, h.volumes.deleted, 3, "undispatched volumes are released")
+}
+
+// A Stage error other than a refused revision may have written the inventory,
+// so the weights volumes it names are kept and returned, never undone.
+func TestLaunchServingVM_UnknownStageOutcomeKeepsWeights(t *testing.T) {
+	h := newLaunchHarness()
+	in := bundleLaunchInput()
+	in.Stage = func(context.Context, *LaunchOutput) error { return errors.New("kv write timed out") }
+
+	out, err := LaunchServingVM(t.Context(), h.deps(), in)
+	require.ErrorContains(t, err, "kv write timed out")
+	require.ErrorIs(t, err, errStageUncertain)
+	require.NotNil(t, out)
+	assert.Equal(t, "eni-2", out.ENIID)
+	assert.Len(t, out.Members, 3, "the possibly staged volumes are returned")
+	assert.Zero(t, h.launcher.launchCount.Load())
+	assert.Empty(t, h.vpc.deleted, "the serving ENI is kept")
+	assert.Empty(t, h.volumes.deleted, "possibly staged volumes are kept")
+}
+
+// A marked refusal whose undo fails returns the inventory it could not release.
+func TestLaunchServingVM_DefiniteRefusalWithFailedRollbackReturnsInventory(t *testing.T) {
+	h := newLaunchHarness()
+	h.launcher.failLaunch = systeminstance.NotLaunched(errors.New("no capacity"))
+	deps := h.deps()
+	deps.Volume = &failingVolumeDeletes{fakeVolume: h.volumes}
+
+	out, err := LaunchServingVM(t.Context(), deps, bundleLaunchInput())
+	require.ErrorContains(t, err, "rollback incomplete")
+	require.ErrorIs(t, err, systeminstance.ErrSystemInstanceNotLaunched)
+	require.NotNil(t, out)
+	assert.Empty(t, out.InstanceID)
+	assert.Equal(t, "eni-2", out.ENIID)
+	assert.Len(t, out.Members, 3)
+}
+
+// nthFailAttacher attaches until its failOn'th call, which fails.
+type nthFailAttacher struct {
+	mu       sync.Mutex
+	failOn   int
+	calls    int
+	attached []string
+}
+
+func (a *nthFailAttacher) AttachVolume(_ context.Context, _, _, volumeID, device string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls++
+	if a.calls == a.failOn {
+		return "", errors.New("no free hot-plug port")
+	}
+	a.attached = append(a.attached, volumeID)
+	return device, nil
+}
+
+// A VM the launcher reported running has run, so a later attachment failure
+// keeps it, its ENI and every weights volume, attached or not yet attached.
+func TestLaunchServingVM_AttachFailureAfterStartRetainsVMAndVolumes(t *testing.T) {
+	h := newLaunchHarness()
+	attacher := &nthFailAttacher{failOn: 2}
+	deps := h.deps()
+	deps.Attacher = attacher
+
+	out, err := LaunchServingVM(t.Context(), deps, bundleLaunchInput())
+	require.ErrorContains(t, err, "no free hot-plug port")
+	require.NotNil(t, out, "a started VM is reported with its known resources")
+	assert.Equal(t, "i-1", out.InstanceID)
+	assert.Equal(t, "eni-2", out.ENIID)
+	var volumes []string
+	for _, m := range out.Members {
+		volumes = append(volumes, m.WeightsVolumeID)
+	}
+	assert.ElementsMatch(t, []string{"vol-1", "vol-2", "vol-3"}, volumes, "unattached volumes are reported too")
+
+	require.Len(t, attacher.attached, 1, "the first member attached before the failure")
+	assert.Empty(t, h.launcher.terminations(), "a started VM must not be terminated")
+	assert.Empty(t, h.vpc.detached)
+	assert.Empty(t, h.vpc.deleted, "its ENI must be kept")
+	assert.Empty(t, h.volumes.deleted, "every weights volume must be kept")
 }
 
 // TestLaunchServingVM_BundleAssignsDeterministicPortsAndDistinctDevices covers

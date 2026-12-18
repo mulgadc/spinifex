@@ -74,7 +74,7 @@ func gapStrings(gaps []ClassificationGap) []string {
 var registeredServices = []string{
 	"acm", "bedrock", "bedrock-agent", "bedrock-agent-runtime", "bedrock-runtime", "ec2", "ecr", "ecs", "eks",
 	"elasticloadbalancing", "iam", "lambda", "rds", "route53", "spinifex", "spinifex-migration", "spinifex-sqs",
-	"sqs", "sts", "tagging",
+	"sqs", "ssm", "sts", "tagging",
 }
 
 func productionInputs(t *testing.T) ClassificationInputs {
@@ -104,6 +104,7 @@ func TestProductionClassificationFailsWithItsKnownGaps(t *testing.T) {
 		"domain route53: not classified: " + recordOpen(t, "route53"),
 		"domain sqs: no declaration contract",
 		"domain sqs: no inventory and command client is bound",
+		"domain ssm: legacy entry names no register row",
 		"domain sts: not classified: " + recordOpen(t, "sts"),
 		"service spinifex: not classified: " + recordOpen(t, ""),
 	}, gapStrings(gaps))

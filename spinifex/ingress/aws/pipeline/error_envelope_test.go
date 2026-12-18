@@ -217,11 +217,40 @@ func TestErrorEnvelope_DispatcherError(t *testing.T) {
 		assert.Equal(t, "CustomInternal", resp.Header.Get("X-Amzn-Errortype"))
 	})
 
-	t.Run("JSON 1.1 and XML keep InternalError", func(t *testing.T) {
+	t.Run("JSON 1.1 without an internal error code keeps InternalError", func(t *testing.T) {
 		c := &dispatchCapture{dispatchErr: errors.New("not a registered code")}
 		_, app := dispatchSeamApp(t, allowAllECRDocs(), envelopeRegistration(json11Service, dispatch.ErrorEnvelopeJSON, c, nil))
 		resp := doRequest(app, signDispatchRequest(t, json11Service, []byte("{}")))
 		assert.Equal(t, "InternalErrorException", resp.Header.Get("X-Amzn-Errortype"))
+	})
+
+	t.Run("JSON 1.1 sends a model error code unsuffixed", func(t *testing.T) {
+		c := &dispatchCapture{dispatchErr: awserrors.Errorf(awserrors.ErrorSSMParameterNotFound, "nope")}
+		_, app := dispatchSeamApp(t, allowAllECRDocs(), envelopeRegistration(json11Service, dispatch.ErrorEnvelopeJSON, c,
+			func(r *dispatch.Registration) { r.ModelErrorCodes = []string{awserrors.ErrorSSMParameterNotFound} }))
+		resp := doRequest(app, signDispatchRequest(t, json11Service, []byte("{}")))
+
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		assert.Equal(t, "ParameterNotFound", resp.Header.Get("X-Amzn-Errortype"))
+		assert.Equal(t, `{"__type":"ParameterNotFound","message":"nope"}`, bodyString(t, resp))
+	})
+
+	t.Run("JSON 1.1 suffixes a framework code beside model codes", func(t *testing.T) {
+		c := &dispatchCapture{dispatchErr: awserrors.Errorf(awserrors.ErrorInvalidParameterValue, "bad value")}
+		_, app := dispatchSeamApp(t, allowAllECRDocs(), envelopeRegistration(json11Service, dispatch.ErrorEnvelopeJSON, c,
+			func(r *dispatch.Registration) { r.ModelErrorCodes = []string{awserrors.ErrorSSMParameterNotFound} }))
+		resp := doRequest(app, signDispatchRequest(t, json11Service, []byte("{}")))
+		assert.Equal(t, "InvalidParameterValueException", resp.Header.Get("X-Amzn-Errortype"))
+	})
+
+	t.Run("JSON 1.1 takes the registration's internal error code", func(t *testing.T) {
+		c := &dispatchCapture{dispatchErr: errors.New("not a registered code")}
+		_, app := dispatchSeamApp(t, allowAllECRDocs(), envelopeRegistration(json11Service, dispatch.ErrorEnvelopeJSON, c,
+			func(r *dispatch.Registration) { r.InternalErrorCode = awserrors.ErrorSSMInternalServerError }))
+		resp := doRequest(app, signDispatchRequest(t, json11Service, []byte("{}")))
+
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "InternalServerError", resp.Header.Get("X-Amzn-Errortype"))
 	})
 
 	t.Run("JSON 1.1 still appends Exception", func(t *testing.T) {

@@ -235,6 +235,15 @@ func TestRegisterValidatesErrorSpecs(t *testing.T) {
 		"query codes on JSON 1.1": func(r *Registration) { r.QueryErrorCodes = map[string]string{"A": "B"} },
 		"namespaces on JSON 1.1":  func(r *Registration) { r.ErrorNamespaces = map[string]string{"A": "ns"} },
 		"namespace on JSON 1.1":   func(r *Registration) { r.ErrorNamespace = "com.amazonaws.sqs" },
+		"model codes on JSON 1.0": func(r *Registration) {
+			r.Errors = ErrorEnvelopeJSON10Query
+			r.ModelErrorCodes = []string{"ParameterNotFound"}
+		},
+		"empty model code": func(r *Registration) { r.ModelErrorCodes = []string{""} },
+		"internal code on XML": func(r *Registration) {
+			r.Errors = ErrorEnvelopeXML
+			r.InternalErrorCode = "Mine"
+		},
 		"empty query code": func(r *Registration) {
 			r.Errors = ErrorEnvelopeJSON10Query
 			r.QueryErrorCodes = map[string]string{"A": ""}
@@ -347,10 +356,19 @@ func TestEntryInternalErrorCode(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = entry(ErrorEnvelopeXML, "").InternalErrorCode()
 	assert.False(t, ok)
+	code, ok = entry(ErrorEnvelopeJSON, "InternalServerError").InternalErrorCode()
+	assert.True(t, ok, "JSON 1.1 can set an internal error code")
+	assert.Equal(t, "InternalServerError", code)
+}
 
+func TestEntryModelErrorCode(t *testing.T) {
+	b := NewBuilder()
 	r := validReg("svc")
-	r.InternalErrorCode = "Mine"
-	require.Error(t, NewBuilder().Register(r), "JSON 1.1 cannot set an internal error code")
+	r.ModelErrorCodes = []string{"ParameterNotFound"}
+	require.NoError(t, b.Register(r))
+	e, _ := b.Build().Lookup("svc")
+	assert.True(t, e.ModelErrorCode("ParameterNotFound"))
+	assert.False(t, e.ModelErrorCode("ValidationException"))
 }
 
 func TestEntryErrorNamespacePerCodeOverride(t *testing.T) {

@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"context"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -27,7 +26,6 @@ func sourceDestOwner(t *testing.T, id string) (*Daemon, string) {
 		d.config, d.resourceMgr.instanceTypes, d.natsConn,
 		objectstore.NewMemoryObjectStore(), d.vmMgr, d.resourceMgr, vmmock.New())
 	d.instanceService.SetRunInstancesDeps(nil, nil, &daemonENICreator{d: d}, nil)
-	d.vpcService.SetInterfaceRouteAdmission(func(context.Context) (func(), bool, error) { return func() {}, true, nil })
 	ctx := t.Context()
 
 	vpcOut, err := d.vpcService.CreateVpc(ctx, &ec2.CreateVpcInput{CidrBlock: aws.String("10.0.0.0/16")}, testAccountID)

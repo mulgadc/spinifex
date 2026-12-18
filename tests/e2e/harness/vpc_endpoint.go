@@ -50,9 +50,9 @@ func WaitForS3EndpointService(t *testing.T, c *AWSClient) string {
 			last = fmt.Sprintf("services listed: %v", aws.StringValueSlice(out.ServiceNames))
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatalf("the S3 gateway endpoint service was not offered within %dms (%s): the cluster "+
-				"feature level never reached the endpoint level, so some node's vpcd capture probe "+
-				"failed or its Predastore does not serve the endpoint listener",
+			t.Fatalf("the S3 gateway endpoint service was not offered within %dms (%s): some node "+
+				"does not report gateway endpoints ready, so its vpcd capture probe failed or its "+
+				"Predastore does not serve the endpoint listener; see spx admin cluster status",
 				S3EndpointActivationBudget.Milliseconds(), last)
 		}
 		time.Sleep(5 * time.Second)

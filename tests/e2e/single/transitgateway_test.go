@@ -15,23 +15,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// tgwActivationBudget bounds the wait for the cluster to reach the Transit
-// Gateway feature level after it forms.
-const tgwActivationBudget = 5 * time.Minute
-
-// createTransitGateway creates a gateway once the feature level offers it and
-// waits for it to be available.
+// createTransitGateway creates a gateway and waits for it to be available.
 func createTransitGateway(t *testing.T, c *harness.AWSClient) string {
 	t.Helper()
-	var id string
-	harness.EventuallyErr(t, func() error {
-		out, err := c.EC2.CreateTransitGateway(&ec2.CreateTransitGatewayInput{})
-		if err != nil {
-			return err
-		}
-		id = aws.StringValue(out.TransitGateway.TransitGatewayId)
-		return nil
-	}, tgwActivationBudget, 5*time.Second)
+	out, err := c.EC2.CreateTransitGateway(&ec2.CreateTransitGatewayInput{})
+	require.NoError(t, err, "create-transit-gateway")
+	id := aws.StringValue(out.TransitGateway.TransitGatewayId)
 	t.Cleanup(func() { deleteTransitGateway(t, c, id) })
 	harness.Eventually(t, func() bool { return tgwState(t, c, id) == "available" }, 2*time.Minute, 2*time.Second,
 		"%s never became available", id)

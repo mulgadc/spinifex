@@ -1699,8 +1699,8 @@ func TestModifyInstanceAttribute_SourceDestCheck(t *testing.T) {
 	projected, _ = ProjectInstance(got, runningCfg())
 	assert.True(t, aws.BoolValue(projected.SourceDestCheck))
 
-	// The ENI write's refusal, such as below the feature level, reaches the
-	// caller and leaves the instance record unchanged.
+	// The ENI write's refusal reaches the caller and leaves the instance
+	// record unchanged.
 	eni.setSDCErr = errors.New(awserrors.ErrorUnsupported)
 	testutil.RequireAWSCode(t, set(false), awserrors.ErrorUnsupported)
 	got, _ = mgr.Get(id)

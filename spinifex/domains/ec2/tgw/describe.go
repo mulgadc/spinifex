@@ -96,9 +96,6 @@ func (s *Store) visibleAttachment(ctx context.Context, accountID, id string) (*A
 // account index in both buckets, so its cost is the caller's inventory.
 func (s *ServiceImpl) DescribeTransitGateways(ctx context.Context, input *ec2.DescribeTransitGatewaysInput, accountID string) (*ec2.DescribeTransitGatewaysOutput, error) {
 	const op = "DescribeTransitGateways"
-	if err := s.readable(ctx, op); err != nil {
-		return nil, err
-	}
 	ids := awsidentifiers.Distinct(input.TransitGatewayIds)
 	for _, id := range ids {
 		if err := validTransitGatewayID(id); err != nil {
@@ -153,9 +150,6 @@ func (s *ServiceImpl) DescribeTransitGateways(ctx context.Context, input *ec2.De
 // DescribeTransitGatewayVpcAttachments is DescribeTransitGateways for attachments.
 func (s *ServiceImpl) DescribeTransitGatewayVpcAttachments(ctx context.Context, input *ec2.DescribeTransitGatewayVpcAttachmentsInput, accountID string) (*ec2.DescribeTransitGatewayVpcAttachmentsOutput, error) {
 	const op = "DescribeTransitGatewayVpcAttachments"
-	if err := s.readable(ctx, op); err != nil {
-		return nil, err
-	}
 	ids := awsidentifiers.Distinct(input.TransitGatewayAttachmentIds)
 	for _, id := range ids {
 		if err := validAttachmentID(id); err != nil {

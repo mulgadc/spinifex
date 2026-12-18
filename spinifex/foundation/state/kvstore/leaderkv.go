@@ -1,33 +1,32 @@
-package featurelevel
+package kvstore
 
 import (
 	"context"
 	"errors"
 	"time"
 
-	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 // leaderKV reads through the stream leader so a lagging replica never returns
-// the record from before a level was raised or a rollback began.
+// a value from before a write it has not applied yet.
 type leaderKV struct {
 	jetstream.KeyValue
 
 	js jetstream.JetStream
 }
 
-var _ KV = (*leaderKV)(nil)
+var _ jetstream.KeyValue = (*leaderKV)(nil)
 
 // LeaderKV returns kv with Get answered by the stream leader. Writes are
 // unchanged: the leader already serialises them.
-func LeaderKV(js jetstream.JetStream, kv jetstream.KeyValue) KV {
+func LeaderKV(js jetstream.JetStream, kv jetstream.KeyValue) jetstream.KeyValue {
 	return &leaderKV{KeyValue: kv, js: js}
 }
 
 func (k *leaderKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
 	bucket := k.Bucket()
-	msg, err := kvstore.LeaderMsgGet(ctx, k.js, "KV_"+bucket, kvstore.MsgGetRequest{LastFor: "$KV." + bucket + "." + key})
+	msg, err := LeaderMsgGet(ctx, k.js, "KV_"+bucket, MsgGetRequest{LastFor: "$KV." + bucket + "." + key})
 	if errors.Is(err, jetstream.ErrMsgNotFound) {
 		return nil, jetstream.ErrKeyNotFound
 	}

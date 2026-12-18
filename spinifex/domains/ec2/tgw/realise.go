@@ -14,7 +14,7 @@ import (
 var errAbsent = errors.New("tgw: record absent")
 
 // listRecords reads every live record in kv. It is for background passes
-// only: the reconciler, the sweep and the rollback drain. A non-nil identity
+// only: the reconciler and the sweep. A non-nil identity
 // makes a record that names another resource than its key an error.
 func listRecords[T any](ctx context.Context, kv jetstream.KeyValue, identity func(*T) (accountID, id string)) ([]T, error) {
 	keys, err := allKeys(ctx, kv)
@@ -313,29 +313,6 @@ func (s *Store) VpcBlocksDeletion(ctx context.Context, _, vpcID string) (bool, e
 func (s *Store) SubnetBlocksDeletion(ctx context.Context, _, subnetID string) (bool, error) {
 	ids, err := s.liveAttachmentsUnder(ctx, "subnet."+subnetID+".", 1)
 	return len(ids) > 0, err
-}
-
-// CountLive counts Transit Gateway records not yet deleted, for the rollback
-// drain. It never creates the bucket.
-func CountLive(ctx context.Context, js jetstream.JetStream) (int, error) {
-	kv, err := js.KeyValue(ctx, KVBucketTransitGateways)
-	if errors.Is(err, jetstream.ErrBucketNotFound) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", KVBucketTransitGateways, err)
-	}
-	recs, err := listRecords[TransitGatewayRecord](ctx, kv, nil)
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, rec := range recs {
-		if rec.State != StateDeleted {
-			n++
-		}
-	}
-	return n, nil
 }
 
 // AccountResources lists an account's attachments and Transit Gateways that

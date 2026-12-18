@@ -73,15 +73,3 @@ func TestCreateListener_GatewayRefusals(t *testing.T) {
 	_, err = svc.CreateListener(context.Background(), &elbv2.CreateListenerInput{LoadBalancerArn: lbArn, DefaultActions: forwardTo(tcpArn)}, testAccountID)
 	requireAWSError(t, err, awserrors.ErrorELBv2TargetGroupNotFound, "Target groups '["+aws.StringValue(tcpArn)+"]' not found")
 }
-
-// Below the feature level a gateway listener is refused and none is stored.
-func TestCreateListener_GatewayBelowLevel(t *testing.T) {
-	t.Parallel()
-	svc, lbArn, tgArn, _ := setupGatewayListenerLB(t)
-	svc.SetGatewayActivation(admitGateway(false, nil))
-	_, err := svc.CreateListener(context.Background(), &elbv2.CreateListenerInput{LoadBalancerArn: lbArn, DefaultActions: forwardTo(tgArn)}, testAccountID)
-	requireAWSError(t, err, awserrors.ErrorInvalidParameterValue, "")
-	desc, err := svc.DescribeListeners(context.Background(), &elbv2.DescribeListenersInput{LoadBalancerArn: lbArn}, testAccountID)
-	require.NoError(t, err)
-	assert.Empty(t, desc.Listeners)
-}

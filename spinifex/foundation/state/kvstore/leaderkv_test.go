@@ -1,4 +1,4 @@
-package featurelevel
+package kvstore_test
 
 import (
 	"strings"
@@ -6,20 +6,21 @@ import (
 	"testing"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// Reads of the record go to the stream leader (a message get), never a direct
-// get that a lagging follower may answer.
+// Reads go to the stream leader (a message get), never a direct get that a
+// lagging follower may answer.
 func TestLeaderKV_ReadsThroughTheLeaderNotADirectGet(t *testing.T) {
 	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "cluster-config-leader", History: 1})
 	require.NoError(t, err)
-	s := NewStore(LeaderKV(js, kv))
+	leader := kvstore.LeaderKV(js, kv)
 
 	var mu sync.Mutex
 	var subjects []string
@@ -31,30 +32,26 @@ func TestLeaderKV_ReadsThroughTheLeaderNotADirectGet(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
 
-	rec, rev, err := s.Read(t.Context())
+	_, err = leader.Get(t.Context(), "k")
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+	rev, err := kv.Put(t.Context(), "k", []byte("v1"))
 	require.NoError(t, err)
-	assert.Zero(t, rev)
-	assert.Zero(t, rec.Level, "an absent key reads as level 0")
-
-	_, adv, err := s.Advance(t.Context(), members(1, true))
+	e, err := leader.Get(t.Context(), "k")
 	require.NoError(t, err)
-	require.True(t, adv)
-	rec, rev, err = s.Read(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, 1, rec.Level)
-	assert.NotZero(t, rev)
+	assert.Equal(t, "v1", string(e.Value()))
+	assert.Equal(t, rev, e.Revision())
 
 	require.NoError(t, nc.Flush())
 	mu.Lock()
 	defer mu.Unlock()
 	gets := 0
 	for _, subj := range subjects {
-		assert.False(t, strings.HasPrefix(subj, "$JS.API.DIRECT.GET."), "feature level read used a direct get: %s", subj)
+		assert.False(t, strings.HasPrefix(subj, "$JS.API.DIRECT.GET."), "leader read used a direct get: %s", subj)
 		if subj == "$JS.API.STREAM.MSG.GET.KV_cluster-config-leader" {
 			gets++
 		}
 	}
-	assert.GreaterOrEqual(t, gets, 3, "every Read is a leader message get")
+	assert.Equal(t, 2, gets, "every Get is a leader message get")
 }
 
 func TestLeaderKV_ADeletedKeyReadsAsAbsent(t *testing.T) {
@@ -62,12 +59,9 @@ func TestLeaderKV_ADeletedKeyReadsAsAbsent(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "cluster-config-del", History: 1})
 	require.NoError(t, err)
-	s := NewStore(LeaderKV(js, kv))
-	_, _, err = s.Advance(t.Context(), members(1, true))
+	_, err = kv.Put(t.Context(), "k", []byte("v"))
 	require.NoError(t, err)
-	require.NoError(t, kv.Delete(t.Context(), Key))
-	rec, rev, err := s.Read(t.Context())
-	require.NoError(t, err)
-	assert.Zero(t, rec.Level)
-	assert.Zero(t, rev)
+	require.NoError(t, kv.Delete(t.Context(), "k"))
+	_, err = kvstore.LeaderKV(js, kv).Get(t.Context(), "k")
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
 }

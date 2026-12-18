@@ -284,7 +284,7 @@ func TestCreateLoadBalancer_InvalidType(t *testing.T) {
 
 	_, err := svc.CreateLoadBalancer(context.Background(), &elbv2.CreateLoadBalancerInput{
 		Name: aws.String("bad-type"),
-		Type: aws.String("gateway"),
+		Type: aws.String("classic"),
 	}, testAccountID)
 
 	assert.Error(t, err)

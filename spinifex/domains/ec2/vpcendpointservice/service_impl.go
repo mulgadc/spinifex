@@ -26,17 +26,12 @@ var _ EndpointServiceService = (*ServiceImpl)(nil)
 // stops before its service is written.
 const claimPublishBudget = time.Minute
 
-// Admission admits a write at the feature level; done is called once.
-type Admission func(ctx context.Context) (done func(), ok bool, err error)
-
 // ServiceImpl serves the endpoint service actions from the daemon.
 type ServiceImpl struct {
-	store   *Store
-	region  string
-	lbs     GatewayLoadBalancers
-	admit   Admission
-	offered func(context.Context) (bool, error)
-	now     func() time.Time
+	store  *Store
+	region string
+	lbs    GatewayLoadBalancers
+	now    func() time.Time
 }
 
 // NewServiceImpl returns a service over store.
@@ -57,16 +52,11 @@ func NewServiceImplWithNATS(ctx context.Context, conn *nats.Conn, region string)
 	return NewServiceImpl(store, region), nil
 }
 
-// Store returns the record store, for the endpoint package and the drain.
+// Store returns the record store, for the endpoint package.
 func (s *ServiceImpl) Store() *Store { return s.store }
 
 // SetGatewayLoadBalancers installs the ELBv2 capability.
 func (s *ServiceImpl) SetGatewayLoadBalancers(lbs GatewayLoadBalancers) { s.lbs = lbs }
-
-// SetActivation installs the admission writes hold and the check reads use.
-func (s *ServiceImpl) SetActivation(admit Admission, offered func(context.Context) (bool, error)) {
-	s.admit, s.offered = admit, offered
-}
 
 // ServiceExists reports whether serviceID names a service, for the ELBv2 claim check.
 func (s *ServiceImpl) ServiceExists(ctx context.Context, serviceID string) (bool, error) {
@@ -74,41 +64,11 @@ func (s *ServiceImpl) ServiceExists(ctx context.Context, serviceID string) (bool
 	return rec != nil, err
 }
 
-// Below the feature level the actions do not exist, as before.
-func errNotOffered() error { return errors.New(awserrors.ErrorInvalidAction) }
-
-func (s *ServiceImpl) admitWrite(ctx context.Context) (func(), error) {
+// writable refuses a write until the load balancer capability is installed.
+func (s *ServiceImpl) writable(ctx context.Context) error {
 	if s.lbs == nil {
 		slog.ErrorContext(ctx, "endpoint service: load balancer capability not installed")
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	if s.admit == nil {
-		return nil, errNotOffered()
-	}
-	done, ok, err := s.admit(ctx)
-	if err != nil {
-		done()
-		slog.ErrorContext(ctx, "endpoint service: feature level read failed", "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	if !ok {
-		done()
-		return nil, errNotOffered()
-	}
-	return done, nil
-}
-
-func (s *ServiceImpl) checkRead(ctx context.Context) error {
-	if s.offered == nil {
-		return errNotOffered()
-	}
-	ok, err := s.offered(ctx)
-	if err != nil {
-		slog.ErrorContext(ctx, "endpoint service: feature level read failed", "err", err)
 		return errors.New(awserrors.ErrorServerInternal)
-	}
-	if !ok {
-		return errNotOffered()
 	}
 	return nil
 }
@@ -135,11 +95,9 @@ func (s *ServiceImpl) ownedService(ctx context.Context, op, id, accountID string
 }
 
 func (s *ServiceImpl) CreateVpcEndpointServiceConfiguration(ctx context.Context, in *ec2.CreateVpcEndpointServiceConfigurationInput, accountID string) (*ec2.CreateVpcEndpointServiceConfigurationOutput, error) {
-	done, err := s.admitWrite(ctx)
-	if err != nil {
+	if err := s.writable(ctx); err != nil {
 		return nil, err
 	}
-	defer done()
 	const op = "CreateVpcEndpointServiceConfiguration"
 	if len(in.NetworkLoadBalancerArns) > 0 {
 		return nil, awserrors.Errorf(awserrors.ErrorInvalidParameter, "Network Load Balancer endpoint services are not supported in this release.")
@@ -273,9 +231,6 @@ func configurationOf(r *ServiceRecord) *ec2.ServiceConfiguration {
 }
 
 func (s *ServiceImpl) DescribeVpcEndpointServiceConfigurations(ctx context.Context, in *ec2.DescribeVpcEndpointServiceConfigurationsInput, accountID string) (*ec2.DescribeVpcEndpointServiceConfigurationsOutput, error) {
-	if err := s.checkRead(ctx); err != nil {
-		return nil, err
-	}
 	const op = "DescribeVpcEndpointServiceConfigurations"
 	all, err := s.store.ListServices(ctx)
 	if err != nil {
@@ -329,11 +284,9 @@ func matchesFilters(r *ServiceRecord, filters []*ec2.Filter) bool {
 }
 
 func (s *ServiceImpl) ModifyVpcEndpointServiceConfiguration(ctx context.Context, in *ec2.ModifyVpcEndpointServiceConfigurationInput, accountID string) (*ec2.ModifyVpcEndpointServiceConfigurationOutput, error) {
-	done, err := s.admitWrite(ctx)
-	if err != nil {
+	if err := s.writable(ctx); err != nil {
 		return nil, err
 	}
-	defer done()
 	const op = "ModifyVpcEndpointServiceConfiguration"
 	id := aws.StringValue(in.ServiceId)
 	rec, err := s.ownedService(ctx, op, id, accountID)
@@ -412,11 +365,9 @@ func (s *ServiceImpl) ModifyVpcEndpointServiceConfiguration(ctx context.Context,
 }
 
 func (s *ServiceImpl) DeleteVpcEndpointServiceConfigurations(ctx context.Context, in *ec2.DeleteVpcEndpointServiceConfigurationsInput, accountID string) (*ec2.DeleteVpcEndpointServiceConfigurationsOutput, error) {
-	done, err := s.admitWrite(ctx)
-	if err != nil {
+	if err := s.writable(ctx); err != nil {
 		return nil, err
 	}
-	defer done()
 	const op = "DeleteVpcEndpointServiceConfigurations"
 	out := &ec2.DeleteVpcEndpointServiceConfigurationsOutput{Unsuccessful: []*ec2.UnsuccessfulItem{}}
 	fail := func(id, code, msg string) {
@@ -452,9 +403,6 @@ func (s *ServiceImpl) DeleteVpcEndpointServiceConfigurations(ctx context.Context
 }
 
 func (s *ServiceImpl) DescribeVpcEndpointServicePermissions(ctx context.Context, in *ec2.DescribeVpcEndpointServicePermissionsInput, accountID string) (*ec2.DescribeVpcEndpointServicePermissionsOutput, error) {
-	if err := s.checkRead(ctx); err != nil {
-		return nil, err
-	}
 	rec, err := s.ownedService(ctx, "DescribeVpcEndpointServicePermissions", aws.StringValue(in.ServiceId), accountID)
 	if err != nil {
 		return nil, err
@@ -484,11 +432,9 @@ func principalType(arn string) string {
 }
 
 func (s *ServiceImpl) ModifyVpcEndpointServicePermissions(ctx context.Context, in *ec2.ModifyVpcEndpointServicePermissionsInput, accountID string) (*ec2.ModifyVpcEndpointServicePermissionsOutput, error) {
-	done, err := s.admitWrite(ctx)
-	if err != nil {
+	if err := s.writable(ctx); err != nil {
 		return nil, err
 	}
-	defer done()
 	const op = "ModifyVpcEndpointServicePermissions"
 	id := aws.StringValue(in.ServiceId)
 	if _, err := s.ownedService(ctx, op, id, accountID); err != nil {
@@ -500,7 +446,7 @@ func (s *ServiceImpl) ModifyVpcEndpointServicePermissions(ctx context.Context, i
 		}
 	}
 	var added []*ec2.AddedPrincipal
-	_, err = s.store.UpdateService(ctx, id, func(r *ServiceRecord) (bool, error) {
+	_, err := s.store.UpdateService(ctx, id, func(r *ServiceRecord) (bool, error) {
 		added = nil
 		remove := aws.StringValueSlice(in.RemoveAllowedPrincipals)
 		r.Principals = slices.DeleteFunc(r.Principals, func(p Principal) bool { return slices.Contains(remove, p.ARN) })
@@ -558,11 +504,9 @@ func (s *ServiceImpl) setConnections(ctx context.Context, op, serviceID string, 
 var errInvalidState = errors.New("vpcendpointservice: connection state does not allow this change")
 
 func (s *ServiceImpl) AcceptVpcEndpointConnections(ctx context.Context, in *ec2.AcceptVpcEndpointConnectionsInput, accountID string) (*ec2.AcceptVpcEndpointConnectionsOutput, error) {
-	done, err := s.admitWrite(ctx)
-	if err != nil {
+	if err := s.writable(ctx); err != nil {
 		return nil, err
 	}
-	defer done()
 	items, err := s.setConnections(ctx, "AcceptVpcEndpointConnections", aws.StringValue(in.ServiceId), aws.StringValueSlice(in.VpcEndpointIds), accountID,
 		[]string{ConnectionPendingAcceptance}, ConnectionPending)
 	if err != nil {
@@ -572,11 +516,9 @@ func (s *ServiceImpl) AcceptVpcEndpointConnections(ctx context.Context, in *ec2.
 }
 
 func (s *ServiceImpl) RejectVpcEndpointConnections(ctx context.Context, in *ec2.RejectVpcEndpointConnectionsInput, accountID string) (*ec2.RejectVpcEndpointConnectionsOutput, error) {
-	done, err := s.admitWrite(ctx)
-	if err != nil {
+	if err := s.writable(ctx); err != nil {
 		return nil, err
 	}
-	defer done()
 	items, err := s.setConnections(ctx, "RejectVpcEndpointConnections", aws.StringValue(in.ServiceId), aws.StringValueSlice(in.VpcEndpointIds), accountID,
 		[]string{ConnectionPendingAcceptance, ConnectionPending, ConnectionAvailable}, ConnectionRejected)
 	if err != nil {
@@ -586,9 +528,6 @@ func (s *ServiceImpl) RejectVpcEndpointConnections(ctx context.Context, in *ec2.
 }
 
 func (s *ServiceImpl) DescribeVpcEndpointConnections(ctx context.Context, in *ec2.DescribeVpcEndpointConnectionsInput, accountID string) (*ec2.DescribeVpcEndpointConnectionsOutput, error) {
-	if err := s.checkRead(ctx); err != nil {
-		return nil, err
-	}
 	const op = "DescribeVpcEndpointConnections"
 	svcs, err := s.connectionServices(ctx, in.Filters)
 	if err != nil {
@@ -664,9 +603,6 @@ func connectionMatches(c *ConnectionRecord, filters []*ec2.Filter) bool {
 // DescribeVpcEndpointServices: its own and those that allow it. Named
 // services are read by key; with no names, every service is read.
 func (s *ServiceImpl) VisibleServices(ctx context.Context, accountID, principal string, names []string) ([]*ec2.ServiceDetail, error) {
-	if s.checkRead(ctx) != nil {
-		return nil, nil //nolint:nilerr // a closed feature has no services to show
-	}
 	var all []*ServiceRecord
 	var err error
 	if len(names) > 0 {

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -271,8 +270,8 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 	if len(masterKey) == 0 {
 		return nil, fmt.Errorf("%w: master key is empty", errMigrationCopyUnavailable)
 	}
-	gatewayURL := migrationEndpoint(d.config.AWSGW.Host, d.config.AdvertiseIP)
-	s3URL := migrationEndpoint(d.config.Predastore.Host, d.config.AdvertiseIP)
+	gatewayURL := generate.NodeEndpoint(d.config.AWSGW.Host, d.config.AdvertiseIP)
+	s3URL := generate.NodeEndpoint(d.config.Predastore.Host, d.config.AdvertiseIP)
 	if gatewayURL == "" || s3URL == "" {
 		return nil, fmt.Errorf("%w: gateway or S3 endpoint unknown", errMigrationCopyUnavailable)
 	}
@@ -380,22 +379,6 @@ func (d *Daemon) migrationQuotaService(ctx context.Context, js jetstream.JetStre
 	svc := admissionquota.New(cfg.Quota, usage)
 	svc.SetOverrides(overrides)
 	return svc, nil
-}
-
-// migrationEndpoint is the https URL of a service host. A wildcard or loopback
-// bind takes the advertised address.
-func migrationEndpoint(hostPort, advertiseIP string) string {
-	host, port, err := net.SplitHostPort(hostPort)
-	if err != nil {
-		return ""
-	}
-	if ip := net.ParseIP(host); host == "" || host == "localhost" || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified())) {
-		host = advertiseIP
-	}
-	if host == "" {
-		return ""
-	}
-	return "https://" + net.JoinHostPort(host, port)
 }
 
 var (

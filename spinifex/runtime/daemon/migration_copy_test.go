@@ -137,13 +137,6 @@ func TestMigrationCopyIsOffUnlessTheNodeEnablesIt(t *testing.T) {
 	assert.False(t, d.startMigrationCopy())
 }
 
-func TestMigrationEndpointTakesTheAdvertisedAddressForAWildcardBind(t *testing.T) {
-	assert.Equal(t, "https://10.0.0.5:9999", migrationEndpoint("0.0.0.0:9999", "10.0.0.5"))
-	assert.Equal(t, "https://10.0.0.7:8443", migrationEndpoint("10.0.0.7:8443", "10.0.0.5"))
-	assert.Empty(t, migrationEndpoint("0.0.0.0:9999", ""))
-	assert.Empty(t, migrationEndpoint("nonsense", "10.0.0.5"))
-}
-
 func TestMigrationQuotaServiceReadsTheQuotaSectionOfAWSGWConfig(t *testing.T) {
 	_, nc, js := testutil.StartTestJetStream(t)
 	d := createTestDaemon(t, nc.ConnectedUrl())

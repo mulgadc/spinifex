@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/cipher"
 	"encoding/json"
+	"maps"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,6 +12,9 @@ import (
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 )
 
 const testRunID = "0123456789abcdef"
@@ -216,4 +220,40 @@ func TestARecordRefusesAPointerOfAnotherShape(t *testing.T) {
 		mutate(m)
 		require.ErrorIs(t, m.checkShape(testAccount, testMigID), ErrRecordShape, name)
 	}
+}
+
+// nodeConfig is the apply configuration of a daemon whose gateway and S3
+// services bind to bind, as the daemon derives its endpoints.
+func nodeConfig(bind, advertiseIP string) Config {
+	gw, s3 := generate.NodeEndpoint(bind+":9999", advertiseIP), generate.NodeEndpoint(bind+":8443", advertiseIP)
+	return Config{Region: "ap-southeast-2", Endpoints: generate.Endpoints{EC2: gw, ELBv2: gw, IAM: gw, STS: gw, S3: s3},
+		GuestS3Endpoint: s3, CAPEM: []byte("ca")}
+}
+
+// Two daemons with different advertised addresses make projects with the
+// same digest. A change to any other project file changes it.
+func TestTheProjectDigestIsTheSameOnEachNode(t *testing.T) {
+	a := &Assessment{Map: &discover.Map{}, Summary: &discover.Summary{}}
+	project := func(cfg Config) map[string][]byte {
+		p, err := GenerateProject(cfg, a, testAccount, testMigID)
+		require.NoError(t, err)
+		p.Files["copy-results.auto.tfvars.json"] = generate.CopyResultsFile(generate.CopyResults{})
+		return p.Files
+	}
+	one, two := project(nodeConfig("0.0.0.0", "10.0.0.5")), project(nodeConfig("127.0.0.1", "10.0.0.6"))
+	require.NotEqual(t, one[generate.EndpointsFile], two[generate.EndpointsFile])
+	require.Contains(t, string(two[generate.EndpointsFile]), "https://10.0.0.6:9999")
+	assert.Equal(t, projectDigest(one), projectDigest(two))
+
+	for name := range one {
+		if name == generate.EndpointsFile {
+			continue
+		}
+		changed := maps.Clone(one)
+		changed[name] = append(bytes.Clone(changed[name]), ' ')
+		assert.NotEqual(t, projectDigest(one), projectDigest(changed), name)
+	}
+	extra := maps.Clone(one)
+	extra["extra.tf"] = nil
+	assert.NotEqual(t, projectDigest(one), projectDigest(extra))
 }

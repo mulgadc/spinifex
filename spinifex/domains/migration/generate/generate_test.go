@@ -33,7 +33,7 @@ func TestGenerateShop(t *testing.T) {
 	_, p := shop(t)
 	main := string(p.Files["main.tf"])
 
-	assert.Contains(t, main, `ec2   = "https://192.0.2.15:9999"`)
+	assert.Contains(t, main, `ec2   = var.spinifex_endpoints.ec2`)
 	assert.Contains(t, main, `ami                    = var.copy_results.root_ami["aws_instance.shop_web_1"]`)
 	assert.Contains(t, main, "import {\n  to = aws_ebs_volume.shop_db_data\n  id = var.copy_results.volumes[\"aws_ebs_volume.shop_db_data\"]\n}")
 	assert.Contains(t, main, "import {\n  to = aws_s3_bucket.shop_assets\n  id = \"shop-assets\"\n}")
@@ -61,6 +61,41 @@ func TestGenerateKeepsTheSelectorOutOfMainTF(t *testing.T) {
 	main := string(p.Files["main.tf"])
 	assert.NotContains(t, main, "null_resource")
 	assert.NotContains(t, main, "Project=shop")
+}
+
+// The node URLs are only in the endpoints file, so a project made on two
+// nodes differs in that file alone. The file holds the endpoints only.
+func TestGenerateKeepsTheNodeEndpointsOutOfTheProject(t *testing.T) {
+	m := discovertest.Shop()
+	discover.Assess(m, discover.Destination{AccountID: "444455556666", AvailabilityZones: []string{"ap-southeast-2a"}})
+	on := func(bind, advertise string) *generate.Project {
+		gw, s3 := generate.NodeEndpoint(bind+":9999", advertise), generate.NodeEndpoint(bind+":8443", advertise)
+		o := opts()
+		o.Endpoints, o.GuestS3Endpoint = generate.Endpoints{EC2: gw, ELBv2: gw, IAM: gw, STS: gw, S3: s3}, s3
+		p, err := generate.Generate(m, o)
+		require.NoError(t, err)
+		return p
+	}
+	a, b := on("0.0.0.0", "10.0.0.5"), on("127.0.0.1", "10.0.0.6")
+	for name, body := range a.Files {
+		if name == generate.EndpointsFile {
+			continue
+		}
+		assert.Equal(t, string(body), string(b.Files[name]), name)
+		assert.NotContains(t, string(body), "10.0.0.5", name)
+	}
+	assert.Len(t, b.Files, len(a.Files))
+	assert.JSONEq(t, `{"spinifex_endpoints":{"ec2":"https://10.0.0.6:9999","elbv2":"https://10.0.0.6:9999",
+		"iam":"https://10.0.0.6:9999","sts":"https://10.0.0.6:9999","s3":"https://10.0.0.6:8443"}}`, string(b.Files[generate.EndpointsFile]))
+}
+
+func TestNodeEndpointTakesTheAdvertisedAddressForAWildcardBind(t *testing.T) {
+	assert.Equal(t, "https://10.0.0.5:9999", generate.NodeEndpoint("0.0.0.0:9999", "10.0.0.5"))
+	assert.Equal(t, "https://10.0.0.5:9999", generate.NodeEndpoint("127.0.0.1:9999", "10.0.0.5"))
+	assert.Equal(t, "https://10.0.0.5:9999", generate.NodeEndpoint("localhost:9999", "10.0.0.5"))
+	assert.Equal(t, "https://10.0.0.7:8443", generate.NodeEndpoint("10.0.0.7:8443", "10.0.0.5"))
+	assert.Empty(t, generate.NodeEndpoint("0.0.0.0:9999", ""))
+	assert.Empty(t, generate.NodeEndpoint("nonsense", "10.0.0.5"))
 }
 
 func TestGenerateKeepsARetainedRoot(t *testing.T) {

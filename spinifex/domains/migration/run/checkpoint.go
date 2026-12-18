@@ -17,6 +17,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 )
 
 // Bounds of the private apply objects and of what a worker returns.
@@ -274,9 +275,13 @@ func lockVersion(lock []byte) string {
 }
 
 // projectDigest is the sha256 over the sorted names and body digests of files.
+// The endpoints file differs on each node, so it is not part of the digest.
 func projectDigest(files map[string][]byte) string {
 	h := sha256.New()
 	for _, n := range slices.Sorted(maps.Keys(files)) {
+		if n == generate.EndpointsFile {
+			continue
+		}
 		fmt.Fprintf(h, "%s\x00%s\n", n, digestOf(files[n]))
 	}
 	return hex.EncodeToString(h.Sum(nil))

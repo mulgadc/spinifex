@@ -265,6 +265,8 @@ func (e *Executor) Scan(ctx context.Context) {
 			e.startApply(ctx, all[i].AccountID, all[i].MigrationID, all[i].ClaimEpoch)
 		case all[i].applyLeaseEnded(e.now()):
 			e.fenceApply(ctx, &all[i])
+		case all[i].releasable():
+			e.releaseHeld(ctx, &all[i])
 		}
 	}
 }

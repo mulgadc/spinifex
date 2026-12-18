@@ -178,6 +178,13 @@ func (m *Migration) takeoverReady(now time.Time) bool {
 	return m.applyLeaseEnded(now) && m.applyBase() == ""
 }
 
+// releasable is true for a hold whose job recorded no effect, so a retry
+// cannot repeat a change.
+func (m *Migration) releasable() bool {
+	return m.Role != nil && !m.DeleteRequested && m.Status == StatusRunning && m.CopyState == CopyCopied &&
+		m.ApplyState == ApplyHeld && m.ClaimEpoch > 0 && m.noEffect()
+}
+
 // claimApply makes node the apply holder with a new epoch. The apply is held
 // when what is recorded does not show its effects.
 func (m *Migration) claimApply(node string, now time.Time) (held bool) {

@@ -105,14 +105,16 @@ type ValidationError struct {
 }
 
 // Violation is one value that failed one constraint. Constraint is the text
-// that follows "Member must". OmitValue leaves the value out of the message,
-// as AWS does for a list whose members failed; Null reports a required member
-// the request left out as "Value null", provisionally until characterised
-// against AWS.
+// that follows "Member must", or with Predicate set the text that follows
+// "Member ", as in AWS's "Member is not a valid resourceType". OmitValue
+// leaves the value out of the message, as AWS does for a list whose members
+// failed; Null reports a required member the request left out as "Value
+// null", provisionally until characterised against AWS.
 type Violation struct {
 	Value      string
 	Location   string
 	Constraint string
+	Predicate  bool
 	OmitValue  bool
 	Null       bool
 }
@@ -131,7 +133,11 @@ func (e *ValidationError) Error() string {
 		case v.Null:
 			value = "Value null"
 		}
-		parts[i] = value + " at '" + v.Location + "' failed to satisfy constraint: Member must " + v.Constraint
+		member := "Member must " + v.Constraint
+		if v.Predicate {
+			member = "Member " + v.Constraint
+		}
+		parts[i] = value + " at '" + v.Location + "' failed to satisfy constraint: " + member
 	}
 	return head + strings.Join(parts, "; ")
 }

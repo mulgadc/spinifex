@@ -50,15 +50,22 @@ func TestTagActionErrors(t *testing.T) {
 
 	r := a.call(t, awsapi.OpListTagsForResource, map[string]any{"ResourceType": "Parameter", "ResourceId": "/missing"})
 	assert.Equal(t, "InvalidResourceId", r.errorType)
+	assert.Contains(t, r.body, "message")
+	assert.Empty(t, r.body["message"], "AWS sends InvalidResourceId with an empty message")
 
 	r = a.call(t, awsapi.OpListTagsForResource, map[string]any{"ResourceType": "Document", "ResourceId": "/t"})
-	assert.Equal(t, "InvalidResourceType", r.errorType)
+	assert.Equal(t, "InvalidResourceId", r.errorType, "AWS finds no Document by a parameter's name")
 
-	r = a.call(t, awsapi.OpListTagsForResource, map[string]any{"ResourceType": "Bogus"})
+	r = a.call(t, awsapi.OpListTagsForResource, map[string]any{"ResourceType": "Bogus", "ResourceId": "/t"})
 	assert.Equal(t, "ValidationException", r.errorType)
-	assert.Equal(t, "2 validation errors detected: Value null at 'resourceId' failed to satisfy constraint: Member must not be null; "+
-		"Value 'Bogus' at 'resourceType' failed to satisfy constraint: Member must satisfy enum value set: "+
-		"[Document, ManagedInstance, MaintenanceWindow, Parameter, PatchBaseline, OpsItem, OpsMetadata, Automation, Association, CloudConnector]", r.message)
+	assert.Equal(t, "1 validation error detected: Value at 'resourceType' failed to satisfy constraint: Member is not a valid resourceType", r.message)
+
+	r = a.call(t, awsapi.OpListTagsForResource, map[string]any{"ResourceType": "Parameter", "ResourceId": "arn:aws:ssm:ap-southeast-2:111122223333:parameter/t"})
+	require.Equal(t, http.StatusOK, r.status, r.message)
+	assert.Equal(t, []any{}, r.body["TagList"], "an ARN names the parameter")
+
+	r = a.call(t, awsapi.OpListTagsForResource, map[string]any{"ResourceType": "Parameter", "ResourceId": "arn:aws:ssm:us-east-1:111122223333:parameter/t"})
+	assert.Equal(t, "InvalidResourceId", r.errorType, "another Region's ARN names nothing")
 
 	r = a.call(t, awsapi.OpRemoveTagsFromResource, map[string]any{"ResourceType": "Parameter", "ResourceId": "/t", "TagKeys": []string{""}})
 	assert.Equal(t, "ValidationException", r.errorType)
@@ -70,6 +77,8 @@ func TestTagActionErrors(t *testing.T) {
 	}
 	r = a.call(t, awsapi.OpAddTagsToResource, map[string]any{"ResourceType": "Parameter", "ResourceId": "/t", "Tags": tags})
 	assert.Equal(t, "TooManyTagsError", r.errorType)
+	assert.Contains(t, r.body, "message")
+	assert.Empty(t, r.body["message"])
 
 	r = a.call(t, awsapi.OpAddTagsToResource, map[string]any{"ResourceType": "Parameter", "ResourceId": "/t", "Tags": []map[string]string{{"Key": "bad key!"}}})
 	assert.Equal(t, "ValidationException", r.errorType)

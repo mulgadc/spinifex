@@ -12,15 +12,32 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 )
 
-// resourceTypes are the ResourceType values the tag actions accept, in the
-// reference's order, which AWS's own listing order is provisionally assumed
-// to follow until characterised against AWS. Spinifex serves only
-// Parameter; the rest are refused as InvalidResourceType.
+// resourceTypes are the ResourceType values the tag actions accept. Spinifex
+// serves only Parameter; the rest name no resource here, so they are refused
+// as InvalidResourceId, as AWS refused a Document type given a parameter's
+// name on 2026-12-19:
+//
+//	aws ssm list-tags-for-resource --region ap-southeast-2 --resource-type Document --resource-id /test/t
+//
+// failed with InvalidResourceId and an empty message, while the parameter
+// /test/t existed. Any other ResourceType fails the shape check with
+// invalidResourceTypeConstraint.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_AddTagsToResource.html.
 var resourceTypes = []string{"Document", "ManagedInstance", "MaintenanceWindow", "Parameter", "PatchBaseline", "OpsItem", "OpsMetadata", "Automation", "Association", "CloudConnector"}
 
 const resourceTypeParameter = "Parameter"
+
+// invalidResourceTypeConstraint is how AWS reports a ResourceType outside
+// resourceTypes: with no value quoted and none of the enum listed. It was
+// captured from real AWS in ap-southeast-2 on 2026-12-19:
+//
+//	aws ssm list-tags-for-resource --region ap-southeast-2 --resource-type Bogus --resource-id /test/t
+//
+// failed with:
+//
+//	1 validation error detected: Value at 'resourceType' failed to satisfy constraint: Member is not a valid resourceType
+const invalidResourceTypeConstraint = "is not a valid resourceType"
 
 // maxTagsPerRequest is the most tags one AddTagsToResource call takes.
 const maxTagsPerRequest = 1000
@@ -46,17 +63,31 @@ func (in resourceInput) violations(mid func([]ssm.Violation) []ssm.Violation) []
 	if in.ResourceType == nil {
 		vs = append(vs, nullViolation("resourceType"))
 	} else if !slices.Contains(resourceTypes, *in.ResourceType) {
-		vs = append(vs, ssm.Violation{Value: *in.ResourceType, Location: "resourceType", Constraint: "satisfy enum value set: [" + strings.Join(resourceTypes, ", ") + "]"})
+		vs = append(vs, ssm.Violation{Location: "resourceType", Constraint: invalidResourceTypeConstraint, Predicate: true, OmitValue: true})
 	}
 	return vs
 }
 
 // parameter returns the parameter the resource names, after the shape check.
-// A type other than Parameter is InvalidResourceType, and a name with no
-// parameter behind it InvalidResourceId.
-func (in resourceInput) parameter() (string, error) {
+// A type other than Parameter, or a name with no parameter behind it, is
+// InvalidResourceId. The name may be the parameter's ARN, as real AWS in
+// ap-southeast-2 accepted on 2026-12-19 (account shown as 111122223333):
+//
+//	aws ssm list-tags-for-resource --region ap-southeast-2 --resource-type Parameter --resource-id arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/t
+//
+// listed /test/t's tags. The ListTagsForResource run is the one captured;
+// AddTagsToResource and RemoveTagsFromResource are assumed to accept an ARN
+// the same way, provisionally until characterised against AWS.
+func (in resourceInput) parameter(inv dispatch.Invocation) (string, error) {
 	if *in.ResourceType != resourceTypeParameter {
-		return "", errors.New(awserrors.ErrorSSMInvalidResourceType)
+		return "", errors.New(awserrors.ErrorSSMInvalidResourceID)
+	}
+	if strings.HasPrefix(*in.ResourceID, "arn:") {
+		name, sel, err := ssm.ParseReference(inv.Region, inv.AccountID, *in.ResourceID)
+		if err != nil || sel != (ssm.Selector{}) {
+			return "", errors.New(awserrors.ErrorSSMInvalidResourceID)
+		}
+		return name, nil
 	}
 	name, err := deletableName(*in.ResourceID)
 	if errors.Is(err, ssm.ErrNameHasSpaces) {
@@ -89,8 +120,8 @@ type addTagsInput struct {
 
 // addTagsToResource adds tags to a parameter, replacing the value of a key it
 // already carries. A parameter can carry at most 50 tags; past that the call
-// is TooManyTagsError with the reference's message, provisionally until
-// characterised against AWS.
+// is TooManyTagsError with an empty message, as AWS sends it; see
+// errorLookupByService.
 func addTagsToResource(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in addTagsInput
 	if err := decode(body, &in); err != nil {
@@ -112,7 +143,7 @@ func addTagsToResource(d Deps, w http.ResponseWriter, inv dispatch.Invocation, b
 	if err := validationErr(vs); err != nil {
 		return err
 	}
-	name, err := in.parameter()
+	name, err := in.parameter(inv)
 	if err != nil {
 		return err
 	}
@@ -150,7 +181,7 @@ func removeTagsFromResource(d Deps, w http.ResponseWriter, inv dispatch.Invocati
 	if err := validationErr(vs); err != nil {
 		return err
 	}
-	name, err := in.parameter()
+	name, err := in.parameter(inv)
 	if err != nil {
 		return err
 	}
@@ -172,9 +203,9 @@ type tagOut struct {
 	Value string `json:"Value"`
 }
 
-// listTagsForResource returns a parameter's tags, sorted by key,
-// provisionally until characterised against AWS: the store keeps them as a
-// map and AWS documents no order.
+// listTagsForResource returns a parameter's tags, sorted by key, as real AWS
+// in ap-southeast-2 listed them on 2026-12-19: tags added as b, a, c were
+// listed a, b, c.
 func listTagsForResource(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in resourceInput
 	if err := decode(body, &in); err != nil {
@@ -183,7 +214,7 @@ func listTagsForResource(d Deps, w http.ResponseWriter, inv dispatch.Invocation,
 	if err := validationErr(in.violations(func(vs []ssm.Violation) []ssm.Violation { return vs })); err != nil {
 		return err
 	}
-	name, err := in.parameter()
+	name, err := in.parameter(inv)
 	if err != nil {
 		return err
 	}

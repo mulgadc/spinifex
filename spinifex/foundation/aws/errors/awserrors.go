@@ -859,8 +859,21 @@ var errorLookupByService = withNeutralValidationMessages(map[string]map[string]E
 	// and delete-parameter on a missing name failed the same way on
 	// 2026-12-18. The other actions that return it are assumed to match,
 	// provisionally until characterised against AWS.
+	//
+	// InvalidResourceId and TooManyTagsError come with an empty message too,
+	// as the tag actions returned them on 2026-12-19:
+	//
+	//	aws ssm list-tags-for-resource --region ap-southeast-2 --resource-type Parameter --resource-id /test/missing
+	//	aws ssm add-tags-to-resource --region ap-southeast-2 --resource-type Parameter --resource-id /test/t --tags Key=k1,Value=v ... Key=k50,Value=v
+	//
+	// failed with "An error occurred (InvalidResourceId) when calling the
+	// ListTagsForResource operation:" and "An error occurred
+	// (TooManyTagsError) when calling the AddTagsToResource operation:", the
+	// second on a parameter already carrying three tags.
 	"ssm": {
 		ErrorSSMParameterNotFound: {HTTPCode: 400, Message: ""},
+		ErrorSSMInvalidResourceID: {HTTPCode: 400, Message: ""},
+		ErrorSSMTooManyTagsError:  {HTTPCode: 400, Message: ""},
 	},
 	// Route 53 throttles with a 400, not the 503 the shared entry carries.
 	"route53": {

@@ -32,6 +32,7 @@ func ownerTags(addr string) map[string]string {
 }
 
 func TestExecutorCopiesAWholeMigration(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	h.executor("node-a").Scan(t.Context())
@@ -55,6 +56,7 @@ func TestExecutorCopiesAWholeMigration(t *testing.T) {
 }
 
 func TestExecutorOnlyOneOfTwoClaims(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	var wg sync.WaitGroup
@@ -70,6 +72,7 @@ func TestExecutorOnlyOneOfTwoClaims(t *testing.T) {
 }
 
 func TestTakeoverOfClaimedRecordWithNoPlanGeneratesIt(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request(func(m *Migration) {
 		m.CopyState, m.ClaimNode, m.ClaimEpoch = CopyClaimed, "node-old", 1
@@ -86,6 +89,7 @@ func TestTakeoverOfClaimedRecordWithNoPlanGeneratesIt(t *testing.T) {
 }
 
 func TestTakeoverOfCopyingRecordKeepsStoredPlan(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
 	h.aws.snaps["snap-old"] = true
@@ -102,6 +106,7 @@ func TestTakeoverOfCopyingRecordKeepsStoredPlan(t *testing.T) {
 }
 
 func TestResumeRewritesWritingVolumeFromBlockZero(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
 	h.aws.snaps["snap-old"] = true
@@ -127,6 +132,7 @@ func TestResumeRewritesWritingVolumeFromBlockZero(t *testing.T) {
 // A restart after the close was recorded and before the volume was completed
 // does not ask the old node to close the export again: the old node has none.
 func TestResumeAfterARecordedCloseDoesNotCloseAgain(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
 	h.aws.snaps["snap-old"] = true
@@ -147,6 +153,7 @@ func TestResumeAfterARecordedCloseDoesNotCloseAgain(t *testing.T) {
 // A daemon stop during the close of the previous holder's export does not
 // lose the close: the record shows it, so a later resume does not ask again.
 func TestResumeRecordsThePreviousHoldersCloseAfterAStop(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
 	h.aws.snaps["snap-old"] = true
@@ -182,6 +189,7 @@ func TestResumeRecordsThePreviousHoldersCloseAfterAStop(t *testing.T) {
 }
 
 func TestResumeRetainsWritingVolumeWhenSourceSnapshotIsGone(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
 	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
@@ -198,6 +206,7 @@ func TestResumeRetainsWritingVolumeWhenSourceSnapshotIsGone(t *testing.T) {
 }
 
 func TestResumeRetainsVolumeWhenOldNodeDoesNotConfirmClose(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
 	h.aws.snaps["snap-old"] = true
@@ -217,6 +226,7 @@ func TestResumeRetainsVolumeWhenOldNodeDoesNotConfirmClose(t *testing.T) {
 }
 
 func TestResumeRetainsVolumeWithoutCreatorTags(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.vols.add("vol-old", "creating", map[string]string{TagKey: testMigID})
 	h.aws.snaps["snap-old"] = true
@@ -232,6 +242,7 @@ func TestResumeRetainsVolumeWithoutCreatorTags(t *testing.T) {
 }
 
 func TestCrashAfterReleaseGoesOnToImageWithNoSecondWrite(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.vols.add("vol-old", "available", ownerTags("aws_instance.web"))
 	h.aws.snaps["snap-old"] = true
@@ -249,6 +260,7 @@ func TestCrashAfterReleaseGoesOnToImageWithNoSecondWrite(t *testing.T) {
 }
 
 func TestImageKeepsTheSourceBootModeAndRootRetention(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		bootMode string
 		keep     bool
@@ -275,6 +287,7 @@ func TestImageKeepsTheSourceBootModeAndRootRetention(t *testing.T) {
 }
 
 func TestImagedVolumeFindsItsAMIInsteadOfRegisteringAnother(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.vols.add("vol-old", "available", ownerTags("aws_instance.web"))
 	v := h.volumeCopy("aws_instance.web", "vol-src1", true, func(v *VolumeCopy) {
@@ -292,13 +305,16 @@ func TestImagedVolumeFindsItsAMIInsteadOfRegisteringAnother(t *testing.T) {
 }
 
 func TestImageReuseNeedsOwnerAndRootSnapshot(t *testing.T) {
+	t.Parallel()
 	v := func(inst string) VolumeCopy {
 		return VolumeCopy{CopyItem: generate.CopyItem{Address: "aws_instance." + inst, InstanceID: inst, InstanceName: "web", Root: true}}
 	}
 	t.Run("two instances with one display name get two names", func(t *testing.T) {
+		t.Parallel()
 		assert.NotEqual(t, imageName(v("i-aaa"), testMigID), imageName(v("i-bbb"), testMigID))
 	})
 	t.Run("the name stays within the registration limit", func(t *testing.T) {
+		t.Parallel()
 		long := v("i-aaa")
 		long.InstanceName = strings.Repeat("n", 200)
 		long.InstanceID = "i-" + strings.Repeat("a", 150)
@@ -314,6 +330,7 @@ func TestImageReuseNeedsOwnerAndRootSnapshot(t *testing.T) {
 		"an image of another owner":          {fakeImage{id: "ami-foreign", snapshot: "snap-1", owner: "999999999999"}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			h.loc.images[imageName(v("i-aaa"), testMigID)] = tc.img
 			tk := &task{e: h.executor("node-a"), id: testMigID, dst: LocalClients{EC2: h.loc, S3: h.loc}}
@@ -327,7 +344,9 @@ func TestImageReuseNeedsOwnerAndRootSnapshot(t *testing.T) {
 }
 
 func TestCopyDeniedCallerAllocatesNoVolume(t *testing.T) {
+	t.Parallel()
 	t.Run("iam", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		h.loc.dryRunErr = &smithy.GenericAPIError{Code: "UnauthorizedOperation"}
 		h.request()
@@ -337,6 +356,7 @@ func TestCopyDeniedCallerAllocatesNoVolume(t *testing.T) {
 		assert.Equal(t, 0, h.vols.createdCount())
 	})
 	t.Run("quota", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		h.quota = fakeQuota{err: errors.New("VolumeLimitExceeded")}
 		h.request()
@@ -350,6 +370,7 @@ func TestCopyDeniedCallerAllocatesNoVolume(t *testing.T) {
 }
 
 func TestBucketRunningAtTakeoverFailsWithoutNewWrites(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.resumed()
 	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
@@ -368,6 +389,7 @@ func TestBucketRunningAtTakeoverFailsWithoutNewWrites(t *testing.T) {
 }
 
 func TestBucketAlreadyOwnedFailsTheBucket(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.plan.CopyPlan = []generate.CopyItem{{Address: "aws_s3_bucket.b", SourceBucket: "b"}}
 	h.aws.buckets["b"] = map[string][]byte{"k": []byte("v")}
@@ -382,6 +404,7 @@ func TestBucketAlreadyOwnedFailsTheBucket(t *testing.T) {
 }
 
 func TestBucketCopySucceeds(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.plan.CopyPlan = []generate.CopyItem{{Address: "aws_s3_bucket.b", SourceBucket: "b"}}
 	h.aws.buckets["b"] = map[string][]byte{"k": []byte("hello"), "j": []byte("world")}
@@ -395,6 +418,7 @@ func TestBucketCopySucceeds(t *testing.T) {
 }
 
 func TestADR0003S7_CopyNeverDeletesTargets(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	gate := &blockGate{pass: 1, blocked: make(chan struct{}, 1)}
@@ -437,6 +461,7 @@ func TestADR0003S7_CopyNeverDeletesTargets(t *testing.T) {
 }
 
 func TestGuardRefusesWriteAfterFence(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	ex := h.executor("node-a")
 	tk := &task{e: ex, node: "node-a", epoch: 1}
@@ -453,6 +478,7 @@ func TestGuardRefusesWriteAfterFence(t *testing.T) {
 }
 
 func TestGuardStopsHolderWhoseEpochChanged(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	tk := &task{e: h.executor("node-a"), node: "node-a", epoch: 1}
 	tk.ctx, tk.cancel = context.WithCancelCause(t.Context())
@@ -464,6 +490,7 @@ func TestGuardStopsHolderWhoseEpochChanged(t *testing.T) {
 }
 
 func TestHolderThatLostTheClaimWritesNothing(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request(func(m *Migration) {
 		m.CopyState, m.ClaimNode, m.ClaimEpoch, m.PlanStored = CopyCopying, "node-b", 2, true
@@ -477,6 +504,7 @@ func TestHolderThatLostTheClaimWritesNothing(t *testing.T) {
 }
 
 func TestRunClaimsARecordThatArrivesWhileItWatches(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	ex := h.executor("node-a")
 	ex.ScanEvery = time.Hour
@@ -496,6 +524,7 @@ func TestRunClaimsARecordThatArrivesWhileItWatches(t *testing.T) {
 }
 
 func TestFirstClaimWaitsForAnExecutorOfTheVolumeZone(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	foreign := h.executor("node-x")
@@ -512,6 +541,7 @@ func TestFirstClaimWaitsForAnExecutorOfTheVolumeZone(t *testing.T) {
 }
 
 func TestWorkloadAcrossZonesFailsInsteadOfWaiting(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.plan.CopyPlan[1].AZ = "az2"
 	h.request()
@@ -524,6 +554,7 @@ func TestWorkloadAcrossZonesFailsInsteadOfWaiting(t *testing.T) {
 }
 
 func TestForeignZoneNodeMakesThePlanOnce(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	foreign := h.executor("node-x")
@@ -536,6 +567,7 @@ func TestForeignZoneNodeMakesThePlanOnce(t *testing.T) {
 }
 
 func TestStaleFlushNeverErasesTheStoredPlan(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request(func(m *Migration) {
 		m.CopyState, m.ClaimNode, m.ClaimEpoch = CopyClaimed, "node-a", 1
@@ -586,6 +618,7 @@ func (s *slowBlocks) WriteAt(p []byte, _ int64) (int, error) {
 }
 
 func TestQueuedBlockWriteIsRefusedAfterTheGuardStops(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	tk := &task{e: h.executor("node-a"), node: "node-a", epoch: 1}
 	tk.ctx, tk.cancel = context.WithCancelCause(t.Context())
@@ -610,6 +643,7 @@ func TestQueuedBlockWriteIsRefusedAfterTheGuardStops(t *testing.T) {
 }
 
 func TestDeleteStopWithAnUnconfirmedExportIsNotDrained(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	h.exp.failNode["node-a"] = errors.New("node unreachable")
@@ -647,6 +681,7 @@ func TestDeleteStopWithAnUnconfirmedExportIsNotDrained(t *testing.T) {
 }
 
 func TestDeleteDuringNegotiationStillClosesTheExport(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	entered := make(chan struct{}, 1)
@@ -690,6 +725,7 @@ func TestDeleteDuringNegotiationStillClosesTheExport(t *testing.T) {
 }
 
 func TestUnreadablePlacementLeavesTheClaimToTheNextScan(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	require.NoError(t, h.store.KV.Delete(t.Context(), assessmentKey(testAccount, "asmt-1")))
@@ -704,6 +740,7 @@ func TestUnreadablePlacementLeavesTheClaimToTheNextScan(t *testing.T) {
 }
 
 func TestWrongZoneAfterTheClaimReleasesTheClaim(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	foreign := h.executor("node-x")
@@ -721,6 +758,7 @@ func TestWrongZoneAfterTheClaimReleasesTheClaim(t *testing.T) {
 }
 
 func TestDeleteStopOnlyWaitsForAnExportThatMayBeOpen(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		step       string
 		open       bool
@@ -732,6 +770,7 @@ func TestDeleteStopOnlyWaitsForAnExportThatMayBeOpen(t *testing.T) {
 		"writing, export closed":                   {StepWriting, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			h.request(func(m *Migration) {
 				m.CopyState, m.ClaimNode, m.ClaimEpoch, m.DeleteRequested = CopyCopying, "node-a", 1, true

@@ -95,6 +95,7 @@ func reasons(r DrainReport) map[string]string {
 // Without the owner's proven seal and current IAM fence the drain changes
 // nothing.
 func TestADrainChangesNothingWithoutTheProvenSeal(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	d := h.drainer()
@@ -116,6 +117,7 @@ func TestADrainChangesNothingWithoutTheProvenSeal(t *testing.T) {
 // may still write. A stop close ends a copy whose holder is gone; an open
 // export stays open, as no close of it can be proven.
 func TestADrainMarksEveryRecordAndWaitsForTheCopies(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.migration(testAccount, "mig-req", nil)
 	h.migration(testAccount, "mig-live", func(m *Migration) {
@@ -171,6 +173,7 @@ func TestADrainMarksEveryRecordAndWaitsForTheCopies(t *testing.T) {
 // each process's own records, and keeps what it cannot prove. A later run
 // on the same node proves nothing about an earlier one.
 func TestADrainClassifiesAdmissionsByTheirProcess(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	old := h.process("node-a", "inst-old", migrationv1.RoleDaemon)
 	old.KV = stuckKV{h.kv}
@@ -240,6 +243,7 @@ func TestADrainClassifiesAdmissionsByTheirProcess(t *testing.T) {
 // A record whose payload names another account or migration, or that has no
 // copy obligation, is reported and never written.
 func TestADrainWritesNoRecordOfAnotherShape(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.migration(testAccount, "mig-legacy", func(m *Migration) { m.CopyState = "" })
 	raw, err := json.Marshal(Migration{MigrationID: "mig-wrong", AccountID: otherAccount, CopyState: CopyRequested, Status: StatusRunning})
@@ -285,6 +289,7 @@ func (f *fenceMove) AccountTermination(context.Context, string) (string, string,
 // A fence that moves during a pass stops it before its next write, and the
 // pass is never Done.
 func TestADrainStopsWhenTheFenceMovesDuringAPass(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.migration(testAccount, "mig-a", nil)
 	h.migration(testAccount, "mig-b", nil)
@@ -313,6 +318,7 @@ func TestADrainStopsWhenTheFenceMovesDuringAPass(t *testing.T) {
 // An open export whose publish has no answer, a legacy one included, holds
 // the drain, and no stop-close takes the record.
 func TestAnUnansweredPublishHoldsTheDrain(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.migration(testAccount, testMigID, func(m *Migration) {
 		m.CopyState, m.ClaimNode, m.ClaimEpoch, m.PlanStored = CopyCopying, "node-old", 4, true
@@ -336,6 +342,7 @@ func TestAnUnansweredPublishHoldsTheDrain(t *testing.T) {
 // A copy that stalled across the seal holds the drain until it sees the
 // delete request, stops and releases its admission.
 func TestADrainWaitsForAStalledCopy(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	ex := h.executor("node-a")
@@ -368,6 +375,7 @@ func TestADrainWaitsForAStalledCopy(t *testing.T) {
 // An apply that runs across the seal holds the drain until the gateway stops
 // it for the account.
 func TestADrainWaitsForAStoppedApply(t *testing.T) {
+	t.Parallel()
 	applying := make(chan struct{})
 	tf := &fnTofu{fn: func(ctx context.Context, _ string, handle func(string), args []string) error {
 		switch args[0] {
@@ -404,6 +412,7 @@ func TestADrainWaitsForAStoppedApply(t *testing.T) {
 
 // A record that cannot be read holds the drain.
 func TestAnUnreadableRecordHoldsTheDrain(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	_, err := h.kv.Put(t.Context(), migrationKey(testAccount, "mig-bad"), []byte("not json"))
 	require.NoError(t, err)
@@ -416,6 +425,7 @@ func TestAnUnreadableRecordHoldsTheDrain(t *testing.T) {
 // close it: the record keeps the export open and the drain stays blocked,
 // also after the claim expires and another executor scans.
 func TestACloseWithNoExportTornDownKeepsTheDrainBlocked(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	h.exp.failNode["node-a"] = errors.New("node node-a reported no export of volume vol-1 to close")
@@ -442,6 +452,7 @@ func TestACloseWithNoExportTornDownKeepsTheDrainBlocked(t *testing.T) {
 // answer field. The upgraded executors do not close or claim it: the volume
 // stays retained with its export open, and the account deletion stays blocked.
 func TestABaseFormatOpenExportStaysRetainedAfterTheUpgrade(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	_, err := h.kv.Put(t.Context(), migrationKey(testAccount, testMigID), []byte(`{"migrationId":"`+testMigID+`","accountId":"`+testAccount+
 		`","assessmentId":"asmt-1","connectionId":"conn-1","status":"running","phase":"copy","copyState":"copying","claimNode":"node-old",`+

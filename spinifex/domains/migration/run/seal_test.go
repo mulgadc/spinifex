@@ -56,6 +56,7 @@ func (h *harness) revision() uint64 {
 // A seal that names a stale operation or fence is refused and leaves the
 // producers open; the owner's seal closes them.
 func TestOnlyTheOwnersSealClosesTheProducers(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, _ := newService(t, h, "gw-1")
@@ -74,7 +75,9 @@ func TestOnlyTheOwnersSealClosesTheProducers(t *testing.T) {
 
 // After the seal no request or background producer writes for the account.
 func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
+	t.Parallel()
 	t.Run("StartAssessment", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		svc, _ := newService(t, h, "gw-1")
 		require.NoError(t, h.seal("op-1", 3))
@@ -84,6 +87,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		assert.Empty(t, h.keys("jobtoken.>"))
 	})
 	t.Run("StartMigration", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		completeAssessment(t, h)
 		svc, _ := newService(t, h, "gw-1")
@@ -94,6 +98,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		assert.Empty(t, h.keys("mig.>"))
 	})
 	t.Run("RetryMigration", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		completeAssessment(t, h)
 		svc, tofu := newService(t, h, "gw-1")
@@ -106,6 +111,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		assert.Equal(t, 0, tofu.count())
 	})
 	t.Run("executor claim", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		h.request()
 		rev := h.revision()
@@ -116,6 +122,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		assert.Equal(t, 0, h.vols.createdCount())
 	})
 	t.Run("apply claim", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		completeAssessment(t, h)
 		svc, tofu := newService(t, h, "gw-1")
@@ -129,6 +136,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		assert.Equal(t, 0, tofu.count())
 	})
 	t.Run("lost apply end", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		svc, _ := newService(t, h, "gw-1")
 		copiedRecord(h, func(m *Migration) { m.Phase = PhaseApply })
@@ -139,6 +147,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		assert.Equal(t, StatusRunning, h.record().Status)
 	})
 	t.Run("status and results", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		svc, _ := newService(t, h, "gw-1")
 		svc.results = &resultsWriter{store: h.store, now: h.clock.Now, interval: time.Hour, ctx: t.Context(),
@@ -175,6 +184,7 @@ func (s *stallVolumes) CreateVolumeForPreparation(ctx context.Context, in *ec2v1
 // A copy admitted before the seal stays enumerable while it stalls across
 // the seal, finishes the work it was admitted for, and then releases.
 func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	ex := h.executor("node-a")
@@ -201,6 +211,7 @@ func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
 
 // A cancelled request takes no admission and writes nothing.
 func TestACancelledStartWritesNothing(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, _ := newService(t, h, "gw-1")

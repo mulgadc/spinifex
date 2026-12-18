@@ -17,7 +17,8 @@ resources:
 
 # Oracle Linux Hosts
 
-> Install Spinifex on Oracle Linux 10.
+> [!IMPORTANT]
+> **You do not need this guide to install on Oracle Linux.** The standard installer now prepares an Oracle Linux 10.2 host: it supports SELinux in enforcing mode and creates the `br-wan` bridge. Follow [Single-Node Install](/docs/install) or [Multi-Node Install](/docs/install-multi-node). This page is no longer published, and the manual steps below are out of date.
 
 ## Table of Contents
 

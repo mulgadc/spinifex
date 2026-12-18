@@ -902,6 +902,7 @@ RT_SNAP=""
 RT_RAN=0
 RT_RC=0
 RT_FAILED=0
+RT_S3_OWNED=0
 RT_LAST_OUT=""
 RT_START=0
 
@@ -931,12 +932,13 @@ rt_spx() {
 # A bucket name per run, so the round trip never touches another client's bucket.
 rt_prepare() {
     RT_BUCKET="bkrt-$(date +%s)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
-    RT_DIR=$(mktemp -d "${HOME}/backup-roundtrip.XXXXXX")
-    RT_VOL="" RT_SIZE="" RT_SNAP="" RT_FAILED=0
+    RT_VOL="" RT_SIZE="" RT_SNAP="" RT_FAILED=0 RT_S3_OWNED=0
     RT_RAN=1
     RT_RC=1
     RT_START=$SECONDS
     echo "=== RUN   ${RT_TNAME}"
+    RT_DIR=$(mktemp -d "${HOME}/backup-roundtrip.XXXXXX") && [ -d "$RT_DIR" ] ||
+        { RT_DIR=""; rt_fail "cannot create a work directory under ${HOME}"; return 1; }
     log "  backup round trip: bucket ${RT_BUCKET}, work directory ${RT_DIR}"
 }
 
@@ -1041,6 +1043,7 @@ rt_restore() {
     rt_spx rt_spx_s3 load "$RT_DIR/s3.tar.zst"
     created=$(grep -oE 'created [0-9]+ buckets|[0-9]+ buckets created' <<<"$RT_LAST_OUT" | grep -oE '[0-9]+')
     [ "$created" = "1" ] || { rt_fail "s3 load created ${created:-no} buckets, want 1 (${RT_BUCKET})"; return 1; }
+    RT_S3_OWNED=1
     grep -q '^Loaded ' <<<"$RT_LAST_OUT" || { rt_fail "spx admin s3 load"; return 1; }
 
     log "  backup round trip: check 1, the restored volume record"
@@ -1079,20 +1082,24 @@ rt_restore() {
 # Deletes only what this run made: the volume ID, and the restored keys before a
 # DeleteBucket with no --force, which fails on any object the run did not write.
 rt_cleanup() {
-    local n key
-    if [ -n "$RT_VOL" ]; then
-        aws ec2 delete-volume --volume-id "$RT_VOL" >/dev/null 2>&1 || true
+    local n key out
+    if [ -n "$RT_VOL" ] && ! out=$(aws ec2 delete-volume --volume-id "$RT_VOL" 2>&1) &&
+        ! grep -q 'InvalidVolume.NotFound' <<<"$out"; then
+        rt_fail "cleanup cannot delete volume ${RT_VOL}: ${out}"
     fi
-    if [ -n "$RT_BUCKET" ] && [ -f "$RT_DIR/s3-copy/index.tsv" ]; then
+    # Only a bucket that this run's load created: otherwise no object is touched.
+    if [ "$RT_S3_OWNED" -eq 1 ]; then
         while IFS=$'\t' read -r n key; do
             rt_s3api delete-object --bucket "$RT_BUCKET" --key "$key" >/dev/null 2>&1 || true
         done < "$RT_DIR/s3-copy/index.tsv"
-    fi
-    if [ -n "$RT_BUCKET" ] && rt_s3api head-bucket --bucket "$RT_BUCKET" >/dev/null 2>&1; then
         rt_s3api delete-bucket --bucket "$RT_BUCKET" >/dev/null 2>&1 ||
             log "  backup round trip: bucket ${RT_BUCKET} left in place: it holds objects this run did not restore"
+    elif [ -n "$RT_BUCKET" ]; then
+        log "  backup round trip: bucket ${RT_BUCKET} not cleaned up: this run's load did not create it"
     fi
-    [ -n "$RT_DIR" ] && rm -rf "$RT_DIR"
+    case "$RT_DIR" in
+        "${HOME}"/backup-roundtrip.*) rm -rf "$RT_DIR" ;;
+    esac
 }
 
 # --- Workbook driver ---
@@ -1118,7 +1125,10 @@ run_workbook() {
 
     cd "$path"
     rm -rf .terraform terraform.tfstate* .terraform.lock.hcl
-    rt_active "$example" && rt_prepare
+    if rt_active "$example" && ! rt_prepare; then
+        cd "$SCRIPT_DIR" || return 1
+        return 1
+    fi
 
     # EKS workers run a kubelet, a container runtime and the demo pods, so the
     # smallest type the cluster offers is not enough; the workbook's own default

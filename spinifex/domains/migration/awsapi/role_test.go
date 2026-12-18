@@ -237,7 +237,7 @@ func startBody(token, roleARN string) string {
 func (f *roleFixture) jobKeys() map[string]uint64 {
 	f.t.Helper()
 	out := map[string]uint64{}
-	for _, filter := range []string{"jobtoken.>", "mig.>", "msum.>", "jobidx.>"} {
+	for _, filter := range []string{"jobtoken.>", "mig.>", "msum.>", "jobidx.>", "mretry.>"} {
 		lister, err := f.kv.ListKeysFiltered(f.t.Context(), filter)
 		require.NoError(f.t, err)
 		for k := range lister.Keys() {
@@ -471,20 +471,37 @@ func TestStartMigrationTokenMismatch(t *testing.T) {
 	assert.Equal(t, before, f.jobKeys())
 }
 
-// failedRoleJob starts a job with the role and records it as failed after a
-// complete copy, so a retry can run its plan again.
+// failedRoleJob starts a job with the role and records it as a failed daemon
+// apply after a complete copy, with the ready permit that the daemon writes.
 func (f *roleFixture) failedRoleJob() string {
 	f.t.Helper()
 	id, err := f.start(startBody("tok", f.roleARN))
 	require.NoError(f.t, err)
-	_, err = f.jobs.Store.UpdateMigration(f.t.Context(), roleAccount, id, func(m *run.Migration) error {
+	m, err := f.jobs.Store.UpdateMigration(f.t.Context(), roleAccount, id, func(m *run.Migration) error {
 		m.Status, m.Phase, m.CopyState, m.PlanStored, m.Progress = run.StatusFailed, run.PhasePlan, run.CopyCopied, true, 60
 		m.CopyResults = &generate.CopyResults{RootAMI: map[string]string{}, Volumes: map[string]string{}}
 		m.FinishedAt = 1000
+		m.ApplyState, m.ApplyGen, m.ClaimEpoch, m.ClaimNode = run.ApplyFailed, 1, 1, "node-a"
+		m.ApplyStarted, m.ApplyNode = true, run.ApplyNodeDaemon
 		return nil
 	})
 	require.NoError(f.t, err)
+	raw, err := json.Marshal(run.RetryPermit{AccountID: roleAccount, MigrationID: id, Role: *m.Role, Gen: 1,
+		State: run.PermitReady, FailedEpoch: 1})
+	require.NoError(f.t, err)
+	_, err = f.kv.Put(f.t.Context(), "mretry."+roleAccount+"."+id, raw)
+	require.NoError(f.t, err)
 	return id
+}
+
+// permitState reads the state of the retry permit of a job.
+func (f *roleFixture) permitState(id string) string {
+	f.t.Helper()
+	e, err := f.kv.Get(f.t.Context(), "mretry."+roleAccount+"."+id)
+	require.NoError(f.t, err)
+	var p run.RetryPermit
+	require.NoError(f.t, json.Unmarshal(e.Value(), &p))
+	return p.State
 }
 
 // A retry of a job with a role checks the role again. A caller that may not
@@ -543,12 +560,14 @@ func TestRetryMigrationChecksTheRoleOfTheJob(t *testing.T) {
 	t.Run("allowed", func(t *testing.T) {
 		f := newRoleFixture(t)
 		id := f.failedRoleJob()
+		before := f.jobKeys()
 		require.NoError(t, retry(f, id))
 		assert.Contains(t, f.calls, authCall{Action: "iam:PassRole", Resource: f.roleARN,
 			Keys: iampolicy.ConditionKeys{iampolicy.KeyPassedToService: migrationv1.ServicePrincipal}})
-		require.Eventually(t, func() bool {
-			m, err := f.jobs.Store.GetMigration(t.Context(), roleAccount, id)
-			return err == nil && m.Status != run.StatusRunning
-		}, 10*time.Second, 10*time.Millisecond, "the retry ends")
+		assert.Equal(t, run.PermitRequested, f.permitState(id), "the retry is recorded for the daemon")
+		after := f.jobKeys()
+		delete(before, "mretry."+roleAccount+"."+id)
+		delete(after, "mretry."+roleAccount+"."+id)
+		assert.Equal(t, before, after, "the request writes only the permit")
 	})
 }

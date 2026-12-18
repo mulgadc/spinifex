@@ -22,7 +22,6 @@ type fakeWorkers struct {
 	mu    sync.Mutex
 	runs  []string
 	args  []string
-	keys  []string
 	lives int
 	// step replaces the standard command when it is set.
 	step func(ctx context.Context, w *fakeWorker, job WorkerJob) error
@@ -111,7 +110,7 @@ func (k *keyRoles) RevokeRoleSessionKeys(_ context.Context, keys []string) error
 	k.fakeRoles.mu.Lock()
 	defer k.fakeRoles.mu.Unlock()
 	for _, key := range keys {
-		if s := k.fakeRoles.sessions[key]; s != nil {
+		if s := k.sessions[key]; s != nil {
 			s.live = false
 		}
 	}
@@ -121,6 +120,7 @@ func (k *keyRoles) RevokeRoleSessionKeys(_ context.Context, keys []string) error
 // countingAdmitter counts the releases of the admissions it gives.
 type countingAdmitter struct {
 	*accounttermination.Gate
+
 	admitted atomic.Int64
 	released atomic.Int64
 }
@@ -208,7 +208,7 @@ func TestTheDaemonClaimsAndAppliesACopiedRoleJob(t *testing.T) {
 // not claimed for apply, and an executor without workers claims nothing.
 func TestOnlyACopiedRoleJobIsClaimedForApply(t *testing.T) {
 	cases := map[string]func(*harness){
-		"no role":          func(h *harness) { copiedRecord(h) },
+		"no role": func(h *harness) { copiedRecord(h) },
 		"copy not done": func(h *harness) {
 			copiedRoleJob(h, func(m *Migration) {
 				m.CopyState, m.ClaimNode, m.ClaimEpoch = CopyCopying, "node-b", 1

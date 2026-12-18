@@ -289,7 +289,8 @@ var ErrRoleReplaced = fmt.Errorf("%w: the role of the migration was replaced", E
 
 // RetryMigration runs the plan and the apply of a failed migration again in its
 // project directory and state, with the data it already copied. A job with a
-// role checks the role again through delegate before it writes.
+// role checks the role again through delegate before it writes. A job with a
+// retry permit only records the request; the daemon applies it.
 func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID string, delegate RoleDelegate) error {
 	release, err := s.admit(ctx, p.AccountID, "retry-migration")
 	if err != nil {
@@ -301,6 +302,11 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 			release()
 		}
 	}()
+	if len(migrationID) <= maxJobIDBytes && validJobID("mig", migrationID) {
+		if handled, err := s.retryByPermit(ctx, p.AccountID, migrationID, delegate); handled {
+			return err
+		}
+	}
 	m, err := s.Store.GetMigration(ctx, p.AccountID, migrationID)
 	if err != nil {
 		return err

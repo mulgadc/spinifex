@@ -415,8 +415,16 @@ func (t *applyTask) end(err error) bool {
 			cur.ApplyState, cur.Status, cur.StatusMessage, cur.FinishedAt = ApplyFailed, StatusFailed, msg, now
 		}
 	}
-	if _, werr := t.write(ctx, true, fn); werr != nil {
+	got, werr := t.write(ctx, true, fn)
+	if werr != nil {
 		slog.ErrorContext(t.base, "migration apply: store the end", "migrationId", t.id, "err", werr)
+		return released
+	}
+	// A stopping daemon leaves the permit to the reconcile of the next scan.
+	if got.ApplyState == ApplyFailed && t.base.Err() == nil {
+		if perr := t.e.publishPermit(t.base, got); perr != nil {
+			slog.WarnContext(t.base, "migration apply: publish the retry permit", "migrationId", t.id, "err", perr)
+		}
 	}
 	return released
 }

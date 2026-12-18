@@ -185,10 +185,7 @@ func (e *Executor) Run(ctx context.Context) {
 	e.init()
 	defer e.applies.Wait()
 	poke := make(chan struct{}, 1)
-	if w, err := e.Store.WatchMigrations(ctx); err != nil {
-		slog.WarnContext(ctx, "migration copy: watch failed; scanning only", "err", err)
-	} else {
-		defer func() { _ = w.Stop() }()
+	pokeOn := func(w jetstream.KeyWatcher) {
 		go func() {
 			for range w.Updates() {
 				select {
@@ -197,6 +194,20 @@ func (e *Executor) Run(ctx context.Context) {
 				}
 			}
 		}()
+	}
+	if w, err := e.Store.WatchMigrations(ctx); err != nil {
+		slog.WarnContext(ctx, "migration copy: watch failed; scanning only", "err", err)
+	} else {
+		defer func() { _ = w.Stop() }()
+		pokeOn(w)
+	}
+	if e.Workers != nil && !e.CleanupOnly {
+		if w, err := e.Store.WatchRetryPermits(ctx); err != nil {
+			slog.WarnContext(ctx, "migration apply: permit watch failed; scanning only", "err", err)
+		} else {
+			defer func() { _ = w.Stop() }()
+			pokeOn(w)
+		}
 	}
 	every := e.ScanEvery
 	if every <= 0 {
@@ -228,6 +239,10 @@ func (e *Executor) Scan(ctx context.Context) {
 	for i := range all {
 		if ctx.Err() != nil {
 			return
+		}
+		if !e.CleanupOnly && e.Workers != nil && all[i].Role != nil &&
+			(all[i].ApplyState == ApplyFailed || all[i].ApplyState == ApplyQueued) {
+			e.reconcilePermit(ctx, &all[i])
 		}
 		switch {
 		case all[i].stopCloseDue(e.now()):

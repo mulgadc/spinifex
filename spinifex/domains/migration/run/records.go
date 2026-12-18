@@ -772,6 +772,11 @@ func (s *Store) WatchMigrations(ctx context.Context) (jetstream.KeyWatcher, erro
 	return s.KV.Watch(ctx, "mig.>", jetstream.UpdatesOnly())
 }
 
+// WatchRetryPermits reports each change of a retry permit.
+func (s *Store) WatchRetryPermits(ctx context.Context) (jetstream.KeyWatcher, error) {
+	return s.KV.Watch(ctx, "mretry.>", jetstream.UpdatesOnly())
+}
+
 // WatchMigration reports the record of one migration, then each change.
 func (s *Store) WatchMigration(ctx context.Context, accountID, id string) (jetstream.KeyWatcher, error) {
 	return s.KV.Watch(ctx, migrationKey(accountID, id))

@@ -540,3 +540,21 @@ func TestAddAndRemoveTags(t *testing.T) {
 	assert.ErrorIs(t, f.store.AddTags(ctx, acct, region, "/missing", map[string]string{"k": "v"}), ErrParameterNotFound)
 	assert.ErrorIs(t, f.store.RemoveTags(ctx, acct, region, "/missing", []string{"k"}), ErrParameterNotFound)
 }
+
+// PutParameter refuses more than 50 tags and creates nothing. This replays the
+// put-parameter call tried against real AWS on 2026-12-18; see
+// TooManyTagsOnPutMessage for the command and the error AWS returned.
+func TestPutRefusesTooManyTags(t *testing.T) {
+	f := newFixture(t)
+	tags := map[string]string{}
+	for i := range maxTagsPerParameter + 1 {
+		tags["k"+strconv.Itoa(i)] = "v"
+	}
+	_, err := f.store.Put(context.Background(), PutRequest{Account: acct, Region: region, Name: "/test/tags51", Type: "String", Value: "v", Tags: tags})
+	assert.ErrorIs(t, err, ErrTooManyTags)
+	assert.Empty(t, f.keys(t, ""))
+
+	delete(tags, "k0")
+	_, err = f.store.Put(context.Background(), PutRequest{Account: acct, Region: region, Name: "/test/tags50", Type: "String", Value: "v", Tags: tags})
+	require.NoError(t, err)
+}

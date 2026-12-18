@@ -65,7 +65,11 @@ var (
 	ErrParameterTypeRequired              = errors.New("parameter type is required on create")
 	ErrHierarchyTypeMismatch              = errors.New("parameter type cannot be changed")
 	ErrInvalidAllowedPattern              = errors.New("value does not match the allowed pattern")
-	ErrTooManyTags                        = errors.New("parameter has too many tags")
+	// ErrTooManyTags is a parameter that would carry more than
+	// maxTagsPerParameter tags. AWS answers it with a different code per
+	// action: AddTagsToResource documents TooManyTagsError, and PutParameter
+	// answers a ValidationException with TooManyTagsOnPutMessage.
+	ErrTooManyTags = errors.New("parameter has too many tags")
 	// ErrTagsWithOverwrite is a PutParameter carrying both Tags and
 	// Overwrite, which AWS refuses with a ValidationException and
 	// TagsWithOverwriteMessage, whether or not the parameter exists.
@@ -119,6 +123,24 @@ var domainErrs = append([]error{
 // and delete-parameter failed with ParameterNotFound, so the first call
 // created nothing: AWS refuses the pair whether or not the parameter exists.
 const TagsWithOverwriteMessage = "Invalid request: tags and overwrite can't be used together. To create a parameter with tags, please remove overwrite flag. To update tags for an existing parameter, please use AddTagsToResource or RemoveTagsFromResource."
+
+// TooManyTagsOnPutMessage is the message AWS sends with the
+// ValidationException for a PutParameter carrying more than
+// maxTagsPerParameter tags. The AWS reference states the 50-tag limit only for
+// AddTagsToResource, and PutParameter's Tags list allows 1000 entries, so it
+// was tried against real AWS in ap-southeast-2 on 2026-12-18:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/tags51 --type String --value v --tags $(for i in $(seq 1 51); do printf 'Key=k%d,Value=v ' $i; done)
+//
+// It failed with:
+//
+//	An error occurred (ValidationException) when calling the PutParameter
+//	operation: The parameter includes too many tags. A parameter can have a
+//	maximum of 50 tags.
+//
+// and a delete-parameter afterwards found nothing, so the call created no
+// parameter.
+const TooManyTagsOnPutMessage = "The parameter includes too many tags. A parameter can have a maximum of 50 tags."
 
 // Parameter is one version of a parameter as stored, with the fields of SSM's
 // ParameterHistory. A version record is written once and never changed;
@@ -362,6 +384,9 @@ func (s *Store) now() time.Time {
 func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 	if len(req.Tags) > 0 && req.Overwrite {
 		return Parameter{}, ErrTagsWithOverwrite
+	}
+	if len(req.Tags) > maxTagsPerParameter {
+		return Parameter{}, ErrTooManyTags
 	}
 	id := rand.Text()
 	vk := versionKey(req.Account, req.Region, id)

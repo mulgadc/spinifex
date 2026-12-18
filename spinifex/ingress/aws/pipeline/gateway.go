@@ -219,6 +219,9 @@ func (gw *Config) writeJSONError(w http.ResponseWriter, p envelope.Protocol, svc
 		if internal, own := entry.InternalErrorCode(); own && e.Code == awserrors.ErrorInternalError {
 			e.Code, e.Verbatim = internal, true
 		}
+		if p == envelope.ProtocolJSON11 && entry.ModelErrorCode(e.Code) {
+			e.Verbatim = true
+		}
 		e.QueryCode = entry.QueryErrorCode(e.Code)
 		e.Namespace = entry.ErrorNamespace(e.Code)
 	}

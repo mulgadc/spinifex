@@ -95,11 +95,15 @@ var errMarked = errors.New("delete already requested")
 var ErrRecordShape = errors.New("the record does not match its key or is not a supported record")
 
 // checkShape refuses a record whose payload names another account or
-// migration than its key, or whose copy state this build does not know.
+// migration than its key, or whose copy or apply state this build does not know.
 func (m *Migration) checkShape(accountID, id string) error {
 	known := slices.Contains([]string{CopyRequested, CopyClaimed, CopyCopying, CopyCopied, CopyFailed}, m.CopyState)
 	if m.AccountID != accountID || m.MigrationID != id || !known {
 		return fmt.Errorf("%w: migration %s of account %s", ErrRecordShape, id, accountID)
+	}
+	applyKnown := slices.Contains([]string{"", ApplyClaimed, ApplyFailed, ApplyHeld, ApplyQueued, ApplyDone}, m.ApplyState)
+	if !applyKnown || (m.ApplyState != "" && (m.Role == nil || m.ApplyGen < 1)) {
+		return fmt.Errorf("%w: apply state %q of migration %s", ErrRecordShape, m.ApplyState, id)
 	}
 	if m.Role != nil {
 		return m.Role.check(accountID, id)

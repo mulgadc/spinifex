@@ -16,6 +16,22 @@ const (
 	CopyFailed    = "failed"
 )
 
+// Apply states of a job with a role. The daemon does every transition.
+const (
+	ApplyClaimed = "claimed"
+	ApplyFailed  = "failed"
+	ApplyHeld    = "held"
+	ApplyQueued  = "queued"
+	ApplyDone    = "done"
+)
+
+// ApplyNodeDaemon is the ApplyNode of a job that the daemon applies. It is
+// never a node ID, so no gateway takes the job as its own.
+const ApplyNodeDaemon = "daemon"
+
+// msgApplyHeld is the status of an apply that stopped and cannot run again here.
+const msgApplyHeld = "The apply is held and needs an operator"
+
 // Volume copy steps.
 const (
 	StepPending  = "pending"
@@ -101,6 +117,45 @@ func (m *Migration) claim(node string, now time.Time) {
 func (m *Migration) holds(node string, epoch int64) bool {
 	return m.ClaimNode == node && m.ClaimEpoch == epoch &&
 		(m.CopyState == CopyClaimed || m.CopyState == CopyCopying)
+}
+
+// canClaimApply says whether a daemon may claim the apply of m: its copy is
+// done and no apply ran, or a retry queued the next generation.
+func (m *Migration) canClaimApply() error {
+	switch {
+	case m.Role == nil:
+		return fmt.Errorf("%w: no role", errNotClaimable)
+	case m.DeleteRequested:
+		return fmt.Errorf("%w: delete requested", errNotClaimable)
+	case m.Status != StatusRunning || m.CopyState != CopyCopied:
+		return fmt.Errorf("%w: status %q, copy state %q", errNotClaimable, m.Status, m.CopyState)
+	case m.ApplyState == "" && m.Phase == PhaseCopy, m.ApplyState == ApplyQueued:
+		return nil
+	}
+	return fmt.Errorf("%w: apply state %q", errNotClaimable, m.ApplyState)
+}
+
+// claimApply makes node the apply holder with a new epoch. A later generation
+// after a run that began to apply is held: this node cannot read its state.
+func (m *Migration) claimApply(node string, now time.Time) (held bool) {
+	m.ClaimNode = node
+	m.ClaimEpoch++
+	m.LeaseExpiresAt = ms(now.Add(leaseDuration))
+	m.ApplyGen = max(m.ApplyGen, 1)
+	m.ApplyStarted, m.ApplyNode = true, ApplyNodeDaemon
+	if m.ApplyGen > 1 && (m.Phase == PhaseApply || len(m.Started) > 0 || len(m.Applied) > 0) {
+		m.ApplyState = ApplyHeld
+		m.StatusMessage = msgApplyHeld + ": an earlier run changed resources, and this node cannot read its OpenTofu state"
+		return true
+	}
+	m.ApplyState = ApplyClaimed
+	m.Phase, m.StatusMessage, m.Progress = PhasePlan, "Planning the generated project", 60
+	return false
+}
+
+// holdsApply is true while node and epoch hold the apply claim of the record.
+func (m *Migration) holdsApply(node string, epoch int64) bool {
+	return m.ClaimNode == node && m.ClaimEpoch == epoch && m.ApplyState == ApplyClaimed
 }
 
 // renew pushes the lease end to a full lease after now.

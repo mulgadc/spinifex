@@ -32,7 +32,7 @@ not json at all
 func feed(s *Service, m *Migration, lines string, kinds map[string]generate.Planned, actions map[string]string) {
 	for l := range strings.SplitSeq(lines, "\n") {
 		if e, ok := parseEvent(l); ok {
-			s.onEvent(m, e, kinds, actions)
+			onEvent(m, e, kinds, actions)
 		}
 	}
 }

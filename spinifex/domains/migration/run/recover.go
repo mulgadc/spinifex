@@ -13,14 +13,14 @@ import (
 const recoveredImportsFile = "recovered-imports.tf"
 
 // stateAddresses lists the resources in the state of dir. A directory with no state file has none.
-func (s *Service) stateAddresses(ctx context.Context, dir string, env []string) (map[string]struct{}, error) {
+func stateAddresses(ctx context.Context, tofu Runner, dir string, env []string) (map[string]struct{}, error) {
 	have := map[string]struct{}{}
 	if _, err := os.Stat(filepath.Join(dir, "terraform.tfstate")); errors.Is(err, os.ErrNotExist) {
 		return have, nil
 	}
 	var lines []string
 	collect := func(l string) { lines = append(lines, l) }
-	if err := s.Tofu.Run(ctx, dir, env, collect, "state", "list", "-no-color"); err != nil {
+	if err := tofu.Run(ctx, dir, env, collect, "state", "list", "-no-color"); err != nil {
 		return nil, fmt.Errorf("read the OpenTofu state: %w", err)
 	}
 	for _, l := range lines {
@@ -33,7 +33,7 @@ func (s *Service) stateAddresses(ctx context.Context, dir string, env []string) 
 
 // recoverState makes an import block for each resource that the record lists as applied and the
 // state lacks, so a retry adopts it and does not create it again. The file is made again on each run.
-func (s *Service) recoverState(ctx context.Context, dir string, env []string, applied []AppliedResource, started []string) error {
+func recoverState(ctx context.Context, tofu Runner, dir string, env []string, applied []AppliedResource, started []string) error {
 	file := filepath.Join(dir, recoveredImportsFile)
 	if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("clear %s: %w", recoveredImportsFile, err)
@@ -55,7 +55,7 @@ func (s *Service) recoverState(ctx context.Context, dir string, env []string, ap
 	if len(order) == 0 && len(started) == 0 {
 		return nil
 	}
-	have, err := s.stateAddresses(ctx, dir, env)
+	have, err := stateAddresses(ctx, tofu, dir, env)
 	if err != nil {
 		return err
 	}

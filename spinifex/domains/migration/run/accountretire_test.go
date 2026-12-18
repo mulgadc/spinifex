@@ -691,6 +691,26 @@ func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
 		f.put(k, string(e.Value())+strings.Repeat(" ", maxRetryPermitBytes))
 		return k
 	}
+	record := func(mutate func(m *Migration)) func(f *retireFixture) string {
+		return func(f *retireFixture) string {
+			k := migrationKey(acct, "mig-2")
+			e, err := f.h.kv.Get(f.h.t.Context(), k)
+			require.NoError(f.h.t, err)
+			var m Migration
+			require.NoError(f.h.t, json.Unmarshal(e.Value(), &m))
+			mutate(&m)
+			raw, err := json.Marshal(m)
+			require.NoError(f.h.t, err)
+			f.put(k, string(raw))
+			return k
+		}
+	}
+	withRole := func(m *Migration) {
+		m.Role = &RoleBinding{RoleARN: "arn:aws:iam::" + acct + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-2")}
+	}
+	cases["record with an unknown apply state"] = record(func(m *Migration) { withRole(m); m.ApplyState, m.ApplyGen = "running", 1 })
+	cases["apply state without a role"] = record(func(m *Migration) { m.ApplyState, m.ApplyGen = ApplyFailed, 1 })
+	cases["apply state of generation zero"] = record(func(m *Migration) { withRole(m); m.ApplyState = ApplyFailed })
 	for name, add := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newRetireFixture(t)
@@ -723,8 +743,17 @@ func startJSON(t *testing.T, acct string, mutate func(*StartBinding)) string {
 // record with a role the same as the bare token and the record without one,
 // with and without the retry permit of the job.
 func TestAStartBindingAndARoleRecordRetireWithTheOldShapes(t *testing.T) {
-	for _, withPermit := range []bool{false, true} {
-		t.Run(fmt.Sprintf("permit=%t", withPermit), func(t *testing.T) {
+	type shape struct {
+		permit bool
+		apply  string
+	}
+	shapes := []shape{{}, {permit: true}}
+	for _, st := range []string{ApplyClaimed, ApplyFailed, ApplyHeld, ApplyQueued, ApplyDone} {
+		shapes = append(shapes, shape{permit: true, apply: st})
+	}
+	for _, sh := range shapes {
+		withPermit := sh.permit
+		t.Run(fmt.Sprintf("permit=%t,apply=%q", withPermit, sh.apply), func(t *testing.T) {
 			f := newRetireFixture(t)
 			acct := testAccount
 			role := RoleBinding{RoleARN: "arn:aws:iam::" + acct + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-3")}
@@ -732,6 +761,9 @@ func TestAStartBindingAndARoleRecordRetireWithTheOldShapes(t *testing.T) {
 			f.h.migration(acct, "mig-3", func(m *Migration) {
 				m.AssessmentID = "asmt-2"
 				m.Role = &role
+				if sh.apply != "" {
+					m.CopyState, m.ApplyState, m.ApplyGen, m.ApplyNode, m.ApplyStarted = CopyCopied, sh.apply, 1, ApplyNodeDaemon, true
+				}
 			})
 			if withPermit {
 				raw, err := encodePermit(&RetryPermit{AccountID: acct, MigrationID: "mig-3", Role: role, Gen: 2, State: PermitReady, FailedEpoch: 3})

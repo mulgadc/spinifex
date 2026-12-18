@@ -209,6 +209,9 @@ type Migration struct {
 	PlanStored      bool                  `json:"planStored,omitempty"`
 	CopyResults     *generate.CopyResults `json:"copyResults,omitempty"`
 	Role            *RoleBinding          `json:"role,omitempty"`
+	// ApplyState and ApplyGen record the daemon apply of a job with a role.
+	ApplyState string `json:"applyState,omitempty"`
+	ApplyGen   int64  `json:"applyGen,omitempty"`
 }
 
 // maxLog bounds the tofu lines a record keeps.

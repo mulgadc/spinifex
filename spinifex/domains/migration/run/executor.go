@@ -148,9 +148,16 @@ type Executor struct {
 	// CleanupOnly runs only the stop close of delete-requested copies. The
 	// executor claims nothing, so it needs no admission, session or client.
 	CleanupOnly bool
+	// Workers runs the apply of jobs with a role in isolated workers. Nil
+	// claims no apply.
+	Workers ApplyWorkers
+	// WorkDir holds the project directory of each apply run.
+	WorkDir string
 
-	slotsOnce sync.Once
-	slots     chan struct{}
+	slotsOnce  sync.Once
+	slots      chan struct{}
+	applySlots chan struct{}
+	applies    sync.WaitGroup
 	// elsewhere remembers requests whose volumes are in another zone, so a scan does not make their plan again.
 	elsewhere sync.Map
 }
@@ -165,14 +172,18 @@ func (e *Executor) now() time.Time {
 }
 
 func (e *Executor) init() {
-	e.slotsOnce.Do(func() { e.slots = make(chan struct{}, writeSlots) })
+	e.slotsOnce.Do(func() {
+		e.slots = make(chan struct{}, writeSlots)
+		e.applySlots = make(chan struct{}, applySlots)
+	})
 }
 
 // Run copies migrations until ctx ends. A watch of the migration records
 // wakes it, and a scan every ScanEvery finds what the watch missed and the
-// claims whose lease ended.
+// claims whose lease ended. It returns after every apply that it started ends.
 func (e *Executor) Run(ctx context.Context) {
 	e.init()
+	defer e.applies.Wait()
 	poke := make(chan struct{}, 1)
 	if w, err := e.Store.WatchMigrations(ctx); err != nil {
 		slog.WarnContext(ctx, "migration copy: watch failed; scanning only", "err", err)
@@ -205,7 +216,8 @@ func (e *Executor) Run(ctx context.Context) {
 }
 
 // Scan copies each migration that this executor can claim, one at a time,
-// and ends each delete-requested copy whose holder is gone.
+// ends each delete-requested copy whose holder is gone, and starts the apply
+// of each copied job with a role when it has workers.
 func (e *Executor) Scan(ctx context.Context) {
 	e.init()
 	all, err := e.Store.ListAllMigrations(ctx)
@@ -222,6 +234,8 @@ func (e *Executor) Scan(ctx context.Context) {
 			e.stopClose(ctx, all[i].AccountID, all[i].MigrationID)
 		case !e.CleanupOnly && all[i].canClaim(e.now(), e.Zone) == nil:
 			e.process(ctx, all[i].AccountID, all[i].MigrationID)
+		case !e.CleanupOnly && e.Workers != nil && all[i].canClaimApply() == nil:
+			e.startApply(ctx, all[i].AccountID, all[i].MigrationID)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/operator/host/systemd"
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationworker"
@@ -54,6 +55,6 @@ func TestTheDaemonStopCoversTheApplyWorkerDrain(t *testing.T) {
 
 	drain := workerStop + migrationworker.HelperSlack + migrationworker.EmptyWait + migrationworker.RevokeTimeout
 	assert.Equal(t, migrationworker.StopBound, drain, "the stop bound counts every step")
-	assert.LessOrEqual(t, migrationworker.StopBound+migrationCopyExitRecord, migrationCopyExitWait,
-		"the apply drain and its exit record fit in the shutdown wait")
+	assert.LessOrEqual(t, migrationworker.StopBound+run.ApplyEndRecordTimeout+accounttermination.ReleaseTimeout+migrationCopyExitRecord,
+		migrationCopyExitWait, "the apply drain, its end record, its release and the exit record fit in the shutdown wait")
 }

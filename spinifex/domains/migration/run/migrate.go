@@ -400,6 +400,9 @@ func (s *Service) prepareApply(m *Migration, results generate.CopyResults, lc lo
 // applyHere refuses a retry on a gateway that does not hold the OpenTofu
 // state of the migration.
 func (s *Service) applyHere(m *Migration) error {
+	if m.ApplyNode == ApplyNodeDaemon {
+		return refused("migration %s is applied by the daemon; retry it when its apply failed", m.MigrationID)
+	}
 	if m.ApplyStarted && m.ApplyNode != s.NodeID {
 		return refused("Retry this migration through the gateway on node %s; its OpenTofu state is there.", m.ApplyNode)
 	}
@@ -610,7 +613,7 @@ func (s *Service) followRecord(ctx context.Context, m *Migration, rev uint64) {
 		slog.WarnContext(ctx, "store migration status", "migrationId", m.MigrationID, "err", err)
 		return
 	}
-	if m.ApplyNode == s.NodeID && st.ResultsRevision < rev && s.results != nil {
+	if m.ApplyNode == s.NodeID && m.ApplyNode != ApplyNodeDaemon && st.ResultsRevision < rev && s.results != nil {
 		s.results.note(m, rev)
 	}
 }
@@ -618,7 +621,7 @@ func (s *Service) followRecord(ctx context.Context, m *Migration, rev uint64) {
 // dispatchApply acts on one record that names this gateway. atStart is true
 // for the first scan, when no apply of this process can be running.
 func (s *Service) dispatchApply(ctx context.Context, m Migration, atStart bool) {
-	if m.ApplyNode != s.NodeID || m.Status != StatusRunning {
+	if m.ApplyNode != s.NodeID || m.ApplyNode == ApplyNodeDaemon || m.Status != StatusRunning {
 		return
 	}
 	switch {
@@ -650,7 +653,7 @@ func (s *Service) startApply(ctx context.Context, m Migration) {
 		}
 	}()
 	cur, err := s.Store.UpdateMigration(ctx, m.AccountID, m.MigrationID, func(cur *Migration) error {
-		if cur.ApplyNode != s.NodeID || cur.Status != StatusRunning || cur.Phase != PhaseCopy || cur.CopyState != CopyCopied {
+		if cur.ApplyNode != s.NodeID || cur.ApplyNode == ApplyNodeDaemon || cur.Status != StatusRunning || cur.Phase != PhaseCopy || cur.CopyState != CopyCopied {
 			return errNotClaimable
 		}
 		cur.Phase, cur.StatusMessage, cur.Progress = PhasePlan, "Planning the generated project", 60
@@ -724,6 +727,39 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 	if s.Config.CAPath != "" {
 		env = append(env, "AWS_CA_BUNDLE="+s.Config.CAPath)
 	}
+	steps := tofuRun{r: r, tofu: s.Tofu, dir: dir, env: env, id: m.MigrationID, prior: prior, started: priorStarted}
+	if err := steps.run(ctx, proj); err != nil {
+		return err
+	}
+	if ep := s.endpoint(ctx, lc, src); ep != "" {
+		r.update(func(m *Migration) { m.Endpoint = ep })
+	}
+	return nil
+}
+
+// applyRecorder is the local record of an apply and its write on demand.
+type applyRecorder interface {
+	update(fn func(*Migration))
+	flushNow(ctx context.Context) error
+}
+
+func (r *applyRun) flushNow(ctx context.Context) error { return r.flush(ctx, nil) }
+
+// tofuRun is the OpenTofu command sequence of one apply, with its guards.
+// The gateway and the daemon run the same sequence.
+type tofuRun struct {
+	r       applyRecorder
+	tofu    Runner
+	dir     string
+	env     []string
+	id      string
+	prior   []AppliedResource
+	started []string
+}
+
+// run initialises the project, recovers the state, plans, refuses a plan
+// that deletes or creates again, and applies.
+func (t tofuRun) run(ctx context.Context, proj *generate.Project) error {
 	kinds := map[string]generate.Planned{}
 	for _, p := range proj.Resources {
 		kinds[p.Address] = p
@@ -734,27 +770,27 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 		if !ok {
 			return
 		}
-		r.update(func(m *Migration) { s.onEvent(m, e, kinds, actions) })
+		t.r.update(func(m *Migration) { onEvent(m, e, kinds, actions) })
 		if e.Type == "apply_start" && e.Hook != nil && actions[e.Hook.Resource.Addr] != "import" {
 			// The create may finish before the next scheduled flush, so record the start now.
-			if err := r.flush(context.WithoutCancel(ctx), nil); err != nil {
-				slog.WarnContext(ctx, "store migration apply start", "migrationId", m.MigrationID, "err", err)
+			if err := t.r.flushNow(context.WithoutCancel(ctx)); err != nil {
+				slog.WarnContext(ctx, "store migration apply start", "migrationId", t.id, "err", err)
 			}
 		}
 	}
-	if err := s.Tofu.Run(ctx, dir, env, handle, "init", "-input=false", "-no-color", "-json"); err != nil {
+	if err := t.tofu.Run(ctx, t.dir, t.env, handle, "init", "-input=false", "-no-color", "-json"); err != nil {
 		return err
 	}
-	if err := s.recoverState(ctx, dir, env, prior, priorStarted); err != nil {
+	if err := recoverState(ctx, t.tofu, t.dir, t.env, t.prior, t.started); err != nil {
 		return err
 	}
-	r.update(func(m *Migration) { m.Plan = nil })
+	t.r.update(func(m *Migration) { m.Plan = nil })
 	clear(actions)
-	if err := s.Tofu.Run(ctx, dir, env, handle, "plan", "-input=false", "-no-color", "-json", "-out=tfplan"); err != nil {
+	if err := t.tofu.Run(ctx, t.dir, t.env, handle, "plan", "-input=false", "-no-color", "-json", "-out=tfplan"); err != nil {
 		return err
 	}
 	destroys, summarised := 0, false
-	r.update(func(m *Migration) {
+	t.r.update(func(m *Migration) {
 		if m.Plan != nil {
 			destroys, summarised = m.Plan.Destroy, true
 		}
@@ -765,17 +801,14 @@ func (s *Service) apply(ctx context.Context, r *applyRun, proj *generate.Project
 	if addrs := destructiveActions(actions); destroys > 0 || len(addrs) > 0 {
 		return fmt.Errorf("the saved plan would delete or replace %d resource(s) %v; no resource is changed", max(destroys, len(addrs)), addrs)
 	}
-	if dups := duplicateCreates(actions, prior); len(dups) > 0 {
+	if dups := duplicateCreates(actions, t.prior); len(dups) > 0 {
 		return fmt.Errorf("the plan would create %v again, but the record lists them as applied; no resource is changed", dups)
 	}
-	r.update(func(m *Migration) {
+	t.r.update(func(m *Migration) {
 		m.Phase, m.StatusMessage, m.Progress = PhaseApply, "Creating resources on Spinifex", 65
 	})
-	if err := s.Tofu.Run(ctx, dir, env, handle, "apply", "-input=false", "-no-color", "-json", "tfplan"); err != nil {
+	if err := t.tofu.Run(ctx, t.dir, t.env, handle, "apply", "-input=false", "-no-color", "-json", "tfplan"); err != nil {
 		return err
-	}
-	if ep := s.endpoint(ctx, lc, src); ep != "" {
-		r.update(func(m *Migration) { m.Endpoint = ep })
 	}
 	return nil
 }
@@ -821,7 +854,7 @@ func importSafe(act string) bool {
 	return false
 }
 
-func (s *Service) onEvent(m *Migration, e event, kinds map[string]generate.Planned, actions map[string]string) {
+func onEvent(m *Migration, e event, kinds map[string]generate.Planned, actions map[string]string) {
 	if e.Diagnostic != nil && e.Diagnostic.Severity == "error" {
 		m.logLine("error: " + e.Diagnostic.Summary + ": " + e.Diagnostic.Detail)
 		return

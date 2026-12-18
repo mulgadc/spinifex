@@ -33,8 +33,10 @@ const accountStatusTerminating = "TERMINATING"
 // markAttempts bounds the CAS retries of one obligation or seal write.
 const markAttempts = 5
 
-// releaseTimeout bounds the delete of one admission after its work ends.
-const releaseTimeout = 5 * time.Second
+// ReleaseTimeout bounds the delete of one admission after its work ends.
+const ReleaseTimeout = 5 * time.Second
+
+const releaseTimeout = ReleaseTimeout
 
 var (
 	// ErrSealed means the account is sealed, so no new migration work starts.

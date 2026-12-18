@@ -204,8 +204,7 @@ func TestFilterMatchesAWSCLI(t *testing.T) {
 	for _, b := range []string{filterBucket, destBucket} {
 		_, err := client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: aws.String(b)})
 		// The fixture lives for the test binary, so a repeated run finds its buckets.
-		var owned *types.BucketAlreadyOwnedByYou
-		if !errors.As(err, &owned) {
+		if _, owned := errors.AsType[*types.BucketAlreadyOwnedByYou](err); !owned {
 			require.NoError(t, err)
 		}
 	}

@@ -1,0 +1,61 @@
+# spinifex-unit-version: 1
+[Unit]
+Description=Spinifex migration worker %i
+BindsTo=spinifex-daemon.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/spx migration worker run %i
+Slice=spinifex-system.slice
+Restart=no
+# mixed: TERM to the launcher first, then KILL to the whole cgroup at the timeout
+KillMode=mixed
+TimeoutStartSec=30
+TimeoutStopSec=20
+# One UID per instance: workers cannot read each other's /proc
+DynamicUser=yes
+StateDirectory=spinifex-migration-worker/%i
+StateDirectoryMode=0700
+WorkingDirectory=%S/spinifex-migration-worker/%i
+Environment=HOME=%S/spinifex-migration-worker/%i
+UMask=0077
+BindReadOnlyPaths=/run/spinifex/migration-worker/%i:/run/spinifex-migration-worker
+InaccessiblePaths=/etc/spinifex /var/lib/spinifex /var/log/spinifex /run/spinifex -/run/dbus -/run/systemd/private -/run/openvswitch -/var/run/openvswitch -/run/ovn -/etc/ipsec.secrets -/etc/ipsec.d
+
+# No network: the daemon relays only the configured endpoints
+PrivateNetwork=yes
+RestrictNetworkInterfaces=lo
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# RG-9: zero privilege
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+KeyringMode=private
+LimitCORE=0
+MemoryMax=2G
+TasksMax=512

@@ -477,3 +477,28 @@ func TestAnOlderGatewayRefusesTheRetryOfADaemonApply(t *testing.T) {
 		require.ErrorIs(t, svc.applyHere(m), ErrRefused, "node %q refuses", node)
 	}
 }
+
+// Every record write of an apply proves the claim in its compare-and-swap,
+// also the end write and a write that no watch has stopped yet.
+func TestAnApplyWriteRefusesAClaimThatMoved(t *testing.T) {
+	h := newHarness(t)
+	e, _ := applyExecutor(t, h, "node-a")
+	copiedRoleJob(h, func(m *Migration) {
+		m.ApplyState, m.ApplyGen, m.ClaimNode, m.ClaimEpoch = ApplyClaimed, 1, "node-b", 2
+		m.ApplyNode, m.ApplyStarted, m.Phase = ApplyNodeDaemon, true, PhasePlan
+	})
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	task := &applyTask{e: e, base: t.Context(), ctx: ctx, cancel: cancel, accountID: testAccount, id: testMigID,
+		node: "node-a", epoch: 1, gen: 1, role: applyRole, m: h.record()}
+	task.update(func(m *Migration) { m.Phase, m.Progress = PhaseApply, 99 })
+	rec, st := h.revisions()
+
+	require.ErrorIs(t, task.flushNow(t.Context()), errLostClaim)
+	_, err := task.write(t.Context(), true, func(cur *Migration) { cur.ApplyState, cur.Status = ApplyFailed, StatusFailed })
+	require.ErrorIs(t, err, errLostClaim)
+
+	gotRec, gotSt := h.revisions()
+	assert.Equal(t, []uint64{rec, st}, []uint64{gotRec, gotSt}, "the old epoch writes no record and no status")
+	require.ErrorIs(t, context.Cause(ctx), errLostClaim, "the refused write stops the run")
+}

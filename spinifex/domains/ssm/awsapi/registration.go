@@ -35,8 +35,11 @@ const TargetPrefix = "AmazonSSM."
 
 // Operation names the registration dispatches.
 const (
-	OpPutParameter = "PutParameter"
-	OpGetParameter = "GetParameter"
+	OpPutParameter     = "PutParameter"
+	OpGetParameter     = "GetParameter"
+	OpGetParameters    = "GetParameters"
+	OpDeleteParameter  = "DeleteParameter"
+	OpDeleteParameters = "DeleteParameters"
 )
 
 // Parameters is the parameter store capability the actions run against.
@@ -44,6 +47,7 @@ type Parameters interface {
 	Put(ctx context.Context, req ssm.PutRequest) (ssm.Parameter, error)
 	Get(ctx context.Context, account, region, name string, sel ssm.Selector) (ssm.Parameter, error)
 	Decrypt(account, region string, p ssm.Parameter) (ssm.Parameter, error)
+	Delete(ctx context.Context, account, region, name string) error
 }
 
 var _ Parameters = (*ssm.Store)(nil)
@@ -57,8 +61,11 @@ type Deps struct {
 type handler func(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error
 
 var operations = map[string]handler{
-	OpPutParameter: putParameter,
-	OpGetParameter: getParameter,
+	OpPutParameter:     putParameter,
+	OpGetParameter:     getParameter,
+	OpGetParameters:    getParameters,
+	OpDeleteParameter:  deleteParameter,
+	OpDeleteParameters: deleteParameters,
 }
 
 // OperationNames lists every operation the registration dispatches, sorted.
@@ -154,7 +161,14 @@ func decode(body []byte, v any) error {
 // authorize reports a denial as AccessDeniedException, bare provisionally
 // until the message AWS sends is characterised.
 func authorize(inv dispatch.Invocation, action, resource string) error {
-	err := inv.Authorize(ServiceName, action, []string{resource}, nil)
+	return authorizeAll(inv, action, []string{resource})
+}
+
+// authorizeAll authorizes action on every resource at once, refusing the
+// whole request if any is denied, provisionally until characterised against
+// AWS.
+func authorizeAll(inv dispatch.Invocation, action string, resources []string) error {
+	err := inv.Authorize(ServiceName, action, resources, nil)
 	if err == nil {
 		return nil
 	}
@@ -234,6 +248,31 @@ func enumViolations(vs []ssm.Violation, value, location string, allowed ...strin
 		return vs
 	}
 	return append(vs, ssm.Violation{Value: value, Location: location, Constraint: "satisfy enum value set: [" + strings.Join(allowed, ", ") + "]"})
+}
+
+// namesViolations appends the violations of a Names list of one to ten
+// parameter names. A name outside 1 to 2048 characters is reported as one
+// failure of the whole list, listing every constraint a name carries, as AWS
+// reports a bad TagKeys entry; the wording for Names, and for a list of the
+// wrong size, is provisional until characterised against AWS.
+func namesViolations(vs []ssm.Violation, names []string, present bool) []ssm.Violation {
+	if !present {
+		return append(vs, nullViolation("names"))
+	}
+	if len(names) < 1 || len(names) > 10 {
+		limit := "less than or equal to 10"
+		if len(names) < 1 {
+			limit = "greater than or equal to 1"
+		}
+		vs = append(vs, ssm.Violation{Value: "[" + strings.Join(names, ", ") + "]", Location: "names", Constraint: "have length " + limit})
+	}
+	for _, n := range names {
+		if c := utf8.RuneCountInString(n); c < 1 || c > 2048 {
+			return append(vs, ssm.Violation{Location: "names", OmitValue: true,
+				Constraint: "satisfy constraint: [Member must have length less than or equal to 2048, Member must have length greater than or equal to 1]"})
+		}
+	}
+	return vs
 }
 
 func nullViolation(location string) ssm.Violation {

@@ -116,6 +116,9 @@ func ConverseStream(ctx context.Context, w http.ResponseWriter, accountID, model
 			return errors.New(awserrors.ErrorValidationException)
 		}
 	}
+	if err := refuseConverseRoles(input.Messages); err != nil {
+		return err
+	}
 
 	// Resolved, authorized, then checked for support here, ahead of the input
 	// guardrail, which could otherwise answer for or start an endpoint behind

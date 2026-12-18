@@ -86,6 +86,22 @@ func (rt *Router) vendorKey(ctx context.Context, accountID, provider string) (st
 	return key, nil
 }
 
+// refuseConverseRoles fails a message whose role is not user or assistant, the
+// only Converse roles, before a guardrail, admission or a provider sees it.
+func refuseConverseRoles(messages []*bedrockruntime.Message) error {
+	for _, m := range messages {
+		if m == nil {
+			return errors.New(awserrors.ErrorValidationException)
+		}
+		switch aws.StringValue(m.Role) {
+		case bedrockruntime.ConversationRoleUser, bedrockruntime.ConversationRoleAssistant:
+		default:
+			return errors.New(awserrors.ErrorValidationException)
+		}
+	}
+	return nil
+}
+
 // Converse routes modelID to its provider via the catalog. Unknown modelIds
 // and unresolvable vendors return ResourceNotFoundException; an ungranted
 // model, or a vendor with no resolvable credential, returns
@@ -136,6 +152,9 @@ func (rt *Router) Converse(ctx context.Context, accountID, modelID string, input
 	// and endpoint resolution all act on it. Assigns the named err, so the
 	// deferred closure records a rejected PT ARN the same as any other
 	// failed invocation.
+	if err = refuseConverseRoles(input.Messages); err != nil {
+		return nil, err
+	}
 	var ptAccountID string
 	ptAccountID, modelID, err = resolveInferenceTarget(ctx, accountID, modelID, rt.provisioned)
 	if err != nil {
@@ -274,6 +293,9 @@ func (rt *Router) ConverseStream(ctx context.Context, accountID, modelID string,
 	// Translate before resolve, exactly like Converse: a PT ARN is swapped
 	// for the commitment's own (account, foundation model) before catalog
 	// lookup and endpoint resolution act on it.
+	if err := refuseConverseRoles(input.Messages); err != nil {
+		return nil, err
+	}
 	ptAccountID, modelID, err := resolveInferenceTarget(ctx, accountID, modelID, rt.provisioned)
 	if err != nil {
 		return nil, err

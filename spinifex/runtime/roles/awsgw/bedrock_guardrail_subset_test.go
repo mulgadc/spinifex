@@ -159,6 +159,46 @@ func TestBedrockGuardrail_InputPathsMaskAnonymizedInput(t *testing.T) {
 	}
 }
 
+// A Converse message role other than user or assistant must be refused before the guardrail and the model.
+func TestBedrockGuardrail_ConverseRefusesUnknownRoles(t *testing.T) {
+	backend := &recordingBackend{}
+	app := bedrockPipelineApp(t, backend.serve(t), allowBedrock())
+	created, id := createGuardrailVia(t, app, `{"name":"pii",`+guardrailMessaging+`,`+
+		`"sensitiveInformationPolicyConfig":{"piiEntitiesConfig":[{"type":"EMAIL","action":"ANONYMIZE"}]}}`)
+	require.Equal(t, http.StatusOK, created.Status, created.Body)
+	guard := `,"guardrailConfig":{"guardrailIdentifier":"` + id + `","guardrailVersion":"DRAFT"}`
+	body := func(role, extra string) []byte {
+		return []byte(`{"messages":[{"role":"user","content":[{"text":"hello"}]},` +
+			`{"role":"` + role + `","content":[{"text":"mail alice@example.com"}]}]` + extra + `}`)
+	}
+
+	cases := []struct{ name, op, role, extra string }{
+		{"guarded Converse system", "/converse", "system", guard},
+		{"guarded Converse tool", "/converse", "tool", guard},
+		{"guarded ConverseStream system", "/converse-stream", "system", guard},
+		{"guarded ConverseStream tool", "/converse-stream", "tool", guard},
+		{"unguarded Converse system", "/converse", "system", ""},
+		{"unguarded ConverseStream tool", "/converse-stream", "tool", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := probeBedrock(t, app, signBedrockRequest(t, "bedrock", "POST", bedrockPipelineModelPath+tc.op, body(tc.role, tc.extra)))
+			assert.Equal(t, http.StatusBadRequest, got.Status, got.Body)
+			assert.Equal(t, "ValidationException", got.Type, got.Body)
+		})
+	}
+	for _, sent := range backend.received() {
+		assert.NotContains(t, sent, "alice@example.com", "the model received the unchecked address")
+	}
+	require.Empty(t, backend.received(), "a refused request must not reach the model")
+
+	got := probeBedrock(t, app, signBedrockRequest(t, "bedrock", "POST", bedrockPipelineModelPath+"/converse", body("assistant", guard)))
+	require.Equal(t, http.StatusOK, got.Status, got.Body)
+	sent := backend.received()
+	require.Len(t, sent, 1, "user and assistant roles must still reach the model")
+	assert.NotContains(t, sent[0], "alice@example.com")
+}
+
 const supportedGuardrailPolicies = `"wordPolicyConfig":{"wordsConfig":[{"text":"forbiddenword"}]},` +
 	`"sensitiveInformationPolicyConfig":{"piiEntitiesConfig":[{"type":"EMAIL","action":"ANONYMIZE"},{"type":"US_SOCIAL_SECURITY_NUMBER","action":"BLOCK"}],` +
 	`"regexesConfig":[{"name":"account","pattern":"\\d{12}","action":"BLOCK"}]},` +

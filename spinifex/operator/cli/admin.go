@@ -3004,6 +3004,7 @@ func buildRemoteNodes(allNodes map[string]formation.NodeInfo, localNode, northst
 			AZ:                  n.AZ,
 			Services:            n.Services,
 			NorthstarConfigPath: northstarConfigPath,
+			BindIP:              config.ClusterDialIP(host, n.BindIP, n.ClusterIP),
 		})
 	}
 	sort.Slice(remote, func(i, j int) bool {

@@ -133,13 +133,23 @@ Besides deleting every endpoint, the rollback then waits until every rule naming
 ### Formations Installed With v1.25.0 or Earlier
 
 A formation installed with v1.25.0 or earlier stays at level 1 after an upgrade, because its `predastore.toml` does not configure the gate's endpoint listener.
-Upgrading does not change that file, so add two settings by hand on every node:
+Upgrading does not change these files, so add the settings by hand on every node:
 
 1. In `/etc/spinifex/predastore/predastore.toml`, add `tls_ca = "/etc/spinifex/ca.pem"` to every `[[host]]` table.
 2. Add `endpoint_port = 8474` to every `[[host.node]]` table with `role = "gate"`.
    Leave `version = 1` as it is.
-3. Re-run `setup.sh` on the node if it was upgraded without the `firewall` stage, so the host firewall accepts port 8474 from peers and the captured guest traffic.
-4. Restart Predastore with `sudo systemctl restart spinifex-predastore`.
+3. In `/etc/spinifex/spinifex.toml`, add `bind = "<LAN IP>"` to every `[nodes.<node>]` table, with the LAN IP of that node.
+   The VPC endpoint proxy then relays guest traffic to that node's gate on the LAN, not on its advertise address.
+   Without the key, the proxy uses the advertise address.
+4. Make sure that the gate accepts connections on the LAN IP.
+   The gate listens on `host` in `[nodes.<node>.predastore]` of `spinifex.toml`, which Predastore needs to start.
+   Set it to `"0.0.0.0:8443"`. Use `"<LAN IP>:8443"` only for a node that gets `bind` in step 5, because a node without `bind` is still dialled at its advertise address.
+5. Make sure that the node certificate holds the LAN IP.
+   Run `openssl x509 -in /etc/spinifex/server.pem -noout -ext subjectAltName` and look for `IP Address:<LAN IP>`.
+   If the LAN IP is not there, do not add `bind` for that node on any node, because vpcd verifies the gate against the LAN IP. The proxy then keeps the advertise address for that node.
+6. Re-run `setup.sh` on the node if it was upgraded without the `firewall` stage, so the host firewall accepts port 8474 from peers and the captured guest traffic.
+7. Restart Predastore, vpcd and the daemon with `sudo systemctl restart spinifex-predastore spinifex-vpcd spinifex-daemon`.
+   The daemon reads the `bind` values into the host firewall's peer set.
 
 Once every node is done, `spx admin cluster status` shows level 2.
 If `spinifex-predastore` fails to start after the change, remove the two settings and restart it; `journalctl -u spinifex-predastore` names the setting it rejected.

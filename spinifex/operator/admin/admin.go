@@ -4,6 +4,7 @@
 package admin
 
 import (
+	"cmp"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -46,6 +47,10 @@ type RemoteNode struct {
 	// and it must be rendered for every northstar peer so each node derives the
 	// same nameserver set for the base zone seed.
 	NorthstarConfigPath string
+
+	// BindIP is the peer's cluster-plane dial address, rendered as its bind
+	// key. Empty renders no key.
+	BindIP string
 }
 
 // ConfigSettings is the template data rendered into every generated config file
@@ -312,6 +317,12 @@ func GenerateServerCert(configDir, bindIP, awsRegion, servicesDomain string, ext
 	dnsNames := append(AWSGWServiceDNSNames(awsRegion, servicesDomain), extraDNS...)
 	return GenerateSignedCert(filepath.Join(configDir, "server.pem"), filepath.Join(configDir, "server.key"),
 		caCertPath, caKeyPath, ips, dnsNames)
+}
+
+// ClusterDialIP is this node's cluster-plane dial address, rendered as its
+// bind key: the bind IP, else the cluster bind IP. Empty renders no key.
+func (c ConfigSettings) ClusterDialIP() string {
+	return config.ClusterDialIP(cmp.Or(c.AdvertiseIP, c.BindIP), c.BindIP, c.ClusterBindIP)
 }
 
 // NATSCurvePreferences renders tlsconfig.Curves as a nats.conf list, so the

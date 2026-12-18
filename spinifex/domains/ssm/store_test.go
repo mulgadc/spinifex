@@ -26,6 +26,7 @@ const (
 
 type fixture struct {
 	store *Store
+	js    jetstream.JetStream
 	kv    jetstream.KeyValue
 	now   time.Time
 }
@@ -39,7 +40,7 @@ func newFixture(t *testing.T) *fixture {
 	require.NoError(t, err)
 	kv, err := js.KeyValue(ctx, Bucket)
 	require.NoError(t, err)
-	f := &fixture{store: s, kv: kv, now: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
+	f := &fixture{store: s, js: js, kv: kv, now: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
 	s.Now = func() time.Time { return f.now }
 	return f
 }
@@ -692,4 +693,31 @@ func TestInvalidKeyIDMessage(t *testing.T) {
 		InvalidKeyIDMessage("111122223333", "ap-southeast-2", "arn:aws:kms:us-east-1:111122223333:alias/x", "rid"))
 	assert.Equal(t, "Key 'arn:aws:kms:ap-southeast-2:111122223333:key/k1' does not exist"+tail,
 		InvalidKeyIDMessage("111122223333", "ap-southeast-2", "k1", "rid"))
+}
+
+func TestReaperRemovesEveryRegion(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "/app/a", "1")
+	f.put(t, "/app/a", "2")
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: "us-east-1", Name: "b.c", Type: "SecureString", Value: "s"})
+	require.NoError(t, err)
+	_, err = f.store.Put(ctx, PutRequest{Account: "444455556666", Region: region, Name: "/other", Type: "String", Value: "x"})
+	require.NoError(t, err)
+
+	r, err := OpenReaper(ctx, f.js)
+	require.NoError(t, err)
+	refs, err := r.Parameters(ctx, acct)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []ParameterRef{{Region: region, Name: "/app/a"}, {Region: "us-east-1", Name: "b.c"}}, refs)
+
+	for _, ref := range refs {
+		require.NoError(t, r.Delete(ctx, acct, ref.Region, ref.Name))
+	}
+	assert.Empty(t, f.keys(t, "p."+acct+"."))
+	assert.Empty(t, f.keys(t, "v."+acct+"."), "the version records go with their histories")
+	assert.Len(t, f.keys(t, "p.444455556666."), 1, "another account keeps its parameters")
+	refs, err = r.Parameters(ctx, acct)
+	require.NoError(t, err)
+	assert.Empty(t, refs)
 }

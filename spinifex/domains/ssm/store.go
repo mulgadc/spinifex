@@ -386,6 +386,17 @@ func Open(ctx context.Context, js jetstream.JetStream, masterKey []byte) (*Store
 	if err != nil {
 		return nil, err
 	}
+	s, err := openBucket(ctx, js)
+	if err != nil {
+		return nil, err
+	}
+	s.aead = aead
+	return s, nil
+}
+
+// openBucket opens or creates the bucket and returns a Store over it without
+// a key, which only Reaper uses, because Reaper never touches a value.
+func openBucket(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	const description = "SSM parameters and their versions"
 	kv, err := kvstore.GetOrCreateBucketWithOptions(ctx, js, kvstore.BucketOptions{
 		Name:        Bucket,
@@ -405,7 +416,7 @@ func Open(ctx context.Context, js jetstream.JetStream, masterKey []byte) (*Store
 		Attempts:    createAttempts,
 		Exhausted:   func(string, int) error { return ErrTooManyUpdates },
 	})
-	return &Store{histories: kvstore.On[history](b), versions: kvstore.On[Parameter](b), aead: aead}, nil
+	return &Store{histories: kvstore.On[history](b), versions: kvstore.On[Parameter](b)}, nil
 }
 
 // segmentedName encodes a parameter name in the segmented key layout: one KV
@@ -825,6 +836,50 @@ func (s *Store) Unlabel(ctx context.Context, account, region, name string, versi
 		return nil, nil, storeErr(err)
 	}
 	return removed, invalid, nil
+}
+
+// Reaper removes an account's parameters, in every Region, when the account
+// closes. It holds no master key, because removing a parameter never reads
+// its value.
+type Reaper struct {
+	store *Store
+}
+
+// OpenReaper opens the parameter bucket for account teardown.
+func OpenReaper(ctx context.Context, js jetstream.JetStream) (*Reaper, error) {
+	s, err := openBucket(ctx, js)
+	if err != nil {
+		return nil, err
+	}
+	return &Reaper{store: s}, nil
+}
+
+// ParameterRef names one parameter of an account.
+type ParameterRef struct {
+	Region string
+	Name   string
+}
+
+// Parameters lists every parameter the account holds, in every Region. The
+// Region is the key token after the account; see historyPrefix.
+func (r *Reaper) Parameters(ctx context.Context, account string) ([]ParameterRef, error) {
+	items, _, err := r.store.histories.Snapshot(ctx, "p."+account+".>")
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	out := make([]ParameterRef, 0, len(items))
+	for _, item := range items {
+		region, _, ok := strings.Cut(strings.TrimPrefix(item.Key, "p."+account+"."), ".")
+		if ok && item.Value.Name != "" {
+			out = append(out, ParameterRef{Region: region, Name: item.Value.Name})
+		}
+	}
+	return out, nil
+}
+
+// Delete removes one parameter, as Store.Delete does.
+func (r *Reaper) Delete(ctx context.Context, account, region, name string) error {
+	return r.store.Delete(ctx, account, region, name)
 }
 
 // ListTags returns the parameter's tags.

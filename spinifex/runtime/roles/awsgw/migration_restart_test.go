@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -504,5 +506,37 @@ func TestTheGatewayAdmitsRoleJobsOnlyWithDaemonApply(t *testing.T) {
 		require.NotNil(t, jobs.RoleStarts)
 		assert.Equal(t, on, jobs.RoleStarts(), "role starts with daemon apply %v", on)
 		assert.Equal(t, on, awsgw.GatewayCleanupConfigForTest(deps, env).DaemonApply)
+	}
+}
+
+// countingSessions is staticSessions that counts each session it continues.
+type countingSessions struct{ n *atomic.Int32 }
+
+var _ run.LocalSessions = countingSessions{}
+
+func (c countingSessions) ContinueSession(a, b, d, e string) (*v1sts.Credentials, error) {
+	c.n.Add(1)
+	return staticSessions{}.ContinueSession(a, b, d, e)
+}
+
+// A signed StartAssessment starts a job with the caller's session whether
+// daemon apply is on or off.
+func TestASignedAssessmentStartsWithEitherDaemonApplySetting(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		t.Run(fmt.Sprintf("daemon apply %v", on), func(t *testing.T) {
+			f := newRestartFixture(t)
+			var continued atomic.Int32
+			f.env.DaemonApply, f.env.STS = on, countingSessions{n: &continued}
+			g := f.start()
+
+			code, out := g.call(t, "StartAssessment", map[string]any{"ConnectionId": restartConnection, "ClientToken": "assess-1"})
+			require.Equal(t, http.StatusOK, code, "StartAssessment: %v", out)
+			id, _ := out["AssessmentId"].(string)
+			require.True(t, strings.HasPrefix(id, "asmt-"), "assessment ID %q", id)
+			a, err := f.store.GetAssessment(t.Context(), restartAccount, id)
+			require.NoError(t, err)
+			assert.Equal(t, restartConnection, a.ConnectionID)
+			assert.Equal(t, int32(1), continued.Load(), "the assessment runs with the caller's continued session")
+		})
 	}
 }

@@ -244,7 +244,7 @@ func (r *nlbRunner) pass(ctx context.Context) {
 			continue
 		}
 		if err := r.confirm(ctx); err != nil {
-			slog.InfoContext(ctx, "vpcd NLB: lease not confirmed, pass stopped", "err", err)
+			slog.DebugContext(ctx, "vpcd NLB: lease not confirmed, pass stopped", "err", err)
 			return
 		}
 		if err := r.realize(ctx, vpc, byVPC[vpc]); err != nil {

@@ -73,4 +73,3 @@ func TestCreateListener_GatewayRefusals(t *testing.T) {
 	_, err = svc.CreateListener(context.Background(), &elbv2.CreateListenerInput{LoadBalancerArn: lbArn, DefaultActions: forwardTo(tcpArn)}, testAccountID)
 	requireAWSError(t, err, awserrors.ErrorELBv2TargetGroupNotFound, "Target groups '["+aws.StringValue(tcpArn)+"]' not found")
 }
-

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go/jetstream"
@@ -47,7 +48,7 @@ func (s *Store) Fence(ctx context.Context) error {
 		if level >= FenceLevel {
 			return nil
 		}
-		rec["level"] = json.RawMessage(fmt.Sprint(FenceLevel))
+		rec["level"] = json.RawMessage(strconv.Itoa(FenceLevel))
 		data, err := json.Marshal(rec)
 		if err != nil {
 			return err

@@ -481,12 +481,11 @@ func TestModify_RefusedWhileNotReady(t *testing.T) {
 	}
 
 	f.ready.closed = true
-	for name, in := range changes {
-		t.Run(name, func(t *testing.T) {
-			in.VpcEndpointId = aws.String(id)
-			requireCode(t, f.modify(t, in), awserrors.ErrorServiceUnavailable, "")
-			unchanged(t)
-		})
+	// In sequence on one fixture, so no subtests.
+	for _, in := range changes {
+		in.VpcEndpointId = aws.String(id)
+		requireCode(t, f.modify(t, in), awserrors.ErrorServiceUnavailable, "")
+		unchanged(t)
 	}
 	f.ready.closed, f.ready.err = false, errors.New("kv down")
 	requireCode(t, f.modify(t, changes["remove a table"]), awserrors.ErrorServerInternal, "")

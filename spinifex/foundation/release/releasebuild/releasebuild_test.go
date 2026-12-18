@@ -44,7 +44,7 @@ func TestParse_ABuildWithNoReleaseVersionHasNoOrder(t *testing.T) {
 
 func TestAdmit(t *testing.T) {
 	cases := []struct {
-		name, own, recorded string
+		name, own, recorded  string
 		multi, raise, refuse bool
 	}{
 		{name: "first start records the build", own: "v1.27.0", raise: true},

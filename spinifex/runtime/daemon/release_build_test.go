@@ -9,8 +9,8 @@ import (
 	"time"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
-	hostsystemd "github.com/mulgadc/spinifex/spinifex/operator/host/systemd"
 	"github.com/mulgadc/spinifex/spinifex/foundation/release/releasebuild"
+	hostsystemd "github.com/mulgadc/spinifex/spinifex/operator/host/systemd"
 	instancecache "github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"

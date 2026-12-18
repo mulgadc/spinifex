@@ -302,6 +302,9 @@ describe("route table detail", () => {
         name: "Gateway Load Balancer Endpoint",
       }),
     )
+    expect(
+      screen.getByRole("combobox", { name: "Target type" }),
+    ).toHaveTextContent("Gateway Load Balancer Endpoint")
     await user.click(screen.getByRole("combobox", { name: "Target" }))
 
     const options = await screen.findAllByRole("option")

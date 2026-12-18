@@ -43,6 +43,15 @@ import { type CreateRouteFormData, createRouteSchema } from "@/types/ec2"
 
 type RouteEntry = NonNullable<RouteTable["Routes"]>[number]
 
+// Labels for the target-type select, so the trigger shows a name, not a code.
+const TARGET_TYPE_ITEMS = [
+  { value: "igw", label: "Internet gateway" },
+  { value: "nat", label: "NAT gateway" },
+  { value: "pcx", label: "Peering connection" },
+  { value: "tgw", label: "Transit gateway" },
+  { value: "vpce", label: "Gateway Load Balancer Endpoint" },
+] as const
+
 function routeDestination(route: RouteEntry): string {
   return route.DestinationCidrBlock ?? route.DestinationPrefixListId ?? "—"
 }
@@ -366,6 +375,7 @@ export function RouteTableRoutes({ rtb }: { rtb: RouteTable }) {
                 name="targetType"
                 render={({ field }) => (
                   <Select
+                    items={TARGET_TYPE_ITEMS}
                     onValueChange={(value) => {
                       field.onChange(value)
                       form.setValue("targetId", "")
@@ -376,13 +386,11 @@ export function RouteTableRoutes({ rtb }: { rtb: RouteTable }) {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="igw">Internet gateway</SelectItem>
-                      <SelectItem value="nat">NAT gateway</SelectItem>
-                      <SelectItem value="pcx">Peering connection</SelectItem>
-                      <SelectItem value="tgw">Transit gateway</SelectItem>
-                      <SelectItem value="vpce">
-                        Gateway Load Balancer Endpoint
-                      </SelectItem>
+                      {TARGET_TYPE_ITEMS.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {item.label}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 )}

@@ -14,6 +14,7 @@ import (
 var stsTagValue = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
 
 func TestSubject_Name(t *testing.T) {
+	t.Parallel()
 	name, err := Subject{ClusterID: "c1", AccountID: "123456789012", ConnectionID: "conn-1"}.Name()
 	require.NoError(t, err)
 	assert.Equal(t, "spx-conn-1", name.CommonName)
@@ -25,6 +26,7 @@ func TestSubject_Name(t *testing.T) {
 }
 
 func TestSubject_ValidateRejects(t *testing.T) {
+	t.Parallel()
 	ok := Subject{ClusterID: "c1", AccountID: "123456789012", ConnectionID: "conn-1"}
 	tests := []struct {
 		name string
@@ -43,6 +45,7 @@ func TestSubject_ValidateRejects(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			s := ok
 			tt.mut(&s)
 			_, err := s.Name()
@@ -57,6 +60,7 @@ func TestSubject_ValidateRejects(t *testing.T) {
 }
 
 func TestIsMigrationSubject(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		in   pkix.Name
@@ -71,6 +75,7 @@ func TestIsMigrationSubject(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			assert.Equal(t, tt.want, IsMigrationSubject(tt.in))
 			if tt.want {
 				assert.ErrorIs(t, RefuseMigrationSubject(tt.in), ErrMigrationSubject)

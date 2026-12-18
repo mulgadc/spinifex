@@ -64,6 +64,7 @@ func fixtureCert(t *testing.T) *ClientCertificate {
 }
 
 func TestSign_KnownVector(t *testing.T) {
+	t.Parallel()
 	cert := fixtureCert(t)
 	now := time.Date(2021, 11, 3, 12, 0, 0, 0, time.UTC)
 	req, err := http.NewRequest(http.MethodPost, "https://rolesanywhere.us-east-1.amazonaws.com/sessions", strings.NewReader(fixtureBody))
@@ -95,6 +96,7 @@ func TestSign_KnownVector(t *testing.T) {
 }
 
 func TestSign_UsesUTCDateAndRegionInScope(t *testing.T) {
+	t.Parallel()
 	cert := fixtureCert(t)
 	loc := time.FixedZone("x", 14*3600)
 	now := time.Date(2021, 11, 4, 1, 0, 0, 0, loc) // 2021-11-03T11:00:00Z
@@ -106,6 +108,7 @@ func TestSign_UsesUTCDateAndRegionInScope(t *testing.T) {
 }
 
 func TestSign_RequiresCertificate(t *testing.T) {
+	t.Parallel()
 	req, err := http.NewRequest(http.MethodPost, "https://h/sessions", nil)
 	require.NoError(t, err)
 	assert.Error(t, sign(req, nil, nil, "us-east-1", testNow))

@@ -36,6 +36,7 @@ func listKeys(t *testing.T, svc *connect.Service, filter string) []string {
 // After the seal no connection action writes for the account; another
 // account is not affected.
 func TestASealedAccountGetsNoConnectionWrite(t *testing.T) {
+	t.Parallel()
 	svc, sessions, ident := newTestService(t)
 	ctx := t.Context()
 	ident.account = testAWSAccount
@@ -69,6 +70,7 @@ func TestASealedAccountGetsNoConnectionWrite(t *testing.T) {
 // When the seal state cannot be read, nothing is admitted and an active
 // connection is neither changed nor deleted.
 func TestAnUnreadableSealLeavesTheConnection(t *testing.T) {
+	t.Parallel()
 	svc, _, ident := newTestService(t)
 	ctx := t.Context()
 	ident.account = testAWSAccount
@@ -147,8 +149,10 @@ func (s *stallIdentity) GetCallerIdentity(ctx context.Context, region string, se
 // call stalls across the seal. That call ends, but no later AWS call starts
 // and the connection is not activated.
 func TestAVerifyStalledAcrossTheSealMakesNoLaterAWSCall(t *testing.T) {
+	t.Parallel()
 	for name, stallSTS := range map[string]bool{"in CreateSession": false, "in GetCallerIdentity": true} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			svc, sessions, ident := newTestService(t)
 			ctx := t.Context()
 			ident.account = testAWSAccount
@@ -190,6 +194,7 @@ func TestAVerifyStalledAcrossTheSealMakesNoLaterAWSCall(t *testing.T) {
 
 // A connection deleted during a verify gets no later AWS call.
 func TestAVerifyStopsWhenItsConnectionIsDeleted(t *testing.T) {
+	t.Parallel()
 	svc, sessions, ident := newTestService(t)
 	ctx := t.Context()
 	ident.account = testAWSAccount
@@ -214,6 +219,7 @@ func TestAVerifyStopsWhenItsConnectionIsDeleted(t *testing.T) {
 // A sealed account's connections reach AWS no more: the cache drops what it
 // holds and issues nothing. An unread seal refuses the use but keeps the entry.
 func TestASealedAccountGetsNoAWSSession(t *testing.T) {
+	t.Parallel()
 	svc, sessions, ident := newTestService(t)
 	ctx := t.Context()
 	ident.account = testAWSAccount

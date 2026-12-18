@@ -20,6 +20,9 @@ import {
   DescribeTransitGatewaysCommand,
   DescribeTransitGatewayVpcAttachmentsCommand,
   DescribeVolumesCommand,
+  DescribeVpcEndpointConnectionsCommand,
+  DescribeVpcEndpointServiceConfigurationsCommand,
+  DescribeVpcEndpointServicePermissionsCommand,
   DescribeVpcEndpointServicesCommand,
   DescribeVpcEndpointsCommand,
   DescribeVpcPeeringConnectionsCommand,
@@ -583,4 +586,67 @@ export const ec2VolumeQueryOptions = (volumeId: string) =>
       return await getEc2Client().send(command)
     },
     refetchInterval: 5000,
+  })
+
+// The endpoint services this account offers, for the provider's list.
+export const ec2VpcEndpointServiceConfigurationsQueryOptions = queryOptions({
+  queryKey: ["ec2", "vpcEndpointServiceConfigurations"],
+  queryFn: async () => {
+    const command = new DescribeVpcEndpointServiceConfigurationsCommand({})
+
+    return await getEc2Client().send(command)
+  },
+})
+
+export const ec2VpcEndpointServiceConfigurationQueryOptions = (
+  serviceId: string,
+) =>
+  queryOptions({
+    queryKey: ["ec2", "vpcEndpointServiceConfigurations", serviceId],
+    queryFn: async () => {
+      const command = new DescribeVpcEndpointServiceConfigurationsCommand({
+        ServiceIds: [serviceId],
+      })
+
+      return await getEc2Client().send(command)
+    },
+  })
+
+// A connection moves to available only when the load balancer's node installs
+// it, so the list refreshes while the tab is open.
+export const ec2VpcEndpointConnectionsQueryOptions = (serviceId: string) =>
+  queryOptions({
+    queryKey: [
+      "ec2",
+      "vpcEndpointServiceConfigurations",
+      serviceId,
+      "connections",
+    ],
+    queryFn: async () => {
+      const command = new DescribeVpcEndpointConnectionsCommand({
+        Filters: [{ Name: "service-id", Values: [serviceId] }],
+      })
+
+      return await getEc2Client().send(command)
+    },
+    refetchInterval: 5000,
+  })
+
+export const ec2VpcEndpointServicePermissionsQueryOptions = (
+  serviceId: string,
+) =>
+  queryOptions({
+    queryKey: [
+      "ec2",
+      "vpcEndpointServiceConfigurations",
+      serviceId,
+      "permissions",
+    ],
+    queryFn: async () => {
+      const command = new DescribeVpcEndpointServicePermissionsCommand({
+        ServiceId: serviceId,
+      })
+
+      return await getEc2Client().send(command)
+    },
   })

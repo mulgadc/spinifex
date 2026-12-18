@@ -355,6 +355,32 @@ export const createVpcEndpointSchema = z
 
 export type CreateVpcEndpointFormData = z.infer<typeof createVpcEndpointSchema>
 
+export const createVpcEndpointServiceSchema = z.object({
+  name: z.string().optional(),
+  gatewayLoadBalancerArns: z
+    .array(z.string())
+    .min(1, "Choose at least one load balancer"),
+  acceptanceRequired: z.boolean(),
+  tags: z.array(tagSchema),
+})
+
+export type CreateVpcEndpointServiceFormData = z.infer<
+  typeof createVpcEndpointServiceSchema
+>
+
+// EC2 takes "*" or an ARN, such as an account's root or one IAM role.
+export const allowPrincipalSchema = z.object({
+  principal: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value === "*" || value.startsWith("arn:"),
+      "Enter an ARN, such as arn:aws:iam::123456789012:root, or *",
+    ),
+})
+
+export type AllowPrincipalFormData = z.infer<typeof allowPrincipalSchema>
+
 export const createInternetGatewaySchema = z.object({
   name: z.string().optional(),
 })

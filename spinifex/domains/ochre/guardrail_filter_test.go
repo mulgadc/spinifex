@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -22,13 +23,6 @@ func TestApplyGuardrailPolicies_WordAndPII(t *testing.T) {
 	blockWord := guardrailView{
 		WordPolicy: &bedrock.GuardrailWordPolicyConfig{
 			WordsConfig: []*bedrock.GuardrailWordConfig{{Text: aws.String("badword")}},
-		},
-	}
-	managedProfanity := guardrailView{
-		WordPolicy: &bedrock.GuardrailWordPolicyConfig{
-			ManagedWordListsConfig: []*bedrock.GuardrailManagedWordsConfig{
-				{Type: aws.String(bedrock.GuardrailManagedWordsTypeProfanity)},
-			},
 		},
 	}
 	blockPII := func(entityType string) guardrailView {
@@ -74,14 +68,6 @@ func TestApplyGuardrailPolicies_WordAndPII(t *testing.T) {
 			view:        blockWord,
 			texts:       []string{"this contains a badword right here"},
 			source:      bedrockruntime.GuardrailContentSourceInput,
-			wantAction:  bedrockruntime.GuardrailActionGuardrailIntervened,
-			wantBlocked: true,
-		},
-		{
-			name:        "managed profanity list intervenes",
-			view:        managedProfanity,
-			texts:       []string{"that is such bullshit honestly"},
-			source:      bedrockruntime.GuardrailContentSourceOutput,
 			wantAction:  bedrockruntime.GuardrailActionGuardrailIntervened,
 			wantBlocked: true,
 		},
@@ -219,40 +205,170 @@ func TestApplyGuardrailPolicies_CustomRegex(t *testing.T) {
 	assert.Equal(t, bedrockruntime.GuardrailActionGuardrailIntervened, action)
 }
 
-// TestApplyGuardrailPolicies_ScaffoldPolicies covers the classifier-backed
-// policies: configuring content/topic/contextualGrounding records an
-// assessment (so the caller can see the policy was evaluated) but never
-// intervenes, since v1 has no classifier to score them.
-func TestApplyGuardrailPolicies_ScaffoldPolicies(t *testing.T) {
-	view := guardrailView{
-		ContentPolicy: &bedrock.GuardrailContentPolicyConfig{
+// A custom phrase matches across repeated whitespace, still whole-word and case-insensitive.
+func TestApplyGuardrailPolicies_CustomPhraseIgnoresRepeatedWhitespace(t *testing.T) {
+	cases := []struct {
+		name, text, want string
+	}{
+		{"single space", "this is Internal only", bedrockruntime.GuardrailActionGuardrailIntervened},
+		{"two spaces", "this is internal  only", bedrockruntime.GuardrailActionGuardrailIntervened},
+		{"tab and space", "this is internal\t only", bedrockruntime.GuardrailActionGuardrailIntervened},
+		{"newline", "this is internal\nONLY.", bedrockruntime.GuardrailActionGuardrailIntervened},
+		{"inside a word", "this is internal onlyish", bedrockruntime.GuardrailActionNone},
+		{"words run on", "this is internalonly", bedrockruntime.GuardrailActionNone},
+	}
+	for _, phrase := range []string{"internal only", "internal  only", " internal only "} {
+		view := guardrailView{WordPolicy: &bedrock.GuardrailWordPolicyConfig{
+			WordsConfig: []*bedrock.GuardrailWordConfig{{Text: aws.String(phrase)}},
+		}}
+		for _, tc := range cases {
+			t.Run(phrase+"/"+tc.name, func(t *testing.T) {
+				action, _, _, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{tc.text}, bedrockruntime.GuardrailContentSourceInput)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, action)
+			})
+		}
+	}
+}
+
+func anonymizeRegex(name, pattern string) *bedrock.GuardrailRegexConfig {
+	return &bedrock.GuardrailRegexConfig{Name: aws.String(name), Pattern: aws.String(pattern), Action: aws.String(bedrock.GuardrailSensitiveInformationActionAnonymize)}
+}
+
+func sensitiveView(entities []*bedrock.GuardrailPiiEntityConfig, regexes ...*bedrock.GuardrailRegexConfig) guardrailView {
+	return guardrailView{SensitiveInformationPolicy: &bedrock.GuardrailSensitiveInformationPolicyConfig{PiiEntitiesConfig: entities, RegexesConfig: regexes}}
+}
+
+// Overlapping matches are found on the original text, so a first mask cannot
+// hide part of a second match and leave the rest of it in the output.
+func TestApplyGuardrailPolicies_AnonymizeMasksUnionOfOverlappingMatches(t *testing.T) {
+	head := anonymizeRegex("head", `abc-\d{3}`)
+	tail := anonymizeRegex("tail", `\d{3}-xyz`)
+	email := &bedrock.GuardrailPiiEntityConfig{Type: aws.String(bedrock.GuardrailPiiEntityTypeEmail), Action: aws.String(bedrock.GuardrailSensitiveInformationActionAnonymize)}
+
+	cases := []struct {
+		name string
+		view guardrailView
+		text string
+		want string
+	}{
+		{"first configured regex names the span", sensitiveView(nil, head, tail), "id abc-123-xyz end", "id {head} end"},
+		{"order of configuration, not of position", sensitiveView(nil, tail, head), "id abc-123-xyz end", "id {tail} end"},
+		{"chain of three overlaps is one span", sensitiveView(nil, head, tail, anonymizeRegex("more", `xyz-\d+`)), "abc-123-xyz-9 end", "{head} end"},
+		{"entity before regex", sensitiveView([]*bedrock.GuardrailPiiEntityConfig{email}, anonymizeRegex("host", `example\.com/\w+`)), "to a.b@example.com/path now", "to {EMAIL} now"},
+		{"separate matches keep their own placeholders", sensitiveView(nil, head, tail), "abc-123 and 456-xyz", "{head} and {tail}"},
+		{"touching matches do not merge", sensitiveView(nil, head, tail), "abc-123456-xyz", "{head}{tail}"},
+		{"empty matches mask nothing", sensitiveView(nil, anonymizeRegex("empty", `q*`)), "abc", "abc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			action, assessments, outputs, _, err := applyGuardrailPolicies(context.Background(), nil, tc.view, []string{tc.text, "nothing here"}, bedrockruntime.GuardrailContentSourceInput)
+			require.NoError(t, err)
+			assert.Equal(t, bedrockruntime.GuardrailActionNone, action)
+			assert.Equal(t, []string{tc.want, "nothing here"}, outputs)
+			require.NotNil(t, assessments[0].SensitiveInformationPolicy)
+		})
+	}
+}
+
+// A secret key may start or end with "/" or "+". The edge characters around
+// it stay in the text, and keys separated by one character both match.
+func TestApplyGuardrailPolicies_AwsSecretKeyEdges(t *testing.T) {
+	secret := &bedrock.GuardrailPiiEntityConfig{Type: aws.String(bedrock.GuardrailPiiEntityTypeAwsSecretKey), Action: aws.String(bedrock.GuardrailSensitiveInformationActionAnonymize)}
+	view := sensitiveView([]*bedrock.GuardrailPiiEntityConfig{secret})
+	body := strings.Repeat("a", 38)
+
+	cases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{"ends with slash", "key " + body + "b/ end", "key {AWS_SECRET_KEY} end"},
+		{"ends with plus", "key " + body + "b+", "key {AWS_SECRET_KEY}"},
+		{"starts with slash", "(/" + body + "b)", "({AWS_SECRET_KEY})"},
+		{"starts with plus", "+" + body + "b.", "{AWS_SECRET_KEY}."},
+		{"two keys one separator", "/" + body + "b," + body + "b+", "{AWS_SECRET_KEY},{AWS_SECRET_KEY}"},
+		{"part of a longer run", "x" + body + "b/", "x" + body + "b/"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, assessments, outputs, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{tc.text}, bedrockruntime.GuardrailContentSourceInput)
+			require.NoError(t, err)
+			assert.Equal(t, []string{tc.want}, outputs)
+			for _, e := range assessments[0].SensitiveInformationPolicy.PiiEntities {
+				assert.Len(t, aws.StringValue(e.Match), 40, "the assessment names the key, not its edges")
+			}
+		})
+	}
+}
+
+// The assessment still records each rule's own match from the original text.
+func TestApplyGuardrailPolicies_OverlapAssessmentKeepsEachMatch(t *testing.T) {
+	view := sensitiveView(nil, anonymizeRegex("head", `abc-\d{3}`), anonymizeRegex("tail", `\d{3}-xyz`))
+
+	_, assessments, outputs, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{"abc-123-xyz"}, bedrockruntime.GuardrailContentSourceInput)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"{head}"}, outputs)
+	var matches []string
+	for _, r := range assessments[0].SensitiveInformationPolicy.Regexes {
+		assert.Equal(t, bedrockruntime.GuardrailSensitiveInformationPolicyActionAnonymized, aws.StringValue(r.Action))
+		matches = append(matches, aws.StringValue(r.Name)+"="+aws.StringValue(r.Match))
+	}
+	assert.Equal(t, []string{"head=abc-123", "tail=123-xyz"}, matches)
+}
+
+// A BLOCK match that overlaps an ANONYMIZE match still blocks, and the text
+// is returned unmasked for the caller to replace with the blocked message.
+func TestApplyGuardrailPolicies_OverlapWithBlockStillBlocks(t *testing.T) {
+	block := &bedrock.GuardrailRegexConfig{Name: aws.String("tail"), Pattern: aws.String(`\d{3}-xyz`), Action: aws.String(bedrock.GuardrailSensitiveInformationActionBlock)}
+	view := sensitiveView(nil, anonymizeRegex("head", `abc-\d{3}`), block)
+
+	action, assessments, outputs, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{"abc-123-xyz"}, bedrockruntime.GuardrailContentSourceInput)
+	require.NoError(t, err)
+	assert.Equal(t, bedrockruntime.GuardrailActionGuardrailIntervened, action)
+	assert.Equal(t, []string{"abc-123-xyz"}, outputs)
+	regexes := assessments[0].SensitiveInformationPolicy.Regexes
+	require.Len(t, regexes, 2)
+	assert.Equal(t, bedrockruntime.GuardrailSensitiveInformationPolicyActionAnonymized, aws.StringValue(regexes[0].Action))
+	assert.Equal(t, bedrockruntime.GuardrailSensitiveInformationPolicyActionBlocked, aws.StringValue(regexes[1].Action))
+}
+
+// A regex name is written as text: "$1" must not expand to the captured value.
+func TestApplyGuardrailPolicies_PlaceholderIsLiteral(t *testing.T) {
+	view := sensitiveView(nil, anonymizeRegex("$1", `(\w+)@internal`), anonymizeRegex("${1}x", `key-(\d+)`))
+
+	_, _, outputs, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{"user alice@internal key-42"}, bedrockruntime.GuardrailContentSourceInput)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"user {$1} {${1}x}"}, outputs)
+}
+
+// TestApplyGuardrailPolicies_RefusesUnsupportedStoredPolicy covers a stored
+// view holding a setting the engine cannot enforce: it fails with
+// ValidationException instead of reporting a clean NONE assessment.
+func TestApplyGuardrailPolicies_RefusesUnsupportedStoredPolicy(t *testing.T) {
+	cases := map[string]guardrailView{
+		"content filter": {ContentPolicy: &bedrock.GuardrailContentPolicyConfig{
 			FiltersConfig: []*bedrock.GuardrailContentFilterConfig{
 				{Type: aws.String(bedrock.GuardrailContentFilterTypeHate), InputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh), OutputStrength: aws.String(bedrock.GuardrailFilterStrengthHigh)},
 			},
-		},
-		TopicPolicy: &bedrock.GuardrailTopicPolicyConfig{
-			TopicsConfig: []*bedrock.GuardrailTopicConfig{
-				{Name: aws.String("competitors"), Definition: aws.String("mentions of competitors"), Type: aws.String(bedrock.GuardrailTopicTypeDeny)},
-			},
-		},
-		ContextualGroundingPolicy: &bedrock.GuardrailContextualGroundingPolicyConfig{
+		}},
+		"grounding filter": {ContextualGroundingPolicy: &bedrock.GuardrailContextualGroundingPolicyConfig{
 			FiltersConfig: []*bedrock.GuardrailContextualGroundingFilterConfig{
 				{Type: aws.String(bedrock.GuardrailContextualGroundingFilterTypeGrounding), Threshold: aws.Float64(0.5)},
 			},
-		},
+		}},
+		"managed profanity list": {WordPolicy: &bedrock.GuardrailWordPolicyConfig{
+			ManagedWordListsConfig: []*bedrock.GuardrailManagedWordsConfig{{Type: aws.String(bedrock.GuardrailManagedWordsTypeProfanity)}},
+		}},
 	}
-
-	action, assessments, outputs, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{"our competitor's product is inferior"}, bedrockruntime.GuardrailContentSourceInput)
-	require.NoError(t, err)
-	assert.Equal(t, bedrockruntime.GuardrailActionNone, action)
-	assert.Equal(t, []string{"our competitor's product is inferior"}, outputs)
-
-	require.NotNil(t, assessments[0].ContentPolicy)
-	assert.Empty(t, assessments[0].ContentPolicy.Filters)
-	require.NotNil(t, assessments[0].TopicPolicy)
-	assert.Empty(t, assessments[0].TopicPolicy.Topics)
-	require.NotNil(t, assessments[0].ContextualGroundingPolicy)
-	assert.Empty(t, assessments[0].ContextualGroundingPolicy.Filters)
+	for name, view := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, assessments, _, _, err := applyGuardrailPolicies(context.Background(), nil, view, []string{"that is such bullshit"}, bedrockruntime.GuardrailContentSourceInput)
+			require.Error(t, err)
+			assert.Equal(t, awserrors.ErrorValidationException, awserrors.ValidErrorCodeFromError(err))
+			assert.Nil(t, assessments)
+		})
+	}
 }
 
 // TestApplyGuardrailPolicies_UnconfiguredPoliciesAreOmitted covers that a
@@ -486,9 +602,55 @@ func TestApplyGuardrail_OutputAnonymize(t *testing.T) {
 
 	out, err := ApplyGuardrail(ctx, grCallerAccount, store, nil, applyGuardrailInput(createOut.GuardrailId, guardrailDraftVersion, bedrockruntime.GuardrailContentSourceOutput, "contact jane@example.com for support"))
 	require.NoError(t, err)
-	assert.Equal(t, bedrockruntime.GuardrailActionNone, aws.StringValue(out.Action))
+	assert.Equal(t, bedrockruntime.GuardrailActionGuardrailIntervened, aws.StringValue(out.Action), "a mask is an intervention")
 	require.Len(t, out.Outputs, 1)
 	assert.Equal(t, "contact {EMAIL} for support", aws.StringValue(out.Outputs[0].Text))
+}
+
+// applyWithRegex creates a guardrail with one ANONYMIZE regex and applies it to text.
+func applyWithRegex(t *testing.T, name, pattern, text string) *bedrockruntime.ApplyGuardrailOutput {
+	t.Helper()
+	store := newGuardrailTestStore(t)
+	ctx := context.Background()
+	in := createGuardrailInput("apply-guardrail-regex")
+	in.SensitiveInformationPolicyConfig = &bedrock.GuardrailSensitiveInformationPolicyConfig{
+		RegexesConfig: []*bedrock.GuardrailRegexConfig{anonymizeRegex(name, pattern)},
+	}
+	createOut, err := CreateGuardrail(ctx, grCallerAccount, store, in)
+	require.NoError(t, err)
+	out, err := ApplyGuardrail(ctx, grCallerAccount, store, nil, applyGuardrailInput(createOut.GuardrailId, guardrailDraftVersion, bedrockruntime.GuardrailContentSourceInput, text))
+	require.NoError(t, err)
+	return out
+}
+
+// A clean pass returns NONE and an empty, present outputs list.
+func TestApplyGuardrail_CleanReturnsNoOutputs(t *testing.T) {
+	store := newGuardrailTestStore(t)
+	ctx := context.Background()
+	createOut, err := CreateGuardrail(ctx, grCallerAccount, store, createGuardrailInput("apply-guardrail-clean"))
+	require.NoError(t, err)
+
+	out, err := ApplyGuardrail(ctx, grCallerAccount, store, nil, applyGuardrailInput(createOut.GuardrailId, guardrailDraftVersion, bedrockruntime.GuardrailContentSourceInput, "a plain request"))
+	require.NoError(t, err)
+	assert.Equal(t, bedrockruntime.GuardrailActionNone, aws.StringValue(out.Action))
+	require.NotNil(t, out.Outputs)
+	assert.Empty(t, out.Outputs)
+}
+
+// A mask whose placeholder equals the matched text still intervenes.
+func TestApplyGuardrail_MaskIdenticalToInputIntervenes(t *testing.T) {
+	out := applyWithRegex(t, "x", `\{x\}`, "keep {x} here")
+	assert.Equal(t, bedrockruntime.GuardrailActionGuardrailIntervened, aws.StringValue(out.Action))
+	require.Len(t, out.Outputs, 1)
+	assert.Equal(t, "keep {x} here", aws.StringValue(out.Outputs[0].Text))
+}
+
+// A rule that only matches empty text masks nothing, so the pass is clean.
+func TestApplyGuardrail_EmptyMatchOnlyIsClean(t *testing.T) {
+	out := applyWithRegex(t, "empty", `q*`, "abc")
+	assert.Equal(t, bedrockruntime.GuardrailActionNone, aws.StringValue(out.Action))
+	require.NotNil(t, out.Outputs)
+	assert.Empty(t, out.Outputs)
 }
 
 // TestApplyGuardrail_UnknownOrForeignGuardrail covers both a guardrail id

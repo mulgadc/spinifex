@@ -6,17 +6,22 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -33,11 +38,13 @@ import (
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/pipeline"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
@@ -51,6 +58,10 @@ const (
 	restartAddress    = "aws_instance.web"
 	restartNode       = "gw-1"
 	restartApplyMsg   = "Creating resources on Spinifex"
+	restartDaemon     = "daemon-1"
+	restartInstance   = "i-0restart"
+	restartRoleID     = "AROARESTART0000000001"
+	restartRoleARN    = "arn:aws:iam::" + restartAccount + ":role/migrate"
 )
 
 // staticSessions stands in for STS ContinueSession; the fake OpenTofu ignores the credentials.
@@ -71,11 +82,15 @@ type restartFixture struct {
 	env     awsgw.MigrationEnv
 	store   *run.Store
 	creates string
+	// pid and release are the apply's process ID file and the FIFO that lets it finish.
+	pid     string
+	release string
 }
 
 // fakeTofu writes an OpenTofu stand-in. Its apply records one create attempt
-// for restartAddress, reports the start, and runs until the gateway stops it.
-func fakeTofu(t *testing.T, creates string) string {
+// for restartAddress, reports the start and its process ID, and finishes the
+// create only when the test writes to the release FIFO.
+func fakeTofu(t *testing.T, creates, pid, release string) string {
 	t.Helper()
 	res := `"resource":{"addr":"` + restartAddress + `","resource_type":"aws_instance","resource_name":"web"}`
 	script := "#!/bin/sh\n" +
@@ -88,7 +103,10 @@ func fakeTofu(t *testing.T, creates string) string {
 		"apply)\n" +
 		"  echo create >> '" + creates + "'\n" +
 		"  echo '{\"type\":\"apply_start\",\"hook\":{" + res + ",\"action\":\"create\"}}'\n" +
-		"  exec tail -f /dev/null ;;\n" +
+		"  echo $$ > '" + pid + "'\n" +
+		"  read go < '" + release + "'\n" +
+		"  echo '{\"type\":\"apply_complete\",\"hook\":{" + res + ",\"action\":\"create\",\"id_value\":\"" + restartInstance + "\"}}'\n" +
+		"  exit 0 ;;\n" +
 		"esac\n" +
 		"exit 2\n"
 	path := filepath.Join(t.TempDir(), "tofu")
@@ -112,21 +130,24 @@ func writeTestCA(t *testing.T) string {
 func newRestartFixture(t *testing.T) *restartFixture {
 	t.Helper()
 	ns, nc, js := testutil.StartTestJetStream(t)
-	creates := filepath.Join(t.TempDir(), "creates")
-	t.Setenv("SPINIFEX_MIGRATION_TOFU", fakeTofu(t, creates))
+	dir := t.TempDir()
+	creates, pid, release := filepath.Join(dir, "creates"), filepath.Join(dir, "pid"), filepath.Join(dir, "release")
+	require.NoError(t, syscall.Mkfifo(release, 0o600))
+	t.Setenv("SPINIFEX_MIGRATION_TOFU", fakeTofu(t, creates, pid, release))
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
 	require.NoError(t, err)
 	objs := objectstore.NewMemoryObjectStore()
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
-	f := &restartFixture{t: t, ns: ns, key: key, creates: creates,
+	f := &restartFixture{t: t, ns: ns, key: key, creates: creates, pid: pid, release: release,
 		store: &run.Store{KV: kv, Objects: objs, Bucket: "spinifex-platform"},
 		env: awsgw.MigrationEnv{NATS: nc, STS: staticSessions{}, NodeID: restartNode, Region: gwfix.Region,
 			GatewayURL: "https://127.0.0.1:1", S3URL: "https://127.0.0.1:2", CAPath: writeTestCA(t),
 			WorkDir: t.TempDir(), Objects: objs, Bucket: "spinifex-platform",
 			Roster:      capability.Roster{Gateways: []string{restartNode}, Daemons: []string{restartNode}},
-			RecordReady: func() error { return nil }}}
+			RecordReady: func() error { return nil }, DaemonApply: true, Roles: restartRoles{},
+			Trust: func(_, _ string) (string, error) { return restartRoleID, nil }}}
 	// Every roster process stays ready across the gateway restart.
 	for _, role := range []string{migrationv1.RoleGateway, migrationv1.RoleDaemon} {
 		sub, err := capability.Serve(nc, role, restartNode, func() []string { return nil })
@@ -253,36 +274,175 @@ func (f *restartFixture) copyDone(id string) {
 	require.NoError(f.t, err)
 }
 
-// TestMigrationGatewayRestartHoldsAnUnprovedCreate starts a migration through
-// signed dispatch, stops the gateway while the create of an instance is in
-// flight, and reads the same job through a restarted gateway.
-func TestMigrationGatewayRestartHoldsAnUnprovedCreate(t *testing.T) {
+// restartRoles resolves every role of the test account as one existing role.
+type restartRoles struct{}
+
+var _ passrole.Resolver = restartRoles{}
+
+func (restartRoles) ResolveRole(_, roleARN string) (passrole.Role, error) {
+	return passrole.Role{ARN: roleARN, Name: "migrate", ID: restartRoleID}, nil
+}
+
+// daemonSessions issues one static passed-role session after the claim check.
+type daemonSessions struct{}
+
+var _ run.RoleSessions = daemonSessions{}
+
+func (daemonSessions) IssueRoleSession(ctx context.Context, _ string, _ run.RoleBinding, _ string, _ int64, check func(context.Context) error) (*v1sts.Credentials, error) {
+	if err := check(ctx); err != nil {
+		return nil, err
+	}
+	return &v1sts.Credentials{AccessKeyId: awsv1.String("ASIADAEMONRESTART"), SecretAccessKey: awsv1.String("daemon-secret"),
+		SessionToken: awsv1.String("daemon-token"), Expiration: awsv1.Time(time.Now().Add(time.Hour))}, nil
+}
+
+func (daemonSessions) RevokeRoleSessions(context.Context, string, string, int64) error { return nil }
+
+// execWorkers run each command of a run as a real child of the fake OpenTofu
+// in one directory, and prove each stop.
+type execWorkers struct{ root string }
+
+var _ run.ApplyWorkers = execWorkers{}
+
+func (w execWorkers) Open(runID string, h run.WorkerHooks) run.Worker {
+	return &execWorker{dir: filepath.Join(w.root, runID), runID: runID, hooks: h}
+}
+
+type execWorker struct {
+	dir   string
+	runID string
+	hooks run.WorkerHooks
+}
+
+func (w *execWorker) RunWorker(ctx context.Context, job run.WorkerJob) (run.WorkerResult, error) {
+	if _, err := w.hooks.Issue(ctx); err != nil {
+		return run.WorkerResult{}, err
+	}
+	for name, body := range job.Files {
+		path := filepath.Join(w.dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return run.WorkerResult{}, err
+		}
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			return run.WorkerResult{}, err
+		}
+	}
+	err := (&run.ExecRunner{Path: os.Getenv("SPINIFEX_MIGRATION_TOFU"), StopWait: time.Second}).Run(ctx, w.dir, nil, job.Line, job.Args...)
+	res := run.WorkerResult{Lock: []byte("version = \"6.0.0\"\n"), Stop: &run.QuiescentReceipt{RunID: w.runID,
+		ConnsJoined: true, UnitStopped: true, CgroupEmpty: true, StoppedAt: time.Now().UnixMilli()}}
+	if rerr := w.hooks.Revoke(context.WithoutCancel(ctx), nil); rerr != nil {
+		return res, errors.Join(err, rerr)
+	}
+	if err != nil {
+		return res, err
+	}
+	exit := 0
+	res.Exit = &exit
+	switch job.Args[0] {
+	case "plan":
+		sum := sha256.Sum256([]byte("plan-" + w.runID))
+		res.PlanDigest = hex.EncodeToString(sum[:])
+	case "apply":
+		res.State = []byte(`{"version":4,"terraform_version":"1.9.0","serial":1,"lineage":"restart-lineage","outputs":{},` +
+			`"resources":[{"mode":"managed","type":"aws_instance","name":"web","instances":[{"attributes":{"id":"` + restartInstance + `"}}]}]}`)
+	}
+	return res, nil
+}
+
+// startDaemon runs a daemon executor with apply on the cluster of f until the test ends.
+func (f *restartFixture) startDaemon() {
+	t := f.t
+	nc, err := nats.Connect(f.ns.ClientURL())
+	require.NoError(t, err)
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	kv, err := connect.OpenBucket(t.Context(), js)
+	require.NoError(t, err)
+	seal, err := run.SealFromMasterKey(f.key)
+	require.NoError(t, err)
+	ex := &run.Executor{Store: &run.Store{KV: kv, Objects: f.store.Objects, Bucket: f.store.Bucket},
+		Admissions: &accounttermination.Gate{NC: nc, JS: js, KV: kv, Bucket: connect.Bucket, Node: restartDaemon,
+			Instance: accounttermination.NewInstance(), Role: migrationv1.RoleDaemon},
+		Roles: daemonSessions{}, Seal: seal, Workers: execWorkers{root: t.TempDir()},
+		WorkDirs: &run.DaemonWorkDirs{Root: t.TempDir(), Clean: func(context.Context, string) error { return nil }},
+		Generate: func(*run.Assessment, string, string) (*generate.Project, error) {
+			return &generate.Project{Files: map[string][]byte{"main.tf": []byte("# restart\n")},
+				Resources: []generate.Planned{{Address: restartAddress, Kind: "Instance"}}}, nil
+		},
+		NodeID: restartDaemon, Region: gwfix.Region, FlushEvery: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); ex.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		nc.Close()
+	})
+}
+
+// releaseApply lets the apply child finish its create.
+func (f *restartFixture) releaseApply() {
+	w, err := os.OpenFile(f.release, os.O_WRONLY, 0)
+	require.NoError(f.t, err)
+	_, err = w.WriteString("go\n")
+	require.NoError(f.t, err)
+	require.NoError(f.t, w.Close())
+}
+
+// applyPID is the process ID of the apply child, or 0 before it wrote it.
+func (f *restartFixture) applyPID() int {
+	raw, err := os.ReadFile(f.pid)
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	return pid
+}
+
+// recordRevision is the revision of the job record and of its retry permit.
+func (f *restartFixture) recordRevision(id string) (uint64, uint64) {
+	m, err := f.store.KV.Get(f.t.Context(), "mig."+restartAccount+"."+id)
+	require.NoError(f.t, err)
+	p, err := f.store.KV.Get(f.t.Context(), "mretry."+restartAccount+"."+id)
+	require.NoError(f.t, err)
+	return m.Revision(), p.Revision()
+}
+
+// TestMigrationGatewayRestartLeavesTheDaemonApplyInFlight starts a role job
+// through signed dispatch, restarts the gateway while the daemon's create of
+// an instance is in flight, and reads the same job through the new gateway.
+func TestMigrationGatewayRestartLeavesTheDaemonApplyInFlight(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// stop ends the first gateway; a lost process also loses its last record write.
+		// stop ends the first gateway; a lost process also loses its connection first.
 		stop func(g *migrationGateway)
 	}{
 		{name: "drained stop", stop: func(g *migrationGateway) { g.stop() }},
 		{name: "lost process", stop: func(g *migrationGateway) { g.nc.Close(); g.stop() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Skip("a gateway restart does not yet hold an unproved create for reconciliation; the job fails")
 			f := newRestartFixture(t)
 			first := f.start()
 
-			code, out := first.call(t, "StartMigration", map[string]any{"AssessmentId": restartAssessment, "ClientToken": "restart-1"})
+			code, out := first.call(t, "StartMigration", map[string]any{"AssessmentId": restartAssessment,
+				"ClientToken": "restart-1", "ServiceRoleArn": restartRoleARN})
 			require.Equal(t, http.StatusOK, code, "StartMigration: %v", out)
 			id, _ := out["MigrationId"].(string)
 			require.NotEmpty(t, id)
 			f.copyDone(id)
+			f.startDaemon()
 
-			require.Eventually(t, func() bool { return f.createAttempts() == 1 }, 10*time.Second, 10*time.Millisecond,
-				"the apply reaches the create of %s", restartAddress)
+			require.Eventually(t, func() bool { return f.createAttempts() == 1 && f.applyPID() > 0 }, 10*time.Second, 10*time.Millisecond,
+				"the daemon apply reaches the create of %s", restartAddress)
+			var claimed *run.Migration
 			require.Eventually(t, func() bool {
 				m, err := f.store.GetMigration(t.Context(), restartAccount, id)
+				claimed = m
 				return err == nil && slices.Contains(m.Started, restartAddress)
 			}, 10*time.Second, 10*time.Millisecond, "the record shows the create of %s in flight", restartAddress)
-			// The status record follows the job record, so the signed read can lag it.
+			require.Equal(t, run.ApplyClaimed, claimed.ApplyState)
+			require.Equal(t, run.ApplyNodeDaemon, claimed.ApplyNode)
+			require.Equal(t, restartDaemon, claimed.ClaimNode)
 			require.Eventually(t, func() bool {
 				m := first.describe(t, id)
 				return m != nil && m["Status"] == run.StatusRunning && m["Phase"] == run.PhaseApply && m["StatusMessage"] == restartApplyMsg
@@ -291,40 +451,40 @@ func TestMigrationGatewayRestartHoldsAnUnprovedCreate(t *testing.T) {
 			tc.stop(first)
 			second := f.start()
 
-			var after map[string]any
-			require.Eventually(t, func() bool {
-				after = second.describe(t, id)
-				return after != nil && after["StatusMessage"] != restartApplyMsg
-			}, 10*time.Second, 10*time.Millisecond, "the restarted gateway decides the job")
-			t.Logf("after restart: status=%v phase=%v message=%q creates=%d", after["Status"], after["Phase"],
-				after["StatusMessage"], f.createAttempts())
-
-			assert.Equal(t, 1, f.createAttempts(), "the restart makes no second create")
-			assert.NotEqual(t, run.StatusFailed, after["Status"],
-				"a create whose outcome is unknown holds the same job for reconciliation, not failed: %q", after["StatusMessage"])
-
-			prior, err := f.store.GetMigration(t.Context(), restartAccount, id)
+			after := second.describe(t, id)
+			require.NotNil(t, after, "the restarted gateway reads the same job")
+			assert.Equal(t, run.StatusRunning, after["Status"])
+			assert.Equal(t, run.PhaseApply, after["Phase"])
+			assert.Equal(t, restartApplyMsg, after["StatusMessage"])
+			rec, err := f.store.GetMigration(t.Context(), restartAccount, id)
 			require.NoError(t, err)
+			assert.Equal(t, run.ApplyClaimed, rec.ApplyState, "the restart neither fails nor ends the apply")
+			assert.Equal(t, claimed.ClaimNode, rec.ClaimNode)
+			assert.Equal(t, claimed.ClaimEpoch, rec.ClaimEpoch)
+			assert.Equal(t, claimed.ApplyGen, rec.ApplyGen)
+			assert.NoError(t, syscall.Kill(f.applyPID(), 0), "the apply child outlives the gateway")
+			assert.Equal(t, 1, f.createAttempts())
+
+			recRev, permitRev := f.recordRevision(id)
 			code, out = second.call(t, "RetryMigration", map[string]any{"MigrationId": id})
-			t.Logf("retry: http=%d body=%v", code, out)
-			if code == http.StatusOK {
-				// An accepted retry clears the end time and writes a new one when it ends.
-				require.Eventually(t, func() bool {
-					m, err := f.store.GetMigration(t.Context(), restartAccount, id)
-					return err == nil && m.Status != run.StatusRunning && m.FinishedAt != prior.FinishedAt
-				}, 10*time.Second, 10*time.Millisecond, "the retry ends")
-			}
-			var final map[string]any
+			assert.Equal(t, http.StatusBadRequest, code, "a retry of a running apply is refused: %v", out)
+			gotRec, gotPermit := f.recordRevision(id)
+			assert.Equal(t, recRev, gotRec, "the refused retry writes no record")
+			assert.Equal(t, permitRev, gotPermit, "the refused retry writes no permit")
+
+			f.releaseApply()
 			require.Eventually(t, func() bool {
-				m, err := f.store.GetMigration(t.Context(), restartAccount, id)
-				final = second.describe(t, id)
-				return err == nil && final != nil && final["Status"] == m.Status && final["StatusMessage"] == m.StatusMessage
-			}, 10*time.Second, 10*time.Millisecond, "signed DescribeMigrations shows the job record")
-			t.Logf("after retry: status=%v phase=%v message=%q", final["Status"], final["Phase"], final["StatusMessage"])
-			// The stop waits for every apply that began, so the count is final.
-			second.stop()
-			t.Logf("after retry and stop: creates=%d", f.createAttempts())
-			assert.Equal(t, 1, f.createAttempts(), "the retry makes no second create")
+				m := second.describe(t, id)
+				return m != nil && m["Status"] == run.StatusSucceeded
+			}, 10*time.Second, 10*time.Millisecond, "the daemon finishes the same job")
+			done, err := f.store.GetMigration(t.Context(), restartAccount, id)
+			require.NoError(t, err)
+			assert.Equal(t, run.ApplyDone, done.ApplyState)
+			assert.Equal(t, claimed.ClaimEpoch, done.ClaimEpoch)
+			require.NotNil(t, done.Checkpoint)
+			require.NotNil(t, done.Intent)
+			assert.Equal(t, run.IntentSettled, done.Intent.State)
+			assert.Equal(t, 1, f.createAttempts(), "the create ran once")
 		})
 	}
 }

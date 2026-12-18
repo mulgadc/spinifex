@@ -82,10 +82,10 @@ func TestPutAndGet(t *testing.T) {
 	assert.Equal(t, int64(1), p.Version)
 	assert.Equal(t, "text", p.DataType)
 	assert.Equal(t, "Standard", p.Tier)
-	assert.Equal(t, f.now, p.LastModified)
+	assert.Equal(t, f.now, p.LastModifiedDate)
 	assert.Equal(t, "arn:aws:iam::111122223333:user/leo", p.LastModifiedUser)
 
-	// One head and one version record, both under the account and Region so
+	// One history and one version record, both under the account and Region so
 	// a listing can scope by prefix.
 	assert.Equal(t, []string{"p.111122223333.ap-southeast-2." + encodeName("/app/db/host")}, f.keys(t, "p."))
 	assert.Len(t, f.keys(t, "v.111122223333.ap-southeast-2."+encodeName("/app/db/host")+"."), 1)
@@ -176,7 +176,7 @@ func TestGetBySelector(t *testing.T) {
 }
 
 // Versions are records of their own rather than KV revisions, which is why
-// the bucket keeps a history of one.
+// the bucket keeps one revision per key.
 func TestEachVersionIsItsOwnKey(t *testing.T) {
 	f := newFixture(t)
 	for i := range 3 {
@@ -322,7 +322,7 @@ func TestDeleteRemovesEveryRecord(t *testing.T) {
 
 // Concurrent overwrites each take a distinct version, and a writer that runs
 // out of attempts removes the record it wrote, so every version record left
-// is one the head names.
+// is one the history names.
 func TestConcurrentOverwrites(t *testing.T) {
 	f := newFixture(t)
 	f.put(t, "n", "0")

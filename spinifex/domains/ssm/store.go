@@ -16,12 +16,12 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// Bucket is the control-plane KV bucket holding parameter heads and their
-// version records.
+// Bucket is the control-plane KV bucket holding parameter histories and
+// their version records.
 const Bucket = "spinifex-ssm-parameters"
 
-// bucketHistory is how many NATS revisions the bucket keeps per key, not
-// the parameter key history. Every parameter version is a key
+// bucketHistory is how many NATS revisions the bucket keeps per key, not a
+// parameter's version history (see history). Every parameter version is a key
 // of its own (versionKey), written once and not updated, so no key ever
 // needs an older revision. Keeping one also means a deleted or overwritten
 // key leaves no old SecureString ciphertext behind in the stream. KV history
@@ -83,9 +83,18 @@ var domainErrs = append([]error{
 	ErrUnavailable,
 }, decidedErrs...)
 
-// Parameter is one version of a parameter as stored. A version record is
-// written once and never changed; labels move between versions, so they live
-// in the head and are filled in on read.
+// Parameter is one version of a parameter as stored, with the fields of SSM's
+// ParameterHistory. A version record is written once and never changed;
+// labels move between versions, so they live in the history and are filled
+// in on read.
+//
+// Two differences from the AWS shapes are the API layer's to bridge.
+// Policies holds the JSON string PutParameter takes, where ParameterHistory
+// returns ParameterInlinePolicy objects. The ARN, Selector and SourceResult
+// of the Parameter shape are derived from the request, not stored.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ParameterHistory.html
+// and https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Parameter.html.
 type Parameter struct {
 	Name             string    `json:"name"`
 	Version          int64     `json:"version"`
@@ -97,7 +106,7 @@ type Parameter struct {
 	AllowedPattern   string    `json:"allowedPattern,omitempty"`
 	Policies         string    `json:"policies,omitempty"`
 	Value            string    `json:"value"`
-	LastModified     time.Time `json:"lastModified"`
+	LastModifiedDate time.Time `json:"lastModifiedDate"`
 	LastModifiedUser string    `json:"lastModifiedUser"`
 	Labels           []string  `json:"-"`
 }
@@ -105,6 +114,12 @@ type Parameter struct {
 // PutRequest is a validated-on-entry PutParameter. On an overwrite, an empty
 // field keeps the previous version's value, provisionally until characterised
 // against AWS.
+//
+// It carries every PutParameter request field but Tags, which the store does
+// not hold. Account, Region and User are not request fields: they come from
+// the authenticated caller, never from the request body.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html.
 type PutRequest struct {
 	Account        string
 	Region         string
@@ -122,17 +137,24 @@ type PutRequest struct {
 	Overwrite bool
 }
 
-// Selector picks a version by number or by label. The zero value selects the
-// latest version.
+// Selector picks a version by number or by label, as the name:version and
+// name:label forms of a GetParameter name do. The zero value selects the
+// latest version. Parsing the name into a Selector is the caller's.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParameter.html.
 type Selector struct {
 	Version int64
 	Label   string
 }
 
-// head is a parameter's index: the versions it retains, oldest first, and
-// the labels attached to each. Every write to a parameter is a
-// compare-and-swap on its head, so the head decides which versions exist.
-type head struct {
+// history is a parameter's version history, as the SSM user guide calls it:
+// the versions it retains, oldest first, and the labels attached to each. A
+// new version past maxParameterVersions displaces the oldest from it. Every
+// write to a parameter is a compare-and-swap on its history, so the history
+// decides which versions exist.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-versions.html.
+type history struct {
 	Name     string       `json:"name"`
 	Versions []versionRef `json:"versions"`
 }
@@ -147,12 +169,12 @@ type versionRef struct {
 }
 
 // index returns the position of version in h, or -1.
-func (h *head) index(version int64) int {
+func (h *history) index(version int64) int {
 	return slices.IndexFunc(h.Versions, func(r versionRef) bool { return r.Version == version })
 }
 
 // find resolves sel against h, reporting false when no version matches.
-func (h *head) find(sel Selector) (versionRef, bool) {
+func (h *history) find(sel Selector) (versionRef, bool) {
 	i := len(h.Versions) - 1
 	switch {
 	case sel.Version != 0:
@@ -167,11 +189,11 @@ func (h *head) find(sel Selector) (versionRef, bool) {
 }
 
 // Store is the parameter owner. Reads that answer a client go to the stream
-// leader, and every write commits by compare-and-swap on the parameter's head,
-// so a stale read or a lost race grants nothing.
+// leader, and every write commits by compare-and-swap on the parameter's
+// history, so a stale read or a lost race grants nothing.
 type Store struct {
-	heads    *kvstore.Store[head]
-	versions *kvstore.Store[Parameter]
+	histories *kvstore.Store[history]
+	versions  *kvstore.Store[Parameter]
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -199,7 +221,7 @@ func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 		Attempts:    createAttempts,
 		Exhausted:   func(string, int) error { return ErrTooManyUpdates },
 	})
-	return &Store{heads: kvstore.On[head](b), versions: kvstore.On[Parameter](b)}, nil
+	return &Store{histories: kvstore.On[history](b), versions: kvstore.On[Parameter](b)}, nil
 }
 
 // encodeName makes a parameter name a single KV key token. SSM names may hold
@@ -209,14 +231,14 @@ func encodeName(name string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(name))
 }
 
-// headPrefix returns the key prefix under which an account's heads in region
-// live, for List to enumerate.
-func headPrefix(account, region string) string {
+// historyPrefix returns the key prefix under which an account's histories
+// in region live, for List to enumerate.
+func historyPrefix(account, region string) string {
 	return "p." + account + "." + region + "."
 }
 
-func headKey(account, region, name string) string {
-	return headPrefix(account, region) + encodeName(name)
+func historyKey(account, region, name string) string {
+	return historyPrefix(account, region) + encodeName(name)
 }
 
 func versionKey(account, region, name, id string) string {
@@ -231,8 +253,9 @@ func (s *Store) now() time.Time {
 }
 
 // Put creates the parameter, or with Overwrite adds a version to it. The
-// version record is written before the head that names it, so a crash between
-// them leaves a record nothing resolves rather than a head pointing nowhere.
+// version record is written before the history that names it, so a crash
+// between them leaves a record nothing resolves rather than a history
+// pointing nowhere.
 func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 	id := rand.Text()
 	vk := versionKey(req.Account, req.Region, req.Name, id)
@@ -240,7 +263,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 		written Parameter
 		dropped []versionRef
 	)
-	err := s.heads.Upsert(ctx, headKey(req.Account, req.Region, req.Name), func(h *head) (bool, error) {
+	err := s.histories.Upsert(ctx, historyKey(req.Account, req.Region, req.Name), func(h *history) (bool, error) {
 		dropped = nil
 		next, err := s.nextVersion(ctx, req, h)
 		if err != nil {
@@ -254,7 +277,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 			h.Versions = h.Versions[1:]
 		}
 		// Safe to re-run: every attempt writes the same key, and nothing
-		// resolves it until this attempt's head commits.
+		// resolves it until this attempt's history commits.
 		if err := s.versions.Set(ctx, vk, &next); err != nil {
 			return false, err
 		}
@@ -265,7 +288,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 	})
 	if err != nil {
 		// Only a decided failure removes the record: after an ambiguous one
-		// the head may have committed, and would then point at nothing.
+		// the history may have committed, and would then point at nothing.
 		if isAny(err, decidedErrs) {
 			s.discard(ctx, vk)
 		}
@@ -280,7 +303,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 // nextVersion builds the version req adds to h, inheriting from the latest
 // version on an overwrite and checking the value against the allowed pattern
 // that results.
-func (s *Store) nextVersion(ctx context.Context, req PutRequest, h *head) (Parameter, error) {
+func (s *Store) nextVersion(ctx context.Context, req PutRequest, h *history) (Parameter, error) {
 	next := Parameter{
 		Name:             req.Name,
 		Version:          1,
@@ -292,7 +315,7 @@ func (s *Store) nextVersion(ctx context.Context, req PutRequest, h *head) (Param
 		AllowedPattern:   req.AllowedPattern,
 		Policies:         req.Policies,
 		Value:            req.Value,
-		LastModified:     s.now(),
+		LastModifiedDate: s.now(),
 		LastModifiedUser: req.User,
 	}
 	if len(h.Versions) == 0 {
@@ -307,7 +330,7 @@ func (s *Store) nextVersion(ctx context.Context, req PutRequest, h *head) (Param
 		return Parameter{}, ErrParameterAlreadyExists
 	}
 	latest := h.Versions[len(h.Versions)-1]
-	// Leader read: a lagging replica may not hold a record the head already
+	// Leader read: a lagging replica may not hold a record the history already
 	// names.
 	prev, _, err := s.versions.LeaderGet(ctx, versionKey(req.Account, req.Region, req.Name, latest.ID))
 	if err != nil {
@@ -344,10 +367,10 @@ func matchAllowedPattern(pattern, value string) error {
 }
 
 // Get returns the version sel picks, with its labels. A record that vanished
-// after its head was read was deleted or displaced concurrently, and is
+// after its history was read was deleted or displaced concurrently, and is
 // reported as the parameter or the version not existing.
 func (s *Store) Get(ctx context.Context, account, region, name string, sel Selector) (Parameter, error) {
-	h, _, err := s.heads.LeaderGet(ctx, headKey(account, region, name))
+	h, _, err := s.histories.LeaderGet(ctx, historyKey(account, region, name))
 	if errors.Is(err, kvstore.ErrNotFound) {
 		return Parameter{}, ErrParameterNotFound
 	}
@@ -375,7 +398,7 @@ func (s *Store) Get(ctx context.Context, account, region, name string, sel Selec
 // History returns every retained version, oldest first. A version displaced
 // while the history is read is left out.
 func (s *Store) History(ctx context.Context, account, region, name string) ([]Parameter, error) {
-	h, _, err := s.heads.LeaderGet(ctx, headKey(account, region, name))
+	h, _, err := s.histories.LeaderGet(ctx, historyKey(account, region, name))
 	if errors.Is(err, kvstore.ErrNotFound) {
 		return nil, ErrParameterNotFound
 	}
@@ -401,12 +424,12 @@ func (s *Store) History(ctx context.Context, account, region, name string) ([]Pa
 // region. It reads replicas, not the leader, so it may briefly lag a write;
 // filtering by path is the caller's.
 func (s *Store) List(ctx context.Context, account, region string) ([]Parameter, error) {
-	heads, err := s.heads.List(ctx, headPrefix(account, region))
+	histories, err := s.histories.List(ctx, historyPrefix(account, region))
 	if err != nil {
 		return nil, storeErr(err)
 	}
-	out := make([]Parameter, 0, len(heads))
-	for _, h := range heads {
+	out := make([]Parameter, 0, len(histories))
+	for _, h := range histories {
 		ref, ok := h.find(Selector{})
 		if !ok {
 			continue
@@ -424,11 +447,11 @@ func (s *Store) List(ctx context.Context, account, region string) ([]Parameter, 
 	return out, nil
 }
 
-// Delete removes the parameter. The head is claimed first, so once Delete
+// Delete removes the parameter. The history is claimed first, so once Delete
 // returns no read resolves the parameter; its version records are removed
 // after, and one that cannot be is logged rather than failing the delete.
 func (s *Store) Delete(ctx context.Context, account, region, name string) error {
-	h, notFound, err := s.heads.Claim(ctx, headKey(account, region, name))
+	h, notFound, err := s.histories.Claim(ctx, historyKey(account, region, name))
 	if err != nil {
 		return storeErr(err)
 	}
@@ -443,10 +466,13 @@ func (s *Store) Delete(ctx context.Context, account, region, name string) error 
 
 // Label attaches labels to version, or to the latest version when version is
 // zero, moving any of them from the version that held it. It returns the
-// version labelled.
+// version labelled. Label names are checked by the caller, which reports the
+// ones it refuses as LabelParameterVersion's InvalidLabels.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_LabelParameterVersion.html.
 func (s *Store) Label(ctx context.Context, account, region, name string, version int64, labels []string) (int64, error) {
 	var labelled int64
-	err := s.heads.Mutate(ctx, headKey(account, region, name), func(h *head) (bool, error) {
+	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
 		i := len(h.Versions) - 1
 		if version != 0 {
 			i = h.index(version)
@@ -484,8 +510,10 @@ func (s *Store) Label(ctx context.Context, account, region, name string, version
 
 // Unlabel detaches labels from version. It returns the labels it removed and
 // those version did not carry, as UnlabelParameterVersion reports them.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_UnlabelParameterVersion.html.
 func (s *Store) Unlabel(ctx context.Context, account, region, name string, version int64, labels []string) (removed, invalid []string, err error) {
-	err = s.heads.Mutate(ctx, headKey(account, region, name), func(h *head) (bool, error) {
+	err = s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
 		removed, invalid = nil, nil
 		i := h.index(version)
 		if i < 0 {
@@ -513,7 +541,7 @@ func (s *Store) Unlabel(ctx context.Context, account, region, name string, versi
 	return removed, invalid, nil
 }
 
-// discard removes a version record no head names any longer. A failure only
+// discard removes a version record no history names any longer. A failure only
 // leaks the record, so it is logged rather than returned: the write it
 // follows has already succeeded.
 func (s *Store) discard(ctx context.Context, key string) {

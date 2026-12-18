@@ -125,8 +125,9 @@ func (n NLBSetNames) sourceTerms(lbID string, rules []networkv1.NLBRule, pgs, se
 	return slices.Sorted(maps.Keys(terms))
 }
 
-// buildNLBFilters computes the drop ACLs the intents ask for. A VIP and port
-// with no backend gets a drop for every source, so a client times out. For a
+// buildNLBFilters computes the drop ACLs the intents ask for. Each mapped VIP
+// gets a drop for the ports no listener takes. A VIP and port with no backend
+// gets a drop for every source, so a client times out. For a
 // served VIP and port, a load balancer with no security group gets none, a
 // rule that opens the port to every address gives none, and otherwise one drop
 // covers all sources that no admitting rule names.
@@ -147,6 +148,7 @@ func buildNLBFilters(vpcID string, intents []networkv1.NLBIntent, names NLBSetNa
 			if m.PrivateVIP == "" {
 				continue
 			}
+			add(unlistenedMatch(m))
 			for _, l := range m.Listeners {
 				if l.Protocol != "tcp" && l.Protocol != "udp" {
 					continue
@@ -186,6 +188,23 @@ func buildNLBFilters(vpcID string, intents []networkv1.NLBIntent, names NLBSetNa
 		return strings.Compare(a.lbID+"\x00"+a.match, b.lbID+"\x00"+b.match)
 	})
 	return out
+}
+
+// unlistenedMatch matches the traffic to the VIP of the mapping that no
+// listener takes, so a probe of another port or protocol is dropped.
+func unlistenedMatch(m networkv1.NLBMapping) string {
+	match := "ip4.dst == " + m.PrivateVIP
+	var ports []string
+	for _, l := range m.Listeners {
+		if l.Protocol == "tcp" || l.Protocol == "udp" {
+			ports = append(ports, l.Protocol+".dst == "+strconv.Itoa(l.Port))
+		}
+	}
+	if len(ports) == 0 {
+		return match
+	}
+	slices.Sort(ports)
+	return match + " && !(" + strings.Join(slices.Compact(ports), " || ") + ")"
 }
 
 // nlbFilterInputs lists the names of the port groups and address sets that a

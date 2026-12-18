@@ -510,7 +510,7 @@ func TestADR0020S7_OpenFlowSurvivesNLBGroupRuleChange(t *testing.T) {
 	exchange("rule-restored")
 }
 
-// TestOVNNLB_ZeroTargetsBehaviour shows that an NLB with a listener and no registered target answers ARP for its VIP and silently drops the connection, so the client times out as it does on AWS.
+// TestOVNNLB_ZeroTargetsBehaviour shows that an NLB with a listener and no registered target answers ARP for its VIP and silently drops the connection, and a port with no listener too, so the client times out as it does on AWS.
 func TestOVNNLB_ZeroTargetsBehaviour(t *testing.T) {
 	c, ami, itype := ovnSetup(t)
 	v := newOVNVPC(t, c, ami, itype, "10.225.0.0/16", "10.225.1.0/24")
@@ -565,6 +565,11 @@ func TestOVNNLB_ZeroTargetsBehaviour(t *testing.T) {
 	}, time.Minute, 5*time.Second)
 	t.Logf("OBSERVATION zero targets: TCP connect to the VIP gave %q (error %q)", rep.Status, rep.Error)
 	t.Logf("OBSERVATION zero targets: client ARP entry for the VIP after the connect: %q", neigh.Entry)
+
+	const unlistenedPort = 22
+	other := client.mustCall(t, tcpReq(vip, unlistenedPort, "hello"))
+	t.Logf("OBSERVATION zero targets: TCP connect to unlistened port %d gave %q (error %q)", unlistenedPort, other.Status, other.Error)
+	assert.Equal(t, "timeout", other.Status, "a port with no listener must drop silently")
 }
 
 // TestOVNNLB_RequestedAddressErrors records the error code and message of each refused VIP request. AWS does not document these codes, so it asserts only the codes that the code under test sets.

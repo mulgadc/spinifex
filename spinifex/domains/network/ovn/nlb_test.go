@@ -97,7 +97,7 @@ func TestADR0020S7_InternalRowsJoinTheVPCGroupOnEverySwitchAndNotTheRouter(t *te
 
 	res, err := cli.ApplyNLBIntents(ctx, nlbVPC, []networkv1.NLBIntent{in})
 	require.NoError(t, err)
-	assert.Equal(t, ovn.NLBApplyResult{Created: 1, Switches: 2, ARPPorts: 1}, res)
+	assert.Equal(t, ovn.NLBApplyResult{Created: 1, Switches: 2, ARPPorts: 1, ACLs: 2}, res)
 
 	st := ovn.ReadNLBState(ctx, t, cli)
 	g := ovn.NLBGroupName(nlbVPC)
@@ -153,7 +153,7 @@ func TestADR0020S7_NewSubnetJoinsTheVPCGroup(t *testing.T) {
 	nlbSwitch(t, cli, "subnet-3", nlbVPC, "subnet-3")
 	res, err := cli.ApplyNLBIntents(ctx, nlbVPC, intents)
 	require.NoError(t, err)
-	assert.Equal(t, ovn.NLBApplyResult{Switches: 1}, res)
+	assert.Equal(t, ovn.NLBApplyResult{Switches: 1, ACLs: 1}, res)
 	assert.Equal(t, []string{ovn.NLBGroupName(nlbVPC)}, ovn.ReadNLBState(ctx, t, cli).Switches["subnet-3"])
 }
 

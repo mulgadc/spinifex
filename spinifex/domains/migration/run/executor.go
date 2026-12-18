@@ -1,6 +1,7 @@
 package run
 
 import (
+	"cmp"
 	"context"
 	"crypto/cipher"
 	"encoding/json"
@@ -164,6 +165,10 @@ type Executor struct {
 	slots      chan struct{}
 	applySlots chan struct{}
 	applies    sync.WaitGroup
+	// results writes the results snapshots of the applies of this daemon.
+	resultsOnce  sync.Once
+	results      *resultsWriter
+	resultsEvery time.Duration
 	// elsewhere remembers requests whose volumes are in another zone, so a scan does not make their plan again.
 	elsewhere sync.Map
 }
@@ -175,6 +180,22 @@ func (e *Executor) now() time.Time {
 		return time.Now()
 	}
 	return e.Now()
+}
+
+// resultsFor returns the one results writer of this executor. Its writes
+// stop with the ctx of the first apply.
+func (e *Executor) resultsFor(ctx context.Context) *resultsWriter {
+	e.resultsOnce.Do(func() {
+		admit := func(ctx context.Context, accountID, action string) (accounttermination.Release, error) {
+			if e.Admissions == nil {
+				return nil, fmt.Errorf("%w: no admission gate", accounttermination.ErrUnknown)
+			}
+			return e.Admissions.Admit(ctx, accountID, action)
+		}
+		e.results = &resultsWriter{store: e.Store, admit: admit, now: e.now,
+			interval: cmp.Or(e.resultsEvery, resultsEvery), ctx: ctx, jobs: map[string]*resultsJob{}}
+	})
+	return e.results
 }
 
 func (e *Executor) init() {

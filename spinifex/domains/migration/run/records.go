@@ -680,6 +680,12 @@ func (s *Store) CreateMigration(ctx context.Context, m *Migration) error {
 // sees the newest record. If fn returns an error, nothing is written and the
 // error comes back. A lost race reads the record again and calls fn again.
 func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
+	m, _, err := s.updateMigration(ctx, accountID, id, fn, true)
+	return m, err
+}
+
+// updateRevised is UpdateMigration that also returns the revision it wrote.
+func (s *Store) updateRevised(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, uint64, error) {
 	return s.updateMigration(ctx, accountID, id, fn, true)
 }
 
@@ -687,18 +693,19 @@ func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn fu
 // no admission uses it, so a drain that sees the record sees its last write.
 // It refuses a record with a field this build does not know, and keeps it.
 func (s *Store) updateRecord(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
-	return s.updateMigration(ctx, accountID, id, fn, false)
+	m, _, err := s.updateMigration(ctx, accountID, id, fn, false)
+	return m, err
 }
 
-func (s *Store) updateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error, status bool) (*Migration, error) {
+func (s *Store) updateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error, status bool) (*Migration, uint64, error) {
 	key := migrationKey(accountID, id)
 	for range casAttempts {
 		e, err := s.KV.Get(ctx, key)
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			return nil, ErrNotFound
+			return nil, 0, ErrNotFound
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", key, err)
+			return nil, 0, fmt.Errorf("read %s: %w", key, err)
 		}
 		var m Migration
 		if status {
@@ -707,29 +714,29 @@ func (s *Store) updateMigration(ctx context.Context, accountID, id string, fn fu
 			err = fmt.Errorf("%w: %w", ErrRecordShape, err)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("decode %s: %w", key, err)
+			return nil, 0, fmt.Errorf("decode %s: %w", key, err)
 		}
 		if err := fn(&m); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		boundText(&m)
 		raw, err := json.Marshal(&m)
 		if err != nil {
-			return nil, fmt.Errorf("encode %s: %w", key, err)
+			return nil, 0, fmt.Errorf("encode %s: %w", key, err)
 		}
 		rev, err := s.KV.Update(ctx, key, raw, e.Revision())
 		if err != nil {
 			if isRevisionConflict(err) {
 				continue
 			}
-			return nil, fmt.Errorf("write %s: %w", key, err)
+			return nil, 0, fmt.Errorf("write %s: %w", key, err)
 		}
 		if status {
 			s.writeStatus(ctx, &m, rev)
 		}
-		return &m, nil
+		return &m, rev, nil
 	}
-	return nil, fmt.Errorf("write %s: %w", key, ErrConflict)
+	return nil, 0, fmt.Errorf("write %s: %w", key, ErrConflict)
 }
 
 // isRevisionConflict reports a compare-and-swap that lost to another writer.

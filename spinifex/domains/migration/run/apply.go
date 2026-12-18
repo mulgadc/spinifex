@@ -127,7 +127,7 @@ func (e *Executor) startApply(ctx context.Context, accountID, id string, takeove
 	}
 	slog.InfoContext(ctx, "migration apply: claimed", "migrationId", id, "node", e.NodeID, "epoch", claimed.ClaimEpoch, "gen", claimed.ApplyGen)
 	t := &applyTask{e: e, base: ctx, accountID: accountID, id: id, node: e.NodeID, epoch: claimed.ClaimEpoch,
-		gen: claimed.ApplyGen, role: *claimed.Role, m: claimed.clone()}
+		gen: claimed.ApplyGen, role: *claimed.Role, m: claimed.clone(), results: e.resultsFor(ctx)}
 	t.ctx, t.cancel = context.WithCancelCause(ctx)
 	handed = true
 	e.applies.Go(func() {
@@ -148,6 +148,7 @@ type applyTask struct {
 	epoch     int64
 	gen       int64
 	role      RoleBinding
+	results   *resultsWriter
 
 	mu sync.Mutex
 	m  *Migration
@@ -192,7 +193,7 @@ func (t *applyTask) write(ctx context.Context, final bool, fn func(cur *Migratio
 	t.mu.Lock()
 	snap := t.m.clone()
 	t.mu.Unlock()
-	got, err := t.e.Store.UpdateMigration(ctx, t.accountID, t.id, func(cur *Migration) error {
+	got, rev, err := t.e.Store.updateRevised(ctx, t.accountID, t.id, func(cur *Migration) error {
 		if !cur.holdsApply(t.node, t.epoch) {
 			return errLostClaim
 		}
@@ -215,6 +216,9 @@ func (t *applyTask) write(ctx context.Context, final bool, fn func(cur *Migratio
 			t.cancel(err)
 		}
 		return nil, err
+	}
+	if t.results != nil {
+		t.results.note(got, rev)
 	}
 	return got, nil
 }

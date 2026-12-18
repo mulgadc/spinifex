@@ -183,7 +183,8 @@ func (k *keyRoles) RevokeRoleSessionKeys(_ context.Context, keys []string) error
 	return nil
 }
 
-// countingAdmitter counts the releases of the admissions it gives.
+// countingAdmitter counts the apply admissions it gives and their releases.
+// The results writes take their own admissions, which it does not count.
 type countingAdmitter struct {
 	*accounttermination.Gate
 
@@ -193,8 +194,8 @@ type countingAdmitter struct {
 
 func (c *countingAdmitter) Admit(ctx context.Context, accountID, action string) (accounttermination.Release, error) {
 	r, err := c.Gate.Admit(ctx, accountID, action)
-	if err != nil {
-		return nil, err
+	if err != nil || action != "apply" {
+		return r, err
 	}
 	c.admitted.Add(1)
 	return func() { c.released.Add(1); r() }, nil

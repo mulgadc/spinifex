@@ -324,7 +324,7 @@ func (s *Store) GetResultsPage(ctx context.Context, accountID, id, token string)
 const resultsEvery = 10 * time.Second
 
 // resultsWriter writes the results snapshots of the migrations that this
-// gateway applies, at most once every interval for each migration.
+// gateway or daemon applies, at most once every interval for each migration.
 type resultsWriter struct {
 	store    *Store
 	admit    func(ctx context.Context, accountID, action string) (accounttermination.Release, error)

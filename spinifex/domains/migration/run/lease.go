@@ -135,17 +135,48 @@ func (m *Migration) canClaimApply() error {
 	return fmt.Errorf("%w: apply state %q", errNotClaimable, m.ApplyState)
 }
 
-// claimApply makes node the apply holder with a new epoch. A later generation
-// after a run that began to apply is held: this node cannot read its state.
+// noEffect is true when no apply of m recorded an effect.
+func (m *Migration) noEffect() bool {
+	return m.Checkpoint == nil && m.Intent == nil && len(m.Applied) == 0 && len(m.Started) == 0 && m.Phase != PhaseApply
+}
+
+// applyBase says why the next apply of m cannot start from what is recorded,
+// or "" when it can: no effect, or a checkpoint of an earlier generation
+// that covers every recorded effect.
+func (m *Migration) applyBase() string {
+	if m.Intent != nil && m.Intent.State != IntentSettled {
+		return "an apply intent is open, so a create may have finished without a record"
+	}
+	if m.noEffect() {
+		return ""
+	}
+	cp := m.Checkpoint
+	switch {
+	case cp == nil:
+		return "an earlier run changed resources, and no checkpoint covers them"
+	case !cp.check(m.AccountID, m.MigrationID, m.ClaimEpoch) || cp.Gen >= m.ApplyGen:
+		return "the checkpoint pointer does not match the record"
+	case m.Intent == nil || m.Intent.Gen != cp.Gen || m.Intent.Epoch != cp.Epoch:
+		return "the checkpoint does not match the settled apply intent"
+	}
+	if ledger, err := ledgerDigest(m); err != nil || ledger != cp.LedgerDigest {
+		return "the recorded resources changed after the checkpoint"
+	}
+	return ""
+}
+
+// claimApply makes node the apply holder with a new epoch. The apply is held
+// when what is recorded does not show its effects.
 func (m *Migration) claimApply(node string, now time.Time) (held bool) {
+	why := m.applyBase()
 	m.ClaimNode = node
 	m.ClaimEpoch++
 	m.LeaseExpiresAt = ms(now.Add(leaseDuration))
 	m.ApplyGen = max(m.ApplyGen, 1)
 	m.ApplyStarted, m.ApplyNode = true, ApplyNodeDaemon
-	if m.ApplyGen > 1 && (m.Phase == PhaseApply || len(m.Started) > 0 || len(m.Applied) > 0) {
+	if why != "" {
 		m.ApplyState = ApplyHeld
-		m.StatusMessage = msgApplyHeld + ": an earlier run changed resources, and this node cannot read its OpenTofu state"
+		m.StatusMessage = msgApplyHeld + ": " + why
 		return true
 	}
 	m.ApplyState = ApplyClaimed

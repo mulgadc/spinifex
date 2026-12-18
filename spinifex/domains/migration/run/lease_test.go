@@ -141,3 +141,41 @@ func TestUpdateMigrationRetriesALostRace(t *testing.T) {
 	_, err = st.UpdateMigration(ctx, "000000000001", "mig-9", func(*Migration) error { return nil })
 	require.ErrorIs(t, err, ErrNotFound)
 }
+
+// The next apply starts only from no effect or from a checkpoint of an
+// earlier generation that its settled intent and the ledger match.
+func TestTheApplyBaseAcceptsOnlyACoveringCheckpoint(t *testing.T) {
+	covered := func() *Migration {
+		in, cp := testPointers(testAccount, testMigID)
+		in.State = IntentSettled
+		m := &Migration{AccountID: testAccount, MigrationID: testMigID, ClaimEpoch: 1, ApplyGen: 2, Phase: PhaseApply,
+			Intent: in, Checkpoint: cp, Applied: []AppliedResource{{Address: "aws_vpc.a", Action: "create", ID: "vpc-1"}}}
+		ledger, err := ledgerDigest(m)
+		require.NoError(t, err)
+		m.Checkpoint.LedgerDigest = ledger
+		return m
+	}
+	assert.Empty(t, (&Migration{Phase: PhasePlan}).applyBase(), "no effect")
+	assert.Empty(t, covered().applyBase())
+	cases := map[string]func(m *Migration){
+		"open intent":                   func(m *Migration) { m.Intent.State = IntentOpen },
+		"no intent":                     func(m *Migration) { m.Intent = nil },
+		"no checkpoint":                 func(m *Migration) { m.Checkpoint = nil },
+		"checkpoint of this generation": func(m *Migration) { m.ApplyGen = 1 },
+		"intent of another epoch":       func(m *Migration) { m.Intent.Epoch = 2; m.ClaimEpoch = 2 },
+		"ledger moved": func(m *Migration) {
+			m.Applied = append(m.Applied, AppliedResource{Address: "aws_subnet.b", Action: "create", ID: "subnet-1"})
+		},
+		"checkpoint with no applied resource and no intent": func(m *Migration) {
+			m.Intent, m.Applied, m.Phase = nil, nil, PhasePlan
+		},
+	}
+	for name, mutate := range cases {
+		m := covered()
+		mutate(m)
+		assert.NotEmpty(t, m.applyBase(), name)
+	}
+	m := covered()
+	m.Intent, m.Applied, m.Phase = nil, nil, PhasePlan
+	assert.False(t, m.noEffect(), "a checkpoint is an effect")
+}

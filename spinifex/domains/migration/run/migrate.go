@@ -765,6 +765,12 @@ type tofuRun struct {
 	beforeApply func(ctx context.Context, actions map[string]string) error
 	// onCreate gets each create address that reached apply_start. Nil skips it.
 	onCreate func(addr string)
+	// restored runs from the state that init installs. It writes no import
+	// blocks and refuses a plan that creates an address in kept.
+	restored bool
+	kept     []string
+	// afterInit runs after init and before the plan. Nil skips it.
+	afterInit func(ctx context.Context) error
 }
 
 // run initialises the project, recovers the state, plans, refuses a plan
@@ -794,8 +800,15 @@ func (t tofuRun) run(ctx context.Context, proj *generate.Project) error {
 	if err := t.tofu.Run(ctx, t.dir, t.env, handle, "init", "-input=false", "-no-color", "-json"); err != nil {
 		return err
 	}
-	if err := recoverState(ctx, t.tofu, t.dir, t.env, t.prior, t.started); err != nil {
-		return err
+	if t.afterInit != nil {
+		if err := t.afterInit(ctx); err != nil {
+			return err
+		}
+	}
+	if !t.restored {
+		if err := recoverState(ctx, t.tofu, t.dir, t.env, t.prior, t.started); err != nil {
+			return err
+		}
 	}
 	t.r.update(func(m *Migration) { m.Plan = nil })
 	clear(actions)
@@ -816,6 +829,9 @@ func (t tofuRun) run(ctx context.Context, proj *generate.Project) error {
 	}
 	if dups := duplicateCreates(actions, t.prior); len(dups) > 0 {
 		return fmt.Errorf("the plan would create %v again, but the record lists them as applied; no resource is changed", dups)
+	}
+	if kept := keptCreates(actions, t.kept); len(kept) > 0 {
+		return fmt.Errorf("the plan would create %v, but the restored state holds them; no resource is changed", kept)
 	}
 	if t.beforeApply != nil {
 		if err := t.beforeApply(ctx, actions); err != nil {

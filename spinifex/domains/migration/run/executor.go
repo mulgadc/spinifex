@@ -156,6 +156,9 @@ type Executor struct {
 	WorkDirs *DaemonWorkDirs
 	// Seal encrypts the apply intents and state checkpoints. Nil runs no apply.
 	Seal cipher.AEAD
+	// Identities reads the immutable IDs of migrated objects whose provider
+	// ID is a reusable name. Nil holds each restore of such an object.
+	Identities IdentityProbe
 
 	slotsOnce  sync.Once
 	slots      chan struct{}

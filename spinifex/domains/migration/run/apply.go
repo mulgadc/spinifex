@@ -108,7 +108,7 @@ func (e *Executor) startApply(ctx context.Context, accountID, id string) {
 			slog.WarnContext(ctx, "migration apply: claim failed", "migrationId", id, "err", err)
 		}
 		if held {
-			slog.WarnContext(ctx, "migration apply: held, a later generation cannot read the state", "migrationId", id)
+			slog.WarnContext(ctx, "migration apply: held, the record has effects that no checkpoint covers", "migrationId", id)
 		}
 		return
 	}
@@ -151,6 +151,8 @@ type applyTask struct {
 	intent *IntentPointer
 	// creates are the create addresses that reached apply_start.
 	creates []string
+	// from is the checkpoint that the run restored, or nil.
+	from *CheckpointPointer
 }
 
 var _ applyRecorder = (*applyTask)(nil)
@@ -357,6 +359,13 @@ func (t *applyTask) run() error {
 	}
 	files := maps.Clone(proj.Files)
 	files["copy-results.auto.tfvars.json"] = generate.CopyResultsFile(results)
+	var rs *restoredState
+	if m.Checkpoint != nil {
+		if rs, err = t.e.restore(t.ctx, m, files); err != nil {
+			return err
+		}
+		t.from = &rs.cp
+	}
 	if err := writeProject(dir, files); err != nil {
 		return err
 	}
@@ -377,7 +386,14 @@ func (t *applyTask) run() error {
 	w := t.e.Workers.Open(runID, WorkerHooks{Issue: t.issue, Live: t.live, Revoke: t.revoke})
 	t.runner = &WorkerRunner{Worker: w, Region: t.e.Region}
 	steps := tofuRun{r: t, tofu: guardedRunner{next: t.runner, before: t.live},
-		dir: dir, id: t.id, prior: m.Applied, started: m.Started, beforeApply: t.openIntent, onCreate: t.onCreate}
+		dir: dir, id: t.id, prior: m.Applied, started: m.Started, beforeApply: t.openIntent, onCreate: t.onCreate,
+		restored: true}
+	if rs != nil {
+		t.runner.State = rs.state
+		steps.kept = rs.addrs
+		steps.afterInit = func(ctx context.Context) error { return t.checkInit(ctx, rs) }
+		steps.beforeApply = t.beforeRestoredApply(rs)
+	}
 	return steps.run(t.ctx, proj)
 }
 
@@ -502,6 +518,7 @@ func (t *applyTask) end(err error) bool {
 	t.mu.Lock()
 	intent := t.intent
 	t.mu.Unlock()
+	var he *holdError
 	switch {
 	case errors.Is(err, ErrWorkersRemain), errors.Is(err, ErrRevokeFailed):
 		t.hold(ctx, err.Error())
@@ -509,6 +526,9 @@ func (t *applyTask) end(err error) bool {
 	case errors.Is(cause, errLostClaim), errors.Is(err, errLostClaim):
 		slog.WarnContext(t.base, "migration apply: claim lost", "migrationId", t.id, "epoch", t.epoch)
 		return true
+	case intent == nil && errors.As(err, &he):
+		t.hold(ctx, he.reason)
+		return last == nil || last.Stop != nil
 	case intent != nil:
 		return t.settle(ctx, err, cause, last, files)
 	}
@@ -617,6 +637,8 @@ func (t *applyTask) settle(ctx context.Context, err, cause error, last *WorkerRe
 		var herr error
 		if hdr, herr = readStateHeader(last.State); herr != nil {
 			reason = "the worker returned no valid state: " + herr.Error()
+		} else if t.from != nil && (hdr.Lineage != t.from.Lineage || hdr.Serial < t.from.Serial) {
+			reason = "the state is not a successor of the restored checkpoint"
 		}
 	}
 	if reason != "" {

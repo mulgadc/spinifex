@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -180,7 +181,7 @@ func TestGetBySelector(t *testing.T) {
 func TestEachVersionIsItsOwnKey(t *testing.T) {
 	f := newFixture(t)
 	for i := range 3 {
-		f.put(t, "n", fmt.Sprint(i))
+		f.put(t, "n", strconv.Itoa(i))
 	}
 	assert.Len(t, f.keys(t, "v."), 3)
 	assert.Len(t, f.keys(t, "p."), 1)
@@ -190,14 +191,14 @@ func TestEachVersionIsItsOwnKey(t *testing.T) {
 	require.Len(t, h, 3)
 	for i, p := range h {
 		assert.Equal(t, int64(i+1), p.Version)
-		assert.Equal(t, fmt.Sprint(i), p.Value)
+		assert.Equal(t, strconv.Itoa(i), p.Value)
 	}
 }
 
 func TestVersionLimitDisplacesOldest(t *testing.T) {
 	f := newFixture(t)
 	for i := range maxParameterVersions + 1 {
-		f.put(t, "n", fmt.Sprint(i))
+		f.put(t, "n", strconv.Itoa(i))
 	}
 	_, err := f.get("n", Selector{Version: 1})
 	assert.ErrorIs(t, err, ErrParameterVersionNotFound)
@@ -213,7 +214,7 @@ func TestVersionLimitRefusesLabelledOldest(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	for i := range maxParameterVersions {
-		f.put(t, "n", fmt.Sprint(i))
+		f.put(t, "n", strconv.Itoa(i))
 	}
 	_, err := f.store.Label(ctx, acct, region, "n", 1, []string{"keep"})
 	require.NoError(t, err)
@@ -332,7 +333,7 @@ func TestConcurrentOverwrites(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Go(func() {
-			p, err := f.store.Put(context.Background(), PutRequest{Account: acct, Region: region, Name: "n", Value: fmt.Sprint(i), Overwrite: true})
+			p, err := f.store.Put(context.Background(), PutRequest{Account: acct, Region: region, Name: "n", Value: strconv.Itoa(i), Overwrite: true})
 			versions[i], errs[i] = p.Version, err
 		})
 	}
@@ -369,4 +370,21 @@ func TestOpenRefusesNonDurableBucket(t *testing.T) {
 			assert.Error(t, err, "opened a bucket that can lose records")
 		})
 	}
+}
+
+// SSM treats a root name with and without its leading slash as one
+// parameter, and keeps the name it was created with.
+func TestRootNameWithAndWithoutSlashIsOneParameter(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "TestParam1", "v1")
+	p := f.put(t, "/TestParam1", "v2")
+	assert.Equal(t, int64(2), p.Version)
+	assert.Equal(t, "TestParam1", p.Name)
+	assert.Len(t, f.keys(t, "p."), 1)
+
+	got, err := f.get("/TestParam1", Selector{Version: 1})
+	require.NoError(t, err)
+	assert.Equal(t, "v1", got.Value)
+	require.NoError(t, f.store.Delete(context.Background(), acct, region, "/TestParam1"))
+	assert.Empty(t, f.keys(t, ""))
 }

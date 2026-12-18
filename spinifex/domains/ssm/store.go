@@ -1,3 +1,5 @@
+// Package ssm owns SSM Parameter Store parameters: their names, versions and
+// labels, and the records that hold them.
 package ssm
 
 import (
@@ -10,6 +12,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
@@ -226,9 +229,13 @@ func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 
 // encodeName makes a parameter name a single KV key token. SSM names may hold
 // dots, which NATS reads as token separators, and repeated dots, which it
-// refuses.
+// refuses. The leading slash is dropped first, because SSM treats /TestParam1
+// and TestParam1 as one parameter; CheckName refuses a name in a hierarchy
+// without one, so no two other names meet.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
 func encodeName(name string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(name))
+	return base64.RawURLEncoding.EncodeToString([]byte(strings.TrimPrefix(name, "/")))
 }
 
 // historyPrefix returns the key prefix under which an account's histories
@@ -281,7 +288,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 		if err := s.versions.Set(ctx, vk, &next); err != nil {
 			return false, err
 		}
-		h.Name = req.Name
+		h.Name = cmp.Or(h.Name, req.Name)
 		h.Versions = append(h.Versions, versionRef{Version: next.Version, ID: id})
 		written = next
 		return true, nil
@@ -339,6 +346,7 @@ func (s *Store) nextVersion(ctx context.Context, req PutRequest, h *history) (Pa
 	if next.Type != "" && next.Type != prev.Type {
 		return Parameter{}, ErrHierarchyTypeMismatch
 	}
+	next.Name = h.Name
 	next.Version = latest.Version + 1
 	next.Type = prev.Type
 	next.DataType = cmp.Or(next.DataType, prev.DataType)

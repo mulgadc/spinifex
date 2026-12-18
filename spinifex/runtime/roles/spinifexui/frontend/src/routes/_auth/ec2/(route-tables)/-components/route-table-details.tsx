@@ -19,6 +19,7 @@ import { getNameTag } from "@/lib/utils"
 import { useDeleteRouteTable } from "@/mutations/ec2"
 
 import { RouteTableAssociations } from "./route-table-associations"
+import { RouteTableEdgeAssociations } from "./route-table-edge-associations"
 import { RouteTableRoutes } from "./route-table-routes"
 
 export function isMainRouteTable(rtb: RouteTable): boolean {
@@ -54,6 +55,7 @@ function Overview({ rtb }: { rtb: RouteTable }) {
       </PanelSection>
       <RouteTableRoutes rtb={rtb} />
       <RouteTableAssociations rtb={rtb} />
+      <RouteTableEdgeAssociations rtb={rtb} />
     </>
   )
 }

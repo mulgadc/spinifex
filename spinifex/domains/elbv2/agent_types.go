@@ -64,6 +64,7 @@ type HealthTarget struct {
 	Address    *string `locationName:"Address" type:"string"`
 	Protocol   *string `locationName:"Protocol" type:"string"`
 	Path       *string `locationName:"Path" type:"string"`
+	Matcher    *string `locationName:"Matcher" type:"string"`
 }
 
 // CertFile is one TLS certificate PEM delivered to the LB agent.

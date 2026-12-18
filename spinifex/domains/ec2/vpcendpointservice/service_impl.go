@@ -590,7 +590,7 @@ func (s *ServiceImpl) DescribeVpcEndpointConnections(ctx context.Context, in *ec
 		return nil, err
 	}
 	const op = "DescribeVpcEndpointConnections"
-	svcs, err := s.store.ListServices(ctx)
+	svcs, err := s.connectionServices(ctx, in.Filters)
 	if err != nil {
 		return nil, internal(ctx, op, err)
 	}
@@ -613,6 +613,26 @@ func (s *ServiceImpl) DescribeVpcEndpointConnections(ctx context.Context, in *ec
 				CreationTimestamp: aws.Time(c.CreatedAt), GatewayLoadBalancerArns: aws.StringSlice(c.GatewayLoadBalancerArns),
 				IpAddressType: aws.String("ipv4"),
 			})
+		}
+	}
+	return out, nil
+}
+
+// connectionServices reads the services a service-id filter names by key, so
+// a one-service request does not wait on every service in the cluster.
+func (s *ServiceImpl) connectionServices(ctx context.Context, filters []*ec2.Filter) ([]*ServiceRecord, error) {
+	i := slices.IndexFunc(filters, func(f *ec2.Filter) bool { return aws.StringValue(f.Name) == "service-id" })
+	if i < 0 {
+		return s.store.ListServices(ctx)
+	}
+	var out []*ServiceRecord
+	for _, id := range slices.Compact(slices.Sorted(slices.Values(aws.StringValueSlice(filters[i].Values)))) {
+		r, err := s.store.GetService(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if r != nil {
+			out = append(out, r)
 		}
 	}
 	return out, nil

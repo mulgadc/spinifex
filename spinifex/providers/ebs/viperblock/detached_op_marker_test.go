@@ -10,6 +10,7 @@ import (
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	testpredastore "github.com/mulgadc/spinifex/tests/fixtures/predastore"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 )
@@ -21,9 +22,13 @@ type detachedOpCluster struct {
 	cluster ebsprovider.EBSProvider
 	third   ebsprovider.EBSProvider
 	state   jetstream.KeyValue
+	node3   *Config
+	nc      *nats.Conn
 }
 
-func newDetachedOpCluster(t *testing.T) detachedOpCluster {
+// newDetachedOpCluster starts the cluster. Each configure runs on node-3's
+// config before node-3 serves a request.
+func newDetachedOpCluster(t *testing.T, configure ...func(*Config)) detachedOpCluster {
 	t.Helper()
 	pluginPath := requireExportTools(t)
 
@@ -52,10 +57,16 @@ func newDetachedOpCluster(t *testing.T) detachedOpCluster {
 	state, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: clusterv1.ClusterStateBucket})
 	require.NoError(t, err)
 
+	node3 := newNode("node-3")
+	for _, fn := range configure {
+		fn(node3)
+	}
 	return detachedOpCluster{
 		cluster: ebsprovider.NewNATSProvider(nc, 60*time.Second),
-		third:   queueOnlyNode(t, newNode("node-3"), nc),
+		third:   queueOnlyNode(t, node3, nc),
 		state:   state,
+		node3:   node3,
+		nc:      nc,
 	}
 }
 

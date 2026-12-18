@@ -962,6 +962,47 @@ func (cfg *Config) acquireVolumeLease(ctx context.Context, volumeName string) (*
 	return lease, nil
 }
 
+// acquireDetachedOpLease is acquireVolumeLease for a snapshot, expand or copy
+// of a detached volume. These write no guest blocks, so they check the marker
+// but never write it: a marker they wrote would block every attach elsewhere.
+func (cfg *Config) acquireDetachedOpLease(ctx context.Context, volumeName string) (*volumeLease, error) {
+	if cfg.leases == nil {
+		return nil, fmt.Errorf("%w: cannot establish exclusive access to %s", errNoVolumeLeaseStore, volumeName)
+	}
+	lease, err := cfg.leases.acquire(ctx, volumeName)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.checkVolumeMarker(ctx, volumeName); err != nil {
+		cfg.leases.release(ctx, lease)
+		return nil, err
+	}
+	return lease, nil
+}
+
+// checkVolumeMarker refuses a volume whose marker names another live node, as a
+// takeover does, and leaves every marker as it is. A marker it cannot read
+// refuses too: the checkpoint may be behind another node's unsealed writes.
+func (cfg *Config) checkVolumeMarker(ctx context.Context, volumeName string) error {
+	if cfg.dirty == nil {
+		return nil
+	}
+	record, ok, err := cfg.dirty.lookup(ctx, volumeName)
+	if err != nil {
+		return fmt.Errorf("read dirty mark on %s: %w", volumeName, err)
+	}
+	if !ok || record.Owner == "" || record.Owner == cfg.dirty.owner {
+		return nil
+	}
+	if err := cfg.refuseWhileOwnerLive(ctx, volumeName, record); err != nil {
+		return err
+	}
+	slog.WarnContext(ctx, "reading a detached volume whose writes were last held by another node, leaving its marker for the next mount",
+		"volume", volumeName, "previous_owner", record.Owner,
+		"unsealed_since", record.Since.Format(time.RFC3339), "previous_reason", record.Reason)
+	return nil
+}
+
 // releaseVolumeLease gives up a lease taken by acquireVolumeLease.
 func (cfg *Config) releaseVolumeLease(ctx context.Context, lease *volumeLease) {
 	if cfg.leases == nil || lease == nil {

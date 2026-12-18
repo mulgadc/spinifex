@@ -584,6 +584,19 @@ func (s *Store) ListPath(ctx context.Context, account, region, path string, recu
 // Delete removes the parameter. The history is claimed first, so once Delete
 // returns no read resolves the parameter; its version records are removed
 // after, and one that cannot be is logged rather than failing the delete.
+//
+// A parameter of the same name can be created again at once, starting from
+// version 1. The DeleteParameter reference advises waiting at least 30 seconds
+// but does not say what happens sooner, so it was tried against real AWS in
+// ap-southeast-2 on 2026-12-18:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/recreate --type String --value v1
+//	aws ssm delete-parameter --region ap-southeast-2 --name /test/recreate
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/recreate --type String --value v2
+//
+// Both put-parameter calls returned {"Version": 1, "Tier": "Standard"}.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_DeleteParameter.html.
 func (s *Store) Delete(ctx context.Context, account, region, name string) error {
 	h, notFound, err := s.histories.Claim(ctx, historyKey(account, region, name))
 	if err != nil {

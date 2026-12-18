@@ -307,6 +307,8 @@ func TestListScopesToAccountAndRegion(t *testing.T) {
 	assert.Equal(t, "2", got[1].Value, "List returns the latest version")
 }
 
+// A deleted parameter's name can be used again at once, from version 1, as
+// the run recorded on Store.Delete showed real AWS allows.
 func TestDeleteRemovesEveryRecord(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

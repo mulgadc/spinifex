@@ -220,8 +220,10 @@ func leaderOf(watches []*leaderStallWatch) int {
 // TestLeaderStall_AHealthyLeaderKeepsItsLeadership: the real probe against a
 // healthy cluster must never read as a stall.
 func TestLeaderStall_AHealthyLeaderKeepsItsLeadership(t *testing.T) {
+	t.Parallel()
 	for _, bucket := range leaderStallBuckets {
 		t.Run(bucket, func(t *testing.T) {
+			t.Parallel()
 			servers, watches, probes, kv := startLeaderStallCluster(t, bucket)
 			leader := leaderOf(watches)
 			var last uint64
@@ -248,6 +250,7 @@ func TestLeaderStall_AHealthyLeaderKeepsItsLeadership(t *testing.T) {
 // TestLeaderStall_ARefusedProbeIsFollowedByAnUnconditionalOne: a probe whose
 // key expired or moved on must not stay refused for its sequence.
 func TestLeaderStall_ARefusedProbeIsFollowedByAnUnconditionalOne(t *testing.T) {
+	t.Parallel()
 	_, watches, probes, _ := startLeaderStallCluster(t, LeaderStallBucket)
 	p := probes[leaderOf(watches)]
 	require.NoError(t, p.write(t.Context()))
@@ -262,10 +265,12 @@ func TestLeaderStall_ARefusedProbeIsFollowedByAnUnconditionalOne(t *testing.T) {
 // TestLeaderStall_AStalledProbeMovesTheLeadership: the real step-down, driven
 // by a probe that waits past the bound, puts another server in the lead.
 func TestLeaderStall_AStalledProbeMovesTheLeadership(t *testing.T) {
+	t.Parallel()
 	// Every guarded bucket: the cluster state holds the heartbeats a node
 	// fences its own guests without.
 	for _, bucket := range leaderStallBuckets {
 		t.Run(bucket, func(t *testing.T) {
+			t.Parallel()
 			_, watches, _, _ := startLeaderStallCluster(t, bucket)
 			leader := leaderOf(watches)
 			w := watches[leader]
@@ -285,6 +290,7 @@ func TestLeaderStall_AStalledProbeMovesTheLeadership(t *testing.T) {
 // group, a step-down through it moves the leadership, and a group that is gone
 // falls back to the exported step-down, which also moves it.
 func TestLeaderStall_StepDownThroughTheRaftGroup(t *testing.T) {
+	t.Parallel()
 	servers, watches, _, _ := startLeaderStallCluster(t, clusterv1.ClusterStateBucket)
 	stream := "KV_" + clusterv1.ClusterStateBucket
 	moves := func(stepDown func() error) {

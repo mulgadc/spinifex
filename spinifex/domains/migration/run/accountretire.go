@@ -487,6 +487,7 @@ func previewFilters(accountID string) []keyFamily {
 		{filter: "asum." + accountID + ".>", class: a}, {filter: "admit." + accountID + ".>", class: a},
 		{filter: "assess." + accountID + ".>", class: a}, {filter: "msum." + accountID + ".>", class: m},
 		{filter: "mig." + accountID + ".>", class: m}, {filter: "jobtoken." + accountID + ".>"},
+		{filter: "mretry." + accountID + ".>", class: m},
 		{filter: indexHeadKey("assess", accountID), class: a}, {filter: indexHeadKey("assess", accountID) + ".>", class: a},
 		{filter: indexHeadKey("mig", accountID), class: m}, {filter: indexHeadKey("mig", accountID) + ".>", class: m},
 		{filter: accounttermination.AdmissionFilter(accountID), class: m, residue: true},
@@ -583,6 +584,7 @@ func accountFilters(accountID string) []keyFamily {
 		{filter: "asum." + accountID + ".>", class: a}, {filter: "admit." + accountID + ".>", class: a},
 		{filter: "assess." + accountID + ".>", class: a}, {filter: "msum." + accountID + ".>", class: m},
 		{filter: "mig." + accountID + ".>", class: m}, {filter: "jobtoken." + accountID + ".>", class: m},
+		{filter: "mretry." + accountID + ".>", class: m},
 		{filter: "jobidx.*." + accountID, class: m}, {filter: "jobidx.*." + accountID + ".>", class: m},
 		{filter: accounttermination.AdmissionFilter(accountID), class: m, residue: true},
 	}
@@ -622,6 +624,11 @@ func checkAccountKey(accountID, key string, raw []byte) (class string, record bo
 	case "msum":
 		var st MigrationStatus
 		if !validJobID("mig", id) || strict(raw, &st) != nil || st.AccountID != accountID || st.MigrationID != id {
+			return "", false, bad
+		}
+		return m, false, nil
+	case "mretry":
+		if _, err := decodePermit(accountID, id, raw); err != nil {
 			return "", false, bad
 		}
 		return m, false, nil

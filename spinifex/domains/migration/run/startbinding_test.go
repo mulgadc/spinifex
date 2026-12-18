@@ -23,7 +23,7 @@ var testRole = RoleBinding{RoleARN: "arn:aws:iam::" + testAccount + ":role/migra
 func (h *harness) jobKeys() map[string]uint64 {
 	h.t.Helper()
 	out := map[string]uint64{}
-	for _, f := range []string{"jobtoken.>", "mig.>", "msum.>", "jobidx.>"} {
+	for _, f := range []string{"jobtoken.>", "mig.>", "msum.>", "jobidx.>", "mretry.>"} {
 		for _, k := range h.keys(f) {
 			e, err := h.kv.Get(h.t.Context(), k)
 			require.NoError(h.t, err)
@@ -209,6 +209,10 @@ func TestAStartBoundBeforeAStopIsMadeUnderItsOriginalID(t *testing.T) {
 	assert.Equal(t, "asmt-1", m.AssessmentID)
 	assert.Equal(t, "conn-1", m.ConnectionID)
 	assert.Equal(t, CopyRequested, m.CopyState)
+	permit, _, err := h.store.getPermit(t.Context(), testAccount, b.MigrationID)
+	require.NoError(t, err)
+	assert.Equal(t, &RetryPermit{AccountID: testAccount, MigrationID: b.MigrationID, Role: role, Gen: 1, State: PermitIdle}, permit,
+		"the job starts with an idle permit of the first generation")
 
 	before := h.jobKeys()
 	require.NoError(t, svc.MaterialiseStart(t.Context(), b))

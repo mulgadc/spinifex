@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -657,6 +658,39 @@ func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
 		f.put(k, string(raw))
 		return k
 	}
+	permit := func(mutate func(p *RetryPermit)) func(f *retireFixture) string {
+		return func(f *retireFixture) string {
+			p := RetryPermit{AccountID: acct, MigrationID: "mig-2", Gen: 1, State: PermitIdle,
+				Role: RoleBinding{RoleARN: "arn:aws:iam::" + acct + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-2")}}
+			mutate(&p)
+			raw, err := json.Marshal(p)
+			require.NoError(f.h.t, err)
+			k := retryPermitKey(acct, "mig-2")
+			f.put(k, string(raw))
+			return k
+		}
+	}
+	cases["permit of a foreign account"] = permit(func(p *RetryPermit) { p.AccountID = otherAccount })
+	cases["permit of another job"] = permit(func(p *RetryPermit) { p.MigrationID = "mig-9" })
+	cases["permit of a foreign role"] = permit(func(p *RetryPermit) { p.Role.RoleARN = "arn:aws:iam::" + otherAccount + ":role/migration" })
+	cases["permit in an unknown state"] = permit(func(p *RetryPermit) { p.State = "running" })
+	cases["permit of generation zero"] = permit(func(p *RetryPermit) { p.Gen = 0 })
+	cases["ready permit with no failed epoch"] = permit(func(p *RetryPermit) { p.State = PermitReady })
+	cases["idle permit with a failed epoch"] = permit(func(p *RetryPermit) { p.FailedEpoch = 2 })
+	cases["permit with an unknown field"] = func(f *retireFixture) string {
+		k := permit(func(*RetryPermit) {})(f)
+		e, err := f.h.kv.Get(f.h.t.Context(), k)
+		require.NoError(f.h.t, err)
+		f.put(k, strings.Replace(string(e.Value()), "{", `{"extra":1,`, 1))
+		return k
+	}
+	cases["oversized permit"] = func(f *retireFixture) string {
+		k := permit(func(*RetryPermit) {})(f)
+		e, err := f.h.kv.Get(f.h.t.Context(), k)
+		require.NoError(f.h.t, err)
+		f.put(k, string(e.Value())+strings.Repeat(" ", maxRetryPermitBytes))
+		return k
+	}
 	for name, add := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newRetireFixture(t)
@@ -686,46 +720,63 @@ func startJSON(t *testing.T, acct string, mutate func(*StartBinding)) string {
 }
 
 // The inventory, the preview and the retirement read a start binding and a
-// record with a role the same as the bare token and the record without one.
+// record with a role the same as the bare token and the record without one,
+// with and without the retry permit of the job.
 func TestAStartBindingAndARoleRecordRetireWithTheOldShapes(t *testing.T) {
-	f := newRetireFixture(t)
-	acct := testAccount
-	f.put(tokenKey(acct, "tok-role"), startJSON(t, acct, nil))
-	f.h.migration(acct, "mig-3", func(m *Migration) {
-		m.AssessmentID = "asmt-2"
-		m.Role = &RoleBinding{RoleARN: "arn:aws:iam::" + acct + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-3")}
-	})
-	before := f.kvState()
-	require.Contains(t, before, tokenKey(acct, "client-token"), "the bare token of the fixture")
-	require.Contains(t, before, tokenKey(acct, "tok-role"))
-	f.h.drain()
+	for _, withPermit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("permit=%t", withPermit), func(t *testing.T) {
+			f := newRetireFixture(t)
+			acct := testAccount
+			role := RoleBinding{RoleARN: "arn:aws:iam::" + acct + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-3")}
+			f.put(tokenKey(acct, "tok-role"), startJSON(t, acct, nil))
+			f.h.migration(acct, "mig-3", func(m *Migration) {
+				m.AssessmentID = "asmt-2"
+				m.Role = &role
+			})
+			if withPermit {
+				raw, err := encodePermit(&RetryPermit{AccountID: acct, MigrationID: "mig-3", Role: role, Gen: 2, State: PermitReady, FailedEpoch: 3})
+				require.NoError(t, err)
+				f.put(retryPermitKey(acct, "mig-3"), string(raw))
+			}
+			before := f.kvState()
+			require.Contains(t, before, tokenKey(acct, "client-token"), "the bare token of the fixture")
+			require.Contains(t, before, tokenKey(acct, "tok-role"))
+			f.h.drain()
 
-	inv := f.inventory()
-	for _, it := range inv.Items {
-		assert.Empty(t, it.Reason, it.Key)
-	}
-	keys := map[string]InventoryItem{}
-	for _, it := range inv.Items {
-		keys[it.Key] = it
-	}
-	assert.Equal(t, migrationv1.ClassAssessment, keys[tokenKey(acct, "client-token")].Class)
-	assert.Equal(t, migrationv1.ClassMigration, keys[tokenKey(acct, "tok-role")].Class)
-	assert.True(t, keys[migrationKey(acct, "mig-3")].Record)
+			inv := f.inventory()
+			for _, it := range inv.Items {
+				assert.Empty(t, it.Reason, it.Key)
+			}
+			keys := map[string]InventoryItem{}
+			for _, it := range inv.Items {
+				keys[it.Key] = it
+			}
+			assert.Equal(t, migrationv1.ClassAssessment, keys[tokenKey(acct, "client-token")].Class)
+			assert.Equal(t, migrationv1.ClassMigration, keys[tokenKey(acct, "tok-role")].Class)
+			assert.True(t, keys[migrationKey(acct, "mig-3")].Record)
+			permit, ok := keys[retryPermitKey(acct, "mig-3")]
+			assert.Equal(t, withPermit, ok)
+			if withPermit {
+				assert.Equal(t, migrationv1.ClassMigration, permit.Class)
+				assert.False(t, permit.Record)
+			}
 
-	// The preview answers from the obligation while it exists.
-	obligation, err := f.h.kv.Get(t.Context(), accounttermination.ObligationKey(acct))
-	require.NoError(t, err)
-	f.resolve()
-	preview, err := f.retire.Preview(t.Context(), acct)
-	require.NoError(t, err)
-	for _, c := range preview.Classes {
-		assert.NotContains(t, c.Reasons, accountlifecyclev1.ReasonStoreError, c.Class)
-	}
-	f.put(accounttermination.ObligationKey(acct), string(obligation.Value()))
+			// The preview answers from the obligation while it exists.
+			obligation, err := f.h.kv.Get(t.Context(), accounttermination.ObligationKey(acct))
+			require.NoError(t, err)
+			f.resolve()
+			preview, err := f.retire.Preview(t.Context(), acct)
+			require.NoError(t, err)
+			for _, c := range preview.Classes {
+				assert.NotContains(t, c.Reasons, accountlifecyclev1.ReasonStoreError, c.Class)
+			}
+			f.put(accounttermination.ObligationKey(acct), string(obligation.Value()))
 
-	r := f.run()
-	require.True(t, r.Clean, "%+v", r.Blocked)
-	assert.ElementsMatch(t, []string{accounttermination.SealKey(acct), accounttermination.ObligationKey(acct)}, keysOf(mentions(f.kvState(), acct)))
+			r := f.run()
+			require.True(t, r.Clean, "%+v", r.Blocked)
+			assert.ElementsMatch(t, []string{accounttermination.SealKey(acct), accounttermination.ObligationKey(acct)}, keysOf(mentions(f.kvState(), acct)))
+		})
+	}
 }
 
 // The work directory removal of one node removes only the account's
@@ -933,11 +984,21 @@ func TestAPreviewCountsTheRecordsAndStartsNoFullScan(t *testing.T) {
 	assert.Zero(t, store.lists.Load(), "no object listing started")
 	f.untouched(kv, objects)
 
+	// The retry permit of the job counts with the job.
+	raw, err := encodePermit(&RetryPermit{AccountID: acct, MigrationID: "mig-3", Gen: 1, State: PermitIdle,
+		Role: RoleBinding{RoleARN: "arn:aws:iam::" + acct + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-3")}})
+	require.NoError(t, err)
+	f.put(retryPermitKey(acct, "mig-3"), string(raw))
+	inv, err = f.retire.Preview(t.Context(), acct)
+	require.NoError(t, err)
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 4, Status: accountlifecyclev1.StatusPresent},
+		classes(inv)[migrationv1.ClassMigration])
+
 	// An admission that may still write shows as draining.
 	f.put(accounttermination.AdmissionKey(acct, "node-c", "inst-c", "copy-01"), "{}")
 	inv, err = f.retire.Preview(t.Context(), acct)
 	require.NoError(t, err)
-	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 4, Status: accountlifecyclev1.StatusPresent,
+	assert.Equal(t, accountlifecyclev1.ClassReport{Class: migrationv1.ClassMigration, Remaining: 5, Status: accountlifecyclev1.StatusPresent,
 		Reasons: []string{accountlifecyclev1.ReasonDraining}}, classes(inv)[migrationv1.ClassMigration])
 }
 

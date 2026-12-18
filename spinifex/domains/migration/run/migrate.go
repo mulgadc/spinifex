@@ -240,6 +240,10 @@ func (s *Service) materialise(ctx context.Context, b StartBinding) error {
 	m := &Migration{MigrationID: b.MigrationID, AccountID: b.AccountID, AssessmentID: b.AssessmentID, ConnectionID: a.ConnectionID,
 		Status: StatusRunning, Phase: PhaseCopy, StatusMessage: "Waiting for a node to copy the data", CreatedAt: s.now().UnixMilli(),
 		Applied: []AppliedResource{}, CopyState: CopyRequested, Role: &role}
+	permit := &RetryPermit{AccountID: b.AccountID, MigrationID: b.MigrationID, Role: role, Gen: 1, State: PermitIdle}
+	if err := s.Store.createPermit(ctx, permit); err != nil {
+		return err
+	}
 	if err := s.Store.CreateMigration(ctx, m); err != nil && !errors.Is(err, ErrExists) {
 		return err
 	}

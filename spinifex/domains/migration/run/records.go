@@ -304,6 +304,9 @@ func admissionKey(accountID, id string) string  { return "admit." + accountID + 
 func assessmentKey(accountID, id string) string { return "assess." + accountID + "." + id }
 func statusKey(accountID, id string) string     { return "asum." + accountID + "." + id }
 func migrationKey(accountID, id string) string  { return "mig." + accountID + "." + id }
+func retryPermitKey(accountID, id string) string {
+	return "mretry." + accountID + "." + id
+}
 func tokenKey(accountID, token string) string {
 	h := sha256.Sum256([]byte(token))
 	return "jobtoken." + accountID + "." + hex.EncodeToString(h[:16])
@@ -887,6 +890,115 @@ func decodeToken(accountID string, raw []byte) (boundToken, error) {
 		return boundToken{}, fmt.Errorf("%w: client token of account %s", ErrRecordShape, accountID)
 	}
 	return boundToken{ID: b.MigrationID, Start: &b}, nil
+}
+
+// Retry permit states. Only the daemon writes ready, and only a retry request
+// writes requested.
+const (
+	PermitIdle      = "idle"
+	PermitReady     = "ready"
+	PermitRequested = "requested"
+)
+
+// maxRetryPermitBytes bounds the encoded value of a retry permit.
+const maxRetryPermitBytes = 4096
+
+// RetryPermit is the fixed-size retry state of a job with a role. A retry
+// request reads and writes only it, never the job record.
+type RetryPermit struct {
+	AccountID   string      `json:"accountId"`
+	MigrationID string      `json:"migrationId"`
+	Role        RoleBinding `json:"role"`
+	// Gen is the apply generation that the permit is for. It never decreases.
+	Gen   int64  `json:"gen"`
+	State string `json:"state"`
+	// FailedEpoch is the claim epoch of the failed apply that made the permit ready.
+	FailedEpoch int64 `json:"failedEpoch,omitempty"`
+}
+
+func (p *RetryPermit) check(accountID, id string) error {
+	bad := fmt.Errorf("%w: retry permit of migration %s", ErrRecordShape, id)
+	if p.AccountID != accountID || p.MigrationID != id || len(id) > maxJobIDBytes || !validJobID("mig", id) || p.Gen < 1 {
+		return bad
+	}
+	switch p.State {
+	case PermitIdle:
+		if p.FailedEpoch != 0 {
+			return bad
+		}
+	case PermitReady, PermitRequested:
+		if p.FailedEpoch <= 0 {
+			return bad
+		}
+	default:
+		return bad
+	}
+	return p.Role.check(accountID, id)
+}
+
+// decodePermit reads the permit value of key mretry.<accountID>.<id> strictly.
+func decodePermit(accountID, id string, raw []byte) (*RetryPermit, error) {
+	var p RetryPermit
+	if len(raw) > maxRetryPermitBytes || strict(raw, &p) != nil {
+		return nil, fmt.Errorf("%w: retry permit of migration %s", ErrRecordShape, id)
+	}
+	if err := p.check(accountID, id); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func encodePermit(p *RetryPermit) ([]byte, error) {
+	if err := p.check(p.AccountID, p.MigrationID); err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("encode retry permit: %w", err)
+	}
+	if len(raw) > maxRetryPermitBytes {
+		return nil, fmt.Errorf("%w: retry permit of %d bytes", ErrRecordShape, len(raw))
+	}
+	return raw, nil
+}
+
+// getPermit reads a retry permit and its revision, or ErrNotFound.
+func (s *Store) getPermit(ctx context.Context, accountID, id string) (*RetryPermit, uint64, error) {
+	e, err := s.KV.Get(ctx, retryPermitKey(accountID, id))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, 0, ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("read retry permit: %w", err)
+	}
+	p, err := decodePermit(accountID, id, e.Value())
+	if err != nil {
+		return nil, 0, err
+	}
+	return p, e.Revision(), nil
+}
+
+// createPermit writes the first permit of a job. A permit that is there
+// already is left as it is.
+func (s *Store) createPermit(ctx context.Context, p *RetryPermit) error {
+	raw, err := encodePermit(p)
+	if err != nil {
+		return err
+	}
+	if _, err := s.KV.Create(ctx, retryPermitKey(p.AccountID, p.MigrationID), raw); err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
+		return fmt.Errorf("create retry permit: %w", err)
+	}
+	return nil
+}
+
+// updatePermit writes p if the permit is still at revision rev.
+func (s *Store) updatePermit(ctx context.Context, p *RetryPermit, rev uint64) error {
+	raw, err := encodePermit(p)
+	if err != nil {
+		return err
+	}
+	_, err = s.KV.Update(ctx, retryPermitKey(p.AccountID, p.MigrationID), raw, rev)
+	return err
 }
 
 // readToken reads what a client token binds, or ErrNotFound.

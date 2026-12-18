@@ -1835,6 +1835,7 @@ func TestSpinifexTomlTemplate_RendersEachNodesClusterDialAddress(t *testing.T) {
 			"node2": {Name: "node2", BindIP: "10.0.0.2", AdvertiseIP: "203.0.113.2"},
 			"node3": {Name: "node3", BindIP: "0.0.0.0", ClusterIP: "10.0.0.3", AdvertiseIP: "203.0.113.3"},
 			"node4": {Name: "node4", BindIP: "203.0.113.4", AdvertiseIP: "203.0.113.4"},
+			"node5": {Name: "node5", BindIP: "203.0.113.5", ClusterIP: "10.0.0.5", AdvertiseIP: "::ffff:203.0.113.5"},
 		}, "node1", ""),
 	}
 	require.NoError(t, admin.GenerateConfigFile(path, spinifexTomlTemplate, settings))
@@ -1845,4 +1846,5 @@ func TestSpinifexTomlTemplate_RendersEachNodesClusterDialAddress(t *testing.T) {
 	assert.Equal(t, "10.0.0.2", cfg.Nodes["node2"].BindIP)
 	assert.Equal(t, "10.0.0.3", cfg.Nodes["node3"].BindIP)
 	assert.Empty(t, cfg.Nodes["node4"].BindIP)
+	assert.Equal(t, "10.0.0.5", cfg.Nodes["node5"].BindIP, "a mapped advertise address is the same address")
 }

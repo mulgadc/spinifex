@@ -257,6 +257,8 @@ func clusterPeerAddrs(configPath string, clusterConfig *config.ClusterConfig, en
 	for _, node := range clusterConfig.Nodes {
 		add(node.Host)
 		add(node.AdvertiseIP)
+		// A peer relays VPC endpoint traffic from its cluster-plane address.
+		add(node.BindIP)
 		// The OVN remotes name the database nodes on the lan plane, which is
 		// where 6641-6644 are dialled from.
 		for remote := range strings.SplitSeq(node.VPCD.OVNNBAddr+","+node.VPCD.OVNSBAddr, ",") {

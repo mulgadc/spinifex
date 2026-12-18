@@ -43,13 +43,15 @@ func dialableIP(host string) bool {
 }
 
 // ClusterDialIP returns the first candidate another node can dial on the
-// cluster plane: an IPv4 literal that is neither unspecified, loopback nor
+// cluster plane: an IPv4 address that is neither unspecified, loopback nor
 // advertise. Empty when none qualifies.
 func ClusterDialIP(advertise string, candidates ...string) string {
+	adv, _ := netip.ParseAddr(advertise)
 	for _, c := range candidates {
 		addr, err := netip.ParseAddr(c)
-		if err == nil && addr.Is4() && dialableIP(c) && c != advertise {
-			return c
+		addr = addr.Unmap()
+		if err == nil && addr.Is4() && !addr.IsUnspecified() && !addr.IsLoopback() && addr != adv.Unmap() {
+			return addr.String()
 		}
 	}
 	return ""

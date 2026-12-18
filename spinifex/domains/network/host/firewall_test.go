@@ -428,7 +428,7 @@ cluster {
 	cfg := &config.ClusterConfig{
 		Nodes: map[string]config.Config{
 			"local": {Host: "10.9.7.5", AdvertiseIP: "192.168.1.25"},
-			"peer":  {Host: "192.168.1.21"},
+			"peer":  {Host: "192.168.1.21", BindIP: "10.9.7.6"},
 		},
 	}
 	local := cfg.Nodes["local"]
@@ -437,7 +437,7 @@ cluster {
 	cfg.Nodes["local"] = local
 
 	assert.Equal(t, []string{
-		"10.9.7.2", "10.9.7.3", "10.9.7.4", "10.9.7.5", "10.9.8.1",
+		"10.9.7.2", "10.9.7.3", "10.9.7.4", "10.9.7.5", "10.9.7.6", "10.9.8.1",
 		"192.168.1.21", "192.168.1.25",
 	}, clusterPeerAddrs(configPath, cfg, []string{"10.9.8.1"}))
 }

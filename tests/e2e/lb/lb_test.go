@@ -1965,6 +1965,15 @@ func runOVNInternalNLB(t *testing.T, c *harness.AWSClient, f *sharedFixture, lb 
 			break
 		}
 		if time.Since(active) > warmupLimit {
+			port := int(tcpPort)
+			if udp {
+				port = int(udpPort)
+			}
+			var backends []string
+			for _, id := range f.AppInstanceIDs {
+				backends = append(backends, privateIP(harness.InstanceENI(t, c, id)))
+			}
+			dumpNLBDataPath(t, c, nlbPath{vpcID: f.VPCID, clientID: f.ClientID, vip: vip, port: port, backends: backends})
 			t.Fatalf("%s: no full service within %s of active: %d of %d succeeded, %d of %d targets: %v",
 				label, warmupLimit, r.Successful, probesPerRun, r.Unique(), len(f.AppInstanceIDs), r.Distribution)
 		}

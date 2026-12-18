@@ -73,11 +73,24 @@ type Tag struct {
 //	1 validation error detected: Value '000…000' at 'tags.1.member.key' failed to satisfy constraint: Member must have length less than or equal to 128
 //	1 validation error detected: Value '000…000' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256
 //
-// and a delete-parameter afterwards found nothing. Provisionally until
-// characterised against AWS: the "N validation errors detected" form and
-// "; " separator for several failures, the order of two failures on one
-// value, the minimum-length wording, and RemoveTagsFromResource's
-// 'tagKeys.N.member' location.
+// and a delete-parameter afterwards found nothing. A second run the same day
+// showed how several failures are reported:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags "Key=k#,Value=$(printf '%0257d' 0)"
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags "Key=k,Value=$(printf '%0256d' 0)#"
+//	aws ssm remove-tags-from-resource --region ap-southeast-2 --resource-type Parameter --resource-id /test/badtag --tag-keys 'k#'
+//
+// failed with, in turn:
+//
+//	2 validation errors detected: Value '000…000' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256; Value 'k#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$
+//	2 validation errors detected: Value '000…000#' at 'tags.1.member.value' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$; Value '000…000#' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256
+//	1 validation error detected: Value at 'tagKeys' failed to satisfy constraint: Member must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$]
+//
+// So a tag's value is reported before its key, a pattern failure before a
+// length failure, and a bad TagKeys entry as one failure of the whole list,
+// with no value quoted. Each order was seen in one run only, and the order
+// of failures in different tags has not been seen: CheckTags reports them in
+// request order, provisionally until characterised against AWS.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/CommonErrors.html.
 type ValidationError struct {
@@ -85,11 +98,13 @@ type ValidationError struct {
 }
 
 // Violation is one value that failed one constraint. Constraint is the text
-// that follows "Member must".
+// that follows "Member must". OmitValue leaves the value out of the message,
+// as AWS does for a list whose members failed.
 type Violation struct {
 	Value      string
 	Location   string
 	Constraint string
+	OmitValue  bool
 }
 
 func (e *ValidationError) Error() string {
@@ -99,7 +114,11 @@ func (e *ValidationError) Error() string {
 	}
 	parts := make([]string, len(e.Violations))
 	for i, v := range e.Violations {
-		parts[i] = "Value '" + v.Value + "' at '" + v.Location + "' failed to satisfy constraint: Member must " + v.Constraint
+		value := "Value '" + v.Value + "'"
+		if v.OmitValue {
+			value = "Value"
+		}
+		parts[i] = value + " at '" + v.Location + "' failed to satisfy constraint: Member must " + v.Constraint
 	}
 	return head + strings.Join(parts, "; ")
 }
@@ -229,33 +248,39 @@ func CheckTags(tags []Tag) error {
 	var vs []Violation
 	for i, t := range tags {
 		at := "tags." + strconv.Itoa(i+1) + ".member."
-		vs = appendTagViolations(vs, t.Key, at+"key", 1, maxTagKeyLength)
 		vs = appendTagViolations(vs, t.Value, at+"value", 0, maxTagValueLength)
+		vs = appendTagViolations(vs, t.Key, at+"key", 1, maxTagKeyLength)
 	}
 	return validationErr(vs)
 }
 
-// CheckTagKeys returns a *ValidationError naming every key that fails the
-// constraints RemoveTagsFromResource gives TagKeys, which are a tag key's.
+// tagKeysConstraint is what AWS reports when any of RemoveTagsFromResource's
+// TagKeys fails: every constraint a key carries, whichever one failed.
+const tagKeysConstraint = "satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: " + tagPatternText + "]"
+
+// CheckTagKeys returns a *ValidationError if any key fails the constraints
+// RemoveTagsFromResource gives TagKeys, which are a tag key's. AWS reports
+// that as one failure of the whole list, with no value quoted.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_RemoveTagsFromResource.html.
 func CheckTagKeys(keys []string) error {
-	var vs []Violation
-	for i, k := range keys {
-		vs = appendTagViolations(vs, k, "tagKeys."+strconv.Itoa(i+1)+".member", 1, maxTagKeyLength)
+	for _, k := range keys {
+		if len(appendTagViolations(nil, k, "", 1, maxTagKeyLength)) > 0 {
+			return &ValidationError{Violations: []Violation{{Location: "tagKeys", Constraint: tagKeysConstraint, OmitValue: true}}}
+		}
 	}
-	return validationErr(vs)
+	return nil
 }
 
 func appendTagViolations(vs []Violation, s, location string, minLen, maxLen int) []Violation {
+	if !tagPattern.MatchString(s) {
+		vs = append(vs, Violation{Value: s, Location: location, Constraint: "satisfy regular expression pattern: " + tagPatternText})
+	}
 	switch n := utf8.RuneCountInString(s); {
 	case n < minLen:
-		vs = append(vs, Violation{s, location, "have length greater than or equal to " + strconv.Itoa(minLen)})
+		vs = append(vs, Violation{Value: s, Location: location, Constraint: "have length greater than or equal to " + strconv.Itoa(minLen)})
 	case n > maxLen:
-		vs = append(vs, Violation{s, location, "have length less than or equal to " + strconv.Itoa(maxLen)})
-	}
-	if !tagPattern.MatchString(s) {
-		vs = append(vs, Violation{s, location, "satisfy regular expression pattern: " + tagPatternText})
+		vs = append(vs, Violation{Value: s, Location: location, Constraint: "have length less than or equal to " + strconv.Itoa(maxLen)})
 	}
 	return vs
 }

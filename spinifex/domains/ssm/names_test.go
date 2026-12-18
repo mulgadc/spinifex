@@ -117,11 +117,12 @@ func TestCheckTags(t *testing.T) {
 	}
 }
 
-// The messages AWS returned for put-parameter on 2026-12-18; see
-// ValidationError for the commands.
+// The messages AWS returned for put-parameter and remove-tags-from-resource on
+// 2026-12-18; see ValidationError for the commands.
 func TestCheckTagsMessagesMatchAWS(t *testing.T) {
 	long129 := strings.Repeat("0", 129)
 	long257 := strings.Repeat("0", 257)
+	long256 := strings.Repeat("0", 256)
 	cases := []struct {
 		tags []Tag
 		want string
@@ -129,6 +130,8 @@ func TestCheckTagsMessagesMatchAWS(t *testing.T) {
 		{[]Tag{{"k#", "v"}}, `1 validation error detected: Value 'k#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$`},
 		{[]Tag{{long129, "v"}}, "1 validation error detected: Value '" + long129 + "' at 'tags.1.member.key' failed to satisfy constraint: Member must have length less than or equal to 128"},
 		{[]Tag{{"k", long257}}, "1 validation error detected: Value '" + long257 + "' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256"},
+		{[]Tag{{"k#", long257}}, "2 validation errors detected: Value '" + long257 + "' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256; Value 'k#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*)$"},
+		{[]Tag{{"k", long256 + "#"}}, "2 validation errors detected: Value '" + long256 + "#' at 'tags.1.member.value' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*)$; Value '" + long256 + "#' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256"},
 	}
 	for _, c := range cases {
 		err := CheckTags(c.tags)
@@ -141,17 +144,18 @@ func TestCheckTagsLocatesEachFailure(t *testing.T) {
 	var ve *ValidationError
 	require.ErrorAs(t, CheckTags([]Tag{{"ok", "ok"}, {"ok", "bad*"}, {"bad#", "ok"}}), &ve)
 	assert.Equal(t, []Violation{
-		{"bad*", "tags.2.member.value", "satisfy regular expression pattern: " + tagPatternText},
-		{"bad#", "tags.3.member.key", "satisfy regular expression pattern: " + tagPatternText},
+		{Value: "bad*", Location: "tags.2.member.value", Constraint: "satisfy regular expression pattern: " + tagPatternText},
+		{Value: "bad#", Location: "tags.3.member.key", Constraint: "satisfy regular expression pattern: " + tagPatternText},
 	}, ve.Violations)
 	assert.True(t, strings.HasPrefix(ve.Error(), "2 validation errors detected: "))
 }
 
 func TestCheckTagKeys(t *testing.T) {
 	require.NoError(t, CheckTagKeys([]string{"Owner", "cost centre"}))
-	var ve *ValidationError
-	require.ErrorAs(t, CheckTagKeys([]string{"Owner", ""}), &ve)
-	assert.Equal(t, []Violation{{"", "tagKeys.2.member", "have length greater than or equal to 1"}}, ve.Violations)
-	assert.ErrorAs(t, CheckTagKeys([]string{strings.Repeat("k", maxTagKeyLength+1)}), &ve)
-	assert.ErrorAs(t, CheckTagKeys([]string{"k#"}), &ve)
+	want := `1 validation error detected: Value at 'tagKeys' failed to satisfy constraint: Member must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$]`
+	for _, keys := range [][]string{{"k#"}, {"Owner", ""}, {strings.Repeat("k", maxTagKeyLength+1)}, {"a#", "b#"}} {
+		err := CheckTagKeys(keys)
+		require.Error(t, err, "%q", keys)
+		assert.Equal(t, want, err.Error(), "%q", keys)
+	}
 }

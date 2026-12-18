@@ -74,7 +74,7 @@ ui-baselines:
 	scripts/ui-playwright.sh baselines
 
 # GO commands
-VERSION ?= $(shell git describe --tags --always --dirty --exclude '*-dev')
+VERSION ?= $(shell scripts/build-version.sh)
 COMMIT  ?= $(shell git rev-parse --short HEAD)
 LDFLAGS := -s -w -X github.com/mulgadc/spinifex/spinifex/operator/cli.Version=$(VERSION) -X github.com/mulgadc/spinifex/spinifex/operator/cli.Commit=$(COMMIT)
 

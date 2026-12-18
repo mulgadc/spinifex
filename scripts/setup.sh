@@ -1407,7 +1407,9 @@ case "${verb}" in
         public_state="/var/lib/spinifex-migration-worker/${id}"
         state=$(/usr/bin/systemctl show -p ActiveState --value -- "${unit}")
         case "${state}" in
-            inactive|failed) ;;
+            inactive) ;;
+            # systemctl clean refuses a failed unit, so clear that state first.
+            failed) /usr/bin/systemctl --no-ask-password reset-failed -- "${unit}" ;;
             *) echo "unit is ${state}" >&2; exit 3 ;;
         esac
         /usr/bin/systemctl --no-ask-password clean --what=state -- "${unit}"

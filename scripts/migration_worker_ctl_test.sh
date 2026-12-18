@@ -25,14 +25,20 @@ chmod +x "$HELPER"
 grep -q '^unit="spinifex-migration-worker@' "$HELPER" || { echo "could not extract the helper from setup.sh" >&2; exit 1; }
 
 # The stub answers show with the state in $TMP/active, and clean removes the
-# state directories unless $TMP/clean-keeps exists.
+# state directories unless $TMP/clean-keeps exists. Like systemd, clean refuses
+# a failed unit, and reset-failed makes a failed unit inactive.
 cat > "$TMP/systemctl" <<EOF
 #!/bin/sh
 echo "\$*" >> "$TMP/calls"
 case "\$*" in
     *" stop "*) [ -e "$TMP/stop-fails" ] && exit 5 ;;
     "show "*) cat "$TMP/active" ;;
+    *" reset-failed "*)
+        [ -e "$TMP/reset-fails" ] && exit 7
+        [ "\$(cat "$TMP/active")" = failed ] && echo inactive > "$TMP/active"
+        ;;
     *" clean "*)
+        [ "\$(cat "$TMP/active")" = failed ] && exit 1
         [ -e "$TMP/clean-fails" ] && exit 6
         [ -e "$TMP/clean-keeps" ] || rm -rf "$TMP/var/lib/private/spinifex-migration-worker/$ID" "$TMP/var/lib/spinifex-migration-worker/$ID"
         ;;
@@ -44,7 +50,7 @@ chmod +x "$TMP/systemctl"
 UNIT="spinifex-migration-worker@$ID.service"
 
 reset() {
-    rm -f "$TMP/calls" "$TMP/stop-fails" "$TMP/clean-fails" "$TMP/clean-keeps"
+    rm -f "$TMP/calls" "$TMP/stop-fails" "$TMP/clean-fails" "$TMP/clean-keeps" "$TMP/reset-fails"
     touch "$TMP/calls"
     echo inactive > "$TMP/active"
     mkdir -p "$TMP/var/lib/private/spinifex-migration-worker/$ID/project"
@@ -99,14 +105,27 @@ clean="--no-ask-password clean --what=state -- $UNIT"
 for active in inactive failed; do
     reset
     echo "$active" > "$TMP/active"
+    want="show $show"
+    [ "$active" = failed ] && want="$want
+--no-ask-password reset-failed -- $UNIT"
     "$HELPER" clean "$ID" && rc=0 || rc=$?
-    if [ "$rc" = 0 ] && [ "$(cat "$TMP/calls")" = "show $show
+    if [ "$rc" = 0 ] && [ "$(cat "$TMP/calls")" = "$want
 $clean" ] && [ ! -e "$TMP/var/lib/private/spinifex-migration-worker/$ID" ]; then
         pass "clean of a unit that is $active removes its state directory and exits 0"
     else
         fail "clean of a unit that is $active (exit $rc, calls: $(cat "$TMP/calls"))"
     fi
 done
+
+reset
+echo failed > "$TMP/active"
+touch "$TMP/reset-fails"
+"$HELPER" clean "$ID" > /dev/null 2>&1 && rc=0 || rc=$?
+if [ "$rc" != 0 ] && ! grep -q " clean " "$TMP/calls" && [ -d "$TMP/var/lib/private/spinifex-migration-worker/$ID" ]; then
+    pass "a failed reset-failed fails the clean and keeps the state"
+else
+    fail "failed reset-failed (exit $rc, calls: $(cat "$TMP/calls"))"
+fi
 
 for active in active activating deactivating reloading ""; do
     reset

@@ -19,7 +19,13 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { getNameTag } from "@/lib/utils"
-import type { CreateTargetGroupFormData } from "@/types/elbv2"
+import {
+  type CreateTargetGroupFormData,
+  HEALTH_CHECK_PROTOCOLS,
+  isHttpHealthCheck,
+  TARGET_GROUP_PROTOCOLS,
+  targetGroupProtocolFields,
+} from "@/types/elbv2"
 
 interface TargetGroupFormProps {
   form: UseFormReturn<CreateTargetGroupFormData>
@@ -27,33 +33,94 @@ interface TargetGroupFormProps {
   allowedProtocols?: readonly string[]
 }
 
-const DEFAULT_ALLOWED_PROTOCOLS = [
-  "HTTP",
-  "HTTPS",
-  "TCP",
-  "UDP",
-  "TLS",
-  "TCP_UDP",
-] as const
+// A GENEVE group takes only port 6081, so its port cannot be edited.
+function PortField({
+  form,
+  geneve,
+}: {
+  form: UseFormReturn<CreateTargetGroupFormData>
+  geneve: boolean
+}) {
+  const { errors } = useFormState({ control: form.control })
+
+  return (
+    <Field>
+      <FieldTitle>
+        <label htmlFor="tg-port">Port</label>
+      </FieldTitle>
+      <Input
+        aria-invalid={!!errors.port}
+        id="tg-port"
+        inputMode="numeric"
+        placeholder="80"
+        readOnly={geneve}
+        type="number"
+        {...form.register("port", { valueAsNumber: true })}
+      />
+      <FieldError errors={[errors.port]} />
+      {geneve && (
+        <p className="text-xs text-muted-foreground">
+          A GENEVE target group uses port 6081.
+        </p>
+      )}
+    </Field>
+  )
+}
+
+// A GENEVE group can probe with TCP, HTTP or HTTPS; the other protocols take
+// the probe that their layer implies.
+function HealthCheckProtocolField({
+  form,
+}: {
+  form: UseFormReturn<CreateTargetGroupFormData>
+}) {
+  return (
+    <Field>
+      <FieldTitle>
+        <label htmlFor="hc-protocol">Health check protocol</label>
+      </FieldTitle>
+      <Controller
+        control={form.control}
+        name="healthCheck.protocol"
+        render={({ field }) => (
+          <Select onValueChange={field.onChange} value={field.value}>
+            <SelectTrigger className="w-full" id="hc-protocol">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {HEALTH_CHECK_PROTOCOLS.map((p) => (
+                <SelectItem key={p} value={p}>
+                  {p}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+      />
+    </Field>
+  )
+}
 
 export function TargetGroupForm({
   form,
   vpcs,
-  allowedProtocols = DEFAULT_ALLOWED_PROTOCOLS,
+  allowedProtocols = TARGET_GROUP_PROTOCOLS,
 }: TargetGroupFormProps) {
-  const { control, register, setValue } = form
+  const { control, register, setValue, getValues } = form
   // Read through the hook: the compiler memoises this component on `form`,
   // whose identity never changes, so `form.formState` would never re-render it.
   const { errors } = useFormState({ control })
   const [healthCheckOpen, setHealthCheckOpen] = useState(false)
 
   const protocol = useWatch({ control, name: "protocol" })
-  // Path + Matcher only apply to HTTP(S) health checks; L4 target groups (TCP/
-  // UDP/TLS) use a TCP health check that has neither.
-  const httpHealthCheck = protocol === "HTTP" || protocol === "HTTPS"
+  const healthCheckProtocol = useWatch({
+    control,
+    name: "healthCheck.protocol",
+  })
+  const geneve = protocol === "GENEVE"
+  // Path and matcher apply only to an HTTP or HTTPS health check.
+  const httpHealthCheck = isHttpHealthCheck(healthCheckProtocol)
 
-  // Keep the health-check protocol consistent with the target-group protocol so
-  // L4 groups submit a TCP health check and L7 groups submit an HTTP one.
   const handleProtocolChange = (
     next: CreateTargetGroupFormData["protocol"] | null,
   ) => {
@@ -61,9 +128,10 @@ export function TargetGroupForm({
       return
     }
 
+    const fields = targetGroupProtocolFields(next, getValues())
     setValue("protocol", next)
-    const layer7 = next === "HTTP" || next === "HTTPS"
-    setValue("healthCheck.protocol", layer7 ? "HTTP" : "TCP")
+    setValue("port", fields.port)
+    setValue("healthCheck", fields.healthCheck)
   }
 
   return (
@@ -105,20 +173,7 @@ export function TargetGroupForm({
         />
       </Field>
 
-      <Field>
-        <FieldTitle>
-          <label htmlFor="tg-port">Port</label>
-        </FieldTitle>
-        <Input
-          aria-invalid={!!errors.port}
-          id="tg-port"
-          inputMode="numeric"
-          placeholder="80"
-          type="number"
-          {...register("port", { valueAsNumber: true })}
-        />
-        <FieldError errors={[errors.port]} />
-      </Field>
+      <PortField form={form} geneve={geneve} />
 
       <Field>
         <FieldTitle>
@@ -167,6 +222,8 @@ export function TargetGroupForm({
           Health check settings
         </CollapsibleTrigger>
         <CollapsibleContent className="mt-3" variant="indented">
+          {geneve && <HealthCheckProtocolField form={form} />}
+
           {httpHealthCheck && (
             <Field>
               <FieldTitle>

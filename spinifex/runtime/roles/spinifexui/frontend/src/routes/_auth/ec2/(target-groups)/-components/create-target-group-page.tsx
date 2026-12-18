@@ -22,6 +22,8 @@ import { ec2VpcsQueryOptions } from "@/queries/ec2"
 import {
   type CreateTargetGroupFormData,
   createTargetGroupSchema,
+  DEFAULT_HEALTH_CHECK,
+  isHttpHealthCheck,
 } from "@/types/elbv2"
 
 interface CreateTargetGroupPageProps {
@@ -43,16 +45,7 @@ export function CreateTargetGroupPage({ onClose }: CreateTargetGroupPageProps) {
       protocol: "HTTP",
       port: 80,
       vpcId: vpcs[0]?.VpcId ?? "",
-      healthCheck: {
-        protocol: "HTTP",
-        path: "/",
-        port: "traffic-port",
-        intervalSeconds: 30,
-        timeoutSeconds: 5,
-        healthyThresholdCount: 5,
-        unhealthyThresholdCount: 2,
-        matcher: "200",
-      },
+      healthCheck: { ...DEFAULT_HEALTH_CHECK },
       tags: [],
     },
   })
@@ -105,7 +98,7 @@ function buildCreateTargetGroupCommands(
 ): CliCommand[] {
   const healthCheck = values.healthCheck ?? {}
   const hcProtocol = healthCheck.protocol || "HTTP"
-  const httpHealthCheck = hcProtocol === "HTTP"
+  const httpHealthCheck = isHttpHealthCheck(hcProtocol)
 
   const parts: CommandPart[] = [
     {

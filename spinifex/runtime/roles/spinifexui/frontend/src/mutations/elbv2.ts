@@ -27,6 +27,7 @@ import {
   type CreateLoadBalancerFormData,
   type CreateTargetGroupFormData,
   type ListenerProtocolValue,
+  isHttpHealthCheck,
   isSecureProtocol,
 } from "@/types/elbv2"
 import { toSdkTags } from "@/types/tags"
@@ -139,11 +140,12 @@ export function useSetSubnets() {
   })
 }
 
-// Path and Matcher are HTTP-only; a TCP health check (NLB) rejects them.
+// Path and Matcher apply only to an HTTP or HTTPS health check; a TCP health
+// check rejects them.
 function targetGroupInput(
   tg: CreateTargetGroupFormData,
 ): CreateTargetGroupCommandInput {
-  const httpHealthCheck = tg.healthCheck.protocol === "HTTP"
+  const httpHealthCheck = isHttpHealthCheck(tg.healthCheck.protocol)
 
   return {
     Name: tg.name,

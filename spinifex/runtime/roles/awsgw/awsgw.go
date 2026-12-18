@@ -61,6 +61,8 @@ import (
 	sqsworkerapi "github.com/mulgadc/spinifex/spinifex/domains/sqs/awsapi/worker"
 	sqsrelay "github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
 	sqsservicestate "github.com/mulgadc/spinifex/spinifex/domains/sqs/servicestate"
+	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
+	ssmawsapi "github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	taggingawsapi "github.com/mulgadc/spinifex/spinifex/domains/tagging/awsapi"
@@ -622,6 +624,15 @@ func launchService(config *config.ClusterConfig) error {
 	})
 	acmControlPlane := acmawsapi.NewRegistration(acmawsapi.Deps{NATS: natsConn})
 	route53ControlPlane := route53awsapi.NewRegistration(route53awsapi.Deps{NATS: natsConn})
+
+	// Parameter Store: parameters live in the spinifex-ssm-parameters KV bucket, read and
+	// written in process like the bedrock credential store, with SecureString
+	// values sealed under the deployment master key.
+	ssmStore, err := ssm.Open(janitorCtx, js, masterKey)
+	if err != nil {
+		return fmt.Errorf("awsgw: open SSM parameter store: %w", err)
+	}
+	ssmControlPlane := ssmawsapi.NewRegistration(ssmawsapi.Deps{Parameters: ssmStore})
 	taggingControlPlane := taggingawsapi.NewRegistration(taggingawsapi.Deps{
 		Aggregator: newTaggingAggregator(natsConn, nodeConfig.Region),
 	})
@@ -826,7 +837,7 @@ func launchService(config *config.ClusterConfig) error {
 		Admission:    admission,
 		PublicRoutes: publicRoutes,
 		PreAuth:      []dispatch.PreAuth{stsawsapi.NewPreAuth(stsDeps)},
-	}, slices.Concat([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane}, migrationControlPlanes, []dispatch.Registration{ec2ControlPlane}, sqsControlPlane, lambdaTestRoutes(lambdaControlPlane))...)
+	}, slices.Concat([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, ssmControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane}, migrationControlPlanes, []dispatch.Registration{ec2ControlPlane}, sqsControlPlane, lambdaTestRoutes(lambdaControlPlane))...)
 	if err != nil {
 		return fmt.Errorf("awsgw: %w", err)
 	}

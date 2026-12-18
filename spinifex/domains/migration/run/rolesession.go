@@ -21,6 +21,12 @@ type RoleSessions interface {
 	RevokeRoleSessions(ctx context.Context, accountID, jobID string, epoch int64) error
 }
 
+// RoleSessionKeys revokes passed-role sessions by the access keys that the
+// issuer returned. A key already gone counts as revoked.
+type RoleSessionKeys interface {
+	RevokeRoleSessionKeys(ctx context.Context, accessKeyIDs []string) error
+}
+
 // ErrRoleRefused marks an issue that the role, its trust or the account
 // refused. Another try gets the same answer until a person changes the role.
 var ErrRoleRefused = errors.New("the passed role was refused")

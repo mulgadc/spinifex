@@ -218,7 +218,10 @@ func (q migrationQuota) EnforceVolumeCreate(ctx context.Context, accountID strin
 // migration jobs through the STS issuer in this process.
 type migrationRoleSessions struct{ sts *stsdomain.STSServiceImpl }
 
-var _ run.RoleSessions = migrationRoleSessions{}
+var (
+	_ run.RoleSessions    = migrationRoleSessions{}
+	_ run.RoleSessionKeys = migrationRoleSessions{}
+)
 
 // IssueRoleSession returns run.ErrRoleRefused when the role, its trust or the
 // account refuses. An error of check comes back unchanged.
@@ -239,6 +242,12 @@ func (r migrationRoleSessions) IssueRoleSession(ctx context.Context, accountID s
 func (r migrationRoleSessions) RevokeRoleSessions(ctx context.Context, accountID, jobID string, epoch int64) error {
 	_, err := r.sts.RevokeMigrationSessions(ctx, accountID, jobID, epoch)
 	return err
+}
+
+// RevokeRoleSessionKeys deletes exactly the sessions of the given keys and
+// reads no other session record.
+func (r migrationRoleSessions) RevokeRoleSessionKeys(ctx context.Context, accessKeyIDs []string) error {
+	return r.sts.RevokeMigrationSessionKeys(ctx, accessKeyIDs)
 }
 
 // migrationRoleRefusals are the issuer answers that another try repeats.

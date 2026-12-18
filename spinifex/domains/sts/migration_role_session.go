@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/sts"
@@ -105,6 +106,31 @@ func (s *STSServiceImpl) RevokeMigrationSessions(ctx context.Context, accountID,
 	return s.deleteSessions(ctx, func(cred *SessionCredential) bool {
 		return cred.AccountID == accountID && cred.MigrationJobID == jobID && cred.MigrationClaimEpoch == claimEpoch
 	})
+}
+
+// ErrMigrationRevokeFailed means a session record of the given keys may
+// still exist. The error never names a key.
+var ErrMigrationRevokeFailed = errors.New("revoke migration sessions failed")
+
+// RevokeMigrationSessionKeys deletes the session records of the access keys
+// that AssumeRoleForMigration returned for one run. A key already gone counts
+// as revoked. It reads no other record, so another account's records cannot hold it.
+func (s *STSServiceImpl) RevokeMigrationSessionKeys(ctx context.Context, accessKeyIDs []string) error {
+	for _, akid := range accessKeyIDs {
+		if !strings.HasPrefix(akid, SessionAccessKeyIDPrefix) {
+			return fmt.Errorf("revoke migration sessions: %s", awserrors.ErrorValidationError)
+		}
+	}
+	failed := 0
+	for _, akid := range accessKeyIDs {
+		if err := s.sessions.Delete(ctx, akid); err != nil {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%w: %d of %d keys not deleted", ErrMigrationRevokeFailed, failed, len(accessKeyIDs))
+	}
+	return nil
 }
 
 // validateMigrationSessionRequest checks every field before any read or write.

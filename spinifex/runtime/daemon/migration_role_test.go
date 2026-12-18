@@ -84,3 +84,22 @@ func TestMigrationRoleSessionsMarkARefusedRole(t *testing.T) {
 	_, err := roles.IssueRoleSession(t.Context(), acct, role, "mig-a", 1, held)
 	require.ErrorIs(t, err, run.ErrRoleRefused)
 }
+
+// A revoke by key removes the sessions it names and keeps another session of
+// the same job and epoch, which a revoke by label would remove.
+func TestMigrationRoleSessionsRevokeByKey(t *testing.T) {
+	roles, sts, acct, role := newMigrationRoleSessions(t, migrationv1.ServicePrincipal)
+
+	first, err := roles.IssueRoleSession(t.Context(), acct, role, "mig-a", 1, held)
+	require.NoError(t, err)
+	second, err := roles.IssueRoleSession(t.Context(), acct, role, "mig-a", 1, held)
+	require.NoError(t, err)
+
+	require.NoError(t, roles.RevokeRoleSessionKeys(t.Context(), []string{aws.StringValue(first.AccessKeyId)}))
+	gone, err := sts.LookupSessionCredential(aws.StringValue(first.AccessKeyId))
+	require.NoError(t, err)
+	assert.Nil(t, gone)
+	kept, err := sts.LookupSessionCredential(aws.StringValue(second.AccessKeyId))
+	require.NoError(t, err)
+	assert.NotNil(t, kept)
+}

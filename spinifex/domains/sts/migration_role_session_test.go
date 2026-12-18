@@ -7,6 +7,7 @@ package sts
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -392,4 +393,81 @@ func TestAssumeRole_CannotActAsMigrationService(t *testing.T) {
 		assertErrorCode(t, err, awserrors.ErrorAccessDenied)
 	}
 	assert.Zero(t, sessionCount(t, svc, nc))
+}
+
+// A run revokes the keys it was given. Another session of the same job and
+// epoch, another account's session and an unreadable record all stay, and a
+// key that is already gone counts as revoked.
+func TestRevokeMigrationSessionKeys_OnlyTheGivenKeys(t *testing.T) {
+	t.Parallel()
+
+	svc, _ := newTestSetup(t)
+	role := createRoleInAccount(t, svc, testCallerAccountID, testMigrationRoleName, migrationTrustDoc)
+	mint := func() string {
+		c, err := svc.AssumeRoleForMigration(t.Context(), migrationRequest(role, testMigrationJobID, 1), claimHeld)
+		require.NoError(t, err)
+		return aws.StringValue(c.AccessKeyId)
+	}
+	run := []string{mint(), mint()}
+	sameEpoch := mint()
+
+	kv := sessionsKV(t, svc)
+	unrelated := newTestSessionCredential("ASIAUNRELATED0000001")
+	unrelated.AccountID = "999999999999"
+	require.NoError(t, putSessionCredential(t.Context(), svc.sessions, unrelated))
+	_, err := kv.Put(t.Context(), "ASIAUNREADABLE000001", []byte("{not json"))
+	require.NoError(t, err)
+
+	require.NoError(t, svc.RevokeMigrationSessionKeys(t.Context(), append(slices.Clone(run), "ASIAALREADYGONE00001")))
+	for _, akid := range run {
+		cred, err := svc.LookupSessionCredential(akid)
+		require.NoError(t, err)
+		assert.Nil(t, cred)
+	}
+	for _, akid := range []string{sameEpoch, unrelated.AccessKeyID, "ASIAUNREADABLE000001"} {
+		_, err := kv.Get(t.Context(), akid)
+		require.NoError(t, err, "record %s stays", akid)
+	}
+	require.NoError(t, svc.RevokeMigrationSessionKeys(t.Context(), nil))
+}
+
+// failingDeleteKV fails every delete, as a store that lost its leader does.
+type failingDeleteKV struct{ jetstream.KeyValue }
+
+func (failingDeleteKV) Delete(context.Context, string, ...jetstream.KVDeleteOpt) error {
+	return errors.New("no responders")
+}
+
+// A delete that fails is an error that names no key, so the run keeps its hold.
+func TestRevokeMigrationSessionKeys_FailedDeleteIsAnError(t *testing.T) {
+	t.Parallel()
+
+	svc, _ := newTestSetup(t)
+	role := createRoleInAccount(t, svc, testCallerAccountID, testMigrationRoleName, migrationTrustDoc)
+	c, err := svc.AssumeRoleForMigration(t.Context(), migrationRequest(role, testMigrationJobID, 1), claimHeld)
+	require.NoError(t, err)
+	akid := aws.StringValue(c.AccessKeyId)
+
+	svc.sessions = &kvstore.Store[SessionCredential]{Bucket: kvstore.NewOpenBucket(svc.js, failingDeleteKV{sessionsKV(t, svc)}, sessionCredentialsConfig())}
+	err = svc.RevokeMigrationSessionKeys(t.Context(), []string{akid})
+	require.ErrorIs(t, err, ErrMigrationRevokeFailed)
+	assert.NotContains(t, err.Error(), akid)
+}
+
+// A key that is not a session key is refused before any record is deleted.
+func TestRevokeMigrationSessionKeys_RefusesANonSessionKey(t *testing.T) {
+	t.Parallel()
+
+	svc, _ := newTestSetup(t)
+	role := createRoleInAccount(t, svc, testCallerAccountID, testMigrationRoleName, migrationTrustDoc)
+	c, err := svc.AssumeRoleForMigration(t.Context(), migrationRequest(role, testMigrationJobID, 1), claimHeld)
+	require.NoError(t, err)
+	akid := aws.StringValue(c.AccessKeyId)
+
+	for _, bad := range []string{"", "AKIAEXAMPLE000000001"} {
+		require.Error(t, svc.RevokeMigrationSessionKeys(t.Context(), []string{akid, bad}))
+	}
+	cred, err := svc.LookupSessionCredential(akid)
+	require.NoError(t, err)
+	assert.NotNil(t, cred)
 }

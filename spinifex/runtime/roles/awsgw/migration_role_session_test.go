@@ -7,8 +7,8 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/iam"
-	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
+	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"

@@ -214,7 +214,7 @@ func storedTarget(t string) bool {
 }
 
 // writeAliases stores set by one create at revision 0, else one
-// compare-and-swap at rev. jetstream.ErrKeyExists marks a definite conflict.
+// compare-and-swap at rev. casConflict marks a definite conflict.
 func writeAliases(ctx context.Context, hkv jetstream.KeyValue, set aliasSet, rev uint64) error {
 	data, err := json.Marshal(set)
 	if err != nil {
@@ -227,6 +227,12 @@ func writeAliases(ctx context.Context, hkv jetstream.KeyValue, set aliasSet, rev
 		_, err = hkv.Update(ctx, key, data, rev)
 	}
 	return err
+}
+
+// casConflict reports a create or compare-and-swap the server refused: the
+// write did not apply.
+func casConflict(err error) bool {
+	return errors.Is(err, jetstream.ErrKeyExists) || errors.Is(err, jetstream.ErrKeyRevisionMismatch)
 }
 
 // resolveTarget checks that v names a published version of rec and returns
@@ -303,7 +309,7 @@ func (s *MetaService) mutateAliases(ctx context.Context, accountID, region, name
 			return out, err
 		}
 		err = writeAliases(ctx, hkv, set, rev)
-		if errors.Is(err, jetstream.ErrKeyExists) {
+		if casConflict(err) {
 			if attempt > 0 {
 				return Alias{}, conflict("Alias was modified by another request: %s", name)
 			}

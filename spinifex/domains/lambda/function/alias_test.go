@@ -2,6 +2,7 @@
 package function
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -469,6 +470,63 @@ func TestAlias_RetriesOneConflictOnTheSameFunction(t *testing.T) {
 	set, _, _ := storedAliases(t, svc, "f1")
 	assert.Equal(t, []string{"live", "other"}, aliasNames(set.Aliases))
 	assert.Equal(t, "moved", set.Aliases[0].Description)
+}
+
+// mismatchKV refuses the next mismatches updates with the error a replicated
+// bucket returns for a compare-and-swap conflict.
+type mismatchKV struct {
+	jetstream.KeyValue
+
+	mu         sync.Mutex
+	mismatches int
+	updates    int
+}
+
+func (f *mismatchKV) Update(ctx context.Context, key string, value []byte, last uint64) (uint64, error) {
+	f.mu.Lock()
+	f.updates++
+	refuse := f.mismatches > 0
+	if refuse {
+		f.mismatches--
+	}
+	f.mu.Unlock()
+	if refuse {
+		return 0, fmt.Errorf("nats: wrong last sequence: %w", jetstream.ErrKeyRevisionMismatch)
+	}
+	return f.KeyValue.Update(ctx, key, value, last)
+}
+
+// A revision mismatch is a conflict like a wrong last sequence: one is
+// retried and a second gives ResourceConflictException.
+func TestAlias_RevisionMismatchIsAConflict(t *testing.T) {
+	t.Parallel()
+	require.NotErrorIs(t, jetstream.ErrKeyRevisionMismatch, jetstream.ErrKeyExists)
+	for _, tc := range []struct {
+		mismatches int
+		conflict   bool
+	}{{1, false}, {2, true}} {
+		t.Run(strconv.Itoa(tc.mismatches), func(t *testing.T) {
+			t.Parallel()
+			svc, _ := newVersionService(t)
+			publishN(t, svc, 1)
+			mustAlias(t, svc, "live", "1")
+			_, history := faults(t, svc)
+			kv := &mismatchKV{KeyValue: history, mismatches: tc.mismatches}
+			svc.mu.Lock()
+			svc.histories[testAccount] = kv
+			svc.mu.Unlock()
+			_, err := updateAlias(svc, t, "live", nil, ptr("moved"), "")
+			assert.Equal(t, 2, kv.updates)
+			set, _, _ := storedAliases(t, svc, "f1")
+			if tc.conflict {
+				testutil.RequireAWSCode(t, err, awserrors.ErrorResourceConflictException)
+				assert.Empty(t, set.Aliases[0].Description)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "moved", set.Aliases[0].Description)
+		})
+	}
 }
 
 // A retry never crosses a recreation: when the name binds a new function ID,

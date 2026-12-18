@@ -380,7 +380,7 @@ test-gated:
 	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink -timeout 120s -run '^TestLambdaTestLink(Executor|Reply)_' ./spinifex/runtime/roles/awsgw/ $(_RACEQ)
 	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink,lambdatestlinkseam -timeout 120s -run '^TestLambdaTestLinkSeam_' ./spinifex/runtime/roles/awsgw/ ./cmd/lambda-agent/ $(_RACEQ)
 	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink -timeout 120s -run '^TestLambdaTestLink' ./spinifex/runtime/daemon/ $(_RACEQ)
-	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink -timeout 120s -run '^TestLambdaGateway_Versions' ./spinifex/runtime/roles/awsgw/ $(_RACEQ)
+	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=lambdatestlink -timeout 120s -run '^TestLambdaGateway_(Versions|Aliases)' ./spinifex/runtime/roles/awsgw/ $(_RACEQ)
 	$(_Q)LOG_IGNORE=1 go test $(GOTESTFLAGS) -tags=integration,lambdatestlink -timeout 120s -run '^TestLambda(Versions|Aliases)_' ./tests/integration/ $(_RACEQ)
 
 generate-aws-model-coverage:

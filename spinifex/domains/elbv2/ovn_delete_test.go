@@ -565,3 +565,45 @@ func TestNLBDelete_SubnetOfAnotherLoadBalancerIsNotBlocked(t *testing.T) {
 
 	require.NoError(t, e.deleteSubnet(free))
 }
+
+func (e *deleteEnv) deleteGroup(groupID string) error {
+	_, err := e.vpcSvc.DeleteSecurityGroup(context.Background(), &ec2.DeleteSecurityGroupInput{GroupId: aws.String(groupID)}, testAccountID)
+	return err
+}
+
+// A group that a live OVN load balancer uses cannot be deleted, as on AWS. The
+// load balancer has no interface, so only the injected check sees the use.
+func TestNLBSecurityGroupIsInUseUntilTheLoadBalancerDropsIt(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	e.vpcSvc.SetSecurityGroupDependencyCheck("load-balancer", e.svc.SecurityGroupBlocksDeletion)
+	a, b := e.securityGroup(t, "nlb-sg-a"), e.securityGroup(t, "nlb-sg-b")
+	in := ovnInput("sg-in-use", e.subnetA)
+	in.SecurityGroups = aws.StringSlice([]string{a, b})
+	lb := e.create(t, in)
+
+	for _, g := range []string{a, b} {
+		err := e.deleteGroup(g)
+		code, _ := awsErrCode(t, err)
+		assert.Equal(t, awserrors.ErrorDependencyViolation, code, g)
+		assert.Contains(t, err.Error(), "has a dependent object", g)
+	}
+
+	require.NoError(t, e.setGroups(lb, b))
+	require.NoError(t, e.deleteGroup(a), "a group the load balancer no longer lists can go")
+
+	e.remove(t, lb)
+	require.NoError(t, e.deleteGroup(b), "a deleting load balancer no longer uses its groups")
+}
+
+func TestNLBSecurityGroupCheckFailureRefusesTheDelete(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	e.vpcSvc.SetSecurityGroupDependencyCheck("load-balancer", func(context.Context, string, string) (bool, error) {
+		return false, errors.New("store unavailable")
+	})
+	g := e.securityGroup(t, "nlb-sg-err")
+
+	code, _ := awsErrCode(t, e.deleteGroup(g))
+	assert.Equal(t, awserrors.ErrorServerInternal, code)
+}

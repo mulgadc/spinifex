@@ -95,6 +95,7 @@ func TestDetachedVolumeOperation_LeavesAMarkerItFindsUnchanged(t *testing.T) {
 
 	for i, op := range detachedOps {
 		t.Run(op.name+"/this node at the lease generation", func(t *testing.T) {
+			t.Parallel()
 			volumeID := prefix + "vol-keepown" + string(rune('a'+i))
 			c.detachedVolume(t, volumeID, op.snapshot)
 
@@ -114,6 +115,7 @@ func TestDetachedVolumeOperation_LeavesAMarkerItFindsUnchanged(t *testing.T) {
 		})
 
 		t.Run(op.name+"/a node with no heartbeat", func(t *testing.T) {
+			t.Parallel()
 			volumeID := prefix + "vol-keepgone" + string(rune('a'+i))
 			c.detachedVolume(t, volumeID, op.snapshot)
 			require.NoError(t, ghost.mark(t.Context(), volumeID, 1, "seal volume: predastore unreachable"))
@@ -128,6 +130,7 @@ func TestDetachedVolumeOperation_LeavesAMarkerItFindsUnchanged(t *testing.T) {
 		})
 
 		t.Run(op.name+"/a live node", func(t *testing.T) {
+			t.Parallel()
 			volumeID := prefix + "vol-keeplive" + string(rune('a'+i))
 			c.detachedVolume(t, volumeID, op.snapshot)
 			owner, err := newVolumeDirty(t.Context(), c.nc, "node-1")

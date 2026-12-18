@@ -150,6 +150,7 @@ func TestDetachedVolumeOperation_LeavesTheVolumeAttachableOnAnyNode(t *testing.T
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			volumeID := prefix + "vol-detachedop" + string(rune('a'+i))
 			source := ""
 			if tc.snapshot != "" {

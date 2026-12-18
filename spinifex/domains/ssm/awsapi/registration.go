@@ -43,6 +43,10 @@ const (
 
 	OpLabelParameterVersion   = "LabelParameterVersion"
 	OpUnlabelParameterVersion = "UnlabelParameterVersion"
+
+	OpAddTagsToResource      = "AddTagsToResource"
+	OpRemoveTagsFromResource = "RemoveTagsFromResource"
+	OpListTagsForResource    = "ListTagsForResource"
 )
 
 // Parameters is the parameter store capability the actions run against.
@@ -53,6 +57,9 @@ type Parameters interface {
 	Delete(ctx context.Context, account, region, name string) error
 	Label(ctx context.Context, account, region, name string, version int64, labels []string) (int64, error)
 	Unlabel(ctx context.Context, account, region, name string, version int64, labels []string) (removed, invalid []string, err error)
+	ListTags(ctx context.Context, account, region, name string) (map[string]string, error)
+	AddTags(ctx context.Context, account, region, name string, tags []ssm.Tag) error
+	RemoveTags(ctx context.Context, account, region, name string, keys []string) error
 }
 
 var _ Parameters = (*ssm.Store)(nil)
@@ -74,6 +81,10 @@ var operations = map[string]handler{
 
 	OpLabelParameterVersion:   labelParameterVersion,
 	OpUnlabelParameterVersion: unlabelParameterVersion,
+
+	OpAddTagsToResource:      addTagsToResource,
+	OpRemoveTagsFromResource: removeTagsFromResource,
+	OpListTagsForResource:    listTagsForResource,
 }
 
 // OperationNames lists every operation the registration dispatches, sorted.
@@ -98,6 +109,7 @@ var modelErrorCodes = []string{
 	awserrors.ErrorSSMTooManyTagsError,
 	awserrors.ErrorSSMInvalidResourceID,
 	awserrors.ErrorSSMInvalidKeyID,
+	awserrors.ErrorSSMInvalidResourceType,
 }
 
 // NewRegistration returns the public SSM JSON 1.1 registration.

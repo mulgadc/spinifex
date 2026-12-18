@@ -90,6 +90,26 @@ func TestProbeOne_HTTPMatcher(t *testing.T) {
 	}
 }
 
+// With a matcher the probe judges the redirect itself, not the page it points to.
+func TestProbeOne_HTTPMatcherDoesNotFollowRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/moved" {
+			http.Redirect(w, r, "/ok", http.StatusMovedPermanently)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+
+	if probeOne(HealthTarget{ServerName: "srv_i-r", Address: addr, Protocol: "HTTP", Path: "/moved", Matcher: "200"}) {
+		t.Error("301 against matcher 200 probed UP, want DOWN")
+	}
+	if !probeOne(HealthTarget{ServerName: "srv_i-r", Address: addr, Protocol: "HTTP", Path: "/moved", Matcher: "200-399"}) {
+		t.Error("301 against matcher 200-399 probed DOWN, want UP")
+	}
+}
+
 func TestProbeHealthTargets_ReportsServerName(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

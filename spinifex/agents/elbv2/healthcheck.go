@@ -63,6 +63,10 @@ func probeOne(t HealthTarget) bool {
 func probeHTTP(t HealthTarget) bool {
 	scheme := "http"
 	client := &http.Client{Timeout: probeTimeout}
+	// A matcher judges the target's own answer, so a redirect is not followed.
+	if t.Matcher != "" {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	if strings.EqualFold(t.Protocol, "HTTPS") {
 		scheme = "https"
 		client.Transport = &http.Transport{

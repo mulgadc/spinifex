@@ -218,9 +218,8 @@ func parameterARN(inv dispatch.Invocation, name string) string {
 }
 
 // storeError maps a parameter store or name error to its SSM wire code. The
-// codes for ErrInvalidName and ErrNameHasSpaces, and the messages sent with
-// the codes AWS documents without one, are provisional until characterised
-// against AWS.
+// messages sent with the codes AWS documents without one are provisional
+// until characterised against AWS, except where a constant records the run.
 func storeError(err error) error {
 	if ve, ok := errors.AsType[*ssm.ValidationError](err); ok {
 		return validation(ve.Error())
@@ -248,10 +247,10 @@ func storeError(err error) error {
 		return validation(ssm.KeyIDWithoutSecureStringMessage)
 	case errors.Is(err, ssm.ErrParameterTypeRequired):
 		return validation(ssm.TypeRequiredMessage)
-	case errors.Is(err, ssm.ErrNameHasSpaces):
-		return errors.New(awserrors.ErrorValidationException)
-	case errors.Is(err, ssm.ErrInvalidName):
-		return errors.New(awserrors.ErrorSSMParameterPatternMismatchException)
+	case errors.Is(err, ssm.ErrNameHasSpaces), errors.Is(err, ssm.ErrInvalidName):
+		return validation(ssm.InvalidNameMessage)
+	case errors.Is(err, ssm.ErrNameNotFullyQualified):
+		return validation(ssm.NotFullyQualifiedMessage)
 	case errors.Is(err, ssm.ErrHierarchyLevelLimitExceeded):
 		return errors.New(awserrors.ErrorSSMHierarchyLevelLimitExceeded)
 	case errors.Is(err, ssm.ErrTooManyUpdates):

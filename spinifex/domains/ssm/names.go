@@ -136,14 +136,35 @@ func (e *ValidationError) Error() string {
 	return head + strings.Join(parts, "; ")
 }
 
-// Errors returned for a name SSM refuses. ErrNameHasSpaces is the one whose
-// wire code the AWS reference names, ValidationException; the others are
-// provisionally ParameterPatternMismatchException and
+// Errors returned for a name SSM refuses. AWS answers ErrInvalidName and
+// ErrNameHasSpaces with a ValidationException and InvalidNameMessage, and
+// ErrNameNotFullyQualified with one and NotFullyQualifiedMessage; see
+// InvalidNameMessage. ErrHierarchyLevelLimitExceeded is provisionally
 // HierarchyLevelLimitExceededException until characterised against AWS.
 var (
 	ErrInvalidName                 = errors.New("parameter name is not valid")
 	ErrNameHasSpaces               = errors.New("parameter name contains spaces")
+	ErrNameNotFullyQualified       = errors.New("parameter name in a hierarchy has no leading slash")
 	ErrHierarchyLevelLimitExceeded = errors.New("parameter hierarchy is deeper than 15 levels")
+)
+
+// InvalidNameMessage and NotFullyQualifiedMessage are the messages AWS sends
+// with the ValidationException for a name it refuses. They were captured
+// from real AWS in ap-southeast-2 on 2026-12-19 (account shown as
+// 111122223333):
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name '/test/bad#' --type String --value v
+//	aws ssm get-parameter --region ap-southeast-2 --name '/test/a b'
+//	aws ssm put-parameter --region ap-southeast-2 --name arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/viaarn --type String --value v
+//
+// The first two failed with InvalidNameMessage, the third with
+// NotFullyQualifiedMessage. The ARN holds a colon, which no name may, so AWS
+// tests for the leading slash before it tests the characters. The message
+// for a reserved prefix, an empty name and an overlong name is assumed to be
+// InvalidNameMessage, provisionally until characterised against AWS.
+const (
+	InvalidNameMessage       = `Parameter name: can't be prefixed with "ssm" (case-insensitive). If formed as a path, it can consist of sub-paths divided by slash symbol; each sub-path can be formed as a mix of letters, numbers and the following 3 symbols .-_`
+	NotFullyQualifiedMessage = "Parameter name must be a fully qualified name."
 )
 
 // CheckName returns the name PutParameter would create, or the reason SSM
@@ -157,13 +178,14 @@ func CheckName(region, account, name string) (string, error) {
 	switch {
 	case strings.Contains(name, " "):
 		return "", ErrNameHasSpaces
+	// A name in a hierarchy needs its leading slash: MyParameter3/L1 is not
+	// fully qualified. AWS tests this before the characters; see
+	// InvalidNameMessage.
+	case !strings.HasPrefix(name, "/") && strings.Contains(path, "/"):
+		return "", ErrNameNotFullyQualified
 	case path == "", strings.ContainsFunc(name, invalidNameRune):
 		return "", ErrInvalidName
 	case hasReservedPrefix(path):
-		return "", ErrInvalidName
-	// A name in a hierarchy needs its leading slash: MyParameter3/L1 is not
-	// fully qualified.
-	case !strings.HasPrefix(name, "/") && strings.Contains(path, "/"):
 		return "", ErrInvalidName
 	case len(arn.FormatSSMParameter(region, account, name)) > maxNameLength:
 		return "", ErrInvalidName

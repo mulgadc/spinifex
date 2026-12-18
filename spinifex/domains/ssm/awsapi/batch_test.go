@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -111,4 +112,26 @@ func TestDeleteParametersSortsBothLists(t *testing.T) {
 
 	r = a.get(t, map[string]any{"Name": "/test/sel"})
 	assert.Equal(t, "ParameterNotFound", r.errorType)
+}
+
+// Replays the name refusals captured from real AWS on 2026-12-19.
+func TestNameRefusalsMatchAWS(t *testing.T) {
+	a := newApp(t)
+	r := a.put(t, map[string]any{"Name": "/test/bad#", "Type": "String", "Value": "v"})
+	assert.Equal(t, "ValidationException", r.errorType)
+	assert.Equal(t, ssm.InvalidNameMessage, r.message)
+
+	r = a.get(t, map[string]any{"Name": "/test/a b"})
+	assert.Equal(t, "ValidationException", r.errorType)
+	assert.Equal(t, ssm.InvalidNameMessage, r.message)
+
+	r = a.put(t, map[string]any{"Name": "arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/viaarn", "Type": "String", "Value": "v"})
+	assert.Equal(t, "ValidationException", r.errorType)
+	assert.Equal(t, ssm.NotFullyQualifiedMessage, r.message)
+
+	a.put(t, map[string]any{"Name": "test-x", "Type": "String", "Value": "v"})
+	r = a.call(t, awsapi.OpDeleteParameters, map[string]any{"Names": []string{"arn:aws:ssm:ap-southeast-2:111122223333:parameter/test-x"}})
+	require.Equal(t, http.StatusOK, r.status, r.message)
+	assert.Empty(t, names(t, r.body["DeletedParameters"]))
+	assert.Equal(t, []string{"arn:aws:ssm:ap-southeast-2:111122223333:parameter/test-x"}, names(t, r.body["InvalidParameters"]))
 }

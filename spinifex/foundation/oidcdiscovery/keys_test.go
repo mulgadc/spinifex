@@ -4,7 +4,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"maps"
@@ -88,8 +87,7 @@ func TestParseKeySet_ExplicitAlgMustFitKey(t *testing.T) {
 }
 
 func TestParseKeySet_SizeBounds(t *testing.T) {
-	bigKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
+	bigKey := testRSAKey(t)
 	base := rsaJWK(t, "rsa")
 
 	oversized := new(big.Int).Lsh(big.NewInt(1), maxRSABits+8)
@@ -110,6 +108,6 @@ func TestParseKeySet_SizeBounds(t *testing.T) {
 
 	maxKey := withField(base, "n", base64.RawURLEncoding.EncodeToString(
 		new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), maxRSABits), big.NewInt(1)).Bytes()))
-	_, err = parseKeySet(keySet(t, maxKey))
+	_, err := parseKeySet(keySet(t, maxKey))
 	require.NoError(t, err, "a modulus at the maximum is accepted")
 }

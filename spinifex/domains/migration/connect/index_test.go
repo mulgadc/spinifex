@@ -98,6 +98,7 @@ func pageAll(t *testing.T, s *KVStore, account string, limit int) []string {
 // The pages name each connection of the account once, newest first, and
 // a page reads only its own records and chunks.
 func TestPageListsEachConnectionOnceNewestFirst(t *testing.T) {
+	t.Parallel()
 	s, reads := indexStore(t)
 	want := createConnections(t, s, indexAccount, 2*indexChunk+5)
 	createConnections(t, s, "444455556666", 3)
@@ -118,6 +119,7 @@ func TestPageListsEachConnectionOnceNewestFirst(t *testing.T) {
 
 // A malformed token and a token past the last chunk are refused.
 func TestPageRefusesBadTokens(t *testing.T) {
+	t.Parallel()
 	s, _ := indexStore(t)
 	createConnections(t, s, indexAccount, 3)
 	for _, token := range []string{"x", "1.0", "-1.0", "0.-2"} {
@@ -128,6 +130,7 @@ func TestPageRefusesBadTokens(t *testing.T) {
 
 // An account with no connections gets an empty page and no token.
 func TestPageOfEmptyAccount(t *testing.T) {
+	t.Parallel()
 	s, _ := indexStore(t)
 	page, next, err := s.Page(t.Context(), indexAccount, "", 10)
 	require.NoError(t, err)
@@ -139,6 +142,7 @@ func TestPageOfEmptyAccount(t *testing.T) {
 // Missing records count against the page size, so they cannot make one
 // page read on.
 func TestPageCountsMissingRecords(t *testing.T) {
+	t.Parallel()
 	s, reads := indexStore(t)
 	createConnections(t, s, indexAccount, 2)
 	for i := 2; i < 12; i++ {
@@ -158,6 +162,7 @@ func TestPageCountsMissingRecords(t *testing.T) {
 // A connection stored before the index is listed after the seed, and a
 // second seed of the account does not replace the first.
 func TestSeedListsConnectionsFromBeforeTheIndex(t *testing.T) {
+	t.Parallel()
 	s, reads := indexStore(t)
 	ctx := t.Context()
 	for i := range 3 {

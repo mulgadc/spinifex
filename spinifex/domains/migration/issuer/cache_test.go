@@ -119,6 +119,7 @@ var testConn = Connection{
 }
 
 func TestCache_ReusesSessionUntilRenewWindow(t *testing.T) {
+	t.Parallel()
 	c, clock, _, cr, _ := newCacheFixture(t)
 	ctx := context.Background()
 	_, err := c.Credentials(ctx, testConn, discoveryRole)
@@ -137,6 +138,7 @@ func TestCache_ReusesSessionUntilRenewWindow(t *testing.T) {
 }
 
 func TestCache_SessionsAreKeyedByRole(t *testing.T) {
+	t.Parallel()
 	c, _, iss, cr, _ := newCacheFixture(t)
 	ctx := context.Background()
 	_, err := c.Credentials(ctx, testConn, discoveryRole)
@@ -154,6 +156,7 @@ func TestCache_SessionsAreKeyedByRole(t *testing.T) {
 }
 
 func TestCache_RefusesRoleOutsideConnection(t *testing.T) {
+	t.Parallel()
 	c, _, _, cr, st := newCacheFixture(t)
 	_, err := c.Credentials(context.Background(), testConn, "arn:aws:iam::111122223333:role/Admin")
 	require.ErrorIs(t, err, ErrRoleNotAllowed)
@@ -164,6 +167,7 @@ func TestCache_RefusesRoleOutsideConnection(t *testing.T) {
 }
 
 func TestCache_SameConnectionIDInTwoAccountsIsIsolated(t *testing.T) {
+	t.Parallel()
 	c, _, iss, cr, _ := newCacheFixture(t)
 	ctx := context.Background()
 	other := testConn
@@ -181,6 +185,7 @@ func TestCache_SameConnectionIDInTwoAccountsIsIsolated(t *testing.T) {
 }
 
 func TestCache_RenewsCertificateBeforeItExpires(t *testing.T) {
+	t.Parallel()
 	c, clock, iss, cr, _ := newCacheFixture(t)
 	ctx := context.Background()
 	_, err := c.Credentials(ctx, testConn, discoveryRole)
@@ -200,6 +205,7 @@ func TestCache_RenewsCertificateBeforeItExpires(t *testing.T) {
 }
 
 func TestCache_ChecksStateOnEveryUse(t *testing.T) {
+	t.Parallel()
 	c, _, _, _, st := newCacheFixture(t)
 	ctx := context.Background()
 	for i := 1; i <= 3; i++ {
@@ -211,6 +217,7 @@ func TestCache_ChecksStateOnEveryUse(t *testing.T) {
 }
 
 func TestCache_StopsAndForgetsWhenConnectionNotActive(t *testing.T) {
+	t.Parallel()
 	c, _, iss, cr, st := newCacheFixture(t)
 	ctx := context.Background()
 	_, err := c.Credentials(ctx, testConn, discoveryRole)
@@ -229,6 +236,7 @@ func TestCache_StopsAndForgetsWhenConnectionNotActive(t *testing.T) {
 }
 
 func TestCache_StateLookupFailureFailsClosedWithoutDropping(t *testing.T) {
+	t.Parallel()
 	c, _, _, cr, st := newCacheFixture(t)
 	ctx := context.Background()
 	_, err := c.Credentials(ctx, testConn, discoveryRole)
@@ -246,6 +254,7 @@ func TestCache_StateLookupFailureFailsClosedWithoutDropping(t *testing.T) {
 }
 
 func TestCache_DisconnectDuringRefreshDiscardsSessionAndStopsQueuedHit(t *testing.T) {
+	t.Parallel()
 	c, clock, _, cr, st := newCacheFixture(t)
 	ctx := context.Background()
 	_, err := c.Credentials(ctx, testConn, discoveryRole)
@@ -285,6 +294,7 @@ func TestCache_DisconnectDuringRefreshDiscardsSessionAndStopsQueuedHit(t *testin
 }
 
 func TestCache_RefusedRefreshReturnsErrorAndNoStaleSession(t *testing.T) {
+	t.Parallel()
 	c, clock, _, cr, _ := newCacheFixture(t)
 	ctx := context.Background()
 	_, err := c.Credentials(ctx, testConn, discoveryRole)
@@ -308,6 +318,7 @@ func TestCache_RefusedRefreshReturnsErrorAndNoStaleSession(t *testing.T) {
 }
 
 func TestCache_DropForgetsConnection(t *testing.T) {
+	t.Parallel()
 	c, _, _, cr, _ := newCacheFixture(t)
 	ctx := context.Background()
 	_, err := c.Credentials(ctx, testConn, discoveryRole)
@@ -320,6 +331,7 @@ func TestCache_DropForgetsConnection(t *testing.T) {
 }
 
 func TestCache_SweepDropsExpiredMaterial(t *testing.T) {
+	t.Parallel()
 	c, clock, _, cr, _ := newCacheFixture(t)
 	ctx := context.Background()
 	_, err := c.Credentials(ctx, testConn, discoveryRole)
@@ -343,6 +355,7 @@ func TestCache_SweepDropsExpiredMaterial(t *testing.T) {
 }
 
 func TestCache_SealForgetsTheAccountAndRefusesNewSessions(t *testing.T) {
+	t.Parallel()
 	c, _, _, cr, _ := newCacheFixture(t)
 	ctx := context.Background()
 	second := testConn
@@ -368,6 +381,7 @@ func TestCache_SealForgetsTheAccountAndRefusesNewSessions(t *testing.T) {
 // Seal waits for a refresh that holds the entry, and the refresh leaves no
 // session in the cache.
 func TestCache_SealWaitsForAStalledRefreshAndKeepsNothing(t *testing.T) {
+	t.Parallel()
 	c, _, _, cr, _ := newCacheFixture(t)
 	cr.entered, cr.release = make(chan struct{}), make(chan struct{})
 	got := make(chan error, 1)
@@ -394,6 +408,7 @@ func TestCache_SealWaitsForAStalledRefreshAndKeepsNothing(t *testing.T) {
 }
 
 func TestCache_CloseRefusesEveryAccount(t *testing.T) {
+	t.Parallel()
 	c, _, _, cr, _ := newCacheFixture(t)
 	_, err := c.Credentials(context.Background(), testConn, discoveryRole)
 	require.NoError(t, err)

@@ -119,8 +119,9 @@ func (e *SystemInstanceRoleEnsurer) CreateRole(accountID string, in *iam.CreateR
 		return nil, awserrors.Errorf(awserrors.ErrorIAMEntityAlreadyExists, "Role with name %s already exists.", name)
 	}
 	r := &iam.Role{
-		RoleName: aws.String(name),
-		Arn:      aws.String("arn:aws:iam::" + accountID + ":role/" + name),
+		RoleName:    aws.String(name),
+		Arn:         aws.String("arn:aws:iam::" + accountID + ":role/" + name),
+		Description: in.Description,
 	}
 	e.Roles[name] = r
 	return &iam.CreateRoleOutput{Role: copyRole(r)}, nil

@@ -378,7 +378,7 @@ func TestAlias_LimitRefusesTheHundredAndFirst(t *testing.T) {
 		mustAlias(t, svc, fmt.Sprintf("a%03d", i), "1")
 	}
 	_, err := createAlias(svc, t, "over", "1", "")
-	require.ErrorContains(t, err, ErrorAliasLimitExceeded)
+	testutil.RequireAWSCode(t, err, awserrors.ErrorAliasLimitExceededException)
 	set, _, _ := storedAliases(t, svc, "f1")
 	assert.Len(t, set.Aliases, MaxAliases)
 	require.NoError(t, deleteAlias(svc, t, "hello", "a000"))

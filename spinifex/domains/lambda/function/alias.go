@@ -27,9 +27,6 @@ const MaxAliases = 100
 // MaxAliasDescription is the longest alias description, in characters.
 const MaxAliasDescription = 256
 
-// ErrorAliasLimitExceeded is the AWS code for a create past MaxAliases.
-const ErrorAliasLimitExceeded = "AliasLimitExceededException"
-
 const kvAliasKeyPrefix = "alias."
 
 // LatestVersion names the unpublished configuration of a function.
@@ -365,7 +362,7 @@ func (s *MetaService) CreateAlias(ctx context.Context, req *CreateAliasRequest, 
 					aliasARN(accountID, req.Region, req.FunctionName, req.Name))
 			}
 			if len(set.Aliases) >= MaxAliases {
-				return Alias{}, false, awserrors.Errorf(ErrorAliasLimitExceeded,
+				return Alias{}, false, awserrors.Errorf(awserrors.ErrorAliasLimitExceededException,
 					"The function %s has the maximum of %d aliases", req.FunctionName, MaxAliases)
 			}
 			revisionID, err := newAliasRevision()

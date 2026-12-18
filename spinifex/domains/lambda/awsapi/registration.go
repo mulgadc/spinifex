@@ -64,6 +64,8 @@ type Deps struct {
 	// Versions publishes and lists numbered versions; nil leaves PublishVersion
 	// unrouted and lists only $LATEST.
 	Versions VersionOwner
+	// Aliases keeps function aliases; nil leaves the alias actions unrouted.
+	Aliases AliasOwner
 }
 
 // NewRegistration returns the Lambda REST-JSON registration.
@@ -80,8 +82,13 @@ func NewRegistration(deps Deps) dispatch.Registration {
 // router is the route table for the composed capabilities; ingress and serve
 // both resolve through it.
 func (d Deps) router() *rest.Router[routeHandler] {
-	if d.Versions != nil {
+	switch {
+	case d.Versions != nil && d.Aliases != nil:
+		return versionAliasRouter
+	case d.Versions != nil:
 		return versionRouter
+	case d.Aliases != nil:
+		return aliasRouter
 	}
 	return router
 }
@@ -159,7 +166,7 @@ func (d Deps) serve(w http.ResponseWriter, inv dispatch.Invocation) error {
 		if name, q, err := resolveTarget(c, ""); err == nil {
 			resource = qualifiedFunctionARN(inv.Region, inv.AccountID, name, q)
 		}
-	case "UpdateFunctionCode", "PublishVersion":
+	case "UpdateFunctionCode", "PublishVersion", "CreateAlias", "GetAlias", "UpdateAlias", "DeleteAlias":
 		if name, _, err := resolveFunctionName(inv.Region, inv.AccountID, params[0]); err == nil {
 			resource = functionARN(inv.Region, inv.AccountID, name)
 		}

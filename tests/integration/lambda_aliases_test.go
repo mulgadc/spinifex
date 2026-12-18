@@ -3,14 +3,37 @@
 package integration
 
 import (
+	"errors"
 	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
+	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/request"
+	"github.com/aws/aws-sdk-go/aws/session"
+	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/lambda"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+var aliasRevisionRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// sendRaw sends req without the SDK's client-side checks, so the gateway
+// sees empty and missing members, and returns the HTTP status.
+func sendRaw(req *request.Request) (int, error) {
+	req.Handlers.Validate.Clear()
+	err := req.Send()
+	if req.HTTPResponse == nil {
+		return 0, err
+	}
+	return req.HTTPResponse.StatusCode, err
+}
 
 // A signed CreateAlias to a published version answers 201 with the alias,
 // as AWS does.
@@ -38,4 +61,298 @@ func TestLambdaAliases_SignedCreate(t *testing.T) {
 	assert.Equal(t, "live", aws.StringValue(out.Name))
 	assert.Equal(t, "1", aws.StringValue(out.FunctionVersion))
 	assert.NotEmpty(t, aws.StringValue(out.RevisionId))
+}
+
+// aliasFixture is a function with versions 1 and 2 published.
+func aliasFixture(t *testing.T, h *versionsHarness, name string) string {
+	t.Helper()
+	created := h.create(t, name)
+	h.publish(t, &lambda.PublishVersionInput{FunctionName: aws.String(name)})
+	_, err := h.cli.UpdateFunctionConfiguration(&lambda.UpdateFunctionConfigurationInput{
+		FunctionName: aws.String(name), MemorySize: aws.Int64(256)})
+	require.NoError(t, err)
+	v2 := h.publish(t, &lambda.PublishVersionInput{FunctionName: aws.String(name)})
+	require.Equal(t, "2", aws.StringValue(v2.Version))
+	return aws.StringValue(created.FunctionArn)
+}
+
+func (h *versionsHarness) createAlias(in *lambda.CreateAliasInput) (*lambda.AliasConfiguration, int, error) {
+	req, out := h.cli.CreateAliasRequest(in)
+	status, err := sendRaw(req)
+	return out, status, err
+}
+
+func (h *versionsHarness) updateAlias(in *lambda.UpdateAliasInput) (*lambda.AliasConfiguration, int, error) {
+	req, out := h.cli.UpdateAliasRequest(in)
+	status, err := sendRaw(req)
+	return out, status, err
+}
+
+func (h *versionsHarness) getAlias(function, name string) (*lambda.AliasConfiguration, int, error) {
+	req, out := h.cli.GetAliasRequest(&lambda.GetAliasInput{FunctionName: aws.String(function), Name: aws.String(name)})
+	status, err := sendRaw(req)
+	return out, status, err
+}
+
+func (h *versionsHarness) deleteAlias(function, name string) (int, error) {
+	req, _ := h.cli.DeleteAliasRequest(&lambda.DeleteAliasInput{FunctionName: aws.String(function), Name: aws.String(name)})
+	return sendRaw(req)
+}
+
+func requireAlias(t *testing.T, out *lambda.AliasConfiguration, fnARN, name, version, description string) {
+	t.Helper()
+	assert.Equal(t, fnARN+":"+name, aws.StringValue(out.AliasArn))
+	assert.Equal(t, name, aws.StringValue(out.Name))
+	assert.Equal(t, version, aws.StringValue(out.FunctionVersion))
+	require.NotNil(t, out.Description, "Description is present, also when empty")
+	assert.Equal(t, description, aws.StringValue(out.Description))
+	assert.Regexp(t, aliasRevisionRE, aws.StringValue(out.RevisionId))
+	assert.Nil(t, out.RoutingConfig)
+}
+
+// Each captured create, get, update and delete case of scen_i, except the
+// weighted ones, through the signed gateway.
+func TestLambdaAliases_SignedCapturedCases(t *testing.T) {
+	h := startVersionsHarness(t)
+	fnARN := aliasFixture(t, h, "alias-fn")
+	absentARN := strings.TrimSuffix(fnARN, "alias-fn") + "absent-fn"
+	const namePattern = "(?!^[0-9]+$)([a-zA-Z0-9-_]+)"
+
+	// CreateAlias.happy and .toVersion2
+	live, status, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"),
+		FunctionVersion: aws.String("1"), Description: aws.String("live alias")})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusCreated, status)
+	requireAlias(t, live, fnARN, "live", "1", "live alias")
+	beta, status, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("beta"),
+		FunctionVersion: aws.String("2")})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusCreated, status)
+	requireAlias(t, beta, fnARN, "beta", "2", "")
+
+	refusals := []struct {
+		name   string
+		in     *lambda.CreateAliasInput
+		status int
+		code   string
+		msg    string
+	}{
+		{"duplicate", &lambda.CreateAliasInput{Name: aws.String("live"), FunctionVersion: aws.String("1")},
+			http.StatusConflict, "ResourceConflictException", "Alias already exists: " + fnARN + ":live"},
+		{"versionMissing", &lambda.CreateAliasInput{Name: aws.String("gamma"), FunctionVersion: aws.String("99")},
+			http.StatusNotFound, "ResourceNotFoundException", "Function not found: " + fnARN + ":99"},
+		{"notFoundFunction", &lambda.CreateAliasInput{FunctionName: aws.String("absent-fn"), Name: aws.String("live"), FunctionVersion: aws.String("1")},
+			http.StatusNotFound, "ResourceNotFoundException", "Function not found: " + absentARN + ":1"},
+		{"versionOmitted", &lambda.CreateAliasInput{Name: aws.String("gamma")},
+			http.StatusBadRequest, "ValidationException", "1 validation error detected: Value null at 'functionVersion' failed to satisfy constraint: Member must not be null"},
+		{"nameNumeric", &lambda.CreateAliasInput{Name: aws.String("123"), FunctionVersion: aws.String("1")},
+			http.StatusBadRequest, "ValidationException", "1 validation error detected: Value '123' at 'name' failed to satisfy constraint: Member must satisfy regular expression pattern: " + namePattern},
+		{"nameInvalidChars", &lambda.CreateAliasInput{Name: aws.String("bad name!"), FunctionVersion: aws.String("1")},
+			http.StatusBadRequest, "ValidationException", "1 validation error detected: Value 'bad name!' at 'name' failed to satisfy constraint: Member must satisfy regular expression pattern: " + namePattern},
+		{"nameTooLong", &lambda.CreateAliasInput{Name: aws.String(strings.Repeat("a", 129)), FunctionVersion: aws.String("1")},
+			http.StatusBadRequest, "ValidationException", "1 validation error detected: Value '" + strings.Repeat("a", 129) + "' at 'name' failed to satisfy constraint: Member must have length less than or equal to 128"},
+		{"nameEmpty", &lambda.CreateAliasInput{Name: aws.String(""), FunctionVersion: aws.String("1")},
+			http.StatusBadRequest, "ValidationException", "2 validation errors detected: Value '' at 'name' failed to satisfy constraint: Member must satisfy regular expression pattern: " + namePattern +
+				"; Value '' at 'name' failed to satisfy constraint: Member must have length greater than or equal to 1"},
+		{"descriptionTooLong", &lambda.CreateAliasInput{Name: aws.String("gamma"), FunctionVersion: aws.String("1"), Description: aws.String(strings.Repeat("d", 257))},
+			http.StatusBadRequest, "ValidationException", "1 validation error detected: Value '" + strings.Repeat("d", 257) + "' at 'description' failed to satisfy constraint: Member must have length less than or equal to 256"},
+	}
+	for _, c := range refusals {
+		if c.in.FunctionName == nil {
+			c.in.FunctionName = aws.String("alias-fn")
+		}
+		_, status, err := h.createAlias(c.in)
+		requireLambdaError(t, err, c.code, c.msg)
+		assert.Equal(t, c.status, status, c.name)
+	}
+
+	// GetAlias.happy, .notFound and .notFoundFunction
+	got, status, err := h.getAlias("alias-fn", "live")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, live, got)
+	_, status, err = h.getAlias("alias-fn", "nosuchalias")
+	requireLambdaError(t, err, "ResourceNotFoundException", "Cannot find alias arn: "+fnARN+":nosuchalias")
+	assert.Equal(t, http.StatusNotFound, status)
+	_, _, err = h.getAlias("absent-fn", "live")
+	requireLambdaError(t, err, "ResourceNotFoundException", "Cannot find alias arn: "+absentARN+":live")
+
+	// UpdateAlias.happy, .descriptionOnly, .routingClear and .back
+	revisions := map[string]bool{aws.StringValue(live.RevisionId): true}
+	update := func(in *lambda.UpdateAliasInput, version, description string) *lambda.AliasConfiguration {
+		t.Helper()
+		in.FunctionName, in.Name = aws.String("alias-fn"), aws.String("live")
+		out, status, err := h.updateAlias(in)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, status)
+		requireAlias(t, out, fnARN, "live", version, description)
+		assert.False(t, revisions[aws.StringValue(out.RevisionId)], "each update gives a new RevisionId")
+		revisions[aws.StringValue(out.RevisionId)] = true
+		return out
+	}
+	moved := update(&lambda.UpdateAliasInput{FunctionVersion: aws.String("2"), Description: aws.String("moved"), RevisionId: live.RevisionId}, "2", "moved")
+	update(&lambda.UpdateAliasInput{Description: aws.String("desc only")}, "2", "desc only")
+	update(&lambda.UpdateAliasInput{RoutingConfig: &lambda.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]*float64{}}}, "2", "desc only")
+	back := update(&lambda.UpdateAliasInput{FunctionVersion: aws.String("1")}, "1", "desc only")
+
+	// UpdateAlias.revisionMismatch, .notFound and .versionMissing
+	_, status, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"),
+		FunctionVersion: aws.String("2"), RevisionId: moved.RevisionId})
+	requireLambdaError(t, err, "PreconditionFailedException",
+		"The Revision Id provided does not match the latest Revision Id. Call the GetFunction/GetAlias API to retrieve the latest Revision Id")
+	assert.Equal(t, http.StatusPreconditionFailed, status)
+	_, status, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("nosuchalias"), Description: aws.String("x")})
+	requireLambdaError(t, err, "ResourceNotFoundException", "Alias not found: "+fnARN+":nosuchalias")
+	assert.Equal(t, http.StatusNotFound, status)
+	_, _, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), FunctionVersion: aws.String("99")})
+	requireLambdaError(t, err, "ResourceNotFoundException", "Function not found: "+fnARN+":99")
+	got, _, err = h.getAlias("alias-fn", "live")
+	require.NoError(t, err)
+	assert.Equal(t, back, got, "a refused update changes nothing")
+
+	// DeleteAlias.happy, GetAlias.afterDelete, DeleteAlias.again and .notFoundFunction
+	status, err = h.deleteAlias("alias-fn", "beta")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, status)
+	_, _, err = h.getAlias("alias-fn", "beta")
+	requireLambdaError(t, err, "ResourceNotFoundException", "Cannot find alias arn: "+fnARN+":beta")
+	status, err = h.deleteAlias("alias-fn", "beta")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, status)
+	status, err = h.deleteAlias("absent-fn", "live")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, status)
+}
+
+// Requests this build refuses on purpose: weighted routing, a qualified
+// FunctionName and a $LATEST target.
+func TestLambdaAliases_SignedRefusals(t *testing.T) {
+	h := startVersionsHarness(t)
+	fnARN := aliasFixture(t, h, "alias-fn")
+	weights := &lambda.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]*float64{"1": aws.Float64(0.1)}}
+	const weighted = "Weighted alias routing (RoutingConfig.AdditionalVersionWeights) is not supported."
+
+	_, status, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("canary"),
+		FunctionVersion: aws.String("2"), RoutingConfig: weights})
+	requireLambdaError(t, err, "InvalidParameterValueException", weighted)
+	assert.Equal(t, http.StatusBadRequest, status)
+	live, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"),
+		FunctionVersion: aws.String("1"), RoutingConfig: &lambda.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]*float64{}}})
+	require.NoError(t, err, "an empty weight map is accepted")
+	requireAlias(t, live, fnARN, "live", "1", "")
+	_, _, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), RoutingConfig: weights})
+	requireLambdaError(t, err, "InvalidParameterValueException", weighted)
+
+	for _, v := range []string{"$LATEST", "$LATEST.PUBLISHED"} {
+		_, status, err = h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("edge"), FunctionVersion: aws.String(v)})
+		requireLambdaError(t, err, "InvalidParameterValueException", "An alias must name a published version; "+v+" is not supported")
+		assert.Equal(t, http.StatusBadRequest, status)
+		_, _, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), FunctionVersion: aws.String(v)})
+		requireLambdaError(t, err, "InvalidParameterValueException", "")
+	}
+
+	for _, qualified := range []string{"alias-fn:1", "alias-fn:live", fnARN + ":live"} {
+		_, _, err = h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String(qualified), Name: aws.String("edge"), FunctionVersion: aws.String("1")})
+		requireLambdaError(t, err, "InvalidParameterValueException", "")
+		assert.Contains(t, err.Error(), "at 'functionName'")
+		_, _, err = h.getAlias(qualified, "live")
+		requireLambdaError(t, err, "InvalidParameterValueException", "")
+		_, _, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String(qualified), Name: aws.String("live")})
+		requireLambdaError(t, err, "InvalidParameterValueException", "")
+		_, err = h.deleteAlias(qualified, "live")
+		requireLambdaError(t, err, "InvalidParameterValueException", "")
+	}
+	got, _, err := h.getAlias("alias-fn", "live")
+	require.NoError(t, err)
+	assert.Equal(t, live, got, "no refusal changed the alias")
+}
+
+// The 101st alias is refused on the wire with HTTP 400, not as a 500.
+func TestLambdaAliases_SignedLimit(t *testing.T) {
+	h := startVersionsHarness(t)
+	aliasFixture(t, h, "alias-fn")
+	for i := range 100 {
+		_, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"),
+			Name: aws.String("a" + strconv.Itoa(i)), FunctionVersion: aws.String("1")})
+		require.NoError(t, err, i)
+	}
+	_, status, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("over"), FunctionVersion: aws.String("1")})
+	requireLambdaError(t, err, "AliasLimitExceededException", "")
+	assert.Equal(t, http.StatusBadRequest, status)
+	_, err = h.deleteAlias("alias-fn", "a0")
+	require.NoError(t, err)
+	_, _, err = h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("over"), FunctionVersion: aws.String("1")})
+	require.NoError(t, err, "a delete frees a place")
+}
+
+// userClient signs as a new IAM user that has one inline policy.
+func (h *versionsHarness) userClient(t *testing.T, user, policy string) *lambda.Lambda {
+	t.Helper()
+	iamCli := h.gw.IAMClient(t)
+	_, err := iamCli.CreateUser(&iam.CreateUserInput{UserName: aws.String(user)})
+	require.NoError(t, err)
+	_, err = iamCli.PutUserPolicy(&iam.PutUserPolicyInput{UserName: aws.String(user), PolicyName: aws.String("aliases"), PolicyDocument: aws.String(policy)})
+	require.NoError(t, err)
+	key, err := iamCli.CreateAccessKey(&iam.CreateAccessKeyInput{UserName: aws.String(user)})
+	require.NoError(t, err)
+	sess, err := session.NewSession(&aws.Config{
+		Region: aws.String(testRegion), Endpoint: aws.String(h.gw.Server.URL), DisableSSL: aws.Bool(true), MaxRetries: aws.Int(0),
+		Credentials: credentials.NewStaticCredentials(aws.StringValue(key.AccessKey.AccessKeyId), aws.StringValue(key.AccessKey.SecretAccessKey), ""),
+	})
+	require.NoError(t, err)
+	return lambda.New(sess)
+}
+
+func lambdaErrorCode(err error) string {
+	var aerr awserr.Error
+	if errors.As(err, &aerr) {
+		return aerr.Code()
+	}
+	return ""
+}
+
+const aliasActions = `["lambda:CreateAlias","lambda:GetAlias","lambda:UpdateAlias","lambda:DeleteAlias","lambda:GetFunction"]`
+
+// All four alias actions authorize against the unqualified function ARN, so a
+// policy on the alias ARN alone does not allow them.
+func TestLambdaAliases_SignedAuthorization(t *testing.T) {
+	h := startVersionsHarness(t)
+	fnARN := aliasFixture(t, h, "alias-fn")
+	_, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), FunctionVersion: aws.String("1")})
+	require.NoError(t, err)
+
+	allowed := h.userClient(t, "alias-admin",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":`+aliasActions+`,"Resource":"`+fnARN+`"}]}`)
+	require.Eventually(t, func() bool {
+		_, err = allowed.GetFunction(&lambda.GetFunctionInput{FunctionName: aws.String("alias-fn")})
+		return err == nil
+	}, 5*time.Second, 50*time.Millisecond, "the policy takes effect")
+	_, err = allowed.CreateAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("beta"), FunctionVersion: aws.String("2")})
+	require.NoError(t, err)
+	_, err = allowed.GetAlias(&lambda.GetAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live")})
+	require.NoError(t, err)
+	_, err = allowed.UpdateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), Description: aws.String("x")})
+	require.NoError(t, err)
+	_, err = allowed.DeleteAlias(&lambda.DeleteAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("beta")})
+	require.NoError(t, err)
+
+	// A qualified GetFunction authorizes against the alias ARN, so a not-found
+	// answer shows that the scoped policy is in effect.
+	scoped := h.userClient(t, "alias-scoped",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":`+aliasActions+`,"Resource":"`+fnARN+`:live"}]}`)
+	require.Eventually(t, func() bool {
+		_, err = scoped.GetFunction(&lambda.GetFunctionInput{FunctionName: aws.String("alias-fn:live")})
+		return lambdaErrorCode(err) == "ResourceNotFoundException"
+	}, 5*time.Second, 50*time.Millisecond, "the scoped policy takes effect")
+	_, err = scoped.CreateAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live2"), FunctionVersion: aws.String("1")})
+	requireLambdaError(t, err, "AccessDenied", "")
+	_, err = scoped.GetAlias(&lambda.GetAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live")})
+	requireLambdaError(t, err, "AccessDenied", "")
+	_, err = scoped.UpdateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), Description: aws.String("y")})
+	requireLambdaError(t, err, "AccessDenied", "")
+	_, err = scoped.DeleteAlias(&lambda.DeleteAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live")})
+	requireLambdaError(t, err, "AccessDenied", "")
+	got, _, err := h.getAlias("alias-fn", "live")
+	require.NoError(t, err)
+	assert.Equal(t, "x", aws.StringValue(got.Description), "the denied update changed nothing")
 }

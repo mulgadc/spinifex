@@ -103,6 +103,7 @@ func startVersionsHarness(t *testing.T) *versionsHarness {
 		Trusts:   func(accountID, roleARN string) (bool, error) { return trusts(accountID, roleARN) },
 		AEAD:     key.AEAD,
 		Versions: owner,
+		Aliases:  owner,
 	})})
 	iamSvc, ok := gwfix.DepsOf(gw.Config).IAM.(*iamdomain.IAMServiceImpl)
 	require.True(t, ok, "harness IAM service type")

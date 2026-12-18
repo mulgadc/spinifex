@@ -46,9 +46,9 @@ const (
 	// migrationCopyExitRecord bounds the write of the copy executor's exit.
 	migrationCopyExitRecord = 10 * time.Second
 	// migrationCopyExitWait bounds how long shutdown waits for the copy executor
-	// to close its last export, record the close and record its exit. The
-	// daemon unit's TimeoutStopSec must be longer.
-	migrationCopyExitWait = migrationExportTimeout + run.CloseRecordTimeout + migrationCopyExitRecord + 5*time.Second
+	// to close its last export, record the close, revoke the role sessions and
+	// record its exit. The daemon unit's TimeoutStopSec must be longer.
+	migrationCopyExitWait = migrationExportTimeout + run.CloseRecordTimeout + run.RoleRevokeTimeout + migrationCopyExitRecord + 5*time.Second
 )
 
 // startMigrationCopy runs the migration copy executor in the background when

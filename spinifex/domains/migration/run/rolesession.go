@@ -35,9 +35,13 @@ var (
 const (
 	// roleRenewBefore is how long before its end a session is issued again.
 	roleRenewBefore = 5 * time.Minute
-	// roleRevokeTimeout bounds the revocation of a job epoch's sessions.
-	roleRevokeTimeout = 30 * time.Second
+	// RoleRevokeTimeout bounds the revocation of a job epoch's sessions. A
+	// stop waits for it, so the daemon's copy exit wait must include it.
+	RoleRevokeTimeout = 5 * time.Second
 )
+
+// revokeTimeout is RoleRevokeTimeout; tests make it shorter.
+var revokeTimeout = RoleRevokeTimeout
 
 // roleSession is the passed-role session of a bound copy. It issues the
 // session again before it ends, and every issue runs the full check. After
@@ -145,13 +149,22 @@ func (t *task) roleFresh() error {
 }
 
 // revokeRoles removes every session issued for this claim epoch of the job.
+// It returns at its bound even when the issuer does not.
 func (t *task) revokeRoles() {
 	if t.e.Roles == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.base), roleRevokeTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.base), revokeTimeout)
 	defer cancel()
-	if err := t.e.Roles.RevokeRoleSessions(ctx, t.accountID, t.id, t.epoch); err != nil {
+	done := make(chan error, 1)
+	go func() { done <- t.e.Roles.RevokeRoleSessions(ctx, t.accountID, t.id, t.epoch) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if err != nil {
 		slog.WarnContext(t.base, "migration copy: revoke role sessions", "migrationId", t.id, "epoch", t.epoch, "err", err)
 	}
 }

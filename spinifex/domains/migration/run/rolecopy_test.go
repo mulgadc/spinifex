@@ -37,6 +37,8 @@ type fakeRoles struct {
 	checks   int
 	given    int
 	revoked  []string
+	// hang blocks each revoke until it is closed, whatever its context says.
+	hang chan struct{}
 }
 
 type fakeRoleSession struct {
@@ -80,6 +82,9 @@ func (f *fakeRoles) IssueRoleSession(ctx context.Context, _ string, _ RoleBindin
 }
 
 func (f *fakeRoles) RevokeRoleSessions(_ context.Context, accountID, jobID string, epoch int64) error {
+	if f.hang != nil {
+		<-f.hang
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.revoked = append(f.revoked, fmt.Sprintf("%s/%s/%d", accountID, jobID, epoch))
@@ -393,5 +398,27 @@ func TestUnboundCopyActsAsTheCaller(t *testing.T) {
 	assert.Empty(t, h.roles.revokes())
 	for _, k := range h.signers() {
 		assert.Equal(t, "AKIA", k)
+	}
+}
+
+// A revoke that hangs past its bound does not hold the copy exit, so a stop
+// still records the exit within the daemon's wait.
+func TestAHungRevokeReturnsAtItsBound(t *testing.T) {
+	revokeTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { revokeTimeout = RoleRevokeTimeout })
+	f := newFakeRoles(&clock{})
+	f.hang = make(chan struct{})
+	t.Cleanup(func() { close(f.hang) })
+	tk := &task{e: &Executor{Roles: f}, base: context.Background(), accountID: "123456789012", id: "mig-1", epoch: 1}
+
+	done := make(chan struct{})
+	go func() {
+		tk.revokeRoles()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the revoke held the exit past its bound")
 	}
 }

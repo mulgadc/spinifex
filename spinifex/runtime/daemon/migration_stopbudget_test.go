@@ -23,8 +23,9 @@ func unitDirective(t *testing.T, unit, key string) string {
 	return ""
 }
 
-// A stop during a copy closes the last export, records the close and records
-// the exit before NATS closes. systemd must not kill the daemon first.
+// A stop during a copy closes the last export, records the close, revokes the
+// role sessions and records the exit before NATS closes. systemd must not
+// kill the daemon first.
 func TestTheDaemonStopCoversTheLastExportCloseAndItsRecords(t *testing.T) {
 	unit, ok := systemd.Units["spinifex-daemon.service"]
 	require.True(t, ok)
@@ -32,8 +33,9 @@ func TestTheDaemonStopCoversTheLastExportCloseAndItsRecords(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "process", unitDirective(t, unit, "KillMode"), "guests survive a daemon restart")
 
-	last := migrationExportTimeout + run.CloseRecordTimeout + migrationCopyExitRecord
-	assert.GreaterOrEqual(t, migrationCopyExitWait, last, "shutdown waits for the close, its record and the exit")
+	last := migrationExportTimeout + run.CloseRecordTimeout + run.RoleRevokeTimeout + migrationCopyExitRecord
+	assert.GreaterOrEqual(t, migrationCopyExitWait, last+5*time.Second,
+		"shutdown waits for the close, its record, the revoke and the exit, with a margin")
 	assert.GreaterOrEqual(t, stop, migrationCopyExitWait+30*time.Second,
 		"TimeoutStopSec leaves margin above the copy wait for the other shutdown steps")
 }

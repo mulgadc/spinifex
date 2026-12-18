@@ -41,7 +41,8 @@ type Config struct {
 	WorkDir      string
 	WorkDirOwner *run.Service
 	// DaemonWorkDirs is a daemon's apply work root and worker clean, served
-	// on the daemon routes. Nil Seals is the cleanup's seal proof.
+	// on the daemon routes as is, so the executor's directory lock is shared.
+	// Nil Seals is the cleanup's seal proof.
 	DaemonWorkDirs *run.DaemonWorkDirs
 	// DaemonApply asks each daemon of the roster about its apply work
 	// directory. While false, a daemon that does not answer holds nothing.
@@ -98,13 +99,11 @@ func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 		return nil, fmt.Errorf("serve the migration participant: %w", err)
 	}
 	c.stops = append(c.stops, stop)
-	daemonDirs := &run.DaemonWorkDirs{Seals: c.Sealer}
-	if d := cfg.DaemonWorkDirs; d != nil {
-		daemonDirs.Root, daemonDirs.Clean = d.Root, d.Clean
-		if d.Seals != nil {
-			daemonDirs.Seals = d.Seals
-		}
+	daemonDirs := cfg.DaemonWorkDirs
+	if daemonDirs == nil {
+		daemonDirs = &run.DaemonWorkDirs{}
 	}
+	daemonDirs.ProveWith(c.Sealer)
 	var local run.WorkDirOwners = daemonDirs
 	if cfg.Role == migrationv1.RoleGateway {
 		local = &run.Service{Store: c.Store, NodeID: cfg.Node, Seals: c.Sealer, Config: run.Config{WorkDir: cfg.WorkDir}}

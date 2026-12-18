@@ -38,6 +38,17 @@ func (d *DaemonWorkDirs) service() *Service {
 	return d.svc
 }
 
+// ProveWith gives the retire its seal proof when Seals is nil. A caller sets
+// it before it serves the retire, and the directory lock stays the same.
+func (d *DaemonWorkDirs) ProveWith(p SealProver) {
+	s := d.service()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d.Seals == nil {
+		s.Seals = p
+	}
+}
+
 func (d *DaemonWorkDirs) jobDir(accountID, id string) string {
 	return filepath.Join(d.Root, accountID, id)
 }

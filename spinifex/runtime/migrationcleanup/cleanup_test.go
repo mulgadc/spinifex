@@ -283,3 +283,29 @@ func TestAMissingDaemonHoldsARetirementWhileDaemonApplyIsOn(t *testing.T) {
 	assert.NoDirExists(t, filepath.Join(root, testAccount))
 	assert.NoDirExists(t, filepath.Join(dir, testAccount))
 }
+
+// A daemon's cleanup serves the work directories that it is given, not a
+// copy, so the executor that holds the same object shares its lock and its
+// seal proof.
+func TestTheDaemonCleanupServesTheGivenWorkDirs(t *testing.T) {
+	c := newCluster(t)
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, testAccount, "mig-1"), 0o700))
+	dirs := &run.DaemonWorkDirs{Root: root, Clean: func(context.Context, string) error { return nil }}
+	dcfg := c.config(migrationv1.RoleDaemon, "")
+	dcfg.DaemonWorkDirs = dirs
+	ctx, cancel := context.WithCancel(t.Context())
+	dl, err := Start(ctx, dcfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { cancel(); dl.Stop() })
+	dl.Sealer.Accounts = terminating{operationID: "op-1"}
+	mark, err := json.Marshal(accounttermination.Mark{AccountID: testAccount, OperationID: "op-1", Fence: 1})
+	require.NoError(t, err)
+	for _, key := range []string{accounttermination.ObligationKey(testAccount), accounttermination.SealKey(testAccount)} {
+		_, err = dl.KV.Put(t.Context(), key, mark)
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, dirs.RetireWorkDir(t.Context(), testAccount, "op-1", 1), "the given object has the cleanup's seal proof")
+	assert.NoDirExists(t, filepath.Join(root, testAccount))
+}

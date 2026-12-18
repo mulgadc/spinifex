@@ -426,6 +426,37 @@ func TestADaemonRetireCleansEachRunBeforeItsDirectory(t *testing.T) {
 	assert.False(t, present)
 }
 
+// A seal proof given later keeps the directory lock of the apply runs, so a
+// retire refuses a directory that a run uses; a set Seals is kept.
+func TestAProofGivenLaterKeepsTheRunLock(t *testing.T) {
+	h := newHarness(t)
+	drain := h.drainer()
+	require.NoError(t, h.seal("op-1", 3))
+	d := &DaemonWorkDirs{Root: t.TempDir(), Clean: func(context.Context, string) error { return nil }}
+	dir := d.jobDir(testAccount, testMigID)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, daemonProjectDir), 0o700))
+	require.True(t, d.enter(dir))
+	d.ProveWith(drain.Sealer)
+
+	require.ErrorContains(t, d.RetireWorkDir(t.Context(), testAccount, "op-1", 3), "a run of this process uses")
+	assert.DirExists(t, dir)
+	d.leave(dir)
+	require.NoError(t, d.RetireWorkDir(t.Context(), testAccount, "op-1", 3))
+	assert.NoDirExists(t, filepath.Join(d.Root, testAccount))
+
+	set := &DaemonWorkDirs{Root: t.TempDir(), Seals: refuseSeals{}}
+	require.NoError(t, os.MkdirAll(set.jobDir(testAccount, testMigID), 0o700))
+	set.ProveWith(drain.Sealer)
+	require.ErrorContains(t, set.RetireWorkDir(t.Context(), testAccount, "op-1", 3), "refused")
+}
+
+// refuseSeals proves no account deletion.
+type refuseSeals struct{}
+
+var _ SealProver = refuseSeals{}
+
+func (refuseSeals) Proven(context.Context, string, string, uint64) error { return errors.New("refused") }
+
 // uncertainKV answers the first write that opens an intent with a timeout.
 // When landed is set, a write first stores the record that landed changes,
 // like a reply lost on the bus after the store took the write.

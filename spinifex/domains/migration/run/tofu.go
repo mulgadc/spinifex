@@ -25,6 +25,10 @@ type Runner interface {
 // the work is not joined and its admission must stay held.
 var ErrWorkersRemain = errors.New("a process that OpenTofu started did not stop")
 
+// ErrRevokeFailed means a session issued to the run may still sign requests,
+// so the work is not joined and its admission must stay held.
+var ErrRevokeFailed = errors.New("the sessions of the OpenTofu run were not revoked")
+
 // groupKillWait bounds the wait for a killed process group to go.
 const groupKillWait = 10 * time.Second
 

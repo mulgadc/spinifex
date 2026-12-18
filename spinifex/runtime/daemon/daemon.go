@@ -101,6 +101,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/runtime/host/hostos"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
+	"github.com/mulgadc/spinifex/spinifex/runtime/migrationworker"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -341,6 +342,9 @@ type Daemon struct {
 	// migrationCleanup is the started account cleanup of migration state. It
 	// runs whatever the node's migration setting is.
 	migrationCleanup atomic.Pointer[migrationcleanup.Cleanup]
+
+	// migrationWorkerHost starts and stops migration worker units. Nil uses systemd.
+	migrationWorkerHost migrationworker.Host
 
 	// ready: set once NATS, JetStream, and all services are initialized.
 	// /health reports "starting" until true.
@@ -2785,6 +2789,7 @@ func (d *Daemon) startCluster() error {
 	}
 	_ = d.startMigrationCopy()
 	d.startMigrationCleanup()
+	d.startMigrationWorkerCleanup()
 	d.startLambdaTestLink()
 
 	// Ochre vector store platform appliance + VectorService, backgrounded:

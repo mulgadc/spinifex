@@ -7,6 +7,7 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/operator/host/systemd"
+	"github.com/mulgadc/spinifex/spinifex/runtime/migrationworker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -38,4 +39,21 @@ func TestTheDaemonStopCoversTheLastExportCloseAndItsRecords(t *testing.T) {
 		"shutdown waits for the close, its record, the revoke and the exit, with a margin")
 	assert.GreaterOrEqual(t, stop, migrationCopyExitWait+30*time.Second,
 		"TimeoutStopSec leaves margin above the copy wait for the other shutdown steps")
+}
+
+// A stop during an apply stops the worker unit, proves it empty, revokes its
+// sessions and records the exit inside the same shutdown wait as the copy.
+func TestTheDaemonStopCoversTheApplyWorkerDrain(t *testing.T) {
+	unit, ok := systemd.Units["spinifex-migration-worker@.service"]
+	require.True(t, ok)
+	workerStop, err := time.ParseDuration(unitDirective(t, unit, "TimeoutStopSec") + "s")
+	require.NoError(t, err)
+	assert.Equal(t, migrationworker.UnitStopTimeout, workerStop, "the launcher waits as long as systemd does")
+	assert.Equal(t, "mixed", unitDirective(t, unit, "KillMode"), "SIGKILL reaches every process of the unit")
+	assert.Equal(t, "spinifex-daemon.service", unitDirective(t, unit, "BindsTo"), "a worker never outlives its daemon")
+
+	drain := workerStop + migrationworker.HelperSlack + migrationworker.EmptyWait + migrationworker.RevokeTimeout
+	assert.Equal(t, drain, migrationworker.StopBound, "the stop bound counts every step")
+	assert.LessOrEqual(t, migrationworker.StopBound+migrationCopyExitRecord, migrationCopyExitWait,
+		"the apply drain and its exit record fit in the shutdown wait")
 }

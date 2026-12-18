@@ -339,15 +339,16 @@ func (l endLog) Handle(ctx context.Context, r slog.Record) error {
 	return l.Handler.Handle(ctx, r)
 }
 
-// An apply whose OpenTofu processes did not all end keeps its admission, so a
-// drain does not see the account as free while one may still act.
+// An apply whose OpenTofu processes did not all end, or whose sessions were
+// not revoked, keeps its admission, so a drain does not see the account free.
 func TestAnApplyWithARemainingProcessKeepsItsAdmission(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err  error
 		kept bool
 	}{
-		"a process remains": {ErrWorkersRemain, true},
-		"the run failed":    {errors.New("provider error"), false},
+		"a process remains":     {ErrWorkersRemain, true},
+		"a session not revoked": {ErrRevokeFailed, true},
+		"the run failed":        {errors.New("provider error"), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			kept := make(chan struct{})

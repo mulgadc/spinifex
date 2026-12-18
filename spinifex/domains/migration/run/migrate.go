@@ -531,7 +531,7 @@ func (s *Service) runApply(m *Migration, a *Assessment, proj *generate.Project, 
 	if werr != nil {
 		slog.ErrorContext(ctx, "store migration end", "migrationId", m.MigrationID, "err", werr)
 	}
-	joined = !errors.Is(err, ErrWorkersRemain)
+	joined = !errors.Is(err, ErrWorkersRemain) && !errors.Is(err, ErrRevokeFailed)
 }
 
 // failMigration ends a record in failed with a message.

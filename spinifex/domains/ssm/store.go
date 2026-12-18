@@ -76,6 +76,16 @@ const TypeSecureString = "SecureString"
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/secure-string-parameter-kms-encryption.html.
 const defaultKeyID = "alias/aws/ssm"
 
+// TypeRequiredMessage is the message AWS sends with the ValidationException
+// for ErrParameterTypeRequired. It was captured from real AWS in
+// ap-southeast-2 on 2026-12-18:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/notype --value v
+//
+// failed with "ValidationException ... A parameter type is required when you
+// create a parameter." and created no parameter.
+const TypeRequiredMessage = "A parameter type is required when you create a parameter."
+
 // KeyIDWithoutSecureStringMessage is the message AWS sends with the
 // ValidationException for ErrKeyIDWithoutSecureString. It was captured from
 // real AWS in ap-southeast-2 on 2026-12-18:
@@ -129,9 +139,11 @@ var (
 	ErrParameterVersionNotFound           = errors.New("parameter version not found")
 	ErrParameterMaxVersionLimitExceeded   = errors.New("oldest parameter version has a label")
 	ErrParameterVersionLabelLimitExceeded = errors.New("parameter version has too many labels")
-	ErrParameterTypeRequired              = errors.New("parameter type is required on create")
-	ErrHierarchyTypeMismatch              = errors.New("parameter type cannot be changed")
-	ErrInvalidAllowedPattern              = errors.New("value does not match the allowed pattern")
+	// ErrParameterTypeRequired is a PutParameter creating a parameter with
+	// no Type; AWS answers ValidationException with TypeRequiredMessage.
+	ErrParameterTypeRequired = errors.New("parameter type is required on create")
+	ErrHierarchyTypeMismatch = errors.New("parameter type cannot be changed")
+	ErrInvalidAllowedPattern = errors.New("value does not match the allowed pattern")
 	// ErrKeyIDWithoutSecureString is a PutParameter naming a KeyId for a
 	// type other than SecureString; AWS answers ValidationException with
 	// KeyIDWithoutSecureStringMessage.

@@ -162,7 +162,10 @@ func TestGetBySelectorAndARN(t *testing.T) {
 
 	r = a.get(t, map[string]any{"Name": "arn:aws:ssm:ap-southeast-2:111122223333:parameter/app/x"})
 	require.Equal(t, http.StatusOK, r.status, r.message)
-	assert.Equal(t, "v2", r.body["Parameter"].(map[string]any)["Value"])
+	p = r.body["Parameter"].(map[string]any)
+	assert.Equal(t, "v2", p["Value"])
+	assert.Equal(t, "/app/x", p["Name"], "a read by ARN returns the name")
+	assert.NotContains(t, p, "Selector")
 
 	r = a.get(t, map[string]any{"Name": "arn:aws:ssm:ap-southeast-2:444455556666:parameter/app/x"})
 	assert.Equal(t, "ParameterNotFound", r.errorType, "another account's ARN names nothing")
@@ -232,8 +235,24 @@ func TestPutChecksShapeBeforeAnythingElse(t *testing.T) {
 	a := newApp(t)
 	r := a.put(t, map[string]any{"Type": "Bogus"})
 	assert.Equal(t, "ValidationException", r.errorType)
-	assert.Equal(t, "3 validation errors detected: Value null at 'name' failed to satisfy constraint: Member must not be null; Value 'Bogus' at 'type' failed to satisfy constraint: Member must satisfy enum value set: [String, StringList, SecureString]; Value null at 'value' failed to satisfy constraint: Member must not be null", r.message)
+	assert.Equal(t, "3 validation errors detected: Value null at 'name' failed to satisfy constraint: Member must not be null; Value 'Bogus' at 'type' failed to satisfy constraint: Member must satisfy enum value set: [SecureString, StringList, String]; Value null at 'value' failed to satisfy constraint: Member must not be null", r.message)
 	assert.Empty(t, a.asked, "a malformed request is not authorized")
+}
+
+// The message real AWS returned on 2026-12-18; see putParameterInput.check.
+func TestPutReportsFailuresInAWSOrder(t *testing.T) {
+	a := newApp(t)
+	long := strings.Repeat("0", 1025)
+	r := a.put(t, map[string]any{"Name": "/test/order", "Value": "v", "Type": "Bogus", "Tier": "Bogus", "Description": long})
+	assert.Equal(t, "ValidationException", r.errorType)
+	assert.Equal(t, "3 validation errors detected: Value 'Bogus' at 'tier' failed to satisfy constraint: Member must satisfy enum value set: [Advanced, Intelligent-Tiering, Standard]; Value '"+long+"' at 'description' failed to satisfy constraint: Member must have length less than or equal to 1024; Value 'Bogus' at 'type' failed to satisfy constraint: Member must satisfy enum value set: [SecureString, StringList, String]", r.message)
+
+	r = a.put(t, map[string]any{"Name": "/test/notype", "Value": "v"})
+	assert.Equal(t, "ValidationException", r.errorType)
+	assert.Equal(t, ssm.TypeRequiredMessage, r.message)
+
+	r = a.put(t, map[string]any{"Name": "/test/t", "Type": "String", "Value": "v", "Tags": []map[string]any{{"Key": "k#"}}})
+	assert.Equal(t, "2 validation errors detected: Value null at 'tags.1.member.value' failed to satisfy constraint: Member must not be null; Value 'k#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*)$", r.message)
 }
 
 func TestDeniedCallerGetsAccessDenied(t *testing.T) {

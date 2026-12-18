@@ -260,11 +260,28 @@ func validLabel(l string) bool {
 func CheckTags(tags []Tag) error {
 	var vs []Violation
 	for i, t := range tags {
-		at := "tags." + strconv.Itoa(i+1) + ".member."
-		vs = appendTagViolations(vs, t.Value, at+"value", 0, maxTagValueLength)
-		vs = appendTagViolations(vs, t.Key, at+"key", 1, maxTagKeyLength)
+		vs = append(vs, TagViolations(i, &t.Key, &t.Value)...)
 	}
 	return validationErr(vs)
+}
+
+// TagViolations returns the violations of the tag at index i of a request's
+// tags: its value's before its key's, as AWS reports them. A nil key or value
+// is one the request left out.
+func TagViolations(i int, key, value *string) []Violation {
+	at := "tags." + strconv.Itoa(i+1) + ".member."
+	var vs []Violation
+	if value == nil {
+		vs = append(vs, Violation{Location: at + "value", Constraint: "not be null", Null: true})
+	} else {
+		vs = appendTagViolations(vs, *value, at+"value", 0, maxTagValueLength)
+	}
+	if key == nil {
+		vs = append(vs, Violation{Location: at + "key", Constraint: "not be null", Null: true})
+	} else {
+		vs = appendTagViolations(vs, *key, at+"key", 1, maxTagKeyLength)
+	}
+	return vs
 }
 
 // tagKeysConstraint is what AWS reports when any of RemoveTagsFromResource's

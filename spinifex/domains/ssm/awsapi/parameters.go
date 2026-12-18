@@ -47,19 +47,27 @@ type putParameterOutput struct {
 	Version int64  `json:"Version"`
 }
 
-// check returns the shape constraints the request breaks, in the order the
-// reference lists the members, provisionally until characterised against AWS.
+// check returns the shape constraints the request breaks, in the order AWS
+// reports them. That order was captured from real AWS in ap-southeast-2 on
+// 2026-12-18 (account shown as 111122223333):
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/order --value v --type Bogus --tier Bogus --description "$(printf '%01025d' 0)"
+//
+// failed with:
+//
+//	3 validation errors detected: Value 'Bogus' at 'tier' failed to satisfy constraint: Member must satisfy enum value set: [Advanced, Intelligent-Tiering, Standard]; Value '000…000' at 'description' failed to satisfy constraint: Member must have length less than or equal to 1024; Value 'Bogus' at 'type' failed to satisfy constraint: Member must satisfy enum value set: [SecureString, StringList, String]
+//
+// The order is neither the request's nor alphabetical. It is the order a
+// 16-bucket Java HashMap holds the members' names in, which also gives the
+// value-before-key order AWS reports within a tag; see ssm.ValidationError.
+// That accounts for every order captured, but it is an inference, not
+// documentation. Members in one bucket keep the model's member order,
+// provisionally until characterised against AWS: only value and
+// allowedPattern, which no CLI request can break together, depend on it.
 func (in putParameterInput) check() ([]ssm.Tag, error) {
 	var vs []ssm.Violation
-	vs = lengthViolations(vs, in.AllowedPattern, "allowedPattern", 0, 1024)
+	vs = enumViolations(vs, in.Tier, "tier", "Advanced", "Intelligent-Tiering", "Standard")
 	vs = lengthViolations(vs, in.DataType, "dataType", 0, 128)
-	vs = lengthViolations(vs, in.Description, "description", 0, 1024)
-	if in.KeyID != nil {
-		if !keyIDPattern.MatchString(*in.KeyID) {
-			vs = append(vs, ssm.Violation{Value: *in.KeyID, Location: "keyId", Constraint: "satisfy regular expression pattern: " + keyIDPatternText})
-		}
-		vs = lengthViolations(vs, *in.KeyID, "keyId", 1, 256)
-	}
 	if in.Name == nil {
 		vs = append(vs, nullViolation("name"))
 	} else {
@@ -68,24 +76,22 @@ func (in putParameterInput) check() ([]ssm.Tag, error) {
 	if in.Policies != nil {
 		vs = lengthViolations(vs, *in.Policies, "policies", 1, 4096)
 	}
-	tags := make([]ssm.Tag, 0, len(in.Tags))
-	for i, t := range in.Tags {
-		at := "tags." + strconv.Itoa(i+1) + ".member."
-		if t.Value == nil {
-			vs = append(vs, nullViolation(at+"value"))
+	vs = lengthViolations(vs, in.Description, "description", 0, 1024)
+	if in.KeyID != nil {
+		if !keyIDPattern.MatchString(*in.KeyID) {
+			vs = append(vs, ssm.Violation{Value: *in.KeyID, Location: "keyId", Constraint: "satisfy regular expression pattern: " + keyIDPatternText})
 		}
-		if t.Key == nil {
-			vs = append(vs, nullViolation(at+"key"))
-		}
-		tags = append(tags, ssm.Tag{Key: deref(t.Key), Value: deref(t.Value)})
+		vs = lengthViolations(vs, *in.KeyID, "keyId", 1, 256)
 	}
-	if ve, ok := errors.AsType[*ssm.ValidationError](ssm.CheckTags(tags)); ok {
-		vs = append(vs, ve.Violations...)
-	}
-	vs = enumViolations(vs, in.Tier, "tier", "Standard", "Advanced", "Intelligent-Tiering")
-	vs = enumViolations(vs, in.Type, "type", "String", "StringList", "SecureString")
+	vs = enumViolations(vs, in.Type, "type", "SecureString", "StringList", "String")
 	if in.Value == nil {
 		vs = append(vs, nullViolation("value"))
+	}
+	vs = lengthViolations(vs, in.AllowedPattern, "allowedPattern", 0, 1024)
+	tags := make([]ssm.Tag, 0, len(in.Tags))
+	for i, t := range in.Tags {
+		vs = append(vs, ssm.TagViolations(i, t.Key, t.Value)...)
+		tags = append(tags, ssm.Tag{Key: deref(t.Key), Value: deref(t.Value)})
 	}
 	return tags, validationErr(vs)
 }
@@ -187,8 +193,15 @@ func getParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body [
 }
 
 // toParameterJSON renders p as SSM's Parameter. Selector repeats the version
-// or label the name selected, as ":3" or ":prod", provisionally until
-// characterised against AWS.
+// or label the name selected, as ":1" or ":prod", and Name is the parameter's
+// name even when the request gave its ARN. Both were captured from real AWS
+// in ap-southeast-2 on 2026-12-18 (account shown as 111122223333):
+//
+//	aws ssm get-parameter --region ap-southeast-2 --name /test/sel:1
+//	aws ssm get-parameter --region ap-southeast-2 --name arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/sel
+//
+// returned "Name": "/test/sel" with "Selector": ":1", and "Name": "/test/sel"
+// with no Selector.
 func toParameterJSON(inv dispatch.Invocation, p ssm.Parameter, sel ssm.Selector) parameterJSON {
 	out := parameterJSON{
 		ARN:              parameterARN(inv, p.Name),

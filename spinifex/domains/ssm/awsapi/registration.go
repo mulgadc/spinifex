@@ -169,9 +169,9 @@ func parameterARN(inv dispatch.Invocation, name string) string {
 }
 
 // storeError maps a parameter store or name error to its SSM wire code. The
-// codes for ErrParameterTypeRequired, ErrInvalidName and ErrNameHasSpaces,
-// and the messages sent with the codes AWS documents without one, are
-// provisional until characterised against AWS.
+// codes for ErrInvalidName and ErrNameHasSpaces, and the messages sent with
+// the codes AWS documents without one, are provisional until characterised
+// against AWS.
 func storeError(err error) error {
 	if ve, ok := errors.AsType[*ssm.ValidationError](err); ok {
 		return validation(ve.Error())
@@ -197,7 +197,9 @@ func storeError(err error) error {
 		return validation(ssm.TagsWithOverwriteMessage)
 	case errors.Is(err, ssm.ErrKeyIDWithoutSecureString):
 		return validation(ssm.KeyIDWithoutSecureStringMessage)
-	case errors.Is(err, ssm.ErrParameterTypeRequired), errors.Is(err, ssm.ErrNameHasSpaces):
+	case errors.Is(err, ssm.ErrParameterTypeRequired):
+		return validation(ssm.TypeRequiredMessage)
+	case errors.Is(err, ssm.ErrNameHasSpaces):
 		return errors.New(awserrors.ErrorValidationException)
 	case errors.Is(err, ssm.ErrInvalidName):
 		return errors.New(awserrors.ErrorSSMParameterPatternMismatchException)
@@ -226,8 +228,7 @@ func lengthViolations(vs []ssm.Violation, value, location string, minLen, maxLen
 }
 
 // enumViolations appends a violation when value, if given, is not one of
-// allowed. The wording and the order the set is listed in are provisional
-// until characterised against AWS.
+// allowed, listed as AWS lists the set; see putParameterInput.check.
 func enumViolations(vs []ssm.Violation, value, location string, allowed ...string) []ssm.Violation {
 	if value == "" || slices.Contains(allowed, value) {
 		return vs

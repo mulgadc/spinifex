@@ -40,6 +40,9 @@ const (
 	OpGetParameters    = "GetParameters"
 	OpDeleteParameter  = "DeleteParameter"
 	OpDeleteParameters = "DeleteParameters"
+
+	OpLabelParameterVersion   = "LabelParameterVersion"
+	OpUnlabelParameterVersion = "UnlabelParameterVersion"
 )
 
 // Parameters is the parameter store capability the actions run against.
@@ -48,6 +51,8 @@ type Parameters interface {
 	Get(ctx context.Context, account, region, name string, sel ssm.Selector) (ssm.Parameter, error)
 	Decrypt(account, region string, p ssm.Parameter) (ssm.Parameter, error)
 	Delete(ctx context.Context, account, region, name string) error
+	Label(ctx context.Context, account, region, name string, version int64, labels []string) (int64, error)
+	Unlabel(ctx context.Context, account, region, name string, version int64, labels []string) (removed, invalid []string, err error)
 }
 
 var _ Parameters = (*ssm.Store)(nil)
@@ -66,6 +71,9 @@ var operations = map[string]handler{
 	OpGetParameters:    getParameters,
 	OpDeleteParameter:  deleteParameter,
 	OpDeleteParameters: deleteParameters,
+
+	OpLabelParameterVersion:   labelParameterVersion,
+	OpUnlabelParameterVersion: unlabelParameterVersion,
 }
 
 // OperationNames lists every operation the registration dispatches, sorted.

@@ -91,6 +91,7 @@ func getParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body 
 				return storeError(err)
 			}
 		}
+		p.Name = t.name
 		out.Parameters = append(out.Parameters, toParameterJSON(inv, p, t.sel))
 	}
 	slices.Sort(out.InvalidParameters)

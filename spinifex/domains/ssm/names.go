@@ -198,8 +198,14 @@ func CheckName(region, account, name string) (string, error) {
 // ParseReference splits the name GetParameter takes into the parameter name
 // and the version or label it selects, given as name:version or name:label.
 // The name may also be the ARN of one of the caller's own parameters. A name
-// is not checked as CheckName does, because reads reach names no caller can
-// create; a name SSM would refuse simply resolves to nothing.
+// is checked only for its characters, not as CheckName checks it, because
+// reads reach names no caller can create, such as the reserved /aws/ public
+// parameters. A bad character is ErrInvalidName, as real AWS in
+// ap-southeast-2 answered on 2026-12-19:
+//
+//	aws ssm get-parameter --region ap-southeast-2 --name '/test/bad#'
+//
+// failed with a ValidationException and InvalidNameMessage.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParameter.html.
 func ParseReference(region, account, ref string) (string, Selector, error) {
@@ -227,7 +233,7 @@ func ParseReference(region, account, ref string) (string, Selector, error) {
 			return "", Selector{}, ErrParameterVersionNotFound
 		}
 	}
-	if strings.TrimPrefix(name, "/") == "" {
+	if strings.TrimPrefix(name, "/") == "" || strings.ContainsFunc(name, invalidNameRune) {
 		return "", Selector{}, ErrInvalidName
 	}
 	return name, sel, nil

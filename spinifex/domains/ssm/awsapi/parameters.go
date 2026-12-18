@@ -189,6 +189,7 @@ func getParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body [
 			return storeError(err)
 		}
 	}
+	p.Name = name
 	return writeJSON(w, getParameterOutput{Parameter: toParameterJSON(inv, p, sel)})
 }
 
@@ -202,6 +203,20 @@ func getParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body [
 //
 // returned "Name": "/test/sel" with "Selector": ":1", and "Name": "/test/sel"
 // with no Selector.
+//
+// For a root name, which SSM finds with or without its leading slash, Name is
+// the form the request asked for, not the form the parameter was created
+// with, so the handlers pass the requested name in p.Name. That was captured
+// from real AWS in ap-southeast-2 on 2026-12-19:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name test-x --type String --value v
+//	aws ssm get-parameter --region ap-southeast-2 --name test-x --query Parameter.Name
+//	aws ssm get-parameter --region ap-southeast-2 --name /test-x --query Parameter.Name
+//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Name,Values=/test-x --query 'Parameters[].Name'
+//
+// returned "test-x", "/test-x" and ["test-x"]: DescribeParameters keeps the
+// created form. GetParameters is assumed to echo as GetParameter does,
+// provisionally until characterised against AWS.
 func toParameterJSON(inv dispatch.Invocation, p ssm.Parameter, sel ssm.Selector) parameterJSON {
 	out := parameterJSON{
 		ARN:              parameterARN(inv, p.Name),

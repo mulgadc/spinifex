@@ -66,6 +66,7 @@ func TestParseReference(t *testing.T) {
 		{ref: "/app/db:99999999999999999999", err: ErrParameterVersionNotFound},
 		{ref: "/app db", err: ErrNameHasSpaces},
 		{ref: ":3", err: ErrInvalidName},
+		{ref: "/test/bad#", err: ErrInvalidName},
 		{ref: "arn:aws:sqs:us-east-2:111122223333:queue", err: ErrInvalidName},
 		{ref: "arn:aws:ssm:us-east-2:999988887777:parameter/app/db", err: ErrParameterNotFound},
 		{ref: "arn:aws:ssm:us-west-2:111122223333:parameter/app/db", err: ErrParameterNotFound},

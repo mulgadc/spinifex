@@ -203,6 +203,21 @@ func (f stringFilter) matches(s string) bool {
 	})
 }
 
+// matchesName is matches for a Name filter. With Equals a root name matches
+// with or without its leading slash, as SSM finds the parameter either way:
+// on real AWS in ap-southeast-2 on 2026-12-19, a parameter created as test-x
+// was listed by DescribeParameters for both Values=test-x and Values=/test-x.
+// BeginsWith and Contains compare the created name as it is, provisionally
+// until characterised against AWS.
+func (f stringFilter) matchesName(name string) bool {
+	if f.option != optionEquals {
+		return f.matches(name)
+	}
+	return slices.ContainsFunc(f.values, func(v string) bool {
+		return strings.TrimPrefix(v, "/") == strings.TrimPrefix(name, "/")
+	})
+}
+
 // underPath reports whether name sits under the filter's path: one level
 // below it, or with Recursive at any depth.
 func (f stringFilter) underPath(name string) bool {

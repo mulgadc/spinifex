@@ -135,3 +135,31 @@ func TestNameRefusalsMatchAWS(t *testing.T) {
 	assert.Empty(t, names(t, r.body["DeletedParameters"]))
 	assert.Equal(t, []string{"arn:aws:ssm:ap-southeast-2:111122223333:parameter/test-x"}, names(t, r.body["InvalidParameters"]))
 }
+
+// Replays the root-name reads captured from real AWS on 2026-12-19.
+func TestRootNameReadsEchoTheRequestedForm(t *testing.T) {
+	a := newApp(t)
+	a.put(t, map[string]any{"Name": "test-x", "Type": "String", "Value": "v"})
+
+	r := a.get(t, map[string]any{"Name": "test-x"})
+	require.Equal(t, http.StatusOK, r.status, r.message)
+	assert.Equal(t, "test-x", r.body["Parameter"].(map[string]any)["Name"])
+
+	r = a.get(t, map[string]any{"Name": "/test-x"})
+	require.Equal(t, http.StatusOK, r.status, r.message)
+	p := r.body["Parameter"].(map[string]any)
+	assert.Equal(t, "/test-x", p["Name"])
+	assert.Equal(t, "arn:aws:ssm:ap-southeast-2:111122223333:parameter/test-x", p["ARN"])
+
+	for _, v := range []string{"test-x", "/test-x"} {
+		r = a.call(t, awsapi.OpDescribeParameters, map[string]any{"ParameterFilters": []map[string]any{{"Key": "Name", "Values": []string{v}}}})
+		require.Equal(t, http.StatusOK, r.status, r.message)
+		ps := r.body["Parameters"].([]any)
+		require.Len(t, ps, 1, v)
+		assert.Equal(t, "test-x", ps[0].(map[string]any)["Name"], "describe keeps the created form")
+	}
+
+	r = a.get(t, map[string]any{"Name": "/test/bad#"})
+	assert.Equal(t, "ValidationException", r.errorType)
+	assert.Equal(t, ssm.InvalidNameMessage, r.message)
+}

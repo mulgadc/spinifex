@@ -398,7 +398,7 @@ func (d Deps) describeMatch(inv dispatch.Invocation, p ssm.Parameter, filters []
 		var ok bool
 		switch {
 		case f.key == "Name":
-			ok = f.matches(p.Name)
+			ok = f.matchesName(p.Name)
 		case f.key == "Path":
 			ok = f.underPath(p.Name)
 		case f.key == "Type":

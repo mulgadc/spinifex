@@ -178,6 +178,7 @@ type ovnReply struct {
 	PeerIP  string `json:"peer_ip"`
 	FromIP  string `json:"from_ip"`
 	Entry   string `json:"entry"`
+	RC      int    `json:"rc"`
 }
 
 func (in *ovnInstance) url() string { return fmt.Sprintf("http://%s:%d/", in.publicIP, triggerPort) }
@@ -209,6 +210,10 @@ func (in *ovnInstance) mustCall(t *testing.T, req map[string]any) ovnReply {
 
 func tcpReq(ip string, port int, send string) map[string]any {
 	return map[string]any{"op": "tcp", "ip": ip, "port": port, "send": send, "timeout": 5}
+}
+
+func ncReq(ip string, port int) map[string]any {
+	return map[string]any{"op": "nc", "ip": ip, "port": port}
 }
 
 func udpReq(ip string, port int) map[string]any {
@@ -727,6 +732,27 @@ func tcpShots(t *testing.T, cl *ovnInstance, ip string, port, shots int) map[str
 	return out
 }
 
+// ncShots runs the legacy nc probe shots times and counts the outcomes like
+// tcpShots, with nc's exit code on an empty answer.
+func ncShots(t *testing.T, cl *ovnInstance, ip string, port, shots int) map[string]int {
+	t.Helper()
+	out := make(map[string]int)
+	for i := 0; i < shots; i++ {
+		rep, err := cl.call(ncReq(ip, port))
+		switch {
+		case err != nil:
+			out["call-error"]++
+		case rep.Reply != "":
+			out["reply"]++
+		case rep.Status == "empty":
+			out[fmt.Sprintf("empty-rc%d", rep.RC)]++
+		default:
+			out[rep.Status]++
+		}
+	}
+	return out
+}
+
 // TestOVNNLB_ServerCloseWithUnreadDataResetsTheClient compares a server that reads the line before it answers with one that closes with the line unread, through the VIP and directly, from a same-subnet and a routed client. An NLB passes TCP through, so on AWS too the second server resets its client; only the first is asserted.
 func TestOVNNLB_ServerCloseWithUnreadDataResetsTheClient(t *testing.T) {
 	c, ami, itype := ovnSetup(t)
@@ -759,14 +785,22 @@ func TestOVNNLB_ServerCloseWithUnreadDataResetsTheClient(t *testing.T) {
 		paths := []struct {
 			name, ip string
 			port     int
+			nc       bool
 		}{
-			{"VIP:9002 read-first", vip, linePort},
-			{"VIP:9000 answer-shutdown-drain", vip, tcpPort},
-			{"VIP:9003 close-unread", vip, closePort},
-			{"direct:9003 close-unread", apps[0].privateIP, closePort},
+			{"VIP:9002 read-first", vip, linePort, false},
+			{"VIP:9000 answer-shutdown-drain", vip, tcpPort, false},
+			{"VIP:9003 close-unread", vip, closePort, false},
+			{"direct:9003 close-unread", apps[0].privateIP, closePort, false},
+			{"nc VIP:9003 close-unread", vip, closePort, true},
+			{"nc direct:9003 close-unread", apps[0].privateIP, closePort, true},
 		}
 		for _, p := range paths {
-			got := tcpShots(t, k.cl, p.ip, p.port, shots)
+			var got map[string]int
+			if p.nc {
+				got = ncShots(t, k.cl, p.ip, p.port, shots)
+			} else {
+				got = tcpShots(t, k.cl, p.ip, p.port, shots)
+			}
 			t.Logf("OBSERVATION unread-reset: %s client, %s: %v", k.name, p.name, got)
 			if p.port == linePort {
 				assert.Equalf(t, map[string]int{"reply": shots}, got, "%s client: every connect through the VIP to the read-first server must get its reply", k.name)

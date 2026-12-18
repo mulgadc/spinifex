@@ -1,7 +1,7 @@
 #!/bin/bash
 # Probe client for the OVN NLB e2e cases. A small JSON server on TCP:9090 runs
 # one network action per POST and answers with JSON. It runs no shell commands
-# except "ip neigh show <address>".
+# except "ip neigh show <address>" and the legacy probe "nc -w2 <address> <port>".
 
 cat > /tmp/ovnclient.py << 'PYEOF'
 import http.server, ipaddress, json, socket, socketserver, subprocess, threading
@@ -100,7 +100,17 @@ def op_neigh(req):
     r = subprocess.run(["ip", "neigh", "show", addr(req)], capture_output=True, text=True, timeout=5)
     return {"status": "ok", "entry": r.stdout.strip()}
 
-OPS = {"tcp": op_tcp, "udp": op_udp, "open": op_open, "xchg": op_xchg, "close": op_close, "neigh": op_neigh}
+# The legacy NLB probe: nc sends an empty line, then EOF, and prints the answer.
+def op_nc(req):
+    try:
+        r = subprocess.run(["nc", "-w2", addr(req), str(int(req["port"]))], input="\n",
+                           capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout"}
+    return {"status": "connected" if r.stdout.strip() else "empty", "reply": r.stdout.strip(),
+            "rc": r.returncode, "error": r.stderr.strip()[:200]}
+
+OPS = {"nc": op_nc, "tcp": op_tcp, "udp": op_udp, "open": op_open, "xchg": op_xchg, "close": op_close, "neigh": op_neigh}
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, code, body):

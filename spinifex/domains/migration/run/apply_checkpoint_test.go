@@ -2,10 +2,15 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -419,4 +424,76 @@ func TestADaemonRetireCleansEachRunBeforeItsDirectory(t *testing.T) {
 	present, err = d.WorkDirPresent(t.Context(), testAccount)
 	require.NoError(t, err)
 	assert.False(t, present)
+}
+
+// uncertainKV answers the first write that opens an intent with a timeout.
+// When landed is set, a write first stores the record that landed changes,
+// like a reply lost on the bus after the store took the write.
+type uncertainKV struct {
+	jetstream.KeyValue
+
+	landed func(*Migration)
+	fired  atomic.Bool
+}
+
+func (u *uncertainKV) Update(ctx context.Context, key string, value []byte, last uint64) (uint64, error) {
+	var m Migration
+	if json.Unmarshal(value, &m) != nil || m.Intent == nil || m.Intent.State != IntentOpen || !u.fired.CompareAndSwap(false, true) {
+		return u.KeyValue.Update(ctx, key, value, last)
+	}
+	if u.landed != nil {
+		u.landed(&m)
+		raw, err := json.Marshal(&m)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := u.KeyValue.Update(ctx, key, raw, last); err != nil {
+			return 0, err
+		}
+	}
+	return 0, nats.ErrTimeout
+}
+
+// A timeout on the intent write reads the record back: the apply starts only
+// when the record holds this intent under this claim.
+func TestAnUncertainIntentWriteIsReadBackBeforeApply(t *testing.T) {
+	for name, tc := range map[string]struct {
+		landed func(*Migration)
+		apply  bool
+	}{
+		"the write landed":     {landed: func(*Migration) {}, apply: true},
+		"the write was lost":   {},
+		"another intent is in": {landed: func(m *Migration) { m.Intent.Digest = hexOf('b') }},
+		"the claim moved":      {landed: func(m *Migration) { m.ClaimEpoch++ }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			e, w := applyExecutor(t, h, "node-a")
+			kv := &uncertainKV{KeyValue: h.kv, landed: tc.landed}
+			s := *h.store
+			s.KV = kv
+			e.Store = &s
+			copiedRoleJob(h)
+			w.step = vpcSteps(startVPC, completeVPC)
+
+			scanAndJoin(t.Context(), e)
+
+			require.True(t, kv.fired.Load(), "the intent write timed out")
+			m := h.record()
+			if tc.apply {
+				assert.Equal(t, []string{"init", "plan", "apply"}, w.commands())
+				assert.Equal(t, ApplyDone, m.ApplyState)
+				require.NotNil(t, m.Intent)
+				assert.Equal(t, IntentSettled, m.Intent.State)
+				return
+			}
+			assert.Equal(t, []string{"init", "plan"}, w.commands(), "no apply command starts")
+			assert.Nil(t, m.Checkpoint)
+			if tc.landed == nil {
+				assert.Equal(t, ApplyFailed, m.ApplyState, "nothing was changed, so the job fails and is not held")
+				assert.Nil(t, m.Intent)
+				assert.Equal(t, w.runs, w.cleanedRuns(), "a run with no effect is cleaned")
+			}
+		})
+	}
 }

@@ -262,6 +262,10 @@ type Config struct {
 	// standing up a real S3 backend.
 	constructVB func(ctx context.Context, volumeName string) (*viperblock.VB, int, error)
 
+	// expandOpen runs while a detached expand holds its engine, after the
+	// update and before the engine closes. Nil in production.
+	expandOpen func(volumeName string)
+
 	// fenceWatchEvery and processAlive drive the watch a failed fence keeps on
 	// its writer. Zero means the production interval and hostprocess.ProcessAlive: a
 	// SIGKILL that does not take effect cannot be staged with a real process.
@@ -540,6 +544,24 @@ func openVolumeVB(ctx context.Context, cfg *Config, volumeName string) (*viperbl
 	}
 	vb, err := openLeasedVolumeVB(ctx, cfg, volumeName, lease)
 	if err != nil {
+		if errors.Is(err, viperblock.ErrStateNotFound) {
+			cfg.clearVolumeDirty(ctx, volumeName, lease.generation)
+		}
+		cfg.releaseVolumeLease(ctx, lease)
+		return nil, nil, err
+	}
+	return vb, lease, nil
+}
+
+// openDetachedVolumeVB is openVolumeVB for an expand or snapshot copy of a
+// detached volume. It writes no dirty marker, so it clears none either.
+func openDetachedVolumeVB(ctx context.Context, cfg *Config, volumeName string) (*viperblock.VB, *volumeLease, error) {
+	lease, err := cfg.acquireDetachedOpLease(ctx, volumeName)
+	if err != nil {
+		return nil, nil, err
+	}
+	vb, err := openLeasedVolumeVB(ctx, cfg, volumeName, lease)
+	if err != nil {
 		cfg.releaseVolumeLease(ctx, lease)
 		return nil, nil, err
 	}
@@ -576,9 +598,6 @@ func openLeasedVolumeVB(ctx context.Context, cfg *Config, volumeName string, lea
 		return nil, fmt.Errorf("backend init: %w", err)
 	}
 	if err := loadStateWithRetry(ctx, cfg, vb, volumeName); err != nil {
-		if errors.Is(err, viperblock.ErrStateNotFound) {
-			cfg.clearVolumeDirty(ctx, volumeName, lease.generation)
-		}
 		return nil, fmt.Errorf("load state: %w", err)
 	}
 

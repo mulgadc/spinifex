@@ -32,7 +32,6 @@ The API is the AWS API. The AWS CLI, the SDKs and OpenTofu work with no change.
 
 ### Requirements
 
-- The cluster must be at feature level 5 (`gateway-load-balancers`).
 - No network change is needed. On a standard 1500-byte underlay, a large packet reaches the appliance as two IPv4 fragments (see below), so the appliance must reassemble IPv4 fragments. A Linux appliance, including one that runs `gwlbtun`, does.
 - Each appliance must answer the health check of the target group and accept UDP 6081 from the GWLB subnet.
 
@@ -111,7 +110,6 @@ Delete the routes and the endpoint first, then the endpoint service, then the GW
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `create-load-balancer --type gateway` gets `InvalidParameterValue` | The cluster is below feature level 5 | Check the feature level |
 | The endpoint stays `pending` | The GWLB node has not yet checked its path to the endpoint | Check that the GWLB is `active` and its node is running |
 | Small packets pass and large packets are lost | The appliance drops IPv4 fragments | Let the appliance reassemble fragments, or raise the underlay MTU to 1626 bytes (1660 with IPsec) |
 | `DescribeLoadBalancers` shows `active_impaired` | The node cannot reach a gateway or an endpoint on its path | The node repairs the path itself. If the state stays, check the node in the daemon log |

@@ -152,7 +152,7 @@ describe("CreateTargetGroupPage", () => {
       HealthCheckPort: "80",
       HealthCheckIntervalSeconds: 10,
       HealthCheckPath: "/",
-      Matcher: { HttpCode: "200" },
+      Matcher: { HttpCode: "200-399" },
     })
   })
 

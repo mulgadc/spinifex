@@ -259,7 +259,38 @@ describe("targetGroupProtocolFields", () => {
       timeoutSeconds: 5,
       healthyThresholdCount: 5,
       unhealthyThresholdCount: 2,
+      matcher: "200-399",
     })
+  })
+
+  it("gives a layer 4 group the AWS success codes 200-399", () => {
+    const fields = targetGroupProtocolFields("TCP", {
+      protocol: "HTTP",
+      port: 80,
+      healthCheck: defaultHealthCheck,
+    })
+
+    expect(fields.healthCheck.matcher).toBe("200-399")
+  })
+
+  it("gives 200-399 when a GENEVE group becomes a layer 4 group", () => {
+    const fields = targetGroupProtocolFields("TCP", {
+      protocol: "GENEVE",
+      port: 6081,
+      healthCheck: { ...defaultHealthCheck, matcher: "200-399" },
+    })
+
+    expect(fields.healthCheck.matcher).toBe("200-399")
+  })
+
+  it("keeps the codes the operator chose when the group stays layer 7", () => {
+    const fields = targetGroupProtocolFields("HTTPS", {
+      protocol: "HTTP",
+      port: 80,
+      healthCheck: { ...defaultHealthCheck, matcher: "200,302" },
+    })
+
+    expect(fields.healthCheck.matcher).toBe("200,302")
   })
 
   it("restores port 80 and the default health check when GENEVE is left", () => {

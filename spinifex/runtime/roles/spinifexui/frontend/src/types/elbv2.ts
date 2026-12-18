@@ -105,12 +105,16 @@ export const DEFAULT_HEALTH_CHECK: CreateTargetGroupFormData["healthCheck"] = {
   matcher: "200",
 }
 
+// AWS passes codes 200-399 for an HTTP check of a layer 4 or GENEVE group.
+const LAYER4_MATCHER = "200-399"
+
 // AWS probes a GENEVE group's targets with TCP on port 80 every 10 seconds.
 export const GENEVE_HEALTH_CHECK: CreateTargetGroupFormData["healthCheck"] = {
   ...DEFAULT_HEALTH_CHECK,
   protocol: "TCP",
   port: "80",
   intervalSeconds: 10,
+  matcher: LAYER4_MATCHER,
 }
 
 export function isHttpHealthCheck(protocol: string | undefined): boolean {
@@ -133,10 +137,17 @@ export function targetGroupProtocolFields(
     current.protocol === "GENEVE"
       ? { ...DEFAULT_HEALTH_CHECK }
       : { ...current.healthCheck }
+  // Leaving GENEVE starts from the layer 7 default above.
+  const fromLayer7 =
+    current.protocol === "GENEVE" || isHttpHealthCheck(current.protocol)
+  let { matcher } = healthCheck
+  if (layer7 !== fromLayer7) {
+    matcher = layer7 ? DEFAULT_HEALTH_CHECK.matcher : LAYER4_MATCHER
+  }
 
   return {
     port: current.protocol === "GENEVE" ? 80 : current.port,
-    healthCheck: { ...healthCheck, protocol: layer7 ? "HTTP" : "TCP" },
+    healthCheck: { ...healthCheck, protocol: layer7 ? "HTTP" : "TCP", matcher },
   }
 }
 

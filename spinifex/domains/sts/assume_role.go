@@ -532,6 +532,10 @@ type sessionEnvelope struct {
 	LambdaFunctionID    string
 	LambdaFunctionARN   string
 	LambdaEnvironmentID string
+
+	// Migration-only; empty on every other path.
+	MigrationJobID      string
+	MigrationClaimEpoch int64
 }
 
 // assumedRoleEnvelope derives the session envelope for a role session, shared by all
@@ -623,6 +627,8 @@ func (s *STSServiceImpl) mintSession(ctx context.Context, env sessionEnvelope, d
 			LambdaFunctionID:    env.LambdaFunctionID,
 			LambdaFunctionARN:   env.LambdaFunctionARN,
 			LambdaEnvironmentID: env.LambdaEnvironmentID,
+			MigrationJobID:      env.MigrationJobID,
+			MigrationClaimEpoch: env.MigrationClaimEpoch,
 			ExpiresAt:           expiresAt,
 			CreatedAt:           now,
 		}

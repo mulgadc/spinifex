@@ -3227,7 +3227,8 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 		slog.ErrorContext(ctx, "CreateListener: failed to get LB", "arn", *input.LoadBalancerArn, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if lb == nil || lb.AccountID != accountID {
+	// A deleting load balancer is already gone to its owner.
+	if lb == nil || lb.AccountID != accountID || lb.State == StateDeleting {
 		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
 	}
 
@@ -3676,9 +3677,25 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 		}
 	}
 
+	// The listeners of a deleting load balancer stay until the intent pass
+	// removes them; they are gone to the owner at once.
+	deleting := make(map[string]bool)
 	result := make([]*elbv2.Listener, 0)
 	for _, l := range listeners {
 		if l.AccountID != accountID {
+			continue
+		}
+		gone, seen := deleting[l.LoadBalancerArn]
+		if !seen {
+			lb, err := s.store.GetLoadBalancerByArn(ctx, l.LoadBalancerArn)
+			if err != nil {
+				slog.ErrorContext(ctx, "DescribeListeners: failed to get LB", "lbArn", l.LoadBalancerArn, "err", err)
+				return nil, errors.New(awserrors.ErrorServerInternal)
+			}
+			gone = lb != nil && lb.State == StateDeleting
+			deleting[l.LoadBalancerArn] = gone
+		}
+		if gone {
 			continue
 		}
 		if len(arnFilter) > 0 && !arnFilter[l.ListenerArn] {
@@ -3716,7 +3733,7 @@ func (s *ELBv2ServiceImpl) requireLoadBalancer(ctx context.Context, lbArn, accou
 			return errors.New(awserrors.ErrorServerInternal)
 		}
 	}
-	if lb == nil || lb.AccountID != accountID {
+	if lb == nil || lb.AccountID != accountID || lb.State == StateDeleting {
 		return awserrors.Errorf(awserrors.ErrorELBv2LoadBalancerNotFound, "Load balancer '%s' not found", lbArn)
 	}
 	return nil

@@ -35,24 +35,13 @@ func (s *ELBv2ServiceImpl) SubnetBlocksDeletion(ctx context.Context, _, subnetID
 	return false, nil
 }
 
-// deleteOVNLoadBalancer ends the request side of a delete. It removes the
-// listeners, marks the record deleting and frees the name, then returns. It
-// never waits for OVN: the data path and the addresses are removed later by the
-// intent pass. An OVN load balancer has no VM, ENI, floating IP or managed
+// deleteOVNLoadBalancer ends the request side of a delete. It marks the record
+// deleting, frees the name and returns. It never waits for OVN or for the
+// listeners: the intent pass removes the data path, the addresses and the
+// listeners later. An OVN load balancer has no VM, ENI, floating IP or managed
 // security group, so none of those steps run.
 func (s *ELBv2ServiceImpl) deleteOVNLoadBalancer(ctx context.Context, lb *LoadBalancerRecord) (*elbv2.DeleteLoadBalancerOutput, error) {
-	listeners, err := s.store.ListListenersByLB(ctx, lb.LoadBalancerArn)
-	if err != nil {
-		slog.ErrorContext(ctx, "DeleteLoadBalancer: failed to list listeners for cascade", "lbArn", lb.LoadBalancerArn, "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	for _, l := range listeners {
-		if err := s.deleteListenerCascade(ctx, l); err != nil {
-			slog.ErrorContext(ctx, "DeleteLoadBalancer: failed to cascade listener delete", "listenerID", l.ListenerID, "err", err)
-			return nil, errors.New(awserrors.ErrorServerInternal)
-		}
-	}
-	_, err = s.store.UpdateLoadBalancer(ctx, lb.LoadBalancerID, func(rec *LoadBalancerRecord) (bool, error) {
+	_, err := s.store.UpdateLoadBalancer(ctx, lb.LoadBalancerID, func(rec *LoadBalancerRecord) (bool, error) {
 		if rec.State == StateDeleting {
 			return false, nil
 		}
@@ -100,7 +89,28 @@ func (r *nlbIntentReconciler) reapDeleting(ctx context.Context, lb *LoadBalancer
 		slog.InfoContext(ctx, "ELBv2 NLB delete: an address was held again, retry next pass", "lbId", lb.LoadBalancerID)
 		return nil
 	}
+	if err := r.removeListeners(ctx, lb); err != nil {
+		return err
+	}
 	return r.removeRecords(ctx, lb)
+}
+
+// removeListeners deletes the listeners and rules of a deleting load balancer.
+// A failure keeps the record deleting, so the next pass deletes the rest.
+func (r *nlbIntentReconciler) removeListeners(ctx context.Context, lb *LoadBalancerRecord) error {
+	if err := r.confirm(ctx); err != nil {
+		return fmt.Errorf("leadership not confirmed: %w", err)
+	}
+	listeners, err := r.svc.store.ListListenersByLB(ctx, lb.LoadBalancerArn)
+	if err != nil {
+		return fmt.Errorf("list listeners: %w", err)
+	}
+	for _, l := range listeners {
+		if err := r.svc.deleteListenerCascade(ctx, l); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // deletingIntent builds the intent that asks for no OVN state. It starts from

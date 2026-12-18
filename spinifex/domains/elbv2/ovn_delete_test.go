@@ -176,6 +176,60 @@ func TestADR0020S10_DeleteReadsBackAbsenceBeforeAddressRelease(t *testing.T) {
 	assert.True(t, e.recordGone(t, id))
 }
 
+// Verifies: ADR-0003:S8
+// Delete records the obligation and returns; the listeners go in the intent pass, and a blocked pass keeps them and the record.
+func TestADR0003S8_OVNDeleteLeavesTheListenerCascadeToThePass(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	ctx := t.Context()
+	rec, _ := e.createdWithVIP(t, "del-listeners")
+	id := rec.LoadBalancerID
+	tg := e.targetGroup(t, "del-listeners-tg", "TCP", "instance")
+	l, err := e.svc.CreateListener(ctx, &elbv2.CreateListenerInput{
+		LoadBalancerArn: aws.String(rec.LoadBalancerArn), Protocol: aws.String("TCP"), Port: aws.Int64(80), DefaultActions: forwardToGroup(tg),
+	}, testAccountID)
+	require.NoError(t, err)
+	listenerArn := l.Listeners[0].ListenerArn
+
+	e.remove(t, &elbv2.LoadBalancer{LoadBalancerArn: aws.String(rec.LoadBalancerArn)})
+	stored, err := e.svc.store.GetLoadBalancer(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, StateDeleting, stored.State, "the request records the obligation")
+	kept, err := e.svc.store.ListListenersByLB(ctx, rec.LoadBalancerArn)
+	require.NoError(t, err)
+	assert.Len(t, kept, 1, "the request does not wait for the listener cascade")
+
+	// The deleting load balancer and its listener are gone to the owner at once.
+	_, err = e.svc.DescribeListeners(ctx, &elbv2.DescribeListenersInput{LoadBalancerArn: aws.String(rec.LoadBalancerArn)}, testAccountID)
+	code, _ := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2LoadBalancerNotFound, code)
+	_, err = e.svc.DescribeListeners(ctx, &elbv2.DescribeListenersInput{ListenerArns: []*string{listenerArn}}, testAccountID)
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2ListenerNotFound, code)
+	_, err = e.svc.CreateListener(ctx, &elbv2.CreateListenerInput{
+		LoadBalancerArn: aws.String(rec.LoadBalancerArn), Protocol: aws.String("TCP"), Port: aws.Int64(81), DefaultActions: forwardToGroup(tg),
+	}, testAccountID)
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2LoadBalancerNotFound, code, "a deleting load balancer takes no new listener")
+
+	e.pass(t)
+	del, _ := e.intent(t, id)
+	e.putApplied(t, id, del.Generation, true)
+	e.lease = errors.New("lease lost")
+	e.pass(t)
+	kept, err = e.svc.store.ListListenersByLB(ctx, rec.LoadBalancerArn)
+	require.NoError(t, err)
+	assert.Len(t, kept, 1, "a blocked pass keeps the listener")
+	assert.False(t, e.recordGone(t, id), "a blocked pass keeps the obligation")
+
+	e.lease = nil
+	e.pass(t)
+	kept, err = e.svc.store.ListListenersByLB(ctx, rec.LoadBalancerArn)
+	require.NoError(t, err)
+	assert.Empty(t, kept)
+	assert.True(t, e.recordGone(t, id))
+}
+
 // A lost lease stops the pass before it releases or removes anything.
 func TestNLBDelete_LostLeaseReleasesNothing(t *testing.T) {
 	t.Parallel()

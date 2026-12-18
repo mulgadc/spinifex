@@ -455,3 +455,32 @@ func TestEmptyLevelInName(t *testing.T) {
 	assert.Equal(t, "v", got.Value)
 	assert.Equal(t, []string{"p.111122223333.ap-southeast-2.YQ.=.Yg"}, f.keys(t, "p."))
 }
+
+// The history holds a copy of the latest version, so reading the latest
+// version, alone or through a path, needs no version record.
+func TestLatestVersionComesFromTheHistory(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "/app/db", "v1")
+	f.put(t, "/app/db", "v2")
+	_, err := f.store.Label(ctx, acct, region, "/app/db", 0, []string{"live"})
+	require.NoError(t, err)
+
+	for _, k := range f.keys(t, "v.") {
+		require.NoError(t, f.kv.Delete(ctx, k))
+	}
+
+	got, err := f.get("/app/db", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, "v2", got.Value)
+	assert.Equal(t, int64(2), got.Version)
+	assert.Equal(t, []string{"live"}, got.Labels)
+
+	listed, err := f.store.ListPath(ctx, acct, region, "/app", false)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, "v2", listed[0].Value)
+
+	_, err = f.get("/app/db", Selector{Version: 1})
+	assert.ErrorIs(t, err, ErrParameterVersionNotFound, "an older version still needs its record")
+}

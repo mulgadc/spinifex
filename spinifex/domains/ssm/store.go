@@ -156,10 +156,25 @@ type Selector struct {
 // write to a parameter is a compare-and-swap on its history, so the history
 // decides which versions exist.
 //
+// Latest is a copy of the newest version, so the history is also the
+// parameter's current state, as SQS's queue record (q.<account>.<id>) and
+// Lambda's function record (fn.<region>.<name>) are. GetParameter for the
+// latest version and a path read then take one record per parameter, not two.
+// The cost is that the latest value is stored twice: here and in its version
+// record, which History and selectors read.
+//
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-versions.html.
 type history struct {
 	Name     string       `json:"name"`
+	Latest   Parameter    `json:"latest"`
 	Versions []versionRef `json:"versions"`
+}
+
+// latest returns the newest version with its labels.
+func (h *history) latest() Parameter {
+	p := h.Latest
+	p.Labels = slices.Clone(h.Versions[len(h.Versions)-1].Labels)
+	return p
 }
 
 // versionRef points a version number at its record. The ID is unique per Put
@@ -316,7 +331,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 	)
 	err := s.histories.Upsert(ctx, historyKey(req.Account, req.Region, req.Name), func(h *history) (bool, error) {
 		dropped = nil
-		next, err := s.nextVersion(ctx, req, h)
+		next, err := s.nextVersion(req, h)
 		if err != nil {
 			return false, err
 		}
@@ -333,6 +348,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 			return false, err
 		}
 		h.Name = cmp.Or(h.Name, req.Name)
+		h.Latest = next
 		h.Versions = append(h.Versions, versionRef{Version: next.Version, ID: id})
 		written = next
 		return true, nil
@@ -354,7 +370,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 // nextVersion builds the version req adds to h, inheriting from the latest
 // version on an overwrite and checking the value against the allowed pattern
 // that results.
-func (s *Store) nextVersion(ctx context.Context, req PutRequest, h *history) (Parameter, error) {
+func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 	next := Parameter{
 		Name:             req.Name,
 		Version:          1,
@@ -380,18 +396,12 @@ func (s *Store) nextVersion(ctx context.Context, req PutRequest, h *history) (Pa
 	if !req.Overwrite {
 		return Parameter{}, ErrParameterAlreadyExists
 	}
-	latest := h.Versions[len(h.Versions)-1]
-	// Leader read: a lagging replica may not hold a record the history already
-	// names.
-	prev, _, err := s.versions.LeaderGet(ctx, versionKey(req.Account, req.Region, latest.ID))
-	if err != nil {
-		return Parameter{}, fmt.Errorf("%w: read version %d: %w", ErrUnavailable, latest.Version, err)
-	}
+	prev := h.Latest
 	if next.Type != "" && next.Type != prev.Type {
 		return Parameter{}, ErrHierarchyTypeMismatch
 	}
 	next.Name = h.Name
-	next.Version = latest.Version + 1
+	next.Version = prev.Version + 1
 	next.Type = prev.Type
 	next.DataType = cmp.Or(next.DataType, prev.DataType)
 	next.Tier = cmp.Or(next.Tier, prev.Tier)
@@ -418,9 +428,10 @@ func matchAllowedPattern(pattern, value string) error {
 	return nil
 }
 
-// Get returns the version sel picks, with its labels. A record that vanished
-// after its history was read was deleted or displaced concurrently, and is
-// reported as the parameter or the version not existing.
+// Get returns the version sel picks, with its labels. The latest version comes
+// from the history itself; an older one from its version record. A record
+// that vanished after its history was read was deleted or displaced
+// concurrently, and is reported as the parameter or the version not existing.
 func (s *Store) Get(ctx context.Context, account, region, name string, sel Selector) (Parameter, error) {
 	h, _, err := s.histories.LeaderGet(ctx, historyKey(account, region, name))
 	if errors.Is(err, kvstore.ErrNotFound) {
@@ -432,6 +443,9 @@ func (s *Store) Get(ctx context.Context, account, region, name string, sel Selec
 	ref, ok := h.find(sel)
 	if !ok {
 		return Parameter{}, ErrParameterVersionNotFound
+	}
+	if ref.Version == h.Latest.Version {
+		return h.latest(), nil
 	}
 	p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, ref.ID))
 	if errors.Is(err, kvstore.ErrNotFound) {
@@ -481,8 +495,8 @@ func (s *Store) List(ctx context.Context, account, region string) ([]Parameter, 
 // ListPath returns the latest version of each parameter under path, as
 // GetParametersByPath does: the path's direct children, or with recursive
 // every descendant. The segmented key layout lets NATS select the histories,
-// so only the parameters under path are read. Version records are read from
-// replicas, not the leader, so a listing may briefly lag a write.
+// so only the parameters under path are read, and each one's latest version
+// comes from its history: a path read is one filtered pass over the bucket.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParametersByPath.html.
 func (s *Store) ListPath(ctx context.Context, account, region, path string, recursive bool) ([]Parameter, error) {
@@ -492,20 +506,9 @@ func (s *Store) ListPath(ctx context.Context, account, region, path string, recu
 	}
 	out := make([]Parameter, 0, len(items))
 	for _, item := range items {
-		h := item.Value
-		ref, ok := h.find(Selector{})
-		if !ok {
-			continue
+		if len(item.Value.Versions) > 0 {
+			out = append(out, item.Value.latest())
 		}
-		p, _, err := s.versions.Get(ctx, versionKey(account, region, ref.ID))
-		if errors.Is(err, kvstore.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, storeErr(err)
-		}
-		p.Labels = slices.Clone(ref.Labels)
-		out = append(out, *p)
 	}
 	return out, nil
 }

@@ -53,6 +53,11 @@ var hostedQueryActions = map[string][]string{
 		"ModifyVolume", "ModifyVpcEndpoint", "RebootInstances", "RegisterImage", "RejectVpcPeeringConnection",
 		"ReleaseAddress", "RevokeSecurityGroupEgress", "RevokeSecurityGroupIngress", "RunInstances",
 		"StartInstances", "StopInstances", "TerminateInstances",
+		// Endpoint services and their connections.
+		"AcceptVpcEndpointConnections", "CreateVpcEndpointServiceConfiguration",
+		"DeleteVpcEndpointServiceConfigurations", "DescribeVpcEndpointConnections",
+		"DescribeVpcEndpointServiceConfigurations", "DescribeVpcEndpointServicePermissions",
+		"ModifyVpcEndpointServiceConfiguration", "ModifyVpcEndpointServicePermissions", "RejectVpcEndpointConnections",
 	},
 	// Absent IAM reads and deletes scan every user, role, group, policy
 	// attachment or instance profile in the account before they answer.
@@ -109,7 +114,7 @@ var hostedPollActions = map[string]bool{
 	"DescribeNatGateways": true, "DescribeVpcPeeringConnections": true, "DescribeTransitGateways": true,
 	"DescribeTransitGatewayVpcAttachments": true, "DescribeVpcEndpoints": true, "DescribeLaunchTemplates": true,
 	"DescribeLaunchTemplateVersions": true, "DescribeVolumes": true, "DescribeSubnets": true,
-	"DescribeSecurityGroups": true,
+	"DescribeSecurityGroups": true, "DescribeVpcEndpointConnections": true,
 	// ELBv2, RDS, Route 53 and EKS status polls.
 	"DescribeLoadBalancers": true, "DescribeTargetHealth": true, "DescribeDBInstances": true,
 	"DescribeEvents": true, "DescribeDBSnapshots": true, "GetHostedZoneActivation": true, "DescribeAddon": true,

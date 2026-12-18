@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -155,6 +156,31 @@ func TestPeerOfReadsTheKernelRecord(t *testing.T) {
 	defer func() { _ = tc.Close() }()
 	_, err = mw.PeerOf(tc)
 	require.Error(t, err)
+}
+
+// A live process of another UID counts as alive although we may not signal
+// it; an exited process counts as gone.
+func TestPidfdAliveNeedsNoRightToSignal(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root may signal every process")
+	}
+	initFD, err := unix.PidfdOpen(1, 0)
+	require.NoError(t, err)
+	defer func() { _ = unix.Close(initFD) }()
+	require.ErrorIs(t, unix.PidfdSendSignal(initFD, 0, nil, 0), unix.EPERM)
+	alive, err := mw.PidfdAlive(initFD)
+	require.NoError(t, err)
+	assert.True(t, alive)
+
+	cmd := exec.Command("true")
+	require.NoError(t, cmd.Start())
+	child, err := unix.PidfdOpen(cmd.Process.Pid, 0)
+	require.NoError(t, err)
+	defer func() { _ = unix.Close(child) }()
+	require.NoError(t, cmd.Wait())
+	alive, err = mw.PidfdAlive(child)
+	require.NoError(t, err)
+	assert.False(t, alive)
 }
 
 // cleanupHost lists left-over instances and records each stop.

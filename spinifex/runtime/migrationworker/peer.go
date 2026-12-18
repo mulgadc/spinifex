@@ -87,8 +87,28 @@ func (r *runState) admit(c net.Conn, ctl bool) error {
 	if p.PIDFD < 0 {
 		return errors.New("the kernel gave no pidfd for the peer")
 	}
-	if err := unix.PidfdSendSignal(p.PIDFD, 0, nil, 0); err != nil {
-		return fmt.Errorf("the peer process has gone: %w", err)
+	alive, err := pidfdAlive(p.PIDFD)
+	if err != nil {
+		return fmt.Errorf("check the peer process: %w", err)
+	}
+	if !alive {
+		return errors.New("the peer process has gone")
 	}
 	return nil
+}
+
+// pidfdAlive polls the pidfd, which turns readable when its process exits.
+// Signal 0 would need the right to signal the worker's UID, which we lack.
+func pidfdAlive(pidfd int) (bool, error) {
+	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(fds, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		return n == 0, nil
+	}
 }

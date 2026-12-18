@@ -388,3 +388,23 @@ func TestRootNameWithAndWithoutSlashIsOneParameter(t *testing.T) {
 	require.NoError(t, f.store.Delete(context.Background(), acct, region, "/TestParam1"))
 	assert.Empty(t, f.keys(t, ""))
 }
+
+// A name is unique only within a Region, so the same name in two Regions of
+// one account is two parameters.
+func TestSameNameInTwoRegionsIsTwoParameters(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "/app/db", "sydney")
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: "us-east-1", Name: "/app/db", Type: "String", Value: "virginia"})
+	require.NoError(t, err)
+
+	got, err := f.get("/app/db", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, "sydney", got.Value)
+	assert.Equal(t, int64(1), got.Version)
+
+	require.NoError(t, f.store.Delete(ctx, acct, "us-east-1", "/app/db"))
+	got, err = f.get("/app/db", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, "sydney", got.Value)
+}

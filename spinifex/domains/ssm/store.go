@@ -239,7 +239,12 @@ func encodeName(name string) string {
 }
 
 // historyPrefix returns the key prefix under which an account's histories
-// in region live, for List to enumerate.
+// in region live, for List to enumerate. Every key carries the region as well
+// as the account, because a parameter name is unique only within an AWS
+// Region: the same name in two Regions is two parameters.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html
+// and https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
 func historyPrefix(account, region string) string {
 	return "p." + account + "." + region + "."
 }

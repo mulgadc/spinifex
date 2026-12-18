@@ -88,3 +88,37 @@ func TestCheckLabels(t *testing.T) {
 	assert.Equal(t, []string{"Production", "release_1.2-rc", strings.Repeat("l", maxLabelLength)}, valid)
 	assert.Len(t, invalid, 7)
 }
+
+func TestCheckTags(t *testing.T) {
+	valid := []map[string]string{
+		nil,
+		{"Owner": "DbAdmin"},
+		{"Stack": ""},
+		{"cost centre": "a_b.c:d/e=f+g-h@i"},
+		{"Région": "Ōsaka 2"},
+		{strings.Repeat("k", maxTagKeyLength): strings.Repeat("v", maxTagValueLength)},
+		{strings.Repeat("é", maxTagKeyLength): strings.Repeat("é", maxTagValueLength)},
+	}
+	for _, tags := range valid {
+		assert.NoError(t, CheckTags(tags), "%v", tags)
+	}
+
+	invalid := []map[string]string{
+		{"": "v"},
+		{strings.Repeat("k", maxTagKeyLength+1): "v"},
+		{"k": strings.Repeat("v", maxTagValueLength+1)},
+		{"k#": "v"},
+		{"k": "v*"},
+		{"k\n": "v"},
+	}
+	for _, tags := range invalid {
+		assert.ErrorIs(t, CheckTags(tags), ErrInvalidTag, "%q", tags)
+	}
+}
+
+func TestCheckTagKeys(t *testing.T) {
+	require.NoError(t, CheckTagKeys([]string{"Owner", "cost centre"}))
+	assert.ErrorIs(t, CheckTagKeys([]string{"Owner", ""}), ErrInvalidTag)
+	assert.ErrorIs(t, CheckTagKeys([]string{strings.Repeat("k", maxTagKeyLength+1)}), ErrInvalidTag)
+	assert.ErrorIs(t, CheckTagKeys([]string{"k#"}), ErrInvalidTag)
+}

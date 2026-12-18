@@ -2,8 +2,10 @@ package ssm
 
 import (
 	"errors"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 )
@@ -26,6 +28,28 @@ const maxHierarchyLevels = 15
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-labels.html.
 const maxLabelLength = 100
+
+// maxTagKeyLength and maxTagValueLength bound a tag's key and value, counted
+// in characters. A key is at least one character; a value may be empty.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Tag.html.
+const (
+	maxTagKeyLength   = 128
+	maxTagValueLength = 256
+)
+
+// tagPattern is the pattern the SSM reference gives both a tag's key and its
+// value: letters, whitespace, numbers and _ . : / = + - @.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Tag.html.
+var tagPattern = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
+
+// ErrInvalidTag is a tag key or value outside the length or pattern the SSM
+// reference gives the Tag shape. A request that fails a shape's constraints is
+// answered with ValidationException.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/CommonErrors.html.
+var ErrInvalidTag = errors.New("tag key or value is not valid")
 
 // Errors returned for a name SSM refuses. ErrNameHasSpaces is the one whose
 // wire code the AWS reference names, ValidationException; the others are
@@ -141,6 +165,41 @@ func validLabel(l string) bool {
 		return false
 	}
 	return !strings.ContainsFunc(l, func(r rune) bool { return r == '/' || invalidNameRune(r) })
+}
+
+// CheckTags returns ErrInvalidTag unless every key and value meets the Tag
+// shape's constraints.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Tag.html.
+func CheckTags(tags map[string]string) error {
+	for k, v := range tags {
+		if !validTagKey(k) || !validTagValue(v) {
+			return ErrInvalidTag
+		}
+	}
+	return nil
+}
+
+// CheckTagKeys returns ErrInvalidTag unless every key meets the constraints
+// RemoveTagsFromResource gives TagKeys, which are a tag key's.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_RemoveTagsFromResource.html.
+func CheckTagKeys(keys []string) error {
+	for _, k := range keys {
+		if !validTagKey(k) {
+			return ErrInvalidTag
+		}
+	}
+	return nil
+}
+
+func validTagKey(k string) bool {
+	n := utf8.RuneCountInString(k)
+	return n >= 1 && n <= maxTagKeyLength && tagPattern.MatchString(k)
+}
+
+func validTagValue(v string) bool {
+	return utf8.RuneCountInString(v) <= maxTagValueLength && tagPattern.MatchString(v)
 }
 
 // invalidNameRune reports a rune outside a-zA-Z0-9_.- and the slash.

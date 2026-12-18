@@ -212,6 +212,10 @@ type Migration struct {
 	// ApplyState and ApplyGen record the daemon apply of a job with a role.
 	ApplyState string `json:"applyState,omitempty"`
 	ApplyGen   int64  `json:"applyGen,omitempty"`
+	// Intent and Checkpoint name the private apply objects. The apply claim
+	// writes them in the same compare-and-swap as the effect ledger.
+	Intent     *IntentPointer     `json:"intent,omitempty"`
+	Checkpoint *CheckpointPointer `json:"checkpoint,omitempty"`
 }
 
 // maxLog bounds the tofu lines a record keeps.
@@ -275,6 +279,14 @@ func (m *Migration) clone() *Migration {
 	if m.Role != nil {
 		r := *m.Role
 		c.Role = &r
+	}
+	if m.Intent != nil {
+		i := *m.Intent
+		c.Intent = &i
+	}
+	if m.Checkpoint != nil {
+		p := *m.Checkpoint
+		c.Checkpoint = &p
 	}
 	if m.CopyResults != nil {
 		r := generate.CopyResults{RootAMI: maps.Clone(m.CopyResults.RootAMI), Volumes: maps.Clone(m.CopyResults.Volumes)}

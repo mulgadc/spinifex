@@ -17,8 +17,11 @@ const (
 	// maxText bounds each error text, log line, difference and status message of a record.
 	maxText = 512
 
-	// recordFixed is the record fields, the log lines and the status message.
-	recordFixed = 16<<10 + maxLog*(maxText+8) + maxText
+	// recordFixed is the record fields, the log lines, the status message and
+	// the intent and checkpoint pointers.
+	recordFixed = 16<<10 + maxLog*(maxText+8) + maxText + pointerAllowance
+	// pointerAllowance is what the intent and checkpoint pointers add.
+	pointerAllowance = 4 << 10
 	// itemAllowance is what the copy adds to one copy entry: status, IDs, error text and results.
 	itemAllowance = 2 << 10
 	// plannedAllowance is what the apply adds to one planned resource: action, state, ID and start record.

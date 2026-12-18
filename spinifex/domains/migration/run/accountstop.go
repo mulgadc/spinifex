@@ -105,6 +105,9 @@ func (m *Migration) checkShape(accountID, id string) error {
 	if !applyKnown || (m.ApplyState != "" && (m.Role == nil || m.ApplyGen < 1)) {
 		return fmt.Errorf("%w: apply state %q of migration %s", ErrRecordShape, m.ApplyState, id)
 	}
+	if err := m.checkPointers(accountID, id); err != nil {
+		return err
+	}
 	if m.Role != nil {
 		return m.Role.check(accountID, id)
 	}

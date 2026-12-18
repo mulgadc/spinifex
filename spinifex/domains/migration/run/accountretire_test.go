@@ -711,6 +711,31 @@ func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
 	cases["record with an unknown apply state"] = record(func(m *Migration) { withRole(m); m.ApplyState, m.ApplyGen = "running", 1 })
 	cases["apply state without a role"] = record(func(m *Migration) { m.ApplyState, m.ApplyGen = ApplyFailed, 1 })
 	cases["apply state of generation zero"] = record(func(m *Migration) { withRole(m); m.ApplyState = ApplyFailed })
+	pointers := func(mutate func(in *IntentPointer, cp *CheckpointPointer)) func(f *retireFixture) string {
+		return record(func(m *Migration) {
+			withRole(m)
+			m.ApplyState, m.ApplyGen, m.ClaimEpoch = ApplyDone, 1, 1
+			m.Intent, m.Checkpoint = testPointers(acct, "mig-2")
+			mutate(m.Intent, m.Checkpoint)
+		})
+	}
+	cases["intent pointer of another job"] = pointers(func(in *IntentPointer, _ *CheckpointPointer) {
+		in.Key = intentKey(acct, "mig-9", in.Gen, in.Epoch, in.Digest)
+	})
+	cases["checkpoint pointer of another account"] = pointers(func(_ *IntentPointer, cp *CheckpointPointer) {
+		cp.Key = checkpointKey(otherAccount, "mig-2", cp.Gen, cp.Epoch, cp.Digest)
+	})
+	cases["intent in an unknown state"] = pointers(func(in *IntentPointer, _ *CheckpointPointer) { in.State = "running" })
+	cases["pointers without a role"] = record(func(m *Migration) { m.Intent, _ = testPointers(acct, "mig-2") })
+	private := "migration/" + acct + "/migrations/mig-2/private/"
+	cases["unknown private kind"] = object(private + "other/1/1/" + hexOf('a') + ".state")
+	cases["private key too short"] = object(private + "checkpoint/1/" + hexOf('a') + ".state")
+	cases["private key too long"] = object(private + "checkpoint/1/1/1/" + hexOf('a') + ".state")
+	cases["private digest not hex"] = object(private + "intent/1/1/" + hexOf('g') + ".json")
+	cases["private digest short"] = object(private + "intent/1/1/abc.json")
+	cases["private generation zero"] = object(private + "checkpoint/0/1/" + hexOf('a') + ".state")
+	cases["private epoch with a leading zero"] = object(private + "checkpoint/1/01/" + hexOf('a') + ".state")
+	cases["private kind of another suffix"] = object(private + "checkpoint/1/1/" + hexOf('a') + ".json")
 	for name, add := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newRetireFixture(t)
@@ -722,6 +747,47 @@ func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
 			assert.Equal(t, BlockRecordShape, blocked(r)[k])
 			assert.Zero(t, r.Removed)
 			f.untouched(kv, objects)
+		})
+	}
+}
+
+// A record with an open intent, a settled intent and a checkpoint, its
+// sealed objects, and a checkpoint that no pointer names all retire.
+func TestTheApplyPointersAndPrivateObjectsRetire(t *testing.T) {
+	for _, state := range []string{IntentOpen, IntentSettled} {
+		t.Run(state, func(t *testing.T) {
+			f := newRetireFixture(t)
+			acct, aead := testAccount, testAEAD(t)
+			role := RoleBinding{RoleARN: "arn:aws:iam::" + acct + ":role/migration", RoleID: testRoleID, SessionName: roleSessionName("mig-3")}
+			state1, state2, intent := testState(1), testState(2), []byte(`{"intent":1}`)
+			cur := checkpointKey(acct, "mig-3", 1, 1, digestOf(state1))
+			orphan := checkpointKey(acct, "mig-3", 1, 2, digestOf(state2))
+			ik := intentKey(acct, "mig-3", 1, 1, digestOf(intent))
+			for k, body := range map[string][]byte{cur: state1, orphan: state2, ik: intent} {
+				require.NoError(t, f.h.store.putPrivate(t.Context(), aead, k, body))
+			}
+			f.h.migration(acct, "mig-3", func(m *Migration) {
+				m.AssessmentID, m.Role, m.CopyState = "asmt-2", &role, CopyCopied
+				m.ApplyState, m.ApplyGen, m.ApplyNode, m.ApplyStarted, m.ClaimEpoch = ApplyDone, 1, ApplyNodeDaemon, true, 2
+				in, cp := testPointers(acct, "mig-3")
+				in.Digest, in.Key, in.State = digestOf(intent), ik, state
+				cp.Digest, cp.Key = digestOf(state1), cur
+				m.Intent, m.Checkpoint = in, cp
+			})
+			f.h.drain()
+
+			inv := f.inventory()
+			listed := map[string]bool{}
+			for _, it := range inv.Items {
+				assert.Empty(t, it.Reason, it.Key)
+				listed[it.Key] = it.Object
+			}
+			for _, k := range []string{cur, orphan, ik} {
+				assert.True(t, listed[k], "%s is an owned object", k)
+			}
+			r := f.run()
+			require.True(t, r.Clean, "%+v", r.Blocked)
+			assert.Empty(t, f.objectKeys("migration/"+acct+"/"))
 		})
 	}
 }

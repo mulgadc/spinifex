@@ -697,7 +697,8 @@ func checkIndexKey(accountID, key string, raw []byte) (string, bool, error) {
 }
 
 // ownedObject is true only for a key that a key builder makes for the
-// account: a map page, a project file or archive, or a results page.
+// account: a map page, a project file or archive, a results page, or a
+// private checkpoint or intent.
 func ownedObject(accountID, key string) bool {
 	rest, ok := strings.CutPrefix(key, "migration/"+accountID+"/")
 	if !ok {
@@ -724,6 +725,8 @@ func ownedObject(accountID, key string) bool {
 		rev, err := strconv.ParseUint(parts[3], 10, 64)
 		n, ok := page(parts[4])
 		return err == nil && ok && resultsPageKey(accountID, id, rev, n) == key
+	case parts[2] == "private":
+		return privateKey(accountID, id, key, parts)
 	case parts[2] == "files":
 		name := strings.Join(parts[3:], "/")
 		return validFileName(name) == nil && projectFileKey(accountID, id, name) == key

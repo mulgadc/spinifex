@@ -201,6 +201,17 @@ func (f *fakeExports) logged(entry string) bool {
 	return slices.Contains(f.log, entry)
 }
 
+// writes counts the block writes to every target.
+func (f *fakeExports) writes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, t := range f.targets {
+		n += t.writeCount()
+	}
+	return n
+}
+
 func (f *fakeExports) publishes() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -247,6 +258,8 @@ type fakeAWS struct {
 	blocks    map[int32][]byte
 	buckets   map[string]map[string][]byte
 	gate      *blockGate
+	// opened lists the connection of each client that the copy opened.
+	opened []connect.Record
 }
 
 // blockGate lets a number of block reads pass, then holds every later read
@@ -356,6 +369,8 @@ type fakeLocal struct {
 	lastImage  *ec2.RegisterImageInput
 	bucketErr  error
 	objects    map[string]map[string][]byte
+	// signers lists the access key of each signed target call.
+	signers []string
 }
 
 // fakeImage is an AMI of the fake gateway.
@@ -461,21 +476,88 @@ func (f *fakeLocal) registeredCount() int {
 }
 
 type fakeClients struct {
-	aws *fakeAWS
-	loc *fakeLocal
+	aws   *fakeAWS
+	loc   *fakeLocal
+	roles *fakeRoles
 }
 
-func (c fakeClients) AWS(connect.Record) AWSClients {
+func (c fakeClients) AWS(rec connect.Record) AWSClients {
+	c.aws.mu.Lock()
+	c.aws.opened = append(c.aws.opened, rec)
+	c.aws.mu.Unlock()
 	return AWSClients{EC2: c.aws, EBS: c.aws, S3: func(string) datacopy.ObjectSource { return c.aws }}
 }
 
-func (c fakeClients) Local(localCredentials) LocalClients {
-	return LocalClients{EC2: c.loc, S3: c.loc}
+func (c fakeClients) Local(lc localCredentials) LocalClients {
+	s := signedLocal{fakeLocal: c.loc, lc: lc, roles: c.roles}
+	return LocalClients{EC2: s, S3: s}
 }
 
-type fakeSessions struct{}
+// signedLocal is the fake gateway called with one set of credentials. Each
+// target call reads them as a signing client does, and the fake STS decides.
+type signedLocal struct {
+	*fakeLocal
 
-func (fakeSessions) ContinueSession(string, string, string, string) (*v1sts.Credentials, error) {
+	lc    localCredentials
+	roles *fakeRoles
+}
+
+func (s signedLocal) sign(ctx context.Context, action string) error {
+	c, err := s.lc.provider().Retrieve(ctx)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.signers = append(s.signers, c.AccessKeyID)
+	s.mu.Unlock()
+	if s.roles == nil {
+		return nil
+	}
+	return s.roles.authorize(c.AccessKeyID, action)
+}
+
+func (s signedLocal) CreateSnapshot(ctx context.Context, in *ec2.CreateSnapshotInput, o ...func(*ec2.Options)) (*ec2.CreateSnapshotOutput, error) {
+	if err := s.sign(ctx, "ec2:CreateSnapshot"); err != nil {
+		return nil, err
+	}
+	return s.fakeLocal.CreateSnapshot(ctx, in, o...)
+}
+
+func (s signedLocal) CreateVolume(ctx context.Context, in *ec2.CreateVolumeInput, o ...func(*ec2.Options)) (*ec2.CreateVolumeOutput, error) {
+	if err := s.sign(ctx, "ec2:CreateVolume"); err != nil {
+		return nil, err
+	}
+	return s.fakeLocal.CreateVolume(ctx, in, o...)
+}
+
+func (s signedLocal) RegisterImage(ctx context.Context, in *ec2.RegisterImageInput, o ...func(*ec2.Options)) (*ec2.RegisterImageOutput, error) {
+	if err := s.sign(ctx, "ec2:RegisterImage"); err != nil {
+		return nil, err
+	}
+	return s.fakeLocal.RegisterImage(ctx, in, o...)
+}
+
+func (s signedLocal) CreateBucket(ctx context.Context, in *s3.CreateBucketInput, o ...func(*s3.Options)) (*s3.CreateBucketOutput, error) {
+	if err := s.sign(ctx, "s3:CreateBucket"); err != nil {
+		return nil, err
+	}
+	return s.fakeLocal.CreateBucket(ctx, in, o...)
+}
+
+func (s signedLocal) PutObject(ctx context.Context, in *s3.PutObjectInput, o ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	if err := s.sign(ctx, "s3:PutObject"); err != nil {
+		return nil, err
+	}
+	return s.fakeLocal.PutObject(ctx, in, o...)
+}
+
+// fakeSessions continues the caller's identity and counts the calls.
+type fakeSessions struct{ n *atomic.Int64 }
+
+func (f fakeSessions) ContinueSession(string, string, string, string) (*v1sts.Credentials, error) {
+	if f.n != nil {
+		f.n.Add(1)
+	}
 	return &v1sts.Credentials{AccessKeyId: awsv1.String("AKIA"), SecretAccessKey: awsv1.String("s"), SessionToken: awsv1.String("t"),
 		Expiration: awsv1.Time(time.Now().Add(time.Hour))}, nil
 }
@@ -500,6 +582,10 @@ type harness struct {
 	loc   *fakeLocal
 	quota fakeQuota
 	plan  generate.Project
+	// roles is the passed-role issuer; nil leaves the executor without one.
+	roles *fakeRoles
+	// continued counts the caller sessions that the executor opened.
+	continued atomic.Int64
 	// generated counts the calls of the project generator.
 	generated atomic.Int64
 	// placed counts the calls of the placement check.
@@ -543,7 +629,12 @@ func (h *harness) daemonGate(node string) *accounttermination.Gate {
 
 // executor builds the executor of one node.
 func (h *harness) executor(node string) *Executor {
-	return &Executor{Store: h.store, Connections: fakeConnections{}, Local: fakeSessions{}, Clients: fakeClients{aws: h.aws, loc: h.loc},
+	var roles RoleSessions
+	if h.roles != nil {
+		roles = h.roles
+	}
+	return &Executor{Store: h.store, Connections: fakeConnections{}, Local: fakeSessions{n: &h.continued}, Roles: roles,
+		Clients: fakeClients{aws: h.aws, loc: h.loc, roles: h.roles},
 		Volumes: h.vols, Exports: nodeExports{f: h.exp, node: node}, Quota: h.quota,
 		Dial: func(_ context.Context, uri string) (BlockConn, error) {
 			return h.exp.target(strings.TrimPrefix(uri, "mem://")), nil

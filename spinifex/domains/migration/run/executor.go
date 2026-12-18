@@ -142,6 +142,9 @@ type Executor struct {
 	// Admissions admits each claim for an account that is not sealed. Nil
 	// admits nothing, so nothing is claimed.
 	Admissions accounttermination.Admitter
+	// Roles issues the passed-role sessions of jobs with a role binding. A
+	// node without it copies no bound job.
+	Roles RoleSessions
 	// CleanupOnly runs only the stop close of delete-requested copies. The
 	// executor claims nothing, so it needs no admission, session or client.
 	CleanupOnly bool
@@ -291,6 +294,12 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 		slog.WarnContext(ctx, "migration copy: stopped", "migrationId", id, "reason", cause.Error())
 	case errors.Is(cause, errDeleteStop):
 		t.finishStopped()
+	case errors.Is(cause, errRoleUnavailable), errors.Is(cause, errSealedAccount):
+		t.awaitRetry(cause)
+	case errors.Is(cause, ErrRoleRefused):
+		t.finishFailed(cause)
+	case errors.Is(err, errRoleUnavailable):
+		t.awaitRetry(err)
 	case errors.Is(err, errWrongZone):
 		t.releaseClaim()
 		e.elsewhere.Store(heldKey(accountID, id, ""), struct{}{})
@@ -298,6 +307,9 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 		t.finishFailed(err)
 	default:
 		t.finishCopied()
+	}
+	if claimed.Role != nil {
+		t.revokeRoles()
 	}
 }
 
@@ -337,6 +349,8 @@ type task struct {
 	rec connect.Record
 	src AWSClients
 	dst LocalClients
+	// role is the passed-role session of a bound job, nil for any other.
+	role *roleSession
 }
 
 // snapshot returns a copy of the local record.
@@ -374,6 +388,9 @@ func (t *task) check() error {
 func (t *task) guard() error {
 	for {
 		err := t.check()
+		if err == nil {
+			return t.roleFresh()
+		}
 		if !errors.Is(err, errFenced) {
 			return err
 		}
@@ -507,12 +524,20 @@ func (e *Executor) generateProject(a *Assessment, accountID, id string) (*genera
 // run connects the clients, stores the copy plan and copies.
 func (t *task) run() error {
 	m := t.snapshot()
-	if m.Principal == nil {
-		return errors.New("the record names no caller")
-	}
-	lc, err := mintLocal(t.e.Local, *m.Principal)
-	if err != nil {
-		return fmt.Errorf("open the caller session: %w", err)
+	var lc localCredentials
+	var err error
+	if m.Role != nil {
+		if lc, err = t.openRole(*m.Role); err != nil {
+			return err
+		}
+	} else {
+		if m.Principal == nil {
+			return errors.New("the record names no caller")
+		}
+		lc, err = mintLocal(t.e.Local, *m.Principal)
+		if err != nil {
+			return fmt.Errorf("open the caller session: %w", err)
+		}
 	}
 	rec, err := t.e.Connections.Get(t.ctx, t.accountID, m.ConnectionID)
 	if err != nil {

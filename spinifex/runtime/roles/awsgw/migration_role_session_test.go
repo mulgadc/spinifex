@@ -7,9 +7,13 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/iam"
+	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
+	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/pipeline"
+	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/credverify"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -141,4 +145,40 @@ func TestMigrationRoleSession_PublicSTSCannotAcquireAttribution(t *testing.T) {
 		rec := e.callerIdentity(t, c)
 		assert.Equalf(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 	}
+}
+
+// gatewayWithEC2 is the env's gateway with EC2 registered as well.
+func (e *cbEnv) gatewayWithEC2() http.Handler {
+	gw := gwfix.WithDeps(&pipeline.Config{DisableLogging: true, Region: gwfix.Region, Credentials: credverify.New(e.counter, e.sts)},
+		gwfix.Deps{NATS: e.nc, Nodes: 1, IAM: e.counter, STS: e.sts})
+	withCapabilities(gw)
+	gw.PreAuth = append(gw.PreAuth, stsawsapi.NewPreAuth(stsawsapi.Deps{STS: e.sts, IAM: e.counter}))
+	withServices(gw, iamRegistration(gw), stsRegistration(gw), ec2Registration(gw))
+	return gw.SetupRoutes()
+}
+
+const createVolumePolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"ec2:CreateVolume","Resource":"*"}]}`
+
+// The copy proves that a job's role may create its target volume with a
+// signed CreateVolume dry run before it makes the volume in process. The
+// answer follows the role's policy, and a revoked session cannot ask.
+func TestMigrationRoleSession_CreateVolumeDryRunFollowsTheRolePolicy(t *testing.T) {
+	t.Parallel()
+	e := newCBEnv(t, cbEnvOpts{})
+	h := e.gatewayWithEC2()
+	dryRun := cbForm("CreateVolume", "AvailabilityZone", gwfix.Region+"a", "Size", "1", "VolumeType", "gp3", "DryRun", "true")
+
+	allowed := e.migrationSession(t, e.createMigrationRole(t, "copy-target", createVolumePolicy), "mig-a", 1)
+	got := cbOutcomeOf(e.request(t, h, allowed, "ec2", dryRun))
+	assert.Equal(t, awserrors.ErrorDryRunOperation, got.code)
+
+	denied := e.migrationSession(t, e.createMigrationRole(t, "copy-target-no-ec2", listUsersPolicy), "mig-b", 1)
+	got = cbOutcomeOf(e.request(t, h, denied, "ec2", dryRun))
+	assert.Equal(t, awserrors.ErrorUnauthorizedOperation, got.code)
+
+	_, err := e.sts.RevokeMigrationSessions(t.Context(), e.accountID, "mig-a", 1)
+	require.NoError(t, err)
+	got = cbOutcomeOf(e.request(t, h, allowed, "ec2", dryRun))
+	assert.Equal(t, http.StatusForbidden, got.status)
+	assert.Equal(t, awserrors.ErrorInvalidClientTokenId, got.code)
 }

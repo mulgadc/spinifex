@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	v1sts "github.com/aws/aws-sdk-go/service/sts"
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
@@ -25,6 +26,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	ebsprovider "github.com/mulgadc/spinifex/spinifex/providers/ebs"
@@ -212,6 +214,38 @@ func (q migrationQuota) EnforceVolumeCreate(ctx context.Context, accountID strin
 	return q.svc.EnforceVolumeCreate(ctx, q.d.natsConn, accountID, requestedGiB)
 }
 
+// migrationRoleSessions issues and revokes the passed-role sessions of
+// migration jobs through the STS issuer in this process.
+type migrationRoleSessions struct{ sts *stsdomain.STSServiceImpl }
+
+var _ run.RoleSessions = migrationRoleSessions{}
+
+// IssueRoleSession returns run.ErrRoleRefused when the role, its trust or the
+// account refuses. An error of check comes back unchanged.
+func (r migrationRoleSessions) IssueRoleSession(ctx context.Context, accountID string, role run.RoleBinding, jobID string, epoch int64, check func(context.Context) error) (*v1sts.Credentials, error) {
+	c, err := r.sts.AssumeRoleForMigration(ctx, stsdomain.MigrationSessionRequest{
+		AccountID: accountID, RoleARN: role.RoleARN, RoleID: role.RoleID, SessionName: role.SessionName,
+		JobID: jobID, ClaimEpoch: epoch,
+	}, check)
+	if err != nil {
+		if code, ok := awserrors.ResolveErrorCode(err); ok && migrationRoleRefusals[code] {
+			return nil, fmt.Errorf("%w: %s", run.ErrRoleRefused, code)
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+func (r migrationRoleSessions) RevokeRoleSessions(ctx context.Context, accountID, jobID string, epoch int64) error {
+	_, err := r.sts.RevokeMigrationSessions(ctx, accountID, jobID, epoch)
+	return err
+}
+
+// migrationRoleRefusals are the issuer answers that another try repeats.
+var migrationRoleRefusals = map[string]bool{
+	awserrors.ErrorAccessDenied: true, awserrors.ErrorValidationError: true, awserrors.ErrorMissingParameter: true,
+}
+
 // migrationVolumes narrows the volume service to what the copy calls.
 type migrationVolumes struct{ run.VolumeService }
 
@@ -305,6 +339,7 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 			return run.GenerateProject(cfg, a, accountID, id)
 		},
 		Admissions: gate,
+		Roles:      migrationRoleSessions{sts: sts},
 		NodeID:     d.node,
 		Region:     d.config.Region,
 		Zone:       d.config.AZ,

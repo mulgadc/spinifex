@@ -195,9 +195,19 @@ func awsConfigOf(c Config, sessions AWSSessions, rec connect.Record, role, regio
 	return cfg
 }
 
-// localCredentials holds a minted Spinifex session in memory only.
+// localCredentials holds a minted Spinifex session in memory only. A session
+// that renews itself is in session instead of cred.
 type localCredentials struct {
-	cred aws.Credentials
+	cred    aws.Credentials
+	session aws.CredentialsProvider
+}
+
+// provider gives a client the credentials.
+func (lc localCredentials) provider() aws.CredentialsProvider {
+	if lc.session != nil {
+		return lc.session
+	}
+	return aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return lc.cred, nil })
 }
 
 func (s *Service) mintLocal(p Principal) (localCredentials, error) {
@@ -216,7 +226,7 @@ func (s *Service) localConfig(lc localCredentials) aws.Config { return localConf
 func localConfigOf(c Config, lc localCredentials) aws.Config {
 	cfg := aws.Config{
 		Region:           c.Region,
-		Credentials:      aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return lc.cred, nil }),
+		Credentials:      lc.provider(),
 		RetryMaxAttempts: 5,
 	}
 	if c.HTTP != nil {

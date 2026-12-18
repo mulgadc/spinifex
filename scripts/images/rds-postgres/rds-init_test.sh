@@ -424,15 +424,23 @@ if run_ok "initialize"; then
             && pass "initialize: extension guard installed in ${_db}" \
             || fail "initialize: no extension guard in ${_db}"
     done
-    [ "$(grep -c "^CREATE EVENT TRIGGER rds_create_extension_guard ON ddl_command_start" "${PSQL_CALLS}")" = 2 ] \
-        && pass "initialize: guard fires before CREATE EXTENSION in both databases" \
+    [ "$(grep -c "^CREATE EVENT TRIGGER rds_create_extension_guard ON ddl_command_end" "${PSQL_CALLS}")" = 2 ] \
+        && pass "initialize: guard checks each created extension in both databases" \
         || fail "initialize: guard event trigger not created in both databases"
     grep -q "WHEN TAG IN ('CREATE EXTENSION')" "${PSQL_CALLS}" \
         && pass "initialize: guard is scoped to CREATE EXTENSION" \
         || fail "initialize: guard not scoped to CREATE EXTENSION"
     grep -q "pg_has_role(current_user, 'rds_superuser', 'MEMBER')" "${PSQL_CALLS}" \
-        && pass "initialize: guard admits only rds_superuser members" \
+        && pass "initialize: guard admits rds_superuser members" \
         || fail "initialize: guard does not check rds_superuser membership"
+    # The image trusts these extensions; the guard must refuse each of them.
+    _trusted=$(sed -n 's/^TRUSTED_EXTENSIONS="\(.*\)"$/\1/p' "${SCRIPT_DIR}/setup.sh")
+    [ -n "${_trusted}" ] || fail "initialize: setup.sh names no trusted extensions"
+    for _ext in ${_trusted}; do
+        grep -q "ANY (ARRAY\[.*'${_ext}'.*\])" "${PSQL_CALLS}" \
+            && pass "initialize: guard refuses the image-trusted extension ${_ext}" \
+            || fail "initialize: image trusts ${_ext} but the guard does not refuse it"
+    done
     _guard_line=$(grep -n '^CREATE EVENT TRIGGER' "${PSQL_CALLS}" | head -1 | cut -d: -f1)
     _db_line=$(grep -n '^CREATE DATABASE' "${PSQL_CALLS}" | head -1 | cut -d: -f1)
     [ -n "${_guard_line}" ] && [ -n "${_db_line}" ] && [ "${_guard_line}" -lt "${_db_line}" ] \

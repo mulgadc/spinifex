@@ -862,8 +862,8 @@ GRANT :"grp" TO :"master" WITH ADMIN OPTION;
 SQL
 }
 
-# The image marks some extensions trusted so a non-superuser can run their
-# scripts; as on RDS, only rds_superuser members may create them. The guard is
+# The image marks platform extensions trusted so a non-superuser can run their
+# scripts; as on RDS, only rds_superuser members may create those. The guard is
 # owned by the bootstrap role and copied into each database made from template1.
 install_extension_guard() {
     log "installing the CREATE EXTENSION guard"
@@ -875,16 +875,28 @@ CREATE SCHEMA IF NOT EXISTS rds_guard;
 GRANT USAGE ON SCHEMA rds_guard TO PUBLIC;
 CREATE OR REPLACE FUNCTION rds_guard.create_extension_guard()
 RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $guard$
+DECLARE
+    created record;
 BEGIN
-    IF NOT pg_has_role(current_user, 'rds_superuser', 'MEMBER') THEN
-        RAISE EXCEPTION 'permission denied to create extension'
-            USING ERRCODE = 'insufficient_privilege',
-                  HINT = 'Must be a member of rds_superuser to create an extension.';
+    IF pg_has_role(current_user, 'rds_superuser', 'MEMBER') THEN
+        RETURN;
     END IF;
+    FOR created IN
+        SELECT e.extname
+        FROM pg_event_trigger_ddl_commands() AS c
+        JOIN pg_extension AS e ON e.oid = c.objid
+        WHERE c.classid = 'pg_extension'::regclass
+    LOOP
+        IF created.extname = ANY (ARRAY['vector']) THEN
+            RAISE EXCEPTION 'permission denied to create extension "%"', created.extname
+                USING ERRCODE = 'insufficient_privilege',
+                      HINT = 'Must be a member of rds_superuser to create this extension.';
+        END IF;
+    END LOOP;
 END
 $guard$;
 DROP EVENT TRIGGER IF EXISTS rds_create_extension_guard;
-CREATE EVENT TRIGGER rds_create_extension_guard ON ddl_command_start
+CREATE EVENT TRIGGER rds_create_extension_guard ON ddl_command_end
     WHEN TAG IN ('CREATE EXTENSION')
     EXECUTE FUNCTION rds_guard.create_extension_guard();
 SQL

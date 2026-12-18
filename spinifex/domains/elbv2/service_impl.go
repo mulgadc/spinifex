@@ -1500,8 +1500,10 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		}
 	}
 
-	// Calls that wait for the data path (EKS) stay on the system VM realization.
-	ovn := s.nlbRealization == RealizationOVN && lbType == LoadBalancerTypeNetwork && !syncLaunch && len(crossAccountENIs) == 0
+	// Calls that wait for the data path (EKS) and internet-facing NLBs, which
+	// the OVN realization cannot serve yet, stay on the system VM realization.
+	ovn := s.nlbRealization == RealizationOVN && lbType == LoadBalancerTypeNetwork && scheme == SchemeInternal &&
+		!syncLaunch && len(crossAccountENIs) == 0
 
 	want := &LoadBalancerRecord{Type: lbType, Scheme: scheme, Subnets: subnets, SecurityGroups: securityGroups, Tags: tags}
 	if ovn {

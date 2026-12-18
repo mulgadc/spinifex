@@ -111,7 +111,6 @@ func TestLoadBalancer(t *testing.T) {
 		runLBSuite(t, client, fixture, kindALB, "internet-facing", ssh, peer)
 	})
 	t.Run("InternetFacing_NLB", func(t *testing.T) {
-		skipOnOVN(t, "internet-facing NLB on OVN is not built yet; it returns in step 15")
 		if peer == "" {
 			t.Skip("no peer node available")
 		}

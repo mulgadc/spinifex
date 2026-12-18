@@ -142,6 +142,26 @@ func TestCreateLoadBalancer_EKSCreateStaysOnTheVMPathWithTheSettingOn(t *testing
 	assert.Len(t, e.launcher.launchCalls, 2)
 }
 
+// The OVN realization serves only internal NLBs so far. An internet-facing one,
+// named or by the default scheme, stays on the VM path with the setting on.
+func TestCreateLoadBalancer_InternetFacingNLBStaysOnTheVMPath(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+
+	named := ovnInput("vm-public-nlb", e.subnetA)
+	named.Scheme = aws.String("internet-facing")
+	byDefault := ovnInput("vm-default-nlb", e.subnetA)
+	byDefault.Scheme = nil
+	for i, in := range []*elbv2.CreateLoadBalancerInput{named, byDefault} {
+		lb := e.create(t, in)
+		e.svc.WaitLaunches()
+		rec := e.record(t, lb)
+		assert.Equal(t, SchemeInternetFacing, rec.Scheme, aws.StringValue(in.Name))
+		assert.Empty(t, rec.Realization, aws.StringValue(in.Name))
+		assert.Len(t, e.launcher.launchCalls, i+1)
+	}
+}
+
 func TestCreateLoadBalancer_OVNApplicationBalancerStaysOnTheVMPath(t *testing.T) {
 	t.Parallel()
 	e := newOVNCreateEnv(t)

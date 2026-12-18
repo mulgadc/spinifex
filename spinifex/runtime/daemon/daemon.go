@@ -77,6 +77,7 @@ import (
 	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	lambdafunction "github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external/dhcp"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external/exonet"
@@ -345,6 +346,11 @@ type Daemon struct {
 
 	// migrationWorkerHost starts and stops migration worker units. Nil uses systemd.
 	migrationWorkerHost migrationworker.Host
+
+	// migrationDirs is the one apply work root that the executor and the
+	// cleanup share, so they share its directory lock.
+	migrationDirsOnce sync.Once
+	migrationDirs     *run.DaemonWorkDirs
 
 	// ready: set once NATS, JetStream, and all services are initialized.
 	// /health reports "starting" until true.

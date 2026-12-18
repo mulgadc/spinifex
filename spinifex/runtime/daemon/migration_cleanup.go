@@ -2,12 +2,10 @@ package daemon
 
 import (
 	"log/slog"
-	"path/filepath"
 	"time"
 
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
-	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
@@ -31,21 +29,25 @@ func (d *Daemon) startMigrationCleanup() {
 		slog.Warn("Migration cleanup not started", "err", err)
 		return
 	}
-	cfg := migrationcleanup.Config{
-		NC: d.natsConn, JS: js, Role: migrationv1.RoleDaemon, Node: d.node,
-		Roster: capability.Roster{Gateways: d.clusterConfig.NodesRunning("awsgw"), Daemons: d.clusterConfig.NodesRunning("daemon")},
-		Objects: objectstore.NewS3ObjectStoreFromConfig(netaddr.DialTarget(d.config.Predastore.Host),
-			d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey),
-		Bucket:         d.config.Predastore.Bucket,
-		DaemonWorkDirs: &run.DaemonWorkDirs{Clean: d.migrationWorkers().Clean},
-	}
-	if d.config.BaseDir != "" {
-		cfg.DaemonWorkDirs.Root = filepath.Join(d.config.BaseDir, "migration-apply")
-	}
+	cfg := d.migrationCleanupConfig(js)
 	d.shutdownWg.Go(func() {
 		migrationcleanup.Run(d.ctx, cfg, migrationCleanupRetry, func(c *migrationcleanup.Cleanup) {
 			d.migrationCleanup.Store(c)
 		})
 		d.migrationCleanup.Store(nil)
 	})
+}
+
+// migrationCleanupConfig is this daemon's cleanup. It serves the executor's
+// work root and asks every daemon only when daemon apply is on.
+func (d *Daemon) migrationCleanupConfig(js jetstream.JetStream) migrationcleanup.Config {
+	return migrationcleanup.Config{
+		NC: d.natsConn, JS: js, Role: migrationv1.RoleDaemon, Node: d.node,
+		Roster: capability.Roster{Gateways: d.clusterConfig.NodesRunning("awsgw"), Daemons: d.clusterConfig.NodesRunning("daemon")},
+		Objects: objectstore.NewS3ObjectStoreFromConfig(netaddr.DialTarget(d.config.Predastore.Host),
+			d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey),
+		Bucket:         d.config.Predastore.Bucket,
+		DaemonWorkDirs: d.migrationApplyDirs(),
+		DaemonApply:    d.daemonApplyOn(),
+	}
 }

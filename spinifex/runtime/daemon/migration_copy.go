@@ -333,7 +333,7 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}, MaxIdleConnsPerHost: 32}},
 		AWSHTTP: &http.Client{Timeout: migrationCopyCallTimeout, Transport: &http.Transport{MaxIdleConnsPerHost: 32}},
 	}
-	return &run.Executor{
+	ex := &run.Executor{
 		Store: &run.Store{KV: kv, Bucket: d.config.Predastore.Bucket, Objects: objectstore.NewS3ObjectStoreFromConfig(
 			netaddr.DialTarget(d.config.Predastore.Host), d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey)},
 		Connections: conns,
@@ -351,7 +351,11 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		NodeID:     d.node,
 		Region:     d.config.Region,
 		Zone:       d.config.AZ,
-	}, nil
+	}
+	if err := d.wireDaemonApply(ex, masterKey, caPEM, cfg); err != nil {
+		return nil, err
+	}
+	return ex, nil
 }
 
 // migrationQuotaService builds the quota check with the limits of awsgw.toml.

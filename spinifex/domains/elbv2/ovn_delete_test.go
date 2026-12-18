@@ -571,8 +571,9 @@ func (e *deleteEnv) deleteGroup(groupID string) error {
 	return err
 }
 
-// A group that a live OVN load balancer uses cannot be deleted, as on AWS. The
-// load balancer has no interface, so only the injected check sees the use.
+// A group that an OVN load balancer uses cannot be deleted until the load
+// balancer is gone, as on AWS. It has no interface, so only the injected check
+// sees the use.
 func TestNLBSecurityGroupIsInUseUntilTheLoadBalancerDropsIt(t *testing.T) {
 	t.Parallel()
 	e := newDeleteEnv(t)
@@ -592,8 +593,18 @@ func TestNLBSecurityGroupIsInUseUntilTheLoadBalancerDropsIt(t *testing.T) {
 	require.NoError(t, e.setGroups(lb, b))
 	require.NoError(t, e.deleteGroup(a), "a group the load balancer no longer lists can go")
 
+	rec := e.record(t, lb)
+	e.pass(t)
 	e.remove(t, lb)
-	require.NoError(t, e.deleteGroup(b), "a deleting load balancer no longer uses its groups")
+	e.pass(t)
+	code, _ := awsErrCode(t, e.deleteGroup(b))
+	assert.Equal(t, awserrors.ErrorDependencyViolation, code, "a deleting load balancer still uses its groups")
+
+	del, _ := e.intent(t, rec.LoadBalancerID)
+	e.putApplied(t, rec.LoadBalancerID, del.Generation, true)
+	e.pass(t)
+	require.True(t, e.recordGone(t, rec.LoadBalancerID))
+	require.NoError(t, e.deleteGroup(b), "the group is free once the load balancer is gone")
 }
 
 func TestNLBSecurityGroupCheckFailureRefusesTheDelete(t *testing.T) {

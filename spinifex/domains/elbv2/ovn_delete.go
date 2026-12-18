@@ -35,16 +35,16 @@ func (s *ELBv2ServiceImpl) SubnetBlocksDeletion(ctx context.Context, _, subnetID
 	return false, nil
 }
 
-// SecurityGroupBlocksDeletion reports whether a live OVN network load balancer
-// of the account uses the security group. Such a load balancer has no
-// interface, so the VPC service cannot see the group in use without this check.
+// SecurityGroupBlocksDeletion reports whether an OVN network load balancer of
+// the account uses the security group. A deleting one counts until its record
+// is gone, because its filter can still name the group until vpcd removes it.
 func (s *ELBv2ServiceImpl) SecurityGroupBlocksDeletion(ctx context.Context, accountID, groupID string) (bool, error) {
 	lbs, err := s.store.ListLoadBalancersStrict(ctx)
 	if err != nil {
 		return false, err
 	}
 	for _, lb := range lbs {
-		if isOVNNetworkLB(lb) && lb.AccountID == accountID && lb.State != StateDeleting && slices.Contains(lb.SecurityGroups, groupID) {
+		if isOVNNetworkLB(lb) && lb.AccountID == accountID && slices.Contains(lb.SecurityGroups, groupID) {
 			return true, nil
 		}
 	}

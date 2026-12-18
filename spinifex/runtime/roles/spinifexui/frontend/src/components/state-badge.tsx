@@ -51,8 +51,6 @@ const CAUTION_STATES = new Set([
   "unused",
   "expired",
   "pending-acceptance",
-  // An endpoint connection waiting for the service owner, as EC2 writes it.
-  "pendingacceptance",
 ])
 
 // Yellow: the resource is changing state and will settle on its own.

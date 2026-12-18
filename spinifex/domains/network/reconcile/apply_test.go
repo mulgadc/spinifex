@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
@@ -1829,41 +1828,3 @@ func TestReconcile_ApplySGs_ConvergesPrefixListSets(t *testing.T) {
 	}
 }
 
-// A pass after the grant is withdrawn removes the prefix-list ACL an earlier
-// pass installed, though the intent is unchanged, so a rollback's drain clears.
-func TestReconcile_ApplySGs_WithdrawnGrantRemovesPrefixListACLs(t *testing.T) {
-	t.Parallel()
-	r, m := newTestReconciler(t)
-	ctx := context.Background()
-	var granted atomic.Bool
-	granted.Store(true)
-	r.sg = policy.NewSecurityGroupManager(m, policy.EgressPolicy{},
-		policy.WithPrefixLists(func(id string) ([]string, bool) { return []string{"192.0.2.10/32"}, id == "pl-6ca54005" }, "pl-6ca54005"),
-		policy.WithPrefixListGrants(granted.Load))
-	intent := freshIntent(t)
-	spec := intent.SGs["sg-a"]
-	spec.EgressRules = append(spec.EgressRules, policy.Rule{IPProtocol: "tcp", FromPort: 443, ToPort: 443, PrefixListID: "pl-6ca54005"})
-	intent.SGs["sg-a"] = spec
-	prefixListACLs := func() int {
-		n := 0
-		for _, a := range m.ACLs {
-			if strings.Contains(a.Match, "$spx_pl_") {
-				n++
-			}
-		}
-		return n
-	}
-
-	res := &passResult{}
-	r.applySGs(ctx, intent, scanOrFail(t, ctx, r), false, res)
-	if len(res.failures) != 0 || prefixListACLs() != 1 {
-		t.Fatalf("granted pass: failures %+v, prefix-list ACLs %d, want 1", res.failures, prefixListACLs())
-	}
-
-	granted.Store(false)
-	res = &passResult{}
-	r.applySGs(ctx, intent, scanOrFail(t, ctx, r), false, res)
-	if len(res.failures) != 0 || prefixListACLs() != 0 {
-		t.Fatalf("withdrawn pass: failures %+v, prefix-list ACLs %d, want 0", res.failures, prefixListACLs())
-	}
-}

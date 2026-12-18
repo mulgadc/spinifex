@@ -1,23 +1,26 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/projection"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
+	instancecache "github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// The node reports level 2 only while its vpcd can capture and names that
-// build, its gate serves endpoint proxies and enforces their policies, and its
-// own prefix-list entry is the one every node derives.
-func TestAdvertisedFeatureLevel_FollowsLocalVpcd(t *testing.T) {
-	below := featurelevel.GatewayEndpoints - 1
+// The node reports ready only while its vpcd can capture, its gate serves
+// endpoint proxies and enforces their policies, and its own prefix-list entry
+// is the one every node derives.
+func TestLocalGatewayEndpointsReady_FollowsLocalVpcd(t *testing.T) {
 	advertised := &config.ClusterConfig{Node: "n1", Nodes: map[string]config.Config{"n1": {AdvertiseIP: "10.0.0.2"}}}
 	unadvertised := &config.ClusterConfig{Node: "n1", Nodes: map[string]config.Config{
 		"n1": {Predastore: config.PredastoreConfig{Host: "0.0.0.0:8443"}},
@@ -28,7 +31,7 @@ func TestAdvertisedFeatureLevel_FollowsLocalVpcd(t *testing.T) {
 	peerOnly := &config.ClusterConfig{Node: "n1", Nodes: map[string]config.Config{
 		"n1": {}, "n2": {AdvertiseIP: "10.0.0.3"},
 	}}
-	ready := projection.EndpointProxyStatus{Node: "n1", ProbePassed: true, GateReady: true, GateContract: 2, Build: featurelevel.Build}
+	ready := projection.EndpointProxyStatus{Node: "n1", ProbePassed: true, GateReady: true, GateContract: 2}
 	with := func(f func(*projection.EndpointProxyStatus)) *projection.EndpointProxyStatus {
 		st := ready
 		f(&st)
@@ -39,20 +42,18 @@ func TestAdvertisedFeatureLevel_FollowsLocalVpcd(t *testing.T) {
 		reply   *projection.EndpointProxyStatus
 		cluster *config.ClusterConfig
 		mgmt    string
-		want    int
+		want    bool
 	}{
-		{"ready", &ready, advertised, config.DefaultMgmtBridgeIP, featurelevel.Build},
-		{"no capture", with(func(s *projection.EndpointProxyStatus) { s.ProbePassed = false }), advertised, config.DefaultMgmtBridgeIP, below},
-		{"gate without endpoint policies", with(func(s *projection.EndpointProxyStatus) { s.GateContract = 1 }), advertised, config.DefaultMgmtBridgeIP, below},
-		{"no gate listener, or a vpcd that omits the contract", with(func(s *projection.EndpointProxyStatus) { s.GateReady, s.GateContract = false, 0 }), advertised, config.DefaultMgmtBridgeIP, below},
-		{"another node answered", with(func(s *projection.EndpointProxyStatus) { s.Node = "n2" }), advertised, config.DefaultMgmtBridgeIP, below},
-		{"refused", with(func(s *projection.EndpointProxyStatus) { s.Error = "no" }), advertised, config.DefaultMgmtBridgeIP, below},
-		{"vpcd silent", nil, advertised, config.DefaultMgmtBridgeIP, below},
-		{"vpcd omits its build", with(func(s *projection.EndpointProxyStatus) { s.Build = 0 }), advertised, config.DefaultMgmtBridgeIP, below},
-		{"vpcd reports an older build", with(func(s *projection.EndpointProxyStatus) { s.Build = featurelevel.Baseline }), advertised, config.DefaultMgmtBridgeIP, below},
-		{"entry only at the bridge address", &ready, unadvertised, config.DefaultMgmtBridgeIP, below},
-		{"no entry of its own in either derivation", &ready, peerOnly, "", below},
-		{"gateway bound away from its advertise address", &ready, reboundGateway, config.DefaultMgmtBridgeIP, below},
+		{"ready", &ready, advertised, config.DefaultMgmtBridgeIP, true},
+		{"no capture", with(func(s *projection.EndpointProxyStatus) { s.ProbePassed = false }), advertised, config.DefaultMgmtBridgeIP, false},
+		{"gate without endpoint policies", with(func(s *projection.EndpointProxyStatus) { s.GateContract = 1 }), advertised, config.DefaultMgmtBridgeIP, false},
+		{"no gate listener", with(func(s *projection.EndpointProxyStatus) { s.GateReady, s.GateContract = false, 0 }), advertised, config.DefaultMgmtBridgeIP, false},
+		{"another node answered", with(func(s *projection.EndpointProxyStatus) { s.Node = "n2" }), advertised, config.DefaultMgmtBridgeIP, false},
+		{"refused", with(func(s *projection.EndpointProxyStatus) { s.Error = "no" }), advertised, config.DefaultMgmtBridgeIP, false},
+		{"vpcd silent", nil, advertised, config.DefaultMgmtBridgeIP, false},
+		{"entry only at the bridge address", &ready, unadvertised, config.DefaultMgmtBridgeIP, false},
+		{"no entry of its own in either derivation", &ready, peerOnly, "", false},
+		{"gateway bound away from its advertise address", &ready, reboundGateway, config.DefaultMgmtBridgeIP, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,60 +67,71 @@ func TestAdvertisedFeatureLevel_FollowsLocalVpcd(t *testing.T) {
 				t.Cleanup(func() { _ = sub.Unsubscribe() })
 			}
 			d := &Daemon{node: "n1", natsConn: nc, clusterConfig: tc.cluster, mgmtBridgeIP: tc.mgmt}
-			assert.Equal(t, tc.want, d.advertisedFeatureLevel())
+			assert.Equal(t, tc.want, d.localGatewayEndpointsReady())
 		})
 	}
 }
 
-func TestAdvertisedFeatureLevel_NoNATSHoldsBelow(t *testing.T) {
+func TestLocalGatewayEndpointsReady_NoNATSIsNotReady(t *testing.T) {
 	d := &Daemon{node: "n1"}
-	assert.Equal(t, featurelevel.GatewayEndpoints-1, d.advertisedFeatureLevel())
+	assert.False(t, d.localGatewayEndpointsReady())
 }
 
-// The demux matches the gossiped derivation while level 2 holds, so a node
-// rebound after activation demuxes the addresses vpcd captures.
-func TestEndpointEntries_GossipedWhileLevel2Holds(t *testing.T) {
+// The demux matches the gossiped derivation, so a node rebound away from its
+// advertise address demuxes the addresses vpcd captures.
+func TestEndpointEntries_AreTheGossipedDerivation(t *testing.T) {
 	t.Parallel()
-	_, store := levelManager(t)
 	cc := &config.ClusterConfig{Node: "n1", Nodes: map[string]config.Config{
 		"n1": {Predastore: config.PredastoreConfig{Host: "0.0.0.0:8443"}},
+		"n2": {AdvertiseIP: "10.0.0.3", Predastore: config.PredastoreConfig{Host: "0.0.0.0:8443"}},
 	}}
-	d := &Daemon{node: "n1", clusterConfig: cc, mgmtBridgeIP: config.DefaultMgmtBridgeIP, featureGate: featurelevel.NewGate(store)}
-	local := d.endpointEntries(t.Context())
-	require.NotEmpty(t, local, "below level 2 the node's own bridge entry is listed")
-
-	_, _, err := store.Advance(t.Context(), []featurelevel.Member{{Node: "n1", Level: featurelevel.GatewayEndpoints, Current: true}})
-	require.NoError(t, err)
-	assert.Empty(t, d.endpointEntries(t.Context()), "level 2 lists only gossiped addresses")
+	d := &Daemon{node: "n1", clusterConfig: cc, mgmtBridgeIP: config.DefaultMgmtBridgeIP}
+	got := d.endpointEntries()
+	require.Len(t, got, 1, "the node's own bridge entry is not listed")
+	assert.Equal(t, "10.0.0.3", got[0].Addr().String())
 }
 
-// Prefix-list writes are admitted, and reads switch to the gossiped
-// derivation, only while level 2 is active: not at 1, nor once a rollback
-// below 2 is recorded.
-func TestPrefixListActivation_FollowsLevel2(t *testing.T) {
-	t.Parallel()
-	_, store := levelManager(t)
-	gate := featurelevel.NewGate(store)
-	admit, gossiped := prefixListAdmission(gate), prefixListGossiped(gate)
-	assertActive := func(want bool, msg string) {
-		t.Helper()
-		done, ok, err := admit(t.Context())
-		require.NoError(t, err, msg)
-		done()
-		assert.Equal(t, want, ok, msg)
-		assert.Equal(t, want, gossiped(t.Context()), msg)
+// Gateway endpoints are offered only while every configured node has a
+// current heartbeat reporting ready.
+func TestAllGatewayEndpointsReady(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	beat := func(age time.Duration, ready bool) *Heartbeat {
+		return &Heartbeat{Timestamp: now.Add(-age).Format(time.RFC3339), Build: "v1.27.0", GatewayEndpointsReady: ready}
 	}
-
-	assertActive(false, "level 1")
-	_, _, err := store.Advance(t.Context(), []featurelevel.Member{{Node: "n1", Level: featurelevel.GatewayEndpoints, Current: true}})
+	fresh := beat(5*time.Second, true)
+	cases := []struct {
+		name  string
+		beats map[string]*Heartbeat
+		err   error
+		want  bool
+	}{
+		{name: "every node ready", beats: map[string]*Heartbeat{"n1": fresh, "n2": fresh}, want: true},
+		{name: "one node not ready", beats: map[string]*Heartbeat{"n1": fresh, "n2": beat(5*time.Second, false)}},
+		{name: "one node stale", beats: map[string]*Heartbeat{"n1": fresh, "n2": beat(instancecache.NodeStaleAfter+time.Second, true)}},
+		{name: "one node without a heartbeat", beats: map[string]*Heartbeat{"n1": fresh}},
+		{name: "a heartbeat unreadable", beats: map[string]*Heartbeat{"n1": fresh}, err: errors.New("no quorum")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			read := func(_ context.Context, node string) (*Heartbeat, error) {
+				if h, ok := tc.beats[node]; ok {
+					return h, nil
+				}
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return nil, jetstream.ErrKeyNotFound
+			}
+			got, err := allGatewayEndpointsReady(t.Context(), read, []string{"n1", "n2"}, now)
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+	got, err := allGatewayEndpointsReady(t.Context(), nil, nil, now)
 	require.NoError(t, err)
-	assertActive(true, "level 2")
-	_, _, err = store.StartRollback(t.Context(), featurelevel.GatewayEndpoints-1, featurelevel.Build)
-	require.NoError(t, err)
-	assertActive(false, "rollback below 2 recorded")
-
-	_, ok, err := prefixListAdmission(nil)(t.Context())
-	require.Error(t, err, "no gate yet")
-	assert.False(t, ok)
-	assert.False(t, prefixListGossiped(nil)(t.Context()))
+	assert.False(t, got, "a formation with no configured node offers nothing")
 }

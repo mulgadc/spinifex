@@ -13,7 +13,6 @@ import (
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instance/uefistore"
 	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/migrate"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
@@ -314,9 +313,10 @@ type Heartbeat struct {
 	ReservedVCPU  int      `json:"reserved_vcpu"`
 	ReservedMem   float64  `json:"reserved_mem_gb"`
 
-	// FeatureLevel is the highest cluster feature level this build supports.
-	// Heartbeats written before the field existed read as 0.
-	FeatureLevel int `json:"feature_level,omitempty"`
+	// Build is the daemon's release version, which the start check compares.
+	Build string `json:"build"`
+	// GatewayEndpointsReady reports that this node's gateway endpoint checks pass.
+	GatewayEndpointsReady bool `json:"gateway_endpoints_ready"`
 }
 
 // WriteHeartbeat writes a heartbeat entry for the given node to the cluster-state KV.
@@ -383,7 +383,7 @@ func (m *JetStreamManager) ReadHeartbeatLeader(ctx context.Context, nodeID strin
 	if m.clusterKV == nil {
 		return nil, errors.New("cluster state KV not initialized")
 	}
-	return readHeartbeat(ctx, featurelevel.LeaderKV(m.js, m.clusterKV), nodeID)
+	return readHeartbeat(ctx, kvstore.LeaderKV(m.js, m.clusterKV), nodeID)
 }
 
 func readHeartbeat(ctx context.Context, kv interface {

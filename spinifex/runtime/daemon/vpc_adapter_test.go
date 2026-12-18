@@ -174,8 +174,8 @@ func TestDaemonENICreator_SetENISecurityGroups(t *testing.T) {
 
 // --- daemonENICreator.SetENISourceDestCheck ---
 
-// The adapter sets the check through the VPC service's own write, so its
-// feature-level admission decides false, and GetENI reads the stored value.
+// The adapter sets the check through the VPC service's own write, and
+// GetENI reads the stored value.
 func TestDaemonENICreator_SetENISourceDestCheck(t *testing.T) {
 	t.Parallel()
 	d := createVPCTestDaemon(t)
@@ -191,12 +191,6 @@ func TestDaemonENICreator_SetENISourceDestCheck(t *testing.T) {
 	eniID := *eniOut.NetworkInterface.NetworkInterfaceId
 	creator := &daemonENICreator{d: d}
 
-	d.vpcService.SetInterfaceRouteAdmission(func(context.Context) (func(), bool, error) { return func() {}, false, nil })
-	err = creator.SetENISourceDestCheck(ctx, testAccountID, eniID, false)
-	require.Error(t, err)
-	assert.Equal(t, awserrors.ErrorUnsupported, err.Error())
-
-	d.vpcService.SetInterfaceRouteAdmission(func(context.Context) (func(), bool, error) { return func() {}, true, nil })
 	require.NoError(t, creator.SetENISourceDestCheck(ctx, testAccountID, eniID, false))
 	info, err := creator.GetENI(ctx, testAccountID, eniID)
 	require.NoError(t, err)

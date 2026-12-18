@@ -1,7 +1,6 @@
 package tgw
 
 import (
-	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -29,7 +28,6 @@ func TestCreateTransitGateway_DefaultsAndDerivedRouteTable(t *testing.T) {
 	assert.Equal(t, rtb, aws.StringValue(tgw.Options.PropagationDefaultRouteTableId))
 	assert.Equal(t, "arn:aws:ec2:ap-southeast-2:"+testAccount+":transit-gateway/"+id, aws.StringValue(tgw.TransitGatewayArn))
 	assert.NotNil(t, tgw.Tags, "Create renders an empty tag list")
-	assert.Zero(t, f.gate.held(), "admission is released")
 }
 
 func TestCreateTransitGateway_RefusesOptionsItDoesNotOffer(t *testing.T) {
@@ -48,26 +46,6 @@ func TestCreateTransitGateway_RefusesOptionsItDoesNotOffer(t *testing.T) {
 		assert.Equal(t, awserrors.ErrorInvalidParameterValue, code, name)
 	}
 	assert.Empty(t, keys(t, f.svc.tgws), "a refused create writes nothing")
-}
-
-func TestTransitGateways_NotOfferedBelowTheLevel(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.gate.ok = false
-	_, err := f.svc.CreateTransitGateway(t.Context(), &ec2.CreateTransitGatewayInput{}, testAccount)
-	requireCode(t, err, awserrors.ErrorUnsupportedOperation)
-	_, err = f.svc.DescribeTransitGateways(t.Context(), &ec2.DescribeTransitGatewaysInput{}, testAccount)
-	requireCode(t, err, awserrors.ErrorUnsupportedOperation)
-	_, err = f.attach("tgw-0123456789abcdef0", "vpc-00000001", "subnet-00000001")
-	requireCode(t, err, awserrors.ErrorUnsupportedOperation)
-	assert.Empty(t, keys(t, f.svc.tgws))
-	assert.Empty(t, keys(t, f.svc.atts))
-	assert.Zero(t, f.gate.held(), "every path releases the admission")
-
-	f.gate.ok, f.gate.err = true, fmt.Errorf("level store unreachable")
-	_, err = f.svc.CreateTransitGateway(t.Context(), &ec2.CreateTransitGatewayInput{}, testAccount)
-	requireCode(t, err, awserrors.ErrorServerInternal)
-	assert.Zero(t, f.gate.held())
 }
 
 func TestCreateTransitGateway_QuotaOfFive(t *testing.T) {
@@ -450,24 +428,4 @@ func TestDescribeTransitGateways_FiltersAndIDs(t *testing.T) {
 	other, err := f.svc.DescribeTransitGateways(t.Context(), &ec2.DescribeTransitGatewaysInput{}, "210987654321")
 	require.NoError(t, err)
 	assert.Empty(t, other.TransitGateways, "another account sees none")
-}
-
-// While a rollback below the level is recorded, reads are served and writes
-// refused, so a live gateway stays listed and its delete changes nothing.
-func TestBlockedRollback_ReadsServedWritesRefused(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	tgwID := f.availableTGW()
-	f.svc.SetActivation(func(context.Context) (func(), bool, error) { return func() {}, false, nil },
-		func(context.Context) (bool, error) { return true, nil })
-
-	out, err := f.svc.DescribeTransitGateways(t.Context(), &ec2.DescribeTransitGatewaysInput{}, testAccount)
-	require.NoError(t, err)
-	require.Len(t, out.TransitGateways, 1)
-	require.Equal(t, tgwID, aws.StringValue(out.TransitGateways[0].TransitGatewayId))
-	_, err = f.svc.DeleteTransitGateway(t.Context(), &ec2.DeleteTransitGatewayInput{TransitGatewayId: aws.String(tgwID)}, testAccount)
-	requireCode(t, err, awserrors.ErrorUnsupportedOperation)
-	rec, _, err := f.svc.transitGateway(t.Context(), testAccount, tgwID)
-	require.NoError(t, err)
-	require.Equal(t, StateAvailable, rec.State)
 }

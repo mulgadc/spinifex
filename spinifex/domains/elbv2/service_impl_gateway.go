@@ -17,34 +17,6 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
-// GatewayAdmission holds the gateway load balancer feature level for one write.
-// The caller calls done exactly once on every path.
-type GatewayAdmission func(ctx context.Context) (done func(), ok bool, err error)
-
-// SetGatewayActivation installs the admission that gateway writes hold. Until it
-// is set, a gateway type or a GENEVE protocol gets the answer it got before
-// gateway load balancers existed.
-func (s *ELBv2ServiceImpl) SetGatewayActivation(admit GatewayAdmission) { s.gatewayAdmit = admit }
-
-// admitGateway holds the feature level for a gateway write, or answers as a
-// release without gateway load balancers does.
-func (s *ELBv2ServiceImpl) admitGateway(ctx context.Context, op string) (func(), error) {
-	if s.gatewayAdmit == nil {
-		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-	done, ok, err := s.gatewayAdmit(ctx)
-	if err != nil {
-		done()
-		slog.ErrorContext(ctx, op+": feature level read failed", "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	if !ok {
-		done()
-		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-	return done, nil
-}
-
 // validateGatewayCreate applies the refusals AWS gives a gateway load balancer
 // before any resource is made.
 func (s *ELBv2ServiceImpl) validateGatewayCreate(ctx context.Context, input *elbv2.CreateLoadBalancerInput, subnets []string, accountID string) error {

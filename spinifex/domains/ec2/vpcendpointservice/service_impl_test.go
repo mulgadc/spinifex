@@ -45,12 +45,7 @@ func (f *fakeLBs) ReleaseGateway(_ context.Context, _, arn, serviceID string) er
 	return nil
 }
 
-type gate struct{ closed bool }
-
-func (g *gate) admit(context.Context) (func(), bool, error) { return func() {}, !g.closed, nil }
-func (g *gate) offered(context.Context) (bool, error)       { return !g.closed, nil }
-
-func newTestService(t *testing.T) (*ServiceImpl, *fakeLBs, *gate) {
+func newTestService(t *testing.T) (*ServiceImpl, *fakeLBs) {
 	t.Helper()
 	_, _, js := testutil.StartTestJetStream(t)
 	store, err := OpenStore(t.Context(), js)
@@ -59,10 +54,8 @@ func newTestService(t *testing.T) (*ServiceImpl, *fakeLBs, *gate) {
 	s.now = func() time.Time { return time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) }
 	lbs := &fakeLBs{zones: map[string]map[string]string{lbA: {"ap-southeast-2a": "subnet-a"}, lbB: {"ap-southeast-2b": "subnet-b", "ap-southeast-2a": "subnet-c"}},
 		claims: map[string]string{}, fail: map[string]error{}}
-	g := &gate{}
 	s.SetGatewayLoadBalancers(lbs)
-	s.SetActivation(g.admit, g.offered)
-	return s, lbs, g
+	return s, lbs
 }
 
 func create(t *testing.T, s *ServiceImpl, arns ...string) *ec2.ServiceConfiguration {
@@ -80,21 +73,8 @@ func requireCode(t *testing.T, err error, code string) {
 	assert.Equal(t, code, got, err.Error())
 }
 
-func TestBelowFeatureLevelActionsDoNotExist(t *testing.T) {
-	s, _, g := newTestService(t)
-	g.closed = true
-	_, err := s.CreateVpcEndpointServiceConfiguration(t.Context(), &ec2.CreateVpcEndpointServiceConfigurationInput{
-		GatewayLoadBalancerArns: aws.StringSlice([]string{lbA})}, owner)
-	requireCode(t, err, awserrors.ErrorInvalidAction)
-	_, err = s.DescribeVpcEndpointServiceConfigurations(t.Context(), &ec2.DescribeVpcEndpointServiceConfigurationsInput{}, owner)
-	requireCode(t, err, awserrors.ErrorInvalidAction)
-	vis, err := s.VisibleServices(t.Context(), owner, "", nil)
-	require.NoError(t, err)
-	assert.Empty(t, vis)
-}
-
 func TestCreateClaimsGatewaysAndProjectsConfiguration(t *testing.T) {
-	s, lbs, _ := newTestService(t)
+	s, lbs := newTestService(t)
 	cfg := create(t, s, lbB, lbA, lbA)
 	id := aws.StringValue(cfg.ServiceId)
 	assert.Regexp(t, `^vpce-svc-[0-9a-f]{17}$`, id)
@@ -119,7 +99,7 @@ func TestCreateClaimsGatewaysAndProjectsConfiguration(t *testing.T) {
 }
 
 func TestCreateRefusesWhatGatewayServicesCannotOffer(t *testing.T) {
-	s, lbs, _ := newTestService(t)
+	s, lbs := newTestService(t)
 	for name, in := range map[string]*ec2.CreateVpcEndpointServiceConfigurationInput{
 		"network load balancer": {NetworkLoadBalancerArns: aws.StringSlice([]string{"arn:nlb"})},
 		"private dns":           {GatewayLoadBalancerArns: aws.StringSlice([]string{lbA}), PrivateDnsName: aws.String("x.example.com")},
@@ -134,7 +114,7 @@ func TestCreateRefusesWhatGatewayServicesCannotOffer(t *testing.T) {
 
 // A failed claim releases the claims taken before it and writes no service.
 func TestCreateReleasesClaimsWhenOneFails(t *testing.T) {
-	s, lbs, _ := newTestService(t)
+	s, lbs := newTestService(t)
 	lbs.fail[lbB] = awserrors.Errorf(awserrors.ErrorInvalidParameter, "Gateway Load Balancer '%s' is not active.", lbB)
 	_, err := s.CreateVpcEndpointServiceConfiguration(t.Context(), &ec2.CreateVpcEndpointServiceConfigurationInput{
 		GatewayLoadBalancerArns: aws.StringSlice([]string{lbA, lbB})}, owner)
@@ -146,7 +126,7 @@ func TestCreateReleasesClaimsWhenOneFails(t *testing.T) {
 }
 
 func TestSecondServiceForSameGatewayIsRefused(t *testing.T) {
-	s, _, _ := newTestService(t)
+	s, _ := newTestService(t)
 	create(t, s, lbA)
 	_, err := s.CreateVpcEndpointServiceConfiguration(t.Context(), &ec2.CreateVpcEndpointServiceConfigurationInput{
 		GatewayLoadBalancerArns: aws.StringSlice([]string{lbA})}, owner)
@@ -161,7 +141,7 @@ func connect(t *testing.T, s *ServiceImpl, serviceID, endpointID, state string) 
 }
 
 func TestDeleteKeepsServiceWithActiveConnections(t *testing.T) {
-	s, lbs, _ := newTestService(t)
+	s, lbs := newTestService(t)
 	id := aws.StringValue(create(t, s, lbA).ServiceId)
 	connect(t, s, id, "vpce-1", ConnectionPendingAcceptance)
 	out, err := s.DeleteVpcEndpointServiceConfigurations(t.Context(), &ec2.DeleteVpcEndpointServiceConfigurationsInput{ServiceIds: aws.StringSlice([]string{id})}, owner)
@@ -176,7 +156,7 @@ func TestDeleteKeepsServiceWithActiveConnections(t *testing.T) {
 }
 
 func TestDeleteRemovesServiceThenReleasesClaims(t *testing.T) {
-	s, lbs, _ := newTestService(t)
+	s, lbs := newTestService(t)
 	id := aws.StringValue(create(t, s, lbA, lbB).ServiceId)
 	connect(t, s, id, "vpce-1", ConnectionRejected)
 	out, err := s.DeleteVpcEndpointServiceConfigurations(t.Context(), &ec2.DeleteVpcEndpointServiceConfigurationsInput{
@@ -194,7 +174,7 @@ func TestDeleteRemovesServiceThenReleasesClaims(t *testing.T) {
 // A provider that rejects its consumers and deletes the service leaves each
 // connection, so each consumer endpoint stays rejected until it is deleted.
 func TestDeleteKeepsRejectedConnectionUntilConsumerDeletes(t *testing.T) {
-	s, _, _ := newTestService(t)
+	s, _ := newTestService(t)
 	id := aws.StringValue(create(t, s, lbA).ServiceId)
 	connect(t, s, id, "vpce-1", ConnectionAvailable)
 	connect(t, s, id, "vpce-2", ConnectionDeleting)
@@ -221,7 +201,7 @@ func TestDeleteKeepsRejectedConnectionUntilConsumerDeletes(t *testing.T) {
 // A load balancer that carries a live connection cannot leave its service:
 // its node would stop serving an endpoint that still shows available.
 func TestModifyKeepsALoadBalancerWithLiveConnections(t *testing.T) {
-	s, lbs, _ := newTestService(t)
+	s, lbs := newTestService(t)
 	id := aws.StringValue(create(t, s, lbA, lbB).ServiceId)
 	require.NoError(t, s.store.PutConnection(t.Context(), &ConnectionRecord{ServiceID: id, EndpointID: "vpce-1",
 		EndpointOwner: consumer, State: ConnectionAvailable, ConnectionID: "vpce-con-1", GatewayLoadBalancerArns: []string{lbA}}))
@@ -237,7 +217,7 @@ func TestModifyKeepsALoadBalancerWithLiveConnections(t *testing.T) {
 }
 
 func TestModifyMovesGatewaysAndKeepsOne(t *testing.T) {
-	s, lbs, _ := newTestService(t)
+	s, lbs := newTestService(t)
 	id := aws.StringValue(create(t, s, lbA).ServiceId)
 	_, err := s.ModifyVpcEndpointServiceConfiguration(t.Context(), &ec2.ModifyVpcEndpointServiceConfigurationInput{ServiceId: aws.String(id),
 		AddGatewayLoadBalancerArns: aws.StringSlice([]string{lbB}), RemoveGatewayLoadBalancerArns: aws.StringSlice([]string{lbA}),
@@ -259,7 +239,7 @@ func TestModifyMovesGatewaysAndKeepsOne(t *testing.T) {
 }
 
 func TestPermissionsAllowPrincipalsToSeeService(t *testing.T) {
-	s, _, _ := newTestService(t)
+	s, _ := newTestService(t)
 	id := aws.StringValue(create(t, s, lbA).ServiceId)
 	vis, err := s.VisibleServices(t.Context(), consumer, "", nil)
 	require.NoError(t, err)
@@ -309,7 +289,7 @@ func TestPermissionsAllowPrincipalsToSeeService(t *testing.T) {
 }
 
 func TestAcceptAndRejectMoveConnectionStates(t *testing.T) {
-	s, _, _ := newTestService(t)
+	s, _ := newTestService(t)
 	id := aws.StringValue(create(t, s, lbA).ServiceId)
 	connect(t, s, id, "vpce-1", ConnectionPendingAcceptance)
 	connect(t, s, id, "vpce-2", ConnectionRejected)
@@ -349,7 +329,7 @@ func TestAcceptAndRejectMoveConnectionStates(t *testing.T) {
 
 // A service-id filter reads the named services and still shows only the caller's own.
 func TestDescribeConnectionsByServiceID(t *testing.T) {
-	s, _, _ := newTestService(t)
+	s, _ := newTestService(t)
 	mine := aws.StringValue(create(t, s, lbA).ServiceId)
 	other := aws.StringValue(create(t, s, lbB).ServiceId)
 	connect(t, s, mine, "vpce-1", ConnectionAvailable)
@@ -376,7 +356,7 @@ func TestDescribeConnectionsByServiceID(t *testing.T) {
 }
 
 func TestDescribeFiltersByTag(t *testing.T) {
-	s, _, _ := newTestService(t)
+	s, _ := newTestService(t)
 	out, err := s.CreateVpcEndpointServiceConfiguration(t.Context(), &ec2.CreateVpcEndpointServiceConfigurationInput{
 		GatewayLoadBalancerArns: aws.StringSlice([]string{lbA}),
 		TagSpecifications: []*ec2.TagSpecification{{ResourceType: aws.String("vpc-endpoint-service"),
@@ -393,7 +373,7 @@ func TestDescribeFiltersByTag(t *testing.T) {
 // A create whose claims took past the publish budget writes no service and
 // releases its claims, because another create may now take them.
 func TestCreateService_SlowClaimsPublishNothing(t *testing.T) {
-	s, lbs, _ := newTestService(t)
+	s, lbs := newTestService(t)
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	s.now = func() time.Time {
 		at = at.Add(claimPublishBudget)
@@ -411,7 +391,7 @@ func TestCreateService_SlowClaimsPublishNothing(t *testing.T) {
 // A create retried with its ClientToken after a lost reply returns the
 // service the first request wrote; a changed request with the token fails.
 func TestCreateService_ClientTokenReplay(t *testing.T) {
-	s, lbs, _ := newTestService(t)
+	s, lbs := newTestService(t)
 	in := &ec2.CreateVpcEndpointServiceConfigurationInput{GatewayLoadBalancerArns: aws.StringSlice([]string{lbA}), ClientToken: aws.String("tok-1")}
 	first, err := s.CreateVpcEndpointServiceConfiguration(t.Context(), in, owner)
 	require.NoError(t, err)

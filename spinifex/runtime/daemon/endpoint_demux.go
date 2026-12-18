@@ -37,19 +37,15 @@ func (d *Daemon) endpointIntent(ctx context.Context) (vm.EndpointIntent, error) 
 	if len(in.Subnets) == 0 {
 		return in, nil
 	}
-	in.Entries = d.endpointEntries(ctx)
+	in.Entries = d.endpointEntries()
 	return in, nil
 }
 
-// endpointEntries lists the gate addresses the demux matches: while level 2
-// holds, the gossiped derivation vpcd's capture uses, else this node's view.
-func (d *Daemon) endpointEntries(ctx context.Context) []netip.AddrPort {
-	mgmt := d.mgmtBridgeIP
-	if prefixListGossiped(d.featureGate)(ctx) {
-		mgmt = ""
-	}
+// endpointEntries lists the gate addresses the demux matches: the gossiped
+// derivation vpcd's capture uses.
+func (d *Daemon) endpointEntries() []netip.AddrPort {
 	var out []netip.AddrPort
-	for _, e := range prefixlist.Entries(d.clusterConfig, mgmt) {
+	for _, e := range prefixlist.Entries(d.clusterConfig, "") {
 		out = append(out, netip.AddrPortFrom(e.Addr, e.GatePort))
 	}
 	return out

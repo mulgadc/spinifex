@@ -41,9 +41,6 @@ on:
       max_parallel:
         description: "Matrix cells at once (blank = the E2E_NIGHTLY_MAX_PARALLEL variable, else 8)."
         required: false
-      nlb_realization:
-        description: "Network load balancer realization (blank = the default). ovn builds NLBs from OVN rows with no system VM, and multi-node cells then run only the lb suite."
-        required: false
 
 permissions:
   contents: read
@@ -151,7 +148,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.select.outputs.cells) }}
     runs-on: [self-hosted, "${{ matrix.runner }}"]
-    timeout-minutes: ${{ (inputs.nlb_realization == 'ovn' && 90) || matrix.timeout_minutes || 50 }}
+    timeout-minutes: ${{ matrix.timeout_minutes || 50 }}
     env:
       TOFU_LOG: /tmp/e2e-nightly-cell-${{ matrix.cell }}-${{ github.run_id }}.log
       ARTIFACT_DIR: /tmp/spinifex-e2e-nightly-cell-${{ matrix.cell }}-${{ github.run_id }}
@@ -285,51 +282,6 @@ jobs:
             "${RUNNER_TEMP}/spinifex-distro.tar.gz" \
             --test-tar "${RUNNER_TEMP}/spinifex-tests.tar"
 
-      # Adds [nodes.<name>.elbv2] nlb_realization = "ovn" for every node table on
-      # every node, restarts the daemon to read it, and records the OVN versions.
-      - name: Enable the OVN network load balancer realization
-        if: inputs.nlb_realization == 'ovn'
-        working-directory: mulga/scripts/tofu-cluster
-        run: |
-          set -euo pipefail
-          INVENTORY=$(tofu output -json inventory)
-          SSH_KEY=$(echo "$INVENTORY" | jq -r '.ssh_key_path'); SSH_KEY="${SSH_KEY/#\~/$HOME}"
-          NODE_COUNT=$(echo "$INVENTORY" | jq -e '.nodes | length')
-          SSH_OPTS=(-o StrictHostKeyChecking=no -o BatchMode=yes -i "$SSH_KEY")
-          for i in $(seq 0 $((NODE_COUNT - 1))); do
-            IP=$(echo "$INVENTORY" | jq -r ".nodes[$i].wan_ip")
-            ssh "${SSH_OPTS[@]}" "tf-user@${IP}" 'sudo python3 -' <<'PY'
-          import re
-          p = '/etc/spinifex/spinifex.toml'
-          s = open(p).read()
-          names = sorted(set(re.findall(r'^\[nodes\.([A-Za-z0-9_-]+)\]\s*$', s, re.M)))
-          if not names:
-              raise SystemExit('no [nodes.<name>] table in ' + p)
-          for n in names:
-              h = '[nodes.%s.elbv2]' % n
-              if h not in s:
-                  s = s.rstrip('\n') + '\n\n' + h + '\nnlb_realization = "ovn"\n'
-          open(p, 'w').write(s)
-          print('nlb_realization = ovn for', ' '.join(names))
-          PY
-            ssh "${SSH_OPTS[@]}" "tf-user@${IP}" 'sudo systemctl restart spinifex-daemon.service'
-          done
-          for i in $(seq 0 $((NODE_COUNT - 1))); do
-            IP=$(echo "$INVENTORY" | jq -r ".nodes[$i].wan_ip")
-            ok=""
-            for _ in $(seq 1 30); do
-              if [ "$(curl -skf "https://${IP}:4432/health" | jq -r '.service_health.awsgw' 2>/dev/null)" = ok ]; then ok=1; break; fi
-              sleep 5
-            done
-            [ -n "$ok" ] || { echo "::error::node ${IP}: awsgw not ok after the daemon restart"; exit 1; }
-            echo "::group::OVN versions on ${IP}"
-            ssh "${SSH_OPTS[@]}" "tf-user@${IP}" \
-              'ovn-nbctl --version | head -2; ovn-controller --version | head -1;
-               for s in /var/run/ovn/ovnnb_db.sock /run/ovn/ovnnb_db.sock; do
-                 [ -S "$s" ] && echo "NB schema: $(sudo ovsdb-client get-schema-version unix:$s OVN_Northbound)"; done; true' || true
-            echo "::endgroup::"
-          done
-
       # A plain cell proves the installer moved the WAN NIC onto br-wan on every node.
       - name: Assert the installer created br-wan
         if: matrix.wan == 'plain'
@@ -459,8 +411,6 @@ jobs:
       - name: Run Multi Node E2E
         if: matrix.topo == 'real-multi' && matrix.suite == '' && matrix.extra == ''
         working-directory: mulga/scripts/tofu-cluster
-        env:
-          NLB_REALIZATION: ${{ inputs.nlb_realization }}
         run: |
           set -euo pipefail
           # See the single-node step: same subset guard, multi-node set.
@@ -479,21 +429,18 @@ jobs:
             NODES_CSV="${NODES_CSV:+$NODES_CSV,}$ip"
           done
 
-          SUITES="${E2E_SUITES_NIGHTLY_MULTI}"
           SUITE_TMOS=""
-          for s in ${SUITES}; do SUITE_TMOS="${SUITE_TMOS}${s}:$(e2e_suite_timeout "${s}") "; done
-          if [ "${NLB_REALIZATION:-}" = "ovn" ]; then SUITES="lb"; SUITE_TMOS="lb:60m"; fi
+          for s in ${E2E_SUITES_NIGHTLY_MULTI}; do SUITE_TMOS="${SUITE_TMOS}${s}:$(e2e_suite_timeout "${s}") "; done
 
           ssh -tt -o StrictHostKeyChecking=no -i "$SSH_KEY" tf-user@${NODE1_IP} \
             "set -u; mkdir -p '${ARTIFACT_DIR}'; cd \$HOME/e2e-tests/_bin; FAIL=0; \
-             for SUITE in ${SUITES}; do \
+             for SUITE in ${E2E_SUITES_NIGHTLY_MULTI}; do \
                echo \"::group::suite \$SUITE\"; \
                date -u +%Y-%m-%dT%H:%M:%SZ > '${ARTIFACT_DIR}/test-'\$SUITE'.start'; \
                TMO=30m; for kv in ${SUITE_TMOS}; do case \$kv in \$SUITE:*) TMO=\${kv#*:} ;; esac; done; \
                GITHUB_ACTIONS=true FORCE_COLOR=1 SPINIFEX_E2E=1 SPINIFEX_MODE=multinode SPINIFEX_EXPECT_IPSEC=${SPX_IPSEC:+1} \
                  SPINIFEX_NODES='${NODES_CSV}' SPINIFEX_NODE_IPS='${NODES_CSV}' \
                  SPINIFEX_SSH_USER=tf-user SPINIFEX_SSH_KEY=\$HOME/.ssh/tf-user-ap-southeast-2 \
-                 SPINIFEX_E2E_NLB_REALIZATION='${NLB_REALIZATION:-}' \
                  ARTIFACT_DIR='${ARTIFACT_DIR}' \
                  ./\$SUITE.test -test.v -test.timeout=\$TMO \
                  2>&1 | tee '${ARTIFACT_DIR}/test-'\$SUITE'.log'; \

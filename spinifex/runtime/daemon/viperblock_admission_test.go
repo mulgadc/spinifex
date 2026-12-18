@@ -61,6 +61,7 @@ func TestRunInstancesRefusedWhenViperblockMemoryIsFull(t *testing.T) {
 }
 
 func TestExportCount(t *testing.T) {
+	t.Parallel()
 	// A 37.65 GiB limit less its 5% margin is 36,626 MiB: 47 root volumes at 768 MiB.
 	limit := int64(251 * 1024 * 15 / 100)
 	assert.Equal(t, 47, exportCount(100, limit, 0, 0, 0, 768), "an empty node fits 47")
@@ -75,6 +76,7 @@ func TestExportCount(t *testing.T) {
 }
 
 func TestParseCgroupMiB(t *testing.T) {
+	t.Parallel()
 	v, ok := parseCgroupMiB("40536432640\n")
 	assert.True(t, ok)
 	assert.Equal(t, int64(38658), v)
@@ -102,6 +104,7 @@ func gatedRM(t *testing.T, room int) (*ResourceManager, *ec2.InstanceTypeInfo) {
 }
 
 func TestViperblockGateNamesItselfAndRefusesAtTheLimit(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 0)
 	n, gate := rm.admit(micro, 1)
 	assert.Equal(t, 0, n)
@@ -110,6 +113,7 @@ func TestViperblockGateNamesItselfAndRefusesAtTheLimit(t *testing.T) {
 }
 
 func TestViperblockGateAdmitsOneOfTwoConcurrentLaunchesForTheLastSlot(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 1)
 	var ok, refused atomic.Int32
 	var wg sync.WaitGroup
@@ -131,6 +135,7 @@ func TestViperblockGateAdmitsOneOfTwoConcurrentLaunchesForTheLastSlot(t *testing
 // working set put memory.current above the roots' charge. Admitted launches that have
 // not opened yet must still be debited, so two launches cannot share one last slot.
 func TestViperblockGateDebitsPendingLaunchesWhenTheReadingBinds(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 20)
 	limit, _, _ := rm.readViperblockMem()
 	budget := limit - limit*exportMarginPct/100
@@ -149,6 +154,7 @@ func TestViperblockGateDebitsPendingLaunchesWhenTheReadingBinds(t *testing.T) {
 }
 
 func TestViperblockGateExpiresPendingOnceTheReadingCanShowIt(t *testing.T) {
+	t.Parallel()
 	rm, _ := gatedRM(t, 20)
 	now := time.Now()
 	rm.exportAdmitted(now.Add(-exportPending - time.Minute))
@@ -160,6 +166,7 @@ func TestViperblockGateExpiresPendingOnceTheReadingCanShowIt(t *testing.T) {
 // A release cannot tell which launch it belongs to, so it leaves pending charges alone:
 // terminating an established guest must not free the slot of a launch still opening.
 func TestViperblockGateKeepsPendingChargesAcrossAnUnrelatedRelease(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 20)
 	limit, _, _ := rm.readViperblockMem()
 	budget := limit - limit*exportMarginPct/100
@@ -174,6 +181,7 @@ func TestViperblockGateKeepsPendingChargesAcrossAnUnrelatedRelease(t *testing.T)
 // The live-memory clamp must not return before the viperblock gate: a request that host
 // memory cuts to a positive count is still cut by viperblock.
 func TestViperblockGateAppliesAfterTheLiveMemoryClamp(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 3)
 	rm.readMemAvailableGB = func() (float64, bool) { return 2 + 5*1.75 + 0.1, true } // host memory for 5
 	n, gate := rm.admit(micro, 10)
@@ -220,6 +228,7 @@ func TestViperblockGateDropsAndRejoinsTheQueueSubscription(t *testing.T) {
 }
 
 func TestViperblockGateNeverRefusesAnAdoptedGuest(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 0)
 	require.NoError(t, rm.allocateAdopted(micro), "a guest restored on startup is counted, not refused")
 	assert.Equal(t, 21, rm.exports)
@@ -228,6 +237,7 @@ func TestViperblockGateNeverRefusesAnAdoptedGuest(t *testing.T) {
 // A daemon restart adopts guests whose exports are already in memory.current. Charging them
 // as pending too would count them twice and refuse launches a node has room for.
 func TestViperblockGateDoesNotChargeAnAdoptedExportAsPending(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 20)
 	limit, _, _ := rm.readViperblockMem()
 	// After a restart, 10 adopted guests' exports are in the reading.
@@ -240,6 +250,7 @@ func TestViperblockGateDoesNotChargeAnAdoptedExportAsPending(t *testing.T) {
 }
 
 func TestViperblockGateReopensWhenAVolumeCloses(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 0)
 	require.Equal(t, 0, rm.CanAllocate(micro, 1))
 	rm.deallocate(micro)
@@ -261,6 +272,7 @@ func TestViperblockGateReopensWhenAVolumeCloses(t *testing.T) {
 }
 
 func TestViperblockGateRefusesAReservationLaunchAtTheLimit(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 0)
 	rm.reservations["cr-1"] = &capacityReservation{AccountID: "111122223333", InstanceType: "t3.micro",
 		TotalInstanceCount: 1, VCPUPerInstance: 2, MemGBPerInstance: 1.75}
@@ -270,6 +282,7 @@ func TestViperblockGateRefusesAReservationLaunchAtTheLimit(t *testing.T) {
 }
 
 func TestViperblockGateIsOpenWithoutACgroup(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 0)
 	rm.readViperblockMem = func() (int64, int64, bool) { return 0, 0, false }
 	assert.Equal(t, 1, rm.CanAllocate(micro, 1), "a node with no viperblock cgroup has no export limit")
@@ -297,6 +310,7 @@ func TestStartInstancesRefusedWhenViperblockMemoryIsFull(t *testing.T) {
 // The scheduler places launches from the node's census, so a full node must report no
 // room there, or it keeps being chosen and refuses each launch at allocate.
 func TestViperblockGateClampsTheCensusTheSchedulerReads(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 0)
 	rm.instanceTypes = map[string]*ec2.InstanceTypeInfo{"t3.micro": micro}
 	_, _, _, _, _, _, caps := rm.GetResourceStats()
@@ -314,6 +328,7 @@ func TestViperblockGateClampsTheCensusTheSchedulerReads(t *testing.T) {
 // A publish that is not a launch's own (a hot attach, an extra volume, a repeat publish of
 // an open export) must leave every pending launch charge in place.
 func TestVolumeMounterPublishLeavesPendingChargesAlone(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 20)
 	require.NoError(t, rm.allocate(micro))
 	require.NoError(t, rm.allocate(micro))
@@ -344,6 +359,7 @@ func (p publishingProvider) UnpublishVolume(ctx context.Context, req ebsprovider
 // A guest restored on startup already holds its CPU, memory and export here: a node
 // whose budget is full must count it, never refuse it.
 func TestAdoptedGuestIsCountedWhenTheBudgetIsFull(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 0)
 	rm.hostVCPU = rm.allocatedVCPU + rm.reservedVCPU
 	rm.readMemAvailableGB = func() (float64, bool) { return 0, true }

@@ -72,6 +72,7 @@ func TestAdvertisedFeatureLevel_FollowsLocalVpcd(t *testing.T) {
 }
 
 func TestAdvertisedFeatureLevel_NoNATSHoldsBelow(t *testing.T) {
+	t.Parallel()
 	d := &Daemon{node: "n1"}
 	assert.Equal(t, featurelevel.GatewayEndpoints-1, d.advertisedFeatureLevel())
 }

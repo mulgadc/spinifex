@@ -124,6 +124,7 @@ func (f *uefiReaperFixture) createImage(t *testing.T, instanceID string) ebsmeta
 // for the store reaper: terminating the instance an image was made from
 // deletes the instance's store and never the copy the image boots from.
 func TestS7_TerminatingAnImagedInstanceLeavesItsImagesStore(t *testing.T) {
+	t.Parallel()
 	f := newUEFIReaperFixture(t)
 	fw := uefistore.FirmwareIdentity{Arch: "x86_64", VarsSize: imageTestVarsSize, CodeSHA256: "code"}
 	f.writeInstance(t, imageTestInstance, vm.StateRunning)
@@ -155,6 +156,7 @@ func TestS7_TerminatingAnImagedInstanceLeavesItsImagesStore(t *testing.T) {
 // ADR-0003:S7 for a launch seeded from an image: when it fails, the store
 // reaper deletes the instance's seeded store and never the image's object.
 func TestS7_AFailedRunInstancesFromAnImageLeavesTheImagesStore(t *testing.T) {
+	t.Parallel()
 	f := newUEFIReaperFixture(t)
 	fw := nodeFirmware(t)
 	const imageID = "ami-0123456789abcdef0"

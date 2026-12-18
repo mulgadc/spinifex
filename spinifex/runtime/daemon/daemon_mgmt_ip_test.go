@@ -1185,6 +1185,7 @@ func TestMgmtIPAllocator_ReleaseDropsLocalOnForeignHolderAndKVFailure(t *testing
 // A CAS retry that sees the conflicting entry gone must report its own
 // result, not the refusal left by the earlier attempt.
 func TestMgmtIPAllocator_AllocMutate_RetryClearsEarlierConflict(t *testing.T) {
+	t.Parallel()
 	a, err := NewMgmtIPAllocator("10.30.8.1")
 	if err != nil {
 		t.Fatal(err)

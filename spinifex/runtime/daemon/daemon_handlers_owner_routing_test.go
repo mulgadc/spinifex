@@ -192,6 +192,7 @@ func ownerRoutingDaemon(t *testing.T, url string, stopped *vmmock.StateStore) *D
 }
 
 func TestModifyInstanceMetadataOptions_NonOwnerReceivesQueueOwnerAnswers(t *testing.T) {
+	t.Parallel()
 	const id = "i-or-multinode"
 	ns, gateway := testutil.StartTestNATS(t)
 	stopped := vmmock.New()
@@ -312,6 +313,7 @@ func TestS9_N1DispatchRejectsNewVariantsWithoutWriting(t *testing.T) {
 }
 
 func TestModifyInstanceMetadataOptions_NoOwnerAppliesToRealStoppedRecord(t *testing.T) {
+	t.Parallel()
 	const id = "i-or-stopped-real"
 	ns, gateway := testutil.StartTestNATS(t)
 	stopped := vmmock.New()
@@ -360,6 +362,7 @@ func TestOwnerDispatch_RejectsOtherAccountWithoutWriting(t *testing.T) {
 }
 
 func TestModifyInstanceAttribute_DisableApiTerminationRoutedToOwner(t *testing.T) {
+	t.Parallel()
 	const id = "i-or-termroute"
 	ns, gateway := testutil.StartTestNATS(t)
 	stopped := vmmock.New()

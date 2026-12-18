@@ -286,8 +286,14 @@ func historyKey(account, region, name string) string {
 	return historyPrefix(account, region) + segmentedName(name)
 }
 
-func versionKey(account, region, name, id string) string {
-	return "v." + account + "." + region + "." + segmentedName(name) + "." + id
+// versionKey returns the key of one version record. It holds no part of the
+// parameter name: the history lists the ID of every version it retains, so
+// nothing needs to find a version from its name. Without the name there is no
+// hash to collide and the key stays short. The cost is that a record a crash
+// leaves behind cannot be traced to its parameter; nothing resolves it either,
+// so it is a leak rather than a fault.
+func versionKey(account, region, id string) string {
+	return "v." + account + "." + region + "." + id
 }
 
 func (s *Store) now() time.Time {
@@ -303,7 +309,7 @@ func (s *Store) now() time.Time {
 // pointing nowhere.
 func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 	id := rand.Text()
-	vk := versionKey(req.Account, req.Region, req.Name, id)
+	vk := versionKey(req.Account, req.Region, id)
 	var (
 		written Parameter
 		dropped []versionRef
@@ -340,7 +346,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 		return Parameter{}, storeErr(err)
 	}
 	for _, ref := range dropped {
-		s.discard(ctx, versionKey(req.Account, req.Region, req.Name, ref.ID))
+		s.discard(ctx, versionKey(req.Account, req.Region, ref.ID))
 	}
 	return written, nil
 }
@@ -377,7 +383,7 @@ func (s *Store) nextVersion(ctx context.Context, req PutRequest, h *history) (Pa
 	latest := h.Versions[len(h.Versions)-1]
 	// Leader read: a lagging replica may not hold a record the history already
 	// names.
-	prev, _, err := s.versions.LeaderGet(ctx, versionKey(req.Account, req.Region, req.Name, latest.ID))
+	prev, _, err := s.versions.LeaderGet(ctx, versionKey(req.Account, req.Region, latest.ID))
 	if err != nil {
 		return Parameter{}, fmt.Errorf("%w: read version %d: %w", ErrUnavailable, latest.Version, err)
 	}
@@ -427,7 +433,7 @@ func (s *Store) Get(ctx context.Context, account, region, name string, sel Selec
 	if !ok {
 		return Parameter{}, ErrParameterVersionNotFound
 	}
-	p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, name, ref.ID))
+	p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, ref.ID))
 	if errors.Is(err, kvstore.ErrNotFound) {
 		if sel == (Selector{}) {
 			return Parameter{}, ErrParameterNotFound
@@ -453,7 +459,7 @@ func (s *Store) History(ctx context.Context, account, region, name string) ([]Pa
 	}
 	out := make([]Parameter, 0, len(h.Versions))
 	for _, ref := range h.Versions {
-		p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, name, ref.ID))
+		p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, ref.ID))
 		if errors.Is(err, kvstore.ErrNotFound) {
 			continue
 		}
@@ -491,7 +497,7 @@ func (s *Store) ListPath(ctx context.Context, account, region, path string, recu
 		if !ok {
 			continue
 		}
-		p, _, err := s.versions.Get(ctx, versionKey(account, region, h.Name, ref.ID))
+		p, _, err := s.versions.Get(ctx, versionKey(account, region, ref.ID))
 		if errors.Is(err, kvstore.ErrNotFound) {
 			continue
 		}
@@ -516,7 +522,7 @@ func (s *Store) Delete(ctx context.Context, account, region, name string) error 
 		return ErrParameterNotFound
 	}
 	for _, ref := range h.Versions {
-		s.discard(ctx, versionKey(account, region, name, ref.ID))
+		s.discard(ctx, versionKey(account, region, ref.ID))
 	}
 	return nil
 }

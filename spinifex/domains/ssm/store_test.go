@@ -89,7 +89,9 @@ func TestPutAndGet(t *testing.T) {
 	// One history and one version record, both under the account and Region so
 	// a listing can scope by prefix.
 	assert.Equal(t, []string{"p.111122223333.ap-southeast-2." + segmentedName("/app/db/host")}, f.keys(t, "p."))
-	assert.Len(t, f.keys(t, "v.111122223333.ap-southeast-2."+segmentedName("/app/db/host")+"."), 1)
+	vks := f.keys(t, "v.111122223333.ap-southeast-2.")
+	require.Len(t, vks, 1)
+	assert.Len(t, strings.Split(vks[0], "."), 4, "a version key holds no part of the name")
 
 	got, err := f.get("/app/db/host", Selector{})
 	require.NoError(t, err)

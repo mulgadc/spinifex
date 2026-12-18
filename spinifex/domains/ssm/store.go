@@ -5,6 +5,7 @@ package ssm
 import (
 	"cmp"
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -272,14 +274,27 @@ func (h *history) find(sel Selector) (versionRef, bool) {
 type Store struct {
 	histories *kvstore.Store[history]
 	versions  *kvstore.Store[Parameter]
+	// aead seals SecureString values under the deployment master key. Every
+	// Store over the bucket must hold the same key, or a reader gets
+	// ErrValueUndecryptable for what another wrote, so Open refuses to run
+	// without one, as acm.NewStore does.
+	aead cipher.AEAD
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
 
 // Open opens or creates the bucket, refusing one that could lose records.
 // Parameters cannot be reconstructed, so a bucket that goes missing is an
-// error rather than one recreated empty.
-func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
+// error rather than one recreated empty. masterKey is the 32-byte deployment
+// key SecureString values are sealed under; Open refuses to run without it.
+func Open(ctx context.Context, js jetstream.JetStream, masterKey []byte) (*Store, error) {
+	if len(masterKey) == 0 {
+		return nil, errors.New("ssm store requires a master key to encrypt SecureString values at rest; none provided")
+	}
+	aead, err := masterkey.NewAEAD(masterKey)
+	if err != nil {
+		return nil, err
+	}
 	const description = "SSM parameters and their versions"
 	kv, err := kvstore.GetOrCreateBucketWithOptions(ctx, js, kvstore.BucketOptions{
 		Name:        Bucket,
@@ -299,7 +314,7 @@ func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 		Attempts:    createAttempts,
 		Exhausted:   func(string, int) error { return ErrTooManyUpdates },
 	})
-	return &Store{histories: kvstore.On[history](b), versions: kvstore.On[Parameter](b)}, nil
+	return &Store{histories: kvstore.On[history](b), versions: kvstore.On[Parameter](b), aead: aead}, nil
 }
 
 // segmentedName encodes a parameter name in the segmented key layout: one KV
@@ -404,6 +419,9 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 		if err != nil {
 			return false, err
 		}
+		if err := s.seal(req.Account, req.Region, &next); err != nil {
+			return false, err
+		}
 		if len(h.Versions) >= maxParameterVersions {
 			if len(h.Versions[0].Labels) > 0 {
 				return false, ErrParameterMaxVersionLimitExceeded
@@ -463,6 +481,9 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 		}
 		next.DataType = cmp.Or(next.DataType, "text")
 		next.Tier = cmp.Or(next.Tier, "Standard")
+		if next.Type == TypeSecureString {
+			next.KeyID = cmp.Or(next.KeyID, defaultKeyID)
+		}
 		return next, matchAllowedPattern(next.AllowedPattern, next.Value)
 	}
 	if !req.Overwrite {

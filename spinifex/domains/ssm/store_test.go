@@ -1,6 +1,7 @@
 package ssm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -34,7 +35,7 @@ func newFixture(t *testing.T) *fixture {
 	clustersize.DeclareForTest(t, 1)
 	_, _, js := testutil.StartTestJetStream(t)
 	ctx := context.Background()
-	s, err := Open(ctx, js)
+	s, err := Open(ctx, js, testMasterKey)
 	require.NoError(t, err)
 	kv, err := js.KeyValue(ctx, Bucket)
 	require.NoError(t, err)
@@ -370,7 +371,7 @@ func TestOpenRefusesNonDurableBucket(t *testing.T) {
 			_, _, js := testutil.StartTestJetStream(t)
 			_, err := js.CreateKeyValue(ctx, cfg)
 			require.NoError(t, err)
-			_, err = Open(ctx, js)
+			_, err = Open(ctx, js, testMasterKey)
 			assert.Error(t, err, "opened a bucket that can lose records")
 		})
 	}
@@ -577,4 +578,82 @@ func TestInvalidTagsWriteNothing(t *testing.T) {
 	tags, err := f.store.ListTags(ctx, acct, region, "/app/db")
 	require.NoError(t, err)
 	assert.Empty(t, tags)
+}
+
+var testMasterKey = bytes.Repeat([]byte{7}, 32)
+
+func TestOpenRefusesMissingMasterKey(t *testing.T) {
+	clustersize.DeclareForTest(t, 1)
+	_, _, js := testutil.StartTestJetStream(t)
+	_, err := Open(context.Background(), js, nil)
+	assert.Error(t, err)
+	_, err = Open(context.Background(), js, []byte("short"))
+	assert.Error(t, err)
+}
+
+func TestSecureStringIsEncryptedAtRest(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	secret := "hunter2-correct-horse"
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/app/db/password", Type: TypeSecureString, Value: secret})
+	require.NoError(t, err)
+	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/app/db/password", Type: TypeSecureString, Value: "rotated-" + secret, Overwrite: true})
+	require.NoError(t, err)
+
+	for _, k := range f.keys(t, "") {
+		e, err := f.kv.Get(ctx, k)
+		require.NoError(t, err)
+		assert.NotContains(t, string(e.Value()), secret, "key %s holds the plaintext", k)
+	}
+
+	p, err := f.store.Get(ctx, acct, region, "/app/db/password", Selector{Version: 1})
+	require.NoError(t, err)
+	assert.NotEqual(t, secret, p.Value, "a read without decryption returns the ciphertext")
+	assert.Equal(t, defaultKeyID, p.KeyID)
+	p, err = f.store.Decrypt(acct, region, p)
+	require.NoError(t, err)
+	assert.Equal(t, secret, p.Value)
+
+	latest, err := f.store.Get(ctx, acct, region, "/app/db/password", Selector{})
+	require.NoError(t, err)
+	latest, err = f.store.Decrypt(acct, region, latest)
+	require.NoError(t, err)
+	assert.Equal(t, "rotated-"+secret, latest.Value)
+	assert.Equal(t, defaultKeyID, latest.KeyID, "an overwrite keeps the key")
+}
+
+func TestSecureStringOpensOnlyForItsOwnParameter(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/a", Type: TypeSecureString, Value: "s"})
+	require.NoError(t, err)
+	p, err := f.store.Get(ctx, acct, region, "/a", Selector{})
+	require.NoError(t, err)
+
+	moved := p
+	moved.Name = "/b"
+	_, err = f.store.Decrypt(acct, region, moved)
+	assert.ErrorIs(t, err, ErrValueUndecryptable, "another parameter's name")
+	_, err = f.store.Decrypt("444455556666", region, p)
+	assert.ErrorIs(t, err, ErrValueUndecryptable, "another account")
+	_, err = f.store.Decrypt(acct, "us-east-1", p)
+	assert.ErrorIs(t, err, ErrValueUndecryptable, "another region")
+
+	noSlash := p
+	noSlash.Name = "a"
+	got, err := f.store.Decrypt(acct, region, noSlash)
+	require.NoError(t, err, "a root name opens with and without its slash")
+	assert.Equal(t, "s", got.Value)
+}
+
+func TestPlainStringIsNotEncrypted(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "/app/host", "db.internal")
+	p, err := f.store.Get(context.Background(), acct, region, "/app/host", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, "db.internal", p.Value)
+	assert.Empty(t, p.KeyID)
+	same, err := f.store.Decrypt(acct, region, p)
+	require.NoError(t, err)
+	assert.Equal(t, p, same)
 }

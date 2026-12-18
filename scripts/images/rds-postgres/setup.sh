@@ -44,6 +44,23 @@ grep -q '^auto_setup="no"' /etc/conf.d/postgresql || {
     exit 1
 }
 
+# Mark the allow-listed extensions trusted, so a role with CREATE on a database,
+# such as the master on its own database, can create them as on RDS. pgvector
+# ships untrusted; a missing control file fails the build instead of the create.
+# BEGIN trusted-extensions
+PG_EXTENSION_DIR="${PG_EXTENSION_DIR:-/usr/share/postgresql18/extension}"
+TRUSTED_EXTENSIONS="vector"
+for ext in ${TRUSTED_EXTENSIONS}; do
+    control="${PG_EXTENSION_DIR}/${ext}.control"
+    [ -f "${control}" ] || {
+        echo "[rds-postgres-setup] ${control} is missing"
+        exit 1
+    }
+    sed -i '/^[[:space:]]*trusted[[:space:]]*=/d' "${control}"
+    printf 'trusted = true\n' >> "${control}"
+done
+# END trusted-extensions
+
 # Bind /dev/console to the serial port so userspace boot output reaches the
 # serial console the orchestrator captures host-side. Linux makes the last
 # console= the controlling one, and stock Alpine lists tty0 last, so reorder.

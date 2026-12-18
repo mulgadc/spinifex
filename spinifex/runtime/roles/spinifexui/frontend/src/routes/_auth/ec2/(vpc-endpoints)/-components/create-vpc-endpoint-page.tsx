@@ -385,7 +385,7 @@ export function CreateVpcEndpointPage({ onClose }: CreateVpcEndpointPageProps) {
   )
 }
 
-function buildCreateGwlbEndpointCommands(
+export function buildCreateGwlbEndpointCommands(
   values: DeepPartialSkipArrayKey<CreateVpcEndpointFormData>,
 ): CliCommand[] {
   const tagName = values.name?.trim()
@@ -405,7 +405,9 @@ function buildCreateGwlbEndpointCommands(
         ),
         ...commandFlag(
           "\\\n  --service-name",
-          cliPlaceholder(values.serviceName?.trim() ?? "", "ServiceName"),
+          values.serviceName?.trim()
+            ? shellSingleQuote(values.serviceName.trim())
+            : "<ServiceName>",
         ),
         ...commandFlag(
           "\\\n  --subnet-ids",

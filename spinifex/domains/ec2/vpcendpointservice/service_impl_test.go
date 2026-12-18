@@ -347,6 +347,34 @@ func TestAcceptAndRejectMoveConnectionStates(t *testing.T) {
 	requireCode(t, err, awserrors.ErrorInvalidVpcEndpointServiceIdNotFound)
 }
 
+// A service-id filter reads the named services and still shows only the caller's own.
+func TestDescribeConnectionsByServiceID(t *testing.T) {
+	s, _, _ := newTestService(t)
+	mine := aws.StringValue(create(t, s, lbA).ServiceId)
+	other := aws.StringValue(create(t, s, lbB).ServiceId)
+	connect(t, s, mine, "vpce-1", ConnectionAvailable)
+	connect(t, s, other, "vpce-2", ConnectionAvailable)
+	_, err := s.store.UpdateService(t.Context(), other, func(r *ServiceRecord) (bool, error) {
+		r.AccountID = consumer
+		return true, nil
+	})
+	require.NoError(t, err)
+
+	byID := func(ids ...string) []string {
+		out, err := s.DescribeVpcEndpointConnections(t.Context(), &ec2.DescribeVpcEndpointConnectionsInput{
+			Filters: []*ec2.Filter{{Name: aws.String("service-id"), Values: aws.StringSlice(ids)}}}, owner)
+		require.NoError(t, err)
+		var got []string
+		for _, c := range out.VpcEndpointConnections {
+			got = append(got, aws.StringValue(c.VpcEndpointId))
+		}
+		return got
+	}
+	assert.Equal(t, []string{"vpce-1"}, byID(mine))
+	assert.Empty(t, byID(other))
+	assert.Equal(t, []string{"vpce-1"}, byID(mine, other, "vpce-svc-missing"))
+}
+
 func TestDescribeFiltersByTag(t *testing.T) {
 	s, _, _ := newTestService(t)
 	out, err := s.CreateVpcEndpointServiceConfiguration(t.Context(), &ec2.CreateVpcEndpointServiceConfigurationInput{

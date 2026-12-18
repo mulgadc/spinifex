@@ -3,6 +3,7 @@ import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { partsToText } from "@/components/cli-command-panel"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
 const { sdk } = vi.hoisted(() => {
@@ -38,7 +39,10 @@ import {
   ec2VpcsQueryOptions,
 } from "@/queries/ec2"
 
-import { CreateVpcEndpointPage } from "./create-vpc-endpoint-page"
+import {
+  buildCreateGwlbEndpointCommands,
+  CreateVpcEndpointPage,
+} from "./create-vpc-endpoint-page"
 
 const S3 = "com.amazonaws.ap-southeast-2.s3"
 
@@ -434,5 +438,17 @@ describe("CreateVpcEndpointPage", () => {
         screen.getByRole("button", { name: "Create endpoint" }),
       ).toBeDisabled()
     })
+  })
+
+  it("quotes the service name in the copied GWLB command", () => {
+    const text = partsToText(
+      buildCreateGwlbEndpointCommands({
+        vpcId: "vpc-1",
+        serviceName: "com.amazonaws.vpce.x;y",
+        subnetId: "subnet-1",
+      }),
+    )
+
+    expect(text).toContain("--service-name 'com.amazonaws.vpce.x;y'")
   })
 })

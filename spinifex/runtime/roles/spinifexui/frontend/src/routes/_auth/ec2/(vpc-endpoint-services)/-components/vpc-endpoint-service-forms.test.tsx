@@ -2,6 +2,7 @@ import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
 
+import { partsToText } from "@/components/cli-command-panel"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
 const { sdk } = vi.hoisted(() => {
@@ -33,7 +34,10 @@ vi.mock("@tanstack/react-router", async (importOriginal) => {
 
 import { elbv2LoadBalancersQueryOptions } from "@/queries/elbv2"
 
-import { AllowPrincipalForm } from "./allow-principal-form"
+import {
+  AllowPrincipalForm,
+  buildAllowPrincipalCommands,
+} from "./allow-principal-form"
 import { ManageLoadBalancersForm } from "./manage-load-balancers-form"
 import { ModifyAcceptanceForm } from "./modify-acceptance-form"
 
@@ -93,6 +97,14 @@ describe("AllowPrincipalForm", () => {
       ),
     ).resolves.toBeInTheDocument()
     expect(sent("ModifyVpcEndpointServicePermissionsCommand")).toStrictEqual([])
+  })
+
+  it("quotes the principal so the shell passes * through", () => {
+    expect(partsToText(buildAllowPrincipalCommands("vpce-svc-1", "*"))).toBe(
+      `AWS_PROFILE=spinifex aws ec2 modify-vpc-endpoint-service-permissions \\
+  --service-id vpce-svc-1 \\
+  --add-allowed-principals '*'`,
+    )
   })
 })
 

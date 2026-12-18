@@ -172,3 +172,25 @@ func TestNLBDependencyKeysAreBackfilledAndRemovedWithTheRecord(t *testing.T) {
 	assert.Empty(t, e.dependents(t, dependencySubnet, e.subnetA), "the reap removes the keys after the record")
 	assert.Empty(t, e.dependents(t, dependencySecurityGroup, g))
 }
+
+func TestNLBDependencySweepKeepsTheKeyOfALoadBalancerMissingFromAReplicaInventory(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	offset := setClock(e)
+	g := e.securityGroup(t, "dep-lagging")
+	in := ovnInput("dep-lagging", e.subnetA)
+	in.SecurityGroups = aws.StringSlice([]string{g})
+	rec := e.record(t, e.create(t, in))
+	rc := &nlbIntentReconciler{svc: e.svc, confirm: func(context.Context) error { return nil }}
+
+	*offset = dependencyMarkTTL + time.Second
+	rc.sweepDependencyKeys(t.Context(), nil)
+	assert.Equal(t, []string{rec.LoadBalancerID}, e.dependents(t, dependencySecurityGroup, g), "the leader still has the record")
+	assert.Equal(t, []string{rec.LoadBalancerID}, e.dependents(t, dependencySubnet, e.subnetA))
+
+	e.svc.store.pointGet = func(context.Context, string) (jetstream.KeyValueEntry, error) {
+		return nil, errors.New("leader unavailable")
+	}
+	rc.sweepDependencyKeys(t.Context(), nil)
+	assert.Len(t, e.dependents(t, dependencySecurityGroup, g), 1, "a read error keeps the key")
+}

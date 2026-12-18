@@ -211,6 +211,11 @@ func (r *nlbIntentReconciler) sweepDependencyKeys(ctx context.Context, lbs []*Lo
 		if err != nil || !found || age < dependencyMarkTTL {
 			continue
 		}
+		// The inventory can come from a lagging replica; the leader decides.
+		rec, err := st.GetLoadBalancer(ctx, lbID)
+		if err != nil || (isOVNNetworkLB(rec) && slices.Contains(dependencySubjects(rec, kind), subject)) {
+			continue
+		}
 		if err := r.confirm(ctx); err != nil {
 			return
 		}

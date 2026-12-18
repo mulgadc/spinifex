@@ -145,6 +145,16 @@ func (s *ELBv2ServiceImpl) checkOVNSecurityGroups(ctx context.Context, vpcID str
 // first address does, so a failed create leaves a mark that cleanup acts on and
 // never an address that nothing names.
 func (s *ELBv2ServiceImpl) createOVNLoadBalancer(ctx context.Context, record *LoadBalancerRecord, plan ovnCreatePlan) (*elbv2.CreateLoadBalancerOutput, error) {
+	// The subnets and groups are marked in use before the record names them.
+	err := s.store.PutDependencyKeys(ctx, record.LoadBalancerID, dependencySubnet, record.Subnets)
+	if err == nil {
+		err = s.store.PutDependencyKeys(ctx, record.LoadBalancerID, dependencySecurityGroup, record.SecurityGroups)
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "CreateLoadBalancer: failed to mark subnets and security groups in use", "lbId", record.LoadBalancerID, "err", err)
+		s.releaseLBNameClaim(ctx, record.Name, record.AccountID, record.LoadBalancerID)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 	if err := s.store.PutLoadBalancer(ctx, record); err != nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: failed to persist record", "lbId", record.LoadBalancerID, "err", err)
 		s.releaseLBNameClaim(ctx, record.Name, record.AccountID, record.LoadBalancerID)

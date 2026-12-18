@@ -294,6 +294,7 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 		}
 	}
 	r.sweepOrphanApplied(ctx)
+	r.sweepDependencyKeys(ctx, lbs)
 	if len(ovn) == 0 {
 		return
 	}

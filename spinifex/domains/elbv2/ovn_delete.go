@@ -19,38 +19,6 @@ func isOVNNetworkLB(lb *LoadBalancerRecord) bool {
 	return lb != nil && lb.Realization == RealizationOVN && lb.Type == LoadBalancerTypeNetwork
 }
 
-// SubnetBlocksDeletion reports whether an OVN network load balancer maps the
-// subnet. One that is being deleted counts too, because its address and data
-// path in the subnet are not removed yet. The list must be complete to answer.
-func (s *ELBv2ServiceImpl) SubnetBlocksDeletion(ctx context.Context, _, subnetID string) (bool, error) {
-	lbs, err := s.store.ListLoadBalancersStrict(ctx)
-	if err != nil {
-		return false, err
-	}
-	for _, lb := range lbs {
-		if isOVNNetworkLB(lb) && slices.Contains(lb.Subnets, subnetID) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// SecurityGroupBlocksDeletion reports whether an OVN network load balancer of
-// the account uses the security group. A deleting one counts until its record
-// is gone, because its filter can still name the group until vpcd removes it.
-func (s *ELBv2ServiceImpl) SecurityGroupBlocksDeletion(ctx context.Context, accountID, groupID string) (bool, error) {
-	lbs, err := s.store.ListLoadBalancersStrict(ctx)
-	if err != nil {
-		return false, err
-	}
-	for _, lb := range lbs {
-		if isOVNNetworkLB(lb) && lb.AccountID == accountID && slices.Contains(lb.SecurityGroups, groupID) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // deleteOVNLoadBalancer ends the request side of a delete. It marks the record
 // deleting, frees the name and returns. It never waits for OVN or for the
 // listeners: the intent pass removes the data path, the addresses and the
@@ -279,6 +247,10 @@ func (r *nlbIntentReconciler) removeRecords(ctx context.Context, lb *LoadBalance
 	}
 	if err := st.DeleteLoadBalancer(ctx, id); err != nil {
 		return fmt.Errorf("delete load balancer record: %w", err)
+	}
+	// The keys go after the record; a failed delete is left to the sweep.
+	if err := st.DeleteDependencyKeys(ctx, lb); err != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB delete: failed to remove dependency keys", "lbId", id, "err", err)
 	}
 	slog.InfoContext(ctx, "ELBv2 NLB deleted", "lbId", id)
 	return nil

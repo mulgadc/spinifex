@@ -116,6 +116,10 @@ func (s *ELBv2ServiceImpl) SetSecurityGroups(ctx context.Context, input *elbv2.S
 		if err := s.checkOVNSecurityGroups(ctx, lb.VpcId, sgs, accountID); err != nil {
 			return nil, err
 		}
+		if err := s.store.PutDependencyKeys(ctx, lb.LoadBalancerID, dependencySecurityGroup, sgs); err != nil {
+			slog.ErrorContext(ctx, "SetSecurityGroups: failed to mark security groups in use", "arn", *input.LoadBalancerArn, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
 	} else if s.VPCService != nil {
 		// Re-attach to each ENI; failure aborts before the record is persisted.
 		for _, eniID := range lb.ENIs {

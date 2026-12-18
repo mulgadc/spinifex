@@ -1281,6 +1281,7 @@ func healthTargetsToSDK(specs []HealthTargetSpec) []*HealthTarget {
 			Address:    aws.String(specs[i].Address),
 			Protocol:   aws.String(specs[i].Protocol),
 			Path:       aws.String(specs[i].Path),
+			Matcher:    aws.String(specs[i].Matcher),
 		})
 	}
 	return out

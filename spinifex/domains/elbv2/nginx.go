@@ -341,6 +341,7 @@ func buildNLBHealthTargets(tgByArn map[string]*TargetGroupRecord) []HealthTarget
 				Address:    fmt.Sprintf("%s:%d", t.PrivateIP, nlbHealthCheckPort(tg, t)),
 				Protocol:   nlbHealthCheckProtocol(tg),
 				Path:       tg.HealthCheck.Path,
+				Matcher:    tg.HealthCheck.Matcher,
 			})
 		}
 	}

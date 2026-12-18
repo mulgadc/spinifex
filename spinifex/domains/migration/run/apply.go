@@ -69,8 +69,9 @@ func newRunID() (string, error) {
 }
 
 // startApply claims the apply of one record and runs it off the scan. The
-// admission covers the claim and the whole apply.
-func (e *Executor) startApply(ctx context.Context, accountID, id string) {
+// admission covers the claim and the whole apply. A takeover above 0 is the
+// epoch of a dead holder: its sessions are revoked before the claim.
+func (e *Executor) startApply(ctx context.Context, accountID, id string, takeover int64) {
 	select {
 	case e.applySlots <- struct{}{}:
 	default:
@@ -93,11 +94,23 @@ func (e *Executor) startApply(ctx context.Context, accountID, id string) {
 		}
 		return
 	}
+	if takeover > 0 {
+		if err := e.revokeEpoch(ctx, accountID, id, takeover); err != nil {
+			release()
+			slog.WarnContext(ctx, "migration apply: no takeover, the old sessions stay", "migrationId", id, "epoch", takeover, "err", err)
+			return
+		}
+	}
 	start := e.now()
 	held := false
 	claimed, err := e.Store.UpdateMigration(ctx, accountID, id, func(m *Migration) error {
-		if err := m.canClaimApply(); err != nil {
-			return err
+		switch {
+		case takeover == 0:
+			if err := m.canClaimApply(); err != nil {
+				return err
+			}
+		case m.ClaimEpoch != takeover || !m.takeoverReady(start):
+			return fmt.Errorf("%w: the claim of epoch %d is not ready for a takeover", errNotClaimable, takeover)
 		}
 		held = m.claimApply(e.NodeID, start)
 		return nil

@@ -258,8 +258,13 @@ func (e *Executor) Scan(ctx context.Context) {
 			e.stopClose(ctx, all[i].AccountID, all[i].MigrationID)
 		case !e.CleanupOnly && all[i].canClaim(e.now(), e.Zone) == nil:
 			e.process(ctx, all[i].AccountID, all[i].MigrationID)
-		case !e.CleanupOnly && e.Workers != nil && all[i].canClaimApply() == nil:
-			e.startApply(ctx, all[i].AccountID, all[i].MigrationID)
+		case e.CleanupOnly || e.Workers == nil:
+		case all[i].canClaimApply() == nil:
+			e.startApply(ctx, all[i].AccountID, all[i].MigrationID, 0)
+		case all[i].takeoverReady(e.now()):
+			e.startApply(ctx, all[i].AccountID, all[i].MigrationID, all[i].ClaimEpoch)
+		case all[i].applyLeaseEnded(e.now()):
+			e.fenceApply(ctx, &all[i])
 		}
 	}
 }

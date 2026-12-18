@@ -165,6 +165,19 @@ func (m *Migration) applyBase() string {
 	return ""
 }
 
+// applyLeaseEnded is true for an apply claim whose holder let its lease end
+// more than takeoverGrace ago.
+func (m *Migration) applyLeaseEnded(now time.Time) bool {
+	return m.Role != nil && !m.DeleteRequested && m.Status == StatusRunning && m.CopyState == CopyCopied &&
+		m.ApplyState == ApplyClaimed && ms(now) > m.LeaseExpiresAt+takeoverGrace.Milliseconds()
+}
+
+// takeoverReady says whether another daemon may claim the apply of m at a
+// new epoch. Retry and takeover use the same base rule.
+func (m *Migration) takeoverReady(now time.Time) bool {
+	return m.applyLeaseEnded(now) && m.applyBase() == ""
+}
+
 // claimApply makes node the apply holder with a new epoch. The apply is held
 // when what is recorded does not show its effects.
 func (m *Migration) claimApply(node string, now time.Time) (held bool) {

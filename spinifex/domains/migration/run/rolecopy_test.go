@@ -39,6 +39,9 @@ type fakeRoles struct {
 	revoked  []string
 	// hang blocks each revoke until it is closed, whatever its context says.
 	hang chan struct{}
+	// revokeErr fails each revoke by epoch; onRevoke sees each one first.
+	revokeErr error
+	onRevoke  func(epoch int64)
 }
 
 type fakeRoleSession struct {
@@ -84,6 +87,15 @@ func (f *fakeRoles) IssueRoleSession(ctx context.Context, _ string, _ RoleBindin
 func (f *fakeRoles) RevokeRoleSessions(_ context.Context, accountID, jobID string, epoch int64) error {
 	if f.hang != nil {
 		<-f.hang
+	}
+	f.mu.Lock()
+	on, rerr := f.onRevoke, f.revokeErr
+	f.mu.Unlock()
+	if on != nil {
+		on(epoch)
+	}
+	if rerr != nil {
+		return rerr
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

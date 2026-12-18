@@ -672,6 +672,11 @@ var (
 	ErrorSSMTooManyTagsError                   = "TooManyTagsError"
 	ErrorSSMInvalidResourceID                  = "InvalidResourceId"
 	ErrorSSMInvalidKeyID                       = "InvalidKeyId"
+	ErrorSSMInvalidNextToken                   = "InvalidNextToken"
+	ErrorSSMInvalidFilterKey                   = "InvalidFilterKey"
+	ErrorSSMInvalidFilterOption                = "InvalidFilterOption"
+	ErrorSSMInvalidFilterValue                 = "InvalidFilterValue"
+	ErrorSSMInvalidResourceType                = "InvalidResourceType"
 )
 
 // ResolveErrorCode returns the first registered AWS error code in err's unwrap tree.
@@ -1511,6 +1516,11 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorSSMTooManyTagsError:                   {HTTPCode: 400, Message: "The Targets parameter includes too many tags. Remove one or more tags and try the command again."},
 	ErrorSSMInvalidResourceID:                  {HTTPCode: 400, Message: "The resource ID isn't valid. Verify that you entered the correct ID and try again."},
 	ErrorSSMInvalidKeyID:                       {HTTPCode: 400, Message: "The query key ID isn't valid."},
+	ErrorSSMInvalidNextToken:                   {HTTPCode: 400, Message: "The specified token isn't valid."},
+	ErrorSSMInvalidFilterKey:                   {HTTPCode: 400, Message: "The specified key isn't valid."},
+	ErrorSSMInvalidFilterOption:                {HTTPCode: 400, Message: "The specified filter option isn't valid. Valid options are Equals and BeginsWith. For Path filter, valid options are Recursive and OneLevel."},
+	ErrorSSMInvalidFilterValue:                 {HTTPCode: 400, Message: "The filter value isn't valid. Verify the value and try again."},
+	ErrorSSMInvalidResourceType:                {HTTPCode: 400, Message: "The resource type isn't valid. For example, if you are attempting to tag an EC2 instance, the instance must be a registered managed node."},
 
 	// Route 53.
 	ErrorNoSuchHostedZone:          {HTTPCode: 404, Message: "No hosted zone exists with the ID that you specified."},

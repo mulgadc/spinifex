@@ -64,6 +64,7 @@ func TestGetParametersByPathPages(t *testing.T) {
 
 	r = a.call(t, awsapi.OpGetParametersByPath, map[string]any{"Path": "/p", "NextToken": "bogus"})
 	assert.Equal(t, "InvalidNextToken", r.errorType)
+	assert.Equal(t, "The following token is invalid: bogus.", r.message)
 
 	r = a.call(t, awsapi.OpGetParametersByPath, map[string]any{"Path": "/p", "MaxResults": 11})
 	assert.Equal(t, "ValidationException", r.errorType)
@@ -82,7 +83,7 @@ func TestGetParametersByPathLabelFilter(t *testing.T) {
 	require.Equal(t, []string{"/cfg/a"}, paramNames(t, r))
 	p := r.body["Parameters"].([]any)[0].(map[string]any)
 	assert.Equal(t, float64(1), p["Version"], "the labelled version, not the latest")
-	assert.Equal(t, ":Current", p["Selector"])
+	assert.NotContains(t, p, "Selector", "AWS sends no Selector for a label filter")
 }
 
 func TestGetParametersByPathRefusesFilters(t *testing.T) {
@@ -90,10 +91,17 @@ func TestGetParametersByPathRefusesFilters(t *testing.T) {
 	r := a.call(t, awsapi.OpGetParametersByPath, map[string]any{"Path": "/p",
 		"ParameterFilters": []map[string]any{{"Key": "Name", "Values": []string{"x"}}}})
 	assert.Equal(t, "InvalidFilterKey", r.errorType)
+	assert.Equal(t, "The following filter key is not valid: Name. Valid filter keys include: [Type, KeyId, Label].", r.message)
 
 	r = a.call(t, awsapi.OpGetParametersByPath, map[string]any{"Path": "/p",
-		"ParameterFilters": []map[string]any{{"Key": "Label", "Option": "BeginsWith", "Values": []string{"x"}}}})
+		"ParameterFilters": []map[string]any{{"Key": "Label", "Option": "BeginsWith", "Values": []string{"c"}}}})
 	assert.Equal(t, "InvalidFilterOption", r.errorType)
+	assert.Equal(t, "The following filter option is not valid: BeginsWith. Valid options include: [Equals].", r.message)
+
+	r = a.call(t, awsapi.OpGetParametersByPath, map[string]any{"Path": "/p",
+		"ParameterFilters": []map[string]any{{"Key": "Type"}}})
+	assert.Equal(t, "InvalidFilterValue", r.errorType)
+	assert.Equal(t, "The following filter values are missing : null for filter key Type.", r.message)
 
 	r = a.call(t, awsapi.OpGetParametersByPath, map[string]any{"Path": "/p",
 		"ParameterFilters": []map[string]any{{"Key": "Bogus", "Values": []string{"x"}}}})

@@ -54,8 +54,11 @@ func labelsViolations(vs []ssm.Violation, labels *[]string) []ssm.Violation {
 //	LabelParameterVersion operation: Parameter ARN is not supported for this
 //	operation.
 //
-// UnlabelParameterVersion, whose reference carries the same note, is assumed
-// to refuse one the same way, provisionally until characterised against AWS.
+// UnlabelParameterVersion refuses one the same way:
+//
+//	aws ssm unlabel-parameter-version --region ap-southeast-2 --name arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/p/01 --parameter-version 1 --labels cur
+//
+// failed with the same ValidationException and message.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_LabelParameterVersion.html
 // and https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_UnlabelParameterVersion.html.

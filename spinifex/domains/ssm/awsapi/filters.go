@@ -1,7 +1,6 @@
 package awsapi
 
 import (
-	"errors"
 	"regexp"
 	"slices"
 	"strconv"
@@ -121,9 +120,18 @@ func valuesViolations(vs []ssm.Violation, location string, values []string) []ss
 	return vs
 }
 
-// filterRules are the keys an action accepts and the options each takes. The
-// first option listed is the default.
-type filterRules func(key string) (options []string, ok bool)
+// filterRules are the keys an action accepts, as its InvalidFilterKey message
+// lists them, and the options each key takes. The first option listed is the
+// default.
+type filterRules struct {
+	keys    []string
+	options func(key string) (options []string, ok bool)
+}
+
+var (
+	byPathFilters   = filterRules{keys: []string{"Type", "KeyId", "Label"}, options: byPathFilterRules}
+	describeFilters = filterRules{keys: []string{"Name", "Type", "KeyId", "Path", "Tier", "DataType", "tag"}, options: describeFilterRules}
+)
 
 // byPathFilterRules are GetParametersByPath's: Type, KeyId and Label, with
 // Label taking only Equals.
@@ -161,19 +169,34 @@ func describeFilterRules(key string) ([]string, bool) {
 // checkFilters resolves filters under rules: a key the action does not take
 // is InvalidFilterKey, an option the key does not take InvalidFilterOption,
 // and a filter with no values, except a tag filter, InvalidFilterValue. The
-// messages are the reference's defaults; what AWS sends is provisional until
-// characterised.
+// messages were captured from real AWS in ap-southeast-2 on 2026-12-19:
+//
+//	aws ssm get-parameters-by-path --region ap-southeast-2 --path /test/p --parameter-filters Key=Name,Values=x
+//	aws ssm get-parameters-by-path --region ap-southeast-2 --path /test/p --parameter-filters Key=Label,Option=BeginsWith,Values=c
+//	aws ssm get-parameters-by-path --region ap-southeast-2 --path /test/p --parameter-filters Key=Type
+//
+// failed with, in turn:
+//
+//	An error occurred (InvalidFilterKey) ...: The following filter key is not valid: Name. Valid filter keys include: [Type, KeyId, Label].
+//	An error occurred (InvalidFilterOption) ...: The following filter option is not valid: BeginsWith. Valid options include: [Equals].
+//	An error occurred (InvalidFilterValue) ...: The following filter values are missing : null for filter key Type.
+//
+// The key list DescribeParameters gives, the option list for a key taking
+// more than one, and the value text for an empty Values list rather than an
+// absent one are provisional until characterised against AWS.
 func checkFilters(filters []filterJSON, rules filterRules) ([]stringFilter, error) {
 	out := make([]stringFilter, 0, len(filters))
 	for _, f := range filters {
-		options, ok := rules(*f.Key)
+		options, ok := rules.options(*f.Key)
 		if !ok {
-			return nil, errors.New(awserrors.ErrorSSMInvalidFilterKey)
+			return nil, awserrors.Errorf(awserrors.ErrorSSMInvalidFilterKey,
+				"The following filter key is not valid: %s. Valid filter keys include: [%s].", *f.Key, strings.Join(rules.keys, ", "))
 		}
 		option := options[0]
 		if f.Option != nil {
 			if !slices.Contains(options, *f.Option) {
-				return nil, errors.New(awserrors.ErrorSSMInvalidFilterOption)
+				return nil, awserrors.Errorf(awserrors.ErrorSSMInvalidFilterOption,
+					"The following filter option is not valid: %s. Valid options include: [%s].", *f.Option, strings.Join(options, ", "))
 			}
 			option = *f.Option
 		}
@@ -182,7 +205,12 @@ func checkFilters(filters []filterJSON, rules filterRules) ([]stringFilter, erro
 			values = *f.Values
 		}
 		if len(values) == 0 && !strings.HasPrefix(*f.Key, "tag:") {
-			return nil, errors.New(awserrors.ErrorSSMInvalidFilterValue)
+			missing := "null"
+			if f.Values != nil {
+				missing = "[]"
+			}
+			return nil, awserrors.Errorf(awserrors.ErrorSSMInvalidFilterValue,
+				"The following filter values are missing : %s for filter key %s.", missing, *f.Key)
 		}
 		out = append(out, stringFilter{key: *f.Key, option: option, values: values})
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -15,8 +14,8 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 )
 
-// Page sizes used when a request names no MaxResults, provisionally until
-// characterised against AWS: the largest each action accepts.
+// Page sizes used when a request names no MaxResults: the largest each action
+// accepts; see pageRequest.
 const (
 	defaultByPathResults   = 10
 	defaultHistoryResults  = 50
@@ -47,6 +46,17 @@ func rangeViolations(vs []ssm.Violation, value *int, location string, minValue, 
 	return vs
 }
 
+// pageRequest returns the page a request asks for. A token this service did
+// not issue is InvalidNextToken, quoting the token, as captured from real AWS
+// in ap-southeast-2 on 2026-12-19:
+//
+//	aws ssm get-parameters-by-path --region ap-southeast-2 --path /test/p --next-token bogus
+//
+// failed with "The following token is invalid: bogus." Called without
+// MaxResults, AWS returned 10 of 12 parameters and a NextToken, so the
+// default page is the largest MaxResults allows; defaultByPathResults is
+// that, and the other actions' defaults are assumed to follow it,
+// provisionally until characterised against AWS.
 func pageRequest(op string, maxResults *int, fallback int, token string) (paging.Request, error) {
 	limit := fallback
 	if maxResults != nil {
@@ -54,7 +64,7 @@ func pageRequest(op string, maxResults *int, fallback int, token string) (paging
 	}
 	req, err := paging.NewRequest(op, limit, token)
 	if err != nil {
-		return paging.Request{}, errors.New(awserrors.ErrorSSMInvalidNextToken)
+		return paging.Request{}, awserrors.Errorf(awserrors.ErrorSSMInvalidNextToken, "The following token is invalid: %s.", token)
 	}
 	return req, nil
 }
@@ -79,8 +89,13 @@ type parametersPage struct {
 // getParametersByPath returns the latest version of each parameter one level
 // under Path, or at any depth with Recursive, in name order. A Label filter
 // returns instead the version carrying one of its labels, as the user guide's
-// label example does, and leaves out a parameter with none; the version comes
-// with its label as Selector provisionally until characterised against AWS.
+// label example does, and leaves out a parameter with none. The version comes
+// without a Selector, as captured from real AWS in ap-southeast-2 on
+// 2026-12-19, with cur on version 1 of /test/p/01 and version 2 latest:
+//
+//	aws ssm get-parameters-by-path --region ap-southeast-2 --path /test/p --parameter-filters Key=Label,Values=cur
+//
+// returned only /test/p/01, at version 1 with "Value": "v01" and no Selector.
 // The request is authorized on the path's ARN: the reference warns that
 // access to a path reaches every parameter below it.
 func getParametersByPath(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
@@ -99,7 +114,7 @@ func getParametersByPath(d Deps, w http.ResponseWriter, inv dispatch.Invocation,
 	if err := validationErr(vs); err != nil {
 		return err
 	}
-	filters, err := checkFilters(in.ParameterFilters, byPathFilterRules)
+	filters, err := checkFilters(in.ParameterFilters, byPathFilters)
 	if err != nil {
 		return err
 	}
@@ -122,14 +137,9 @@ func getParametersByPath(d Deps, w http.ResponseWriter, inv dispatch.Invocation,
 	if err != nil {
 		return storeError(err)
 	}
-	type selected struct {
-		p   ssm.Parameter
-		sel ssm.Selector
-	}
-	var found []selected
+	var found []ssm.Parameter
 next:
 	for _, p := range listed {
-		sel := ssm.Selector{}
 		for _, f := range filters {
 			switch f.key {
 			case "Type":
@@ -145,21 +155,20 @@ next:
 				if !ok {
 					continue next
 				}
-				p, sel = labelled, ssm.Selector{Label: labelOf(labelled, f.values)}
+				p = labelled
 			}
 		}
-		found = append(found, selected{p, sel})
+		found = append(found, p)
 	}
-	rows, token := paging.Page(found, func(s selected) string { return s.p.Name }, page)
+	rows, token := paging.Page(found, func(p ssm.Parameter) string { return p.Name }, page)
 	out := parametersPage{NextToken: token, Parameters: make([]parameterJSON, 0, len(rows))}
-	for _, r := range rows {
-		p := r.p
+	for _, p := range rows {
 		if in.WithDecryption {
 			if p, err = d.Parameters.Decrypt(inv.AccountID, inv.Region, p); err != nil {
 				return storeError(err)
 			}
 		}
-		out.Parameters = append(out.Parameters, toParameterJSON(inv, p, r.sel))
+		out.Parameters = append(out.Parameters, toParameterJSON(inv, p, ssm.Selector{}))
 	}
 	return writeJSON(w, out)
 }
@@ -173,15 +182,6 @@ func (d Deps) labelled(inv dispatch.Invocation, name string, labels []string) (s
 		}
 	}
 	return ssm.Parameter{}, false
-}
-
-func labelOf(p ssm.Parameter, labels []string) string {
-	for _, l := range labels {
-		if slices.Contains(p.Labels, l) {
-			return l
-		}
-	}
-	return ""
 }
 
 // getParameterHistoryInput is the GetParameterHistory request.
@@ -361,7 +361,7 @@ func describeParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, 
 	if err := validationErr(vs); err != nil {
 		return err
 	}
-	filters, err := checkFilters(in.ParameterFilters, describeFilterRules)
+	filters, err := checkFilters(in.ParameterFilters, describeFilters)
 	if err != nil {
 		return err
 	}

@@ -71,6 +71,9 @@ func TestUnlabelParameterVersion(t *testing.T) {
 	assert.Equal(t, "ValidationException", r.errorType)
 	assert.Equal(t, "1 validation error detected: Value null at 'parameterVersion' failed to satisfy constraint: Member must not be null", r.message)
 
+	r = a.call(t, awsapi.OpUnlabelParameterVersion, map[string]any{"Name": "arn:aws:ssm:ap-southeast-2:111122223333:parameter/l", "ParameterVersion": 1, "Labels": []string{"blue"}})
+	assert.Equal(t, awsapi.ARNNotSupportedMessage, r.message)
+
 	r = a.call(t, awsapi.OpUnlabelParameterVersion, map[string]any{"Name": "/l", "ParameterVersion": 5, "Labels": []string{"blue"}})
 	assert.Equal(t, "ParameterVersionNotFound", r.errorType)
 }

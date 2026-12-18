@@ -244,11 +244,11 @@ interface TlsListenerFields {
 }
 
 function tlsListenerFields(
-  protocol: ListenerProtocolValue,
+  protocol: ListenerProtocolValue | undefined,
   certificateArn?: string,
   sslPolicy?: string,
 ): TlsListenerFields {
-  if (!isSecureProtocol(protocol) || !certificateArn) {
+  if (!protocol || !isSecureProtocol(protocol) || !certificateArn) {
     return {}
   }
 
@@ -258,10 +258,19 @@ function tlsListenerFields(
   }
 }
 
+// A gateway listener has no protocol and no port, and AWS refuses either one.
+function protocolPortFields(
+  protocol: ListenerProtocolValue | undefined,
+  port: number | undefined,
+): { Protocol?: ListenerProtocolValue; Port?: number } {
+  return protocol === undefined ? {} : { Protocol: protocol, Port: port }
+}
+
 export interface CreateListenerParams {
   loadBalancerArn: string
-  protocol: ListenerProtocolValue
-  port: number
+  // Unset for a gateway listener.
+  protocol?: ListenerProtocolValue
+  port?: number
   defaultTargetGroupArn: string
   certificateArn?: string
   sslPolicy?: string
@@ -281,8 +290,7 @@ export function useCreateListener() {
 
       const command = new CreateListenerCommand({
         LoadBalancerArn: params.loadBalancerArn,
-        Protocol: params.protocol,
-        Port: params.port,
+        ...protocolPortFields(params.protocol, params.port),
         DefaultActions: defaultActions,
         ...tlsListenerFields(
           params.protocol,
@@ -319,8 +327,9 @@ export function useDeleteListener() {
 export interface ModifyListenerParams {
   listenerArn: string
   loadBalancerArn: string
-  protocol: ListenerProtocolValue
-  port: number
+  // Unset for a gateway listener.
+  protocol?: ListenerProtocolValue
+  port?: number
   defaultTargetGroupArn: string
   certificateArn?: string
   sslPolicy?: string
@@ -340,8 +349,7 @@ export function useModifyListener() {
 
       const command = new ModifyListenerCommand({
         ListenerArn: params.listenerArn,
-        Protocol: params.protocol,
-        Port: params.port,
+        ...protocolPortFields(params.protocol, params.port),
         DefaultActions: defaultActions,
         ...tlsListenerFields(
           params.protocol,

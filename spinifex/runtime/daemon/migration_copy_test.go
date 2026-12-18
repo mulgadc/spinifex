@@ -22,6 +22,7 @@ import (
 )
 
 func TestMigrationCopyWithoutMasterKeyDoesNotStart(t *testing.T) {
+	t.Parallel()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	d := createTestDaemon(t, nc.ConnectedUrl())
 	d.configPath = t.TempDir() + "/spinifex.toml"
@@ -45,6 +46,7 @@ func (openAdmitter) Admit(context.Context, string, string) (accounttermination.R
 // A daemon whose executor build fails for longer than a fixed number of tries
 // keeps trying, so the copy admits again once the cluster services answer.
 func TestMigrationCopyStartTriesUntilTheExecutorBuilds(t *testing.T) {
+	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	d := createTestDaemon(t, nc.ConnectedUrl())
 	ctx, cancel := context.WithCancel(t.Context())
@@ -74,6 +76,7 @@ func TestMigrationCopyStartTriesUntilTheExecutorBuilds(t *testing.T) {
 
 // A missing input that a retry does not supply ends the start at once.
 func TestMigrationCopyStartStopsWhenTheCopyIsUnavailable(t *testing.T) {
+	t.Parallel()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	d := createTestDaemon(t, nc.ConnectedUrl())
 	d.ctx = t.Context()
@@ -89,6 +92,7 @@ func TestMigrationCopyStartStopsWhenTheCopyIsUnavailable(t *testing.T) {
 // A graceful stop records the copy's exit before NATS closes, so a later
 // account deletion does not wait for this process.
 func TestMigrationCopyShutdownRecordsTheExitBeforeNATSCloses(t *testing.T) {
+	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	d := createTestDaemon(t, nc.ConnectedUrl())
 	ctx, cancel := context.WithCancel(t.Context())
@@ -130,6 +134,7 @@ func TestMigrationCopyShutdownRecordsTheExitBeforeNATSCloses(t *testing.T) {
 }
 
 func TestMigrationCopyIsOffUnlessTheNodeEnablesIt(t *testing.T) {
+	t.Parallel()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	d := createTestDaemon(t, nc.ConnectedUrl())
 	require.False(t, d.config.Migration.Enabled, "migration is off by default")
@@ -138,6 +143,7 @@ func TestMigrationCopyIsOffUnlessTheNodeEnablesIt(t *testing.T) {
 }
 
 func TestMigrationEndpointTakesTheAdvertisedAddressForAWildcardBind(t *testing.T) {
+	t.Parallel()
 	assert.Equal(t, "https://10.0.0.5:9999", migrationEndpoint("0.0.0.0:9999", "10.0.0.5"))
 	assert.Equal(t, "https://10.0.0.7:8443", migrationEndpoint("10.0.0.7:8443", "10.0.0.5"))
 	assert.Empty(t, migrationEndpoint("0.0.0.0:9999", ""))

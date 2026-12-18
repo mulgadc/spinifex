@@ -17,7 +17,7 @@ import (
 // isolationFenceAfter is how long this node may go without an acknowledged
 // heartbeat before it stops its guests that have no volume. Survivors cannot
 // claim such a guest before recoveryVolumelessPasses stale passes.
-const isolationFenceAfter = 30 * time.Second
+var isolationFenceAfter = 30 * time.Second
 
 // isolationCheckInterval is how often the isolation fence looks at the clock.
 const isolationCheckInterval = 5 * time.Second
@@ -35,7 +35,7 @@ const isolationRelaunchAfter = 30 * time.Second
 
 // heartbeatBreak is the gap between two acknowledged heartbeats that counts as
 // a break in confirmation.
-const heartbeatBreak = 2 * heartbeatInterval
+var heartbeatBreak = 2 * heartbeatInterval
 
 // assignmentReconcileInterval is how often each local instance is compared with
 // its canonical record.

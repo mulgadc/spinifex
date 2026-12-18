@@ -55,6 +55,7 @@ func TestAHeartbeatIsAcknowledgedThroughAnotherServerWhenItsOwnStopsAnswering(t 
 	clustersize.RedeclareForTest(t, 3)
 	c := natsgate.StartMutedCluster(t)
 	d, hb := mutedServerHeartbeats(t, c)
+	shortHeartbeatTimings(t)
 
 	// The fence fires at this instant unless a later heartbeat is acknowledged first.
 	fence := time.Unix(0, d.rejoin.confirmedAt.Load()).Add(isolationFenceAfter)
@@ -78,6 +79,7 @@ func TestAHeartbeatIsNotAcknowledgedWhenNoServerWithAQuorumAnswers(t *testing.T)
 	clustersize.RedeclareForTest(t, 3)
 	c := natsgate.StartMutedCluster(t)
 	d, hb := mutedServerHeartbeats(t, c)
+	shortHeartbeatTimings(t)
 
 	// Muted first, so the connection still knows the two servers it will try.
 	c.Mute()
@@ -101,6 +103,7 @@ func TestANodeThatReachesNoQuorumFencesItsVolumelessGuestAtTheDeadline(t *testin
 	c := natsgate.StartMutedCluster(t)
 	d, _ := recoveryDaemon(t, newRecoveryStore(t))
 	_, hb := mutedServerHeartbeatsOn(t, c, d)
+	shortHeartbeatTimings(t)
 
 	lb := &vm.VM{ID: "i-muted-lb", Status: vm.StateRunning, DesiredState: vm.DesiredRunning,
 		Instance: &ec2.Instance{InstanceId: aws.String("i-muted-lb")}}

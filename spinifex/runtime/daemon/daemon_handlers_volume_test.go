@@ -509,6 +509,7 @@ func TestFencedDetachRefusal_ChecksTheClusterOwner(t *testing.T) {
 
 // Through the handler: a fenced instance another node owns keeps its volume.
 func TestDetachVolume_FencedInstanceOwnedElsewhereRefused(t *testing.T) {
+	t.Parallel()
 	d := createFullTestDaemonWithJetStream(t, privateJSNATSURL(t))
 	instanceID := "i-fenced-taken-over"
 	inst := &vm.VM{

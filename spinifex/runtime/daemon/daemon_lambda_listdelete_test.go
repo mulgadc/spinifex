@@ -15,6 +15,7 @@ import (
 // A daemon without the list and delete subjects refuses both as retryable
 // transport errors and changes nothing; once served, they decode and commit.
 func TestLambdaListDelete_PreviousDaemonRefusesWithoutMutation(t *testing.T) {
+	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	svc := lambdafunction.NewMetaService(js)
 	client := lambdafunction.NewNATSClient(nc)

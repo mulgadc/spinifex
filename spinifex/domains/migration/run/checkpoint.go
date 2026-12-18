@@ -282,12 +282,13 @@ func projectDigest(files map[string][]byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// ledgerDigest is the sha256 of the effect ledger of m.
+// ledgerDigest is the sha256 of the effect ledger of m. An empty list and
+// no list give the same digest, as the record stores them the same way.
 func ledgerDigest(m *Migration) (string, error) {
 	raw, err := json.Marshal(struct {
 		Applied []AppliedResource `json:"applied"`
 		Started []string          `json:"started"`
-	}{m.Applied, m.Started})
+	}{nonEmpty(m.Applied), nonEmpty(m.Started)})
 	if err != nil {
 		return "", err
 	}
@@ -379,4 +380,12 @@ func (m *Migration) checkPointers(accountID, id string) error {
 		return bad
 	}
 	return nil
+}
+
+// nonEmpty is s, or nil when s is empty.
+func nonEmpty[T any](s []T) []T {
+	if len(s) == 0 {
+		return nil
+	}
+	return s
 }

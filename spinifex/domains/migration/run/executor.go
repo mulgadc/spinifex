@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"crypto/cipher"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -151,8 +152,10 @@ type Executor struct {
 	// Workers runs the apply of jobs with a role in isolated workers. Nil
 	// claims no apply.
 	Workers ApplyWorkers
-	// WorkDir holds the project directory of each apply run.
-	WorkDir string
+	// WorkDirs hold the project and the run markers of each apply.
+	WorkDirs *DaemonWorkDirs
+	// Seal encrypts the apply intents and state checkpoints. Nil runs no apply.
+	Seal cipher.AEAD
 
 	slotsOnce  sync.Once
 	slots      chan struct{}
@@ -243,6 +246,9 @@ func (e *Executor) Scan(ctx context.Context) {
 		if !e.CleanupOnly && e.Workers != nil && all[i].Role != nil &&
 			(all[i].ApplyState == ApplyFailed || all[i].ApplyState == ApplyQueued) {
 			e.reconcilePermit(ctx, &all[i])
+		}
+		if !e.CleanupOnly && all[i].Checkpoint != nil {
+			e.cleanCovered(ctx, &all[i])
 		}
 		switch {
 		case all[i].stopCloseDue(e.now()):

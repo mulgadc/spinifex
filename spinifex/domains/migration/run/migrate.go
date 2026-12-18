@@ -761,6 +761,10 @@ type tofuRun struct {
 	id      string
 	prior   []AppliedResource
 	started []string
+	// beforeApply runs after the plan guards and before the apply. Nil skips it.
+	beforeApply func(ctx context.Context, actions map[string]string) error
+	// onCreate gets each create address that reached apply_start. Nil skips it.
+	onCreate func(addr string)
 }
 
 // run initialises the project, recovers the state, plans, refuses a plan
@@ -777,6 +781,9 @@ func (t tofuRun) run(ctx context.Context, proj *generate.Project) error {
 			return
 		}
 		t.r.update(func(m *Migration) { onEvent(m, e, kinds, actions) })
+		if e.Type == "apply_start" && e.Hook != nil && actions[e.Hook.Resource.Addr] == "create" && t.onCreate != nil {
+			t.onCreate(e.Hook.Resource.Addr)
+		}
 		if e.Type == "apply_start" && e.Hook != nil && actions[e.Hook.Resource.Addr] != "import" {
 			// The create may finish before the next scheduled flush, so record the start now.
 			if err := t.r.flushNow(context.WithoutCancel(ctx)); err != nil {
@@ -809,6 +816,11 @@ func (t tofuRun) run(ctx context.Context, proj *generate.Project) error {
 	}
 	if dups := duplicateCreates(actions, t.prior); len(dups) > 0 {
 		return fmt.Errorf("the plan would create %v again, but the record lists them as applied; no resource is changed", dups)
+	}
+	if t.beforeApply != nil {
+		if err := t.beforeApply(ctx, actions); err != nil {
+			return err
+		}
 	}
 	t.r.update(func(m *Migration) {
 		m.Phase, m.StatusMessage, m.Progress = PhaseApply, "Creating resources on Spinifex", 65

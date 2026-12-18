@@ -2,7 +2,9 @@ package run
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,66 @@ type fakeWorkers struct {
 	lives int
 	// step replaces the standard command when it is set.
 	step func(ctx context.Context, w *fakeWorker, job WorkerJob) error
+	// result changes the result of a command when it is set.
+	result func(job WorkerJob, res *WorkerResult)
+	// cleaned are the runs whose worker state was cleaned; cleanErr fails each clean.
+	cleaned  []string
+	cleanErr error
+	onClean  func(runID string)
+}
+
+func (f *fakeWorkers) clean(_ context.Context, runID string) error {
+	f.mu.Lock()
+	on, err := f.onClean, f.cleanErr
+	f.mu.Unlock()
+	if on != nil {
+		on(runID)
+	}
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cleaned = append(f.cleaned, runID)
+	return nil
+}
+
+func (f *fakeWorkers) cleanedRuns() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.cleaned)
+}
+
+const testLock = `provider "registry.opentofu.org/hashicorp/aws" {
+  version = "5.0.0"
+}
+`
+
+// testPlanDigest is the digest of the plan file that the fake worker reports.
+var testPlanDigest = digestOf([]byte("tfplan"))
+
+// resultOf is what the launcher returns: the exit, the state, the lock file,
+// the plan digest after a plan and a receipt after a proven stop.
+func (f *fakeWorkers) resultOf(runID string, job WorkerJob, err error) WorkerResult {
+	code := 0
+	if err != nil {
+		code = 1
+	}
+	res := WorkerResult{Exit: &code, State: testState(1), Lock: []byte(testLock)}
+	if job.Args[0] == "plan" && err == nil {
+		res.PlanDigest = testPlanDigest
+	}
+	if !errors.Is(err, ErrWorkersRemain) && !errors.Is(err, ErrRevokeFailed) {
+		res.Stop = &QuiescentReceipt{RunID: runID, ConnsJoined: true, UnitStopped: true, CgroupEmpty: true,
+			Revoked: 1, KeysDigest: digestOf(nil), StoppedAt: 1}
+	}
+	f.mu.Lock()
+	mut := f.result
+	f.mu.Unlock()
+	if mut != nil {
+		mut(job, &res)
+	}
+	return res
 }
 
 var _ ApplyWorkers = (*fakeWorkers)(nil)
@@ -33,7 +95,7 @@ func (f *fakeWorkers) Open(runID string, h WorkerHooks) Worker {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.runs = append(f.runs, runID)
-	return &fakeWorker{f: f, h: h}
+	return &fakeWorker{f: f, h: h, runID: runID}
 }
 
 func (f *fakeWorkers) commands() []string {
@@ -49,8 +111,9 @@ func (f *fakeWorkers) opened() int {
 }
 
 type fakeWorker struct {
-	f *fakeWorkers
-	h WorkerHooks
+	f     *fakeWorkers
+	h     WorkerHooks
+	runID string
 }
 
 func (w *fakeWorker) RunWorker(ctx context.Context, job WorkerJob) (WorkerResult, error) {
@@ -58,10 +121,13 @@ func (w *fakeWorker) RunWorker(ctx context.Context, job WorkerJob) (WorkerResult
 	w.f.args = append(w.f.args, job.Args[0])
 	step := w.f.step
 	w.f.mu.Unlock()
+	var err error
 	if step != nil {
-		return WorkerResult{}, step(ctx, w, job)
+		err = step(ctx, w, job)
+	} else {
+		err = w.standard(ctx, job)
 	}
-	return WorkerResult{}, w.standard(ctx, job)
+	return w.f.resultOf(w.runID, job, err), err
 }
 
 // standard is the launcher's order: a claim check, a session, the command,
@@ -155,7 +221,8 @@ func applyExecutor(t *testing.T, h *harness, node string) (*Executor, *fakeWorke
 	}
 	e := h.executor(node)
 	w := &fakeWorkers{}
-	e.Workers, e.WorkDir = w, t.TempDir()
+	e.Workers, e.Seal = w, testAEAD(t)
+	e.WorkDirs = &DaemonWorkDirs{Root: t.TempDir(), Clean: w.clean}
 	return e, w
 }
 
@@ -199,9 +266,13 @@ func TestTheDaemonClaimsAndAppliesACopiedRoleJob(t *testing.T) {
 	files, err := h.store.ReadProjectFile(t.Context(), testAccount, testMigID, "copy-results.auto.tfvars.json", "")
 	require.NoError(t, err)
 	assert.NotEmpty(t, files)
-	left, err := os.ReadDir(e.WorkDir)
+	left, err := os.ReadDir(e.WorkDirs.Root)
 	require.NoError(t, err)
-	assert.Empty(t, left, "the run removes its project directory")
+	assert.Empty(t, left, "the run removes its project directory and its cleaned marker")
+	assert.Equal(t, w.runs, w.cleanedRuns(), "the worker state of the run is cleaned")
+	require.NotNil(t, m.Checkpoint)
+	require.NotNil(t, m.Intent)
+	assert.Equal(t, IntentSettled, m.Intent.State)
 }
 
 // A job without a role, a job whose copy is not done, and a deleted job are
@@ -370,6 +441,11 @@ func TestALostExitProofHoldsTheAdmissionAndTheJob(t *testing.T) {
 			assert.Equal(t, ApplyHeld, m.ApplyState)
 			assert.Equal(t, StatusRunning, m.Status, "no failed job invites a retry")
 			assert.Contains(t, m.StatusMessage, msgApplyHeld)
+			require.NotNil(t, m.Intent)
+			assert.Equal(t, IntentOpen, m.Intent.State, "the intent stays open")
+			assert.Nil(t, m.Checkpoint)
+			assert.Empty(t, w.cleanedRuns(), "a held run keeps its worker state")
+			assert.FileExists(t, filepath.Join(e.WorkDirs.jobDir(testAccount, testMigID), daemonRunsDir, w.runs[0]))
 			assert.Equal(t, int64(1), adm.admitted.Load())
 			assert.Zero(t, adm.released.Load(), "the admission stays held")
 			ctx, cancel := context.WithCancel(t.Context())
@@ -495,7 +571,10 @@ func TestAnApplyWriteRefusesAClaimThatMoved(t *testing.T) {
 	rec, st := h.revisions()
 
 	require.ErrorIs(t, task.flushNow(t.Context()), errLostClaim)
-	_, err := task.write(t.Context(), true, func(cur *Migration) { cur.ApplyState, cur.Status = ApplyFailed, StatusFailed })
+	_, err := task.write(t.Context(), true, func(cur *Migration) error {
+		cur.ApplyState, cur.Status = ApplyFailed, StatusFailed
+		return nil
+	})
 	require.ErrorIs(t, err, errLostClaim)
 
 	gotRec, gotSt := h.revisions()

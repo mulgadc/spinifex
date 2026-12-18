@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -138,6 +140,17 @@ type applyTask struct {
 	m  *Migration
 	// wmu allows one record write at a time, so an older snapshot never lands after a newer one.
 	wmu sync.Mutex
+
+	// The job directory, the worker run and its runner, set by run.
+	dir       string
+	entered   bool
+	runID     string
+	runner    *WorkerRunner
+	resources int
+	// intent is the open intent of this generation once the record holds it.
+	intent *IntentPointer
+	// creates are the create addresses that reached apply_start.
+	creates []string
 }
 
 var _ applyRecorder = (*applyTask)(nil)
@@ -155,8 +168,9 @@ func (t *applyTask) flushNow(ctx context.Context) error {
 
 // write stores the apply fields under the claim and renews the lease. A lost
 // claim or a delete request stops the write and the task. final lets the end
-// of a stopped apply go on after a delete request.
-func (t *applyTask) write(ctx context.Context, final bool, fn func(cur *Migration)) (*Migration, error) {
+// of a stopped apply go on after a delete request. An error from fn stops
+// the write.
+func (t *applyTask) write(ctx context.Context, final bool, fn func(cur *Migration) error) (*Migration, error) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	started := t.e.now()
@@ -174,7 +188,9 @@ func (t *applyTask) write(ctx context.Context, final bool, fn func(cur *Migratio
 		cur.Applied, cur.Started, cur.Plan, cur.Planned, cur.Log = snap.Applied, snap.Started, snap.Plan, snap.Planned, snap.Log
 		cur.Endpoint = snap.Endpoint
 		if fn != nil {
-			fn(cur)
+			if err := fn(cur); err != nil {
+				return err
+			}
 		}
 		cur.renew(started)
 		return nil
@@ -313,8 +329,8 @@ func (t *applyTask) run() error {
 	if !ok {
 		return errors.New("the copy results are incomplete")
 	}
-	if t.e.WorkDir == "" {
-		return errors.New("no apply work directory is configured")
+	if t.e.WorkDirs == nil || t.e.Seal == nil {
+		return errors.New("no apply work directory or seal key is configured")
 	}
 	a, err := t.e.Store.GetAssessment(t.ctx, t.accountID, m.AssessmentID)
 	if err != nil {
@@ -327,11 +343,18 @@ func (t *applyTask) run() error {
 	if err != nil {
 		return fmt.Errorf("generate the project: %w", err)
 	}
-	dir, err := os.MkdirTemp(t.e.WorkDir, "apply-")
-	if err != nil {
+	t.dir = t.e.WorkDirs.jobDir(t.accountID, t.id)
+	if !t.e.WorkDirs.enter(t.dir) {
+		return fmt.Errorf("a run of this process uses %s", t.dir)
+	}
+	t.entered = true
+	dir := filepath.Join(t.dir, daemonProjectDir)
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("clear the project directory: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("project directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
 	files := maps.Clone(proj.Files)
 	files["copy-results.auto.tfvars.json"] = generate.CopyResultsFile(results)
 	if err := writeProject(dir, files); err != nil {
@@ -347,10 +370,97 @@ func (t *applyTask) run() error {
 	if err != nil {
 		return fmt.Errorf("make the run ID: %w", err)
 	}
+	if err := writeMarker(t.dir, runID); err != nil {
+		return err
+	}
+	t.runID, t.resources = runID, len(proj.Resources)
 	w := t.e.Workers.Open(runID, WorkerHooks{Issue: t.issue, Live: t.live, Revoke: t.revoke})
-	steps := tofuRun{r: t, tofu: guardedRunner{next: &WorkerRunner{Worker: w, Region: t.e.Region}, before: t.live},
-		dir: dir, id: t.id, prior: m.Applied, started: m.Started}
+	t.runner = &WorkerRunner{Worker: w, Region: t.e.Region}
+	steps := tofuRun{r: t, tofu: guardedRunner{next: t.runner, before: t.live},
+		dir: dir, id: t.id, prior: m.Applied, started: m.Started, beforeApply: t.openIntent, onCreate: t.onCreate}
 	return steps.run(t.ctx, proj)
+}
+
+func (t *applyTask) onCreate(addr string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !slices.Contains(t.creates, addr) {
+		t.creates = append(t.creates, addr)
+	}
+}
+
+// openIntent records what the apply may change before the apply starts: it
+// stores the sealed intent, then makes it the open intent of the record
+// under the claim. The apply starts only when the record holds it.
+func (t *applyTask) openIntent(ctx context.Context, actions map[string]string) error {
+	plan := t.runner.PlanDigest()
+	if !validDigest(plan) {
+		return errors.New("the plan has no digest; no resource is changed")
+	}
+	in := ApplyIntent{AccountID: t.accountID, MigrationID: t.id, Gen: t.gen, Epoch: t.epoch, RunID: t.runID, PlanDigest: plan}
+	if cp := t.snapshot().Checkpoint; cp != nil {
+		in.BaseCheckpoint = cp.Digest
+	}
+	for addr, act := range actions {
+		switch act {
+		case "create":
+			in.Creates = append(in.Creates, addr)
+		case "import":
+			in.Imports = append(in.Imports, addr)
+		case "update":
+			in.Updates = append(in.Updates, addr)
+		}
+	}
+	if n := len(in.Creates) + len(in.Imports) + len(in.Updates); n > t.resources {
+		return fmt.Errorf("the plan changes %d resources, more than the %d of the project; no resource is changed", n, t.resources)
+	}
+	slices.Sort(in.Creates)
+	slices.Sort(in.Imports)
+	slices.Sort(in.Updates)
+	raw, err := encodeIntent(&in)
+	if err != nil {
+		return err
+	}
+	d := digestOf(raw)
+	ptr := IntentPointer{Key: intentKey(t.accountID, t.id, t.gen, t.epoch, d), Digest: d, Gen: t.gen, Epoch: t.epoch,
+		RunID: t.runID, State: IntentOpen}
+	if err := t.e.Store.putPrivate(ctx, t.e.Seal, ptr.Key, raw); err != nil {
+		return fmt.Errorf("store the apply intent: %w", err)
+	}
+	_, err = t.write(ctx, false, func(cur *Migration) error {
+		if cur.Intent != nil && cur.Intent.State != IntentSettled {
+			return errIntentOpen
+		}
+		cur.Intent = &ptr
+		return nil
+	})
+	if err != nil && !errors.Is(err, errLostClaim) && !errors.Is(err, errDeleteStop) && !errors.Is(err, errIntentOpen) {
+		// The write may have landed. Go on only if the record shows it.
+		cur, gerr := t.e.Store.GetMigration(ctx, t.accountID, t.id)
+		if gerr == nil && cur.holdsApply(t.node, t.epoch) && cur.Intent != nil && *cur.Intent == ptr {
+			err = nil
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("open the apply intent: %w", err)
+	}
+	t.mu.Lock()
+	t.intent = &ptr
+	t.mu.Unlock()
+	return nil
+}
+
+// leave removes the project of the generation and frees the job directory.
+// A run marker stays until its worker state is cleaned.
+func (t *applyTask) leave() {
+	if !t.entered {
+		return
+	}
+	if err := os.RemoveAll(filepath.Join(t.dir, daemonProjectDir)); err != nil {
+		slog.Warn("migration apply: remove the project", "migrationId", t.id, "err", err)
+	}
+	t.e.WorkDirs.tidy(t.dir)
+	t.e.WorkDirs.leave(t.dir)
 }
 
 func (t *applyTask) snapshot() *Migration {
@@ -363,6 +473,7 @@ func (t *applyTask) snapshot() *Migration {
 // only when the worker's stop is proven.
 func (t *applyTask) runAndEnd(release accounttermination.Release) {
 	defer t.cancel(nil)
+	defer t.leave()
 	stop := make(chan struct{})
 	var bg sync.WaitGroup
 	bg.Go(func() { t.watch(stop) })
@@ -383,48 +494,209 @@ func (t *applyTask) end(err error) bool {
 	cause := context.Cause(t.ctx)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.base), ApplyEndRecordTimeout)
 	defer cancel()
-	now := ms(t.e.now())
-	var fn func(cur *Migration)
-	released := true
+	var last *WorkerResult
+	var files map[string][]byte
+	if t.runner != nil {
+		last, files = t.runner.Last()
+	}
+	t.mu.Lock()
+	intent := t.intent
+	t.mu.Unlock()
 	switch {
 	case errors.Is(err, ErrWorkersRemain), errors.Is(err, ErrRevokeFailed):
-		released = false
-		fn = func(cur *Migration) {
-			cur.ApplyState, cur.StatusMessage = ApplyHeld, msgApplyHeld+": "+err.Error()
-		}
+		t.hold(ctx, err.Error())
+		return false
 	case errors.Is(cause, errLostClaim), errors.Is(err, errLostClaim):
 		slog.WarnContext(t.base, "migration apply: claim lost", "migrationId", t.id, "epoch", t.epoch)
 		return true
-	case err == nil:
-		fn = func(cur *Migration) {
-			cur.ApplyState, cur.Status, cur.Phase, cur.Progress = ApplyDone, StatusSucceeded, PhaseComplete, 100
-			cur.StatusMessage, cur.FinishedAt = "Migration complete", now
-		}
-	default:
-		msg := err.Error()
-		switch {
-		case t.base.Err() != nil:
-			msg = "The daemon stopped during the apply. Retry the migration."
-		case errors.Is(cause, errDeleteStop), errors.Is(err, errDeleteStop):
-			msg = msgDeleteStopped
-		case errors.Is(cause, errSealedAccount), errors.Is(err, errSealedAccount):
-			msg = msgAccountClosed
-		}
-		slog.WarnContext(t.base, "migration apply: failed", "migrationId", t.id, "err", err)
-		fn = func(cur *Migration) {
-			cur.ApplyState, cur.Status, cur.StatusMessage, cur.FinishedAt = ApplyFailed, StatusFailed, msg, now
-		}
+	case intent != nil:
+		return t.settle(ctx, err, cause, last, files)
 	}
-	got, werr := t.write(ctx, true, fn)
+	got, werr := t.write(ctx, true, t.outcome(err, cause))
 	if werr != nil {
 		slog.ErrorContext(t.base, "migration apply: store the end", "migrationId", t.id, "err", werr)
-		return released
+		return true
 	}
-	// A stopping daemon leaves the permit to the reconcile of the next scan.
+	t.published(got)
+	// No intent opened, so the apply changed nothing: a proven stop lets the run go.
+	if last == nil || last.Stop != nil {
+		t.cleanRun(ctx)
+	}
+	return true
+}
+
+// outcome is the record change of an apply that ends done or failed.
+func (t *applyTask) outcome(err, cause error) func(cur *Migration) error {
+	now := ms(t.e.now())
+	if err == nil {
+		return func(cur *Migration) error {
+			cur.ApplyState, cur.Status, cur.Phase, cur.Progress = ApplyDone, StatusSucceeded, PhaseComplete, 100
+			cur.StatusMessage, cur.FinishedAt = "Migration complete", now
+			return nil
+		}
+	}
+	msg := err.Error()
+	switch {
+	case t.base.Err() != nil:
+		msg = "The daemon stopped during the apply. Retry the migration."
+	case errors.Is(cause, errDeleteStop), errors.Is(err, errDeleteStop):
+		msg = msgDeleteStopped
+	case errors.Is(cause, errSealedAccount), errors.Is(err, errSealedAccount):
+		msg = msgAccountClosed
+	}
+	slog.WarnContext(t.base, "migration apply: failed", "migrationId", t.id, "err", err)
+	return func(cur *Migration) error {
+		cur.ApplyState, cur.Status, cur.StatusMessage, cur.FinishedAt = ApplyFailed, StatusFailed, msg, now
+		return nil
+	}
+}
+
+// published sends the retry permit of a failed apply. A stopping daemon
+// leaves it to the reconcile of the next scan.
+func (t *applyTask) published(got *Migration) {
 	if got.ApplyState == ApplyFailed && t.base.Err() == nil {
 		if perr := t.e.publishPermit(t.base, got); perr != nil {
 			slog.WarnContext(t.base, "migration apply: publish the retry permit", "migrationId", t.id, "err", perr)
 		}
 	}
-	return released
+}
+
+// hold marks the apply held. Its intent stays open and its run keeps its
+// worker state for an operator.
+func (t *applyTask) hold(ctx context.Context, reason string) {
+	slog.ErrorContext(t.base, "migration apply: held", "migrationId", t.id, "epoch", t.epoch, "reason", reason)
+	_, err := t.write(ctx, true, func(cur *Migration) error {
+		cur.ApplyState, cur.StatusMessage = ApplyHeld, msgApplyHeld+": "+reason
+		return nil
+	})
+	if err != nil {
+		slog.ErrorContext(t.base, "migration apply: store the hold", "migrationId", t.id, "err", err)
+	}
+}
+
+// errNotSettled refuses a checkpoint that does not cover every effect.
+var errNotSettled = errors.New("the apply is not quiescent")
+
+// errIntentOpen refuses a second open intent.
+var errIntentOpen = errors.New("another apply intent is open")
+
+// unsettled says why the effects of the record are not all known. Each
+// create that reached apply_start needs an applied entry with its ID.
+func (t *applyTask) unsettled(m *Migration) string {
+	if len(m.Started) > 0 {
+		return fmt.Sprintf("%d resource(s) started and did not end", len(m.Started))
+	}
+	t.mu.Lock()
+	creates := slices.Clone(t.creates)
+	t.mu.Unlock()
+	for _, addr := range creates {
+		if !slices.ContainsFunc(m.Applied, func(a AppliedResource) bool { return a.Address == addr && a.ID != "" }) {
+			return "the create of " + addr + " has no recorded ID"
+		}
+	}
+	return ""
+}
+
+// settle commits the checkpoint of a quiescent apply and settles its intent
+// in one write under the claim. Any other end holds the apply.
+func (t *applyTask) settle(ctx context.Context, err, cause error, last *WorkerResult, files map[string][]byte) bool {
+	released := last != nil && last.Stop != nil
+	reason := ""
+	switch {
+	case last == nil || last.Stop == nil:
+		reason = "the worker stop is not proven"
+	case last.Exit == nil:
+		reason = "the OpenTofu exit is not known"
+	case len(last.Lock) == 0:
+		reason = "the worker returned no lock file"
+	default:
+		reason = t.unsettled(t.snapshot())
+	}
+	var hdr stateHeader
+	if reason == "" {
+		var herr error
+		if hdr, herr = readStateHeader(last.State); herr != nil {
+			reason = "the worker returned no valid state: " + herr.Error()
+		}
+	}
+	if reason != "" {
+		t.hold(ctx, reason)
+		return released
+	}
+	d := digestOf(last.State)
+	receipt := *last.Stop
+	receipt.Node, receipt.Epoch, receipt.Gen = t.node, t.epoch, t.gen
+	cp := CheckpointPointer{Key: checkpointKey(t.accountID, t.id, t.gen, t.epoch, d), Digest: d,
+		Size: int64(len(last.State)), Lineage: hdr.Lineage, Serial: hdr.Serial, TofuVersion: hdr.TofuVersion,
+		ProviderVersion: lockVersion(last.Lock), ProjectDigest: projectDigest(files), LockDigest: digestOf(last.Lock),
+		Gen: t.gen, Epoch: t.epoch, Receipt: receipt}
+	if perr := t.e.Store.putPrivate(ctx, t.e.Seal, cp.Key, last.State); perr != nil {
+		t.hold(ctx, "store the checkpoint: "+perr.Error())
+		return released
+	}
+	t.mu.Lock()
+	intent := *t.intent
+	t.mu.Unlock()
+	end := t.outcome(err, cause)
+	got, werr := t.write(ctx, true, func(cur *Migration) error {
+		if cur.Intent == nil || *cur.Intent != intent {
+			return errLostClaim
+		}
+		if why := t.unsettled(cur); why != "" {
+			return fmt.Errorf("%w: %s", errNotSettled, why)
+		}
+		ledger, lerr := ledgerDigest(cur)
+		if lerr != nil {
+			return lerr
+		}
+		ptr := cp
+		ptr.LedgerDigest = ledger
+		settled := intent
+		settled.State = IntentSettled
+		cur.Checkpoint, cur.Intent = &ptr, &settled
+		return end(cur)
+	})
+	switch {
+	case errors.Is(werr, errLostClaim):
+		slog.WarnContext(t.base, "migration apply: claim lost before the checkpoint", "migrationId", t.id, "epoch", t.epoch)
+		return true
+	case werr != nil:
+		t.hold(ctx, "commit the checkpoint: "+werr.Error())
+		return released
+	}
+	t.published(got)
+	t.cleanRun(ctx)
+	return true
+}
+
+// cleanRun removes the worker state of this generation's run and its marker.
+func (t *applyTask) cleanRun(ctx context.Context) {
+	if t.runID == "" {
+		return
+	}
+	if err := t.e.WorkDirs.cleanRun(ctx, t.dir, t.runID); err != nil {
+		slog.WarnContext(t.base, "migration apply: the worker state stays", "migrationId", t.id, "runId", t.runID, "err", err)
+	}
+}
+
+// cleanCovered cleans the worker state of the run that the checkpoint of m
+// covers, when this node still has its marker after a crash.
+func (e *Executor) cleanCovered(ctx context.Context, m *Migration) {
+	cp := m.Checkpoint
+	if e.WorkDirs == nil || cp == nil || cp.Receipt.Node != e.NodeID || !validRunID(cp.Receipt.RunID) {
+		return
+	}
+	dir := e.WorkDirs.jobDir(m.AccountID, m.MigrationID)
+	if _, err := os.Lstat(filepath.Join(dir, daemonRunsDir, cp.Receipt.RunID)); err != nil {
+		return
+	}
+	if !e.WorkDirs.enter(dir) {
+		return
+	}
+	defer e.WorkDirs.leave(dir)
+	if err := e.WorkDirs.cleanRun(ctx, dir, cp.Receipt.RunID); err != nil {
+		slog.WarnContext(ctx, "migration apply: clean a covered run", "migrationId", m.MigrationID, "err", err)
+		return
+	}
+	e.WorkDirs.tidy(dir)
 }

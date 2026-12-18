@@ -778,6 +778,14 @@ func (s *Service) WorkDirPresent(ctx context.Context, accountID string) (bool, e
 // and reads it back as absent. It proves the operation and fence first, and
 // removes nothing beside an entry that is not a migration directory.
 func (s *Service) RetireWorkDir(ctx context.Context, accountID, operationID string, fence uint64) error {
+	return s.retireWorkDir(ctx, accountID, operationID, fence, nil)
+}
+
+// retireWorkDir is RetireWorkDir with a step that runs on each migration
+// directory after the proof and before its removal. A failed step stops the
+// retirement.
+func (s *Service) retireWorkDir(ctx context.Context, accountID, operationID string, fence uint64,
+	each func(ctx context.Context, mig *os.Root, prove func() error) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -832,9 +840,15 @@ func (s *Service) RetireWorkDir(ctx context.Context, accountID, operationID stri
 		}
 		held = append(held, path)
 	}
+	prove := func() error { return s.Seals.Proven(ctx, accountID, operationID, fence) }
 	for _, n := range names {
-		if err := s.Seals.Proven(ctx, accountID, operationID, fence); err != nil {
+		if err := prove(); err != nil {
 			return fmt.Errorf("authority lost before the removal of %s: %w", n, err)
+		}
+		if each != nil {
+			if err := eachMig(ctx, dir, n, prove, each); err != nil {
+				return fmt.Errorf("retire %s: %w", n, err)
+			}
 		}
 		if err := dir.RemoveAll(n); err != nil {
 			return fmt.Errorf("remove %s: %w", n, err)
@@ -853,6 +867,16 @@ func (s *Service) RetireWorkDir(ctx context.Context, accountID, operationID stri
 		return fmt.Errorf("the work directory of %s is still present after the removal", accountID)
 	}
 	return nil
+}
+
+func eachMig(ctx context.Context, dir *os.Root, name string, prove func() error,
+	each func(ctx context.Context, mig *os.Root, prove func() error) error) error {
+	mig, err := dir.OpenRoot(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = mig.Close() }()
+	return each(ctx, mig, prove)
 }
 
 func readNames(dir *os.Root) ([]string, error) {

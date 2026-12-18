@@ -455,7 +455,9 @@ type refuseSeals struct{}
 
 var _ SealProver = refuseSeals{}
 
-func (refuseSeals) Proven(context.Context, string, string, uint64) error { return errors.New("refused") }
+func (refuseSeals) Proven(context.Context, string, string, uint64) error {
+	return errors.New("refused")
+}
 
 // uncertainKV answers the first write that opens an intent with a timeout.
 // When landed is set, a write first stores the record that landed changes,

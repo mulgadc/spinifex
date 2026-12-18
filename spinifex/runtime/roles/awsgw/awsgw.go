@@ -1013,12 +1013,6 @@ func findBootstrapFile(baseDir string) string {
 	return candidates[0]
 }
 
-// parseBedrockEndpoints parses a comma-separated list of modelId=baseURL pairs
-// into a map for the bedrock self-host endpoint resolver. Malformed or empty
-// entries are skipped. Returns nil for empty input.
-// parseColdStartWait reads OCHRE_COLD_START_WAIT as a Go duration. An
-// unparseable or negative value is logged and ignored rather than fatal: a
-// typo in an optional tuning knob must not stop the gateway from serving.
 // migrationNodeEnv is the part of the migration wiring that the cluster
 // config decides. The caller adds the live services.
 func migrationNodeEnv(cfg *config.ClusterConfig) migrationEnv {
@@ -1036,6 +1030,12 @@ func migrationNodeEnv(cfg *config.ClusterConfig) migrationEnv {
 	}
 }
 
+// parseBedrockEndpoints parses a comma-separated list of modelId=baseURL pairs
+// into a map for the bedrock self-host endpoint resolver. Malformed or empty
+// entries are skipped. Returns nil for empty input.
+// parseColdStartWait reads OCHRE_COLD_START_WAIT as a Go duration. An
+// unparseable or negative value is logged and ignored rather than fatal: a
+// typo in an optional tuning knob must not stop the gateway from serving.
 func parseColdStartWait(raw string) time.Duration {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

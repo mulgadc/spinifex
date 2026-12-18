@@ -59,6 +59,11 @@ func TestECSConverge_CustomerInstanceRoleStillDeletes(t *testing.T) {
 	}
 	lease := ecsdomain.NewSchedulerLease(kvstore.OpenSyncBucket(testutil.NewJetStream(t, e.nc)), "holder-a")
 	ctx, cancel := context.WithCancel(t.Context())
+	// Held before Run, so the first timer pass leads instead of waiting a
+	// lease refresh for the election goroutine.
+	tok, err := lease.TryLock(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { lease.Unlock(context.Background(), tok) })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

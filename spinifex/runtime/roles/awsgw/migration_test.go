@@ -20,6 +20,7 @@ import (
 )
 
 func TestMigrationRegistration(t *testing.T) {
+	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
@@ -44,6 +45,7 @@ func TestMigrationRegistration(t *testing.T) {
 }
 
 func TestMigrationSetupServesTheAPIOnlyWhenEnabled(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
@@ -64,6 +66,7 @@ func TestMigrationSetupServesTheAPIOnlyWhenEnabled(t *testing.T) {
 // No configured gateway or daemon on the bus answers a migration capability
 // probe, as on a cluster with an older node. Setup must not admit work then.
 func TestMigrationSetupRefusesWorkWithoutClusterCapability(t *testing.T) {
+	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)

@@ -307,3 +307,38 @@ func TestADR0020S7_ReadBackNeedsTheVIPFilters(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, got, "filters that differ from the intent are not applied")
 }
+
+// Verifies: ADR-0020:S7
+// A VIP and port with no backend gets a drop for every source, with or without a security group.
+func TestADR0020S7_ListenerWithoutBackendsDropsEveryClient(t *testing.T) {
+	cli := filterSetup(t)
+	ctx := t.Context()
+	in := nlbIntent("nlb-1", 1, nlbMapping(filterVIP, nlbListener("tcp", 80, false), nlbListener("udp", 53, false), nlbListener("tcp", 81, false, "10.0.1.5")))
+	applyFilter(t, cli, in)
+	want := []string{"ip4.dst == 10.0.1.10 && tcp.dst == 80", "ip4.dst == 10.0.1.10 && udp.dst == 53"}
+	acls := ovn.SwitchACLs(ctx, t, cli)
+	for _, sw := range []string{"subnet-1", "subnet-2"} {
+		assert.ElementsMatch(t, want, filterMatches(acls[sw]), sw)
+		for _, a := range acls[sw] {
+			assert.Equal(t, ovn.NLBVIPFilterPriority, a.Priority)
+			assert.Equal(t, nbdb.ACLDirectionFromLport, a.Direction)
+			assert.Equal(t, nbdb.ACLActionDrop, a.Action)
+		}
+	}
+	assert.Empty(t, acls["subnet-other"])
+
+	got, err := cli.ReadNLBApplied(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]uint64{"nlb-1": 1}, got)
+
+	served := nlbIntent("nlb-1", 2, nlbMapping(filterVIP, nlbListener("tcp", 80, false, "10.0.1.5"), nlbListener("udp", 53, false), nlbListener("tcp", 81, false, "10.0.1.5")))
+	got, err = cli.ReadNLBApplied(ctx, nlbVPC, []networkv1.NLBIntent{served})
+	require.NoError(t, err)
+	assert.Empty(t, got, "a drop left for a port that now has a backend is not applied")
+	applyFilter(t, cli, served)
+	assert.Equal(t, []string{"ip4.dst == 10.0.1.10 && udp.dst == 53"}, filterMatches(ovn.SwitchACLs(ctx, t, cli)["subnet-1"]))
+
+	open := filteredIntent("nlb-1", 3, []networkv1.NLBRule{tcpRule(80, 80, "0.0.0.0/0", "", "")}, nlbListener("tcp", 80, false))
+	applyFilter(t, cli, open)
+	assert.Equal(t, []string{"ip4.dst == 10.0.1.10 && tcp.dst == 80"}, filterMatches(ovn.SwitchACLs(ctx, t, cli)["subnet-1"]), "an open rule does not lift the drop")
+}

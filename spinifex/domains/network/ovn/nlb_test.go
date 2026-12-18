@@ -510,3 +510,26 @@ func TestApplyNLBIntents_ARPAnswerLeavesForeignOptionsAndDriftedKeyIsFixed(t *te
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"router-port": "rtr-subnet-1", "arp_proxy": "10.0.1.10", "nat-addresses": "router"}, ovn.PortOptions(ctx, t, cli, port))
 }
+
+// Verifies: ADR-0020:S7
+// A mapped VIP with no backend is still ARP answered and read back, with no row.
+func TestADR0020S7_VIPWithoutBackendsIsStillARPAnswered(t *testing.T) {
+	cli := nlbVPCSetup(t)
+	ctx := t.Context()
+	in := nlbIntent("nlb-1", 3, nlbMappingIn("subnet-1", "10.0.1.20", nlbListener("tcp", 80, false)))
+	res, err := cli.ApplyNLBIntents(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.ARPPorts)
+	v, _ := arpOf(t, cli, "subnet-1")
+	assert.Equal(t, "10.0.1.20", v)
+	assert.Empty(t, ovn.ReadNLBState(ctx, t, cli).Rows, "no backend gives no VIP entry")
+
+	got, err := cli.ReadNLBApplied(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]uint64{"nlb-1": 3}, got)
+
+	ovn.SetPortOptions(ctx, t, cli, topology.SubnetSwitchRouterPort("subnet-1"), map[string]string{"router-port": "rtr-subnet-1"})
+	got, err = cli.ReadNLBApplied(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.NoError(t, err)
+	assert.Empty(t, got, "a VIP missing from the ARP answer is not applied")
+}

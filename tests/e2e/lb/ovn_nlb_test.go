@@ -510,7 +510,7 @@ func TestADR0020S7_OpenFlowSurvivesNLBGroupRuleChange(t *testing.T) {
 	exchange("rule-restored")
 }
 
-// TestOVNNLB_ZeroTargetsBehaviour records how an NLB with a listener and no registered target answers a client. AWS does not define this case, so it asserts only the setup.
+// TestOVNNLB_ZeroTargetsBehaviour shows that an NLB with a listener and no registered target answers ARP for its VIP and silently drops the connection, so the client times out as it does on AWS.
 func TestOVNNLB_ZeroTargetsBehaviour(t *testing.T) {
 	c, ami, itype := ovnSetup(t)
 	v := newOVNVPC(t, c, ami, itype, "10.225.0.0/16", "10.225.1.0/24")
@@ -549,9 +549,21 @@ func TestOVNNLB_ZeroTargetsBehaviour(t *testing.T) {
 		vip = vips[0]
 	}
 
-	rep := client.mustCall(t, tcpReq(vip, linePort, "hello"))
+	var rep, neigh ovnReply
+	harness.EventuallyErr(t, func() error {
+		var err error
+		if rep, err = client.call(tcpReq(vip, linePort, "hello")); err != nil {
+			return err
+		}
+		if neigh, err = client.call(map[string]any{"op": "neigh", "ip": vip}); err != nil {
+			return err
+		}
+		if rep.Status != "timeout" || !strings.Contains(neigh.Entry, "lladdr") {
+			return fmt.Errorf("connect %q (error %q), ARP entry %q", rep.Status, rep.Error, neigh.Entry)
+		}
+		return nil
+	}, time.Minute, 5*time.Second)
 	t.Logf("OBSERVATION zero targets: TCP connect to the VIP gave %q (error %q)", rep.Status, rep.Error)
-	neigh := client.mustCall(t, map[string]any{"op": "neigh", "ip": vip})
 	t.Logf("OBSERVATION zero targets: client ARP entry for the VIP after the connect: %q", neigh.Entry)
 }
 

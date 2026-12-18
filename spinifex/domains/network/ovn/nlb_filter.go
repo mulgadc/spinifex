@@ -125,23 +125,38 @@ func (n NLBSetNames) sourceTerms(lbID string, rules []networkv1.NLBRule, pgs, se
 	return slices.Sorted(maps.Keys(terms))
 }
 
-// buildNLBFilters computes the drop ACLs the intents ask for. A load balancer
-// with no security group gets none. A VIP and port that a rule opens to every
-// address gets none. Otherwise each served VIP and port gets one drop for all
-// sources that no admitting rule names.
+// buildNLBFilters computes the drop ACLs the intents ask for. A VIP and port
+// with no backend gets a drop for every source, so a client times out. For a
+// served VIP and port, a load balancer with no security group gets none, a
+// rule that opens the port to every address gives none, and otherwise one drop
+// covers all sources that no admitting rule names.
 func buildNLBFilters(vpcID string, intents []networkv1.NLBIntent, names NLBSetNames, pgs, sets map[string]bool) []nlbFilter {
 	var out []nlbFilter
 	for _, in := range intents {
-		if in.VpcID != vpcID || len(in.SecurityGroupIDs) == 0 {
+		if in.VpcID != vpcID {
 			continue
 		}
 		seen := make(map[string]bool)
+		add := func(match string) {
+			if !seen[match] {
+				seen[match] = true
+				out = append(out, nlbFilter{lbID: in.LoadBalancerID, match: match})
+			}
+		}
 		for _, m := range in.Mappings {
 			if m.PrivateVIP == "" {
 				continue
 			}
 			for _, l := range m.Listeners {
-				if len(l.Backends) == 0 || (l.Protocol != "tcp" && l.Protocol != "udp") {
+				if l.Protocol != "tcp" && l.Protocol != "udp" {
+					continue
+				}
+				target := "ip4.dst == " + m.PrivateVIP + " && " + l.Protocol + ".dst == " + strconv.Itoa(l.Port)
+				if len(l.Backends) == 0 {
+					add(target)
+					continue
+				}
+				if len(in.SecurityGroupIDs) == 0 {
 					continue
 				}
 				var admitting []networkv1.NLBRule
@@ -159,14 +174,11 @@ func buildNLBFilters(vpcID string, intents []networkv1.NLBIntent, names NLBSetNa
 				if open {
 					continue
 				}
-				match := "ip4.dst == " + m.PrivateVIP + " && " + l.Protocol + ".dst == " + strconv.Itoa(l.Port)
+				match := target
 				if terms := names.sourceTerms(in.LoadBalancerID, admitting, pgs, sets); len(terms) > 0 {
 					match += " && !(" + strings.Join(terms, " || ") + ")"
 				}
-				if !seen[match] {
-					seen[match] = true
-					out = append(out, nlbFilter{lbID: in.LoadBalancerID, match: match})
-				}
+				add(match)
 			}
 		}
 	}

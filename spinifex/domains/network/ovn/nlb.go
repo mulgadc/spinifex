@@ -296,13 +296,9 @@ func (c *LiveClient) subnetRouterPorts(ctx context.Context, vpcID string, switch
 	return out, nil
 }
 
-// servesVIP reports whether the mapping produces an OVN row for its VIP.
-func servesVIP(m networkv1.NLBMapping) bool {
-	return m.PrivateVIP != "" && slices.ContainsFunc(m.Listeners, func(l networkv1.NLBListener) bool { return len(l.Backends) > 0 })
-}
-
 // nlbARPAnswers lists the VIPs of each subnet that OVN must answer ARP for,
-// sorted and without repeats.
+// sorted and without repeats. A mapped VIP is answered with or without
+// backends, as the network interface of a load balancer always is.
 func nlbARPAnswers(vpcID string, intents []networkv1.NLBIntent) map[string][]string {
 	out := make(map[string][]string)
 	for _, in := range intents {
@@ -310,7 +306,7 @@ func nlbARPAnswers(vpcID string, intents []networkv1.NLBIntent) map[string][]str
 			continue
 		}
 		for _, m := range in.Mappings {
-			if servesVIP(m) {
+			if m.PrivateVIP != "" {
 				out[m.SubnetID] = append(out[m.SubnetID], m.PrivateVIP)
 			}
 		}
@@ -549,11 +545,11 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 	return out, nil
 }
 
-// arpAnswersVIPs reports whether each served VIP of the intent is in the
+// arpAnswersVIPs reports whether each mapped VIP of the intent is in the
 // arp_proxy option of its subnet router port.
 func arpAnswersVIPs(ports map[string]*nbdb.LogicalSwitchPort, in networkv1.NLBIntent) bool {
 	for _, m := range in.Mappings {
-		if !servesVIP(m) {
+		if m.PrivateVIP == "" {
 			continue
 		}
 		p := ports[m.SubnetID]

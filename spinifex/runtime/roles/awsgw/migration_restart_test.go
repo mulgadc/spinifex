@@ -38,6 +38,7 @@ import (
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
+	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
@@ -506,6 +507,29 @@ func TestTheGatewayAdmitsRoleJobsOnlyWithDaemonApply(t *testing.T) {
 		require.NotNil(t, jobs.RoleStarts)
 		assert.Equal(t, on, jobs.RoleStarts(), "role starts with daemon apply %v", on)
 		assert.Equal(t, on, awsgw.GatewayCleanupConfigForTest(deps, env).DaemonApply)
+	}
+}
+
+// The gateway takes daemon apply from its node config: on only when both
+// migration settings are on.
+func TestTheGatewayTakesDaemonApplyFromItsNodeConfig(t *testing.T) {
+	f := newRestartFixture(t)
+	js, err := jetstream.New(f.env.NATS)
+	require.NoError(t, err)
+	for _, tc := range []struct{ enabled, daemonApply, want bool }{
+		{false, false, false}, {false, true, false}, {true, false, false}, {true, true, true},
+	} {
+		cfg := &config.ClusterConfig{Node: "n1", Nodes: map[string]config.Config{"n1": {
+			Migration: config.MigrationConfig{Enabled: tc.enabled, DaemonApply: tc.daemonApply}}}}
+		node := awsgw.MigrationNodeEnvForTest(cfg)
+		assert.Equal(t, tc.want, node.DaemonApply, "enabled %v, daemon_apply %v", tc.enabled, tc.daemonApply)
+
+		env := f.env
+		env.DaemonApply = node.DaemonApply
+		deps, _ := awsgw.MigrationSetupForTest(t.Context(), js, f.key, env)
+		jobs, ok := deps.Jobs.(*run.Service)
+		require.True(t, ok)
+		assert.Equal(t, tc.want, jobs.RoleStarts(), "enabled %v, daemon_apply %v", tc.enabled, tc.daemonApply)
 	}
 }
 

@@ -748,19 +748,10 @@ func launchService(config *config.ClusterConfig) error {
 		Vector:      bedrockAgentVector,
 		Quota:       quotaSvc,
 	})
-	migrationEnvironment := migrationEnv{
-		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,
-		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
-		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
-		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
-		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
-		Objects:            objStore, Bucket: nodeConfig.Predastore.Bucket,
-		Roster: capability.Roster{Gateways: config.NodesRunning("awsgw"), Daemons: config.NodesRunning("daemon")},
-		Roles:  iamdomain.NewRoleResolver(iamService),
-		Trust:  stsdomain.ServiceRoleTrust(iamService, migrationv1.ServicePrincipal),
-		// Off unless both migration settings are on, so the gateway keeps the legacy path.
-		DaemonApply: nodeConfig.Migration.DaemonApplyOn(),
-	}
+	migrationEnvironment := migrationNodeEnv(config)
+	migrationEnvironment.NATS, migrationEnvironment.STS, migrationEnvironment.Objects = natsConn, stsService, objStore
+	migrationEnvironment.Roles = iamdomain.NewRoleResolver(iamService)
+	migrationEnvironment.Trust = stsdomain.ServiceRoleTrust(iamService, migrationv1.ServicePrincipal)
 	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnvironment)
 	migrationCleanup := startMigrationCleanup(janitorCtx, js, migrationDeps, migrationEnvironment)
 	// Served whatever the gateway's [migration] setting, so a disabled gateway
@@ -1028,6 +1019,23 @@ func findBootstrapFile(baseDir string) string {
 // parseColdStartWait reads OCHRE_COLD_START_WAIT as a Go duration. An
 // unparseable or negative value is logged and ignored rather than fatal: a
 // typo in an optional tuning knob must not stop the gateway from serving.
+// migrationNodeEnv is the part of the migration wiring that the cluster
+// config decides. The caller adds the live services.
+func migrationNodeEnv(cfg *config.ClusterConfig) migrationEnv {
+	nodeConfig := cfg.Nodes[cfg.Node]
+	return migrationEnv{
+		NodeID: cfg.Node, Region: nodeConfig.Region,
+		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
+		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
+		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
+		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
+		Bucket:             nodeConfig.Predastore.Bucket,
+		Roster:             capability.Roster{Gateways: cfg.NodesRunning("awsgw"), Daemons: cfg.NodesRunning("daemon")},
+		// Off unless both migration settings are on, so the gateway keeps the legacy path.
+		DaemonApply: nodeConfig.Migration.DaemonApplyOn(),
+	}
+}
+
 func parseColdStartWait(raw string) time.Duration {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

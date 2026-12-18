@@ -42,6 +42,9 @@ func DrainMigrationsForTest(deps migrationawsapi.Deps, limit time.Duration) {
 	drainMigrations(deps, limit)
 }
 
+// MigrationNodeEnvForTest is the migration wiring that a cluster config decides.
+var MigrationNodeEnvForTest = migrationNodeEnv
+
 // GatewayCleanupConfigForTest is the cleanup that a gateway with env starts.
 func GatewayCleanupConfigForTest(deps migrationawsapi.Deps, env MigrationEnv) migrationcleanup.Config {
 	return gatewayCleanupConfig(nil, deps, env)

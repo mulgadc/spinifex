@@ -598,6 +598,45 @@ func TestADR0020S7_PreservationOffStaysOnLegacy(t *testing.T) {
 	require.NoError(t, e.setPreservation(off, "true"))
 }
 
+// CreateListener checks a group named only in ForwardConfig as it checks the
+// flat TargetGroupArn: another account's group is not found, and a group
+// without preservation is refused.
+func TestCreateListenerChecksTheForwardConfigGroup(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	ctx := context.Background()
+	lb := e.create(t, ovnInput("ovn-fwdcfg", e.subnetA))
+	foreign := e.targetGroup(t, "tcp-foreign", "TCP", "instance")
+	_, err := e.svc.store.UpdateTargetGroupByArn(ctx, aws.StringValue(foreign.TargetGroupArn), func(tg *TargetGroupRecord) (bool, error) {
+		tg.AccountID = "000000000999"
+		return true, nil
+	})
+	require.NoError(t, err)
+	off := e.targetGroup(t, "tcp-ip-off-fwd", "TCP", "ip")
+	viaConfig := func(tg *elbv2.TargetGroup) []*elbv2.Action {
+		return []*elbv2.Action{{Type: aws.String("forward"), ForwardConfig: &elbv2.ForwardActionConfig{
+			TargetGroups: []*elbv2.TargetGroupTuple{{TargetGroupArn: tg.TargetGroupArn}},
+		}}}
+	}
+
+	for _, c := range []struct {
+		tg   *elbv2.TargetGroup
+		code string
+	}{
+		{foreign, awserrors.ErrorELBv2TargetGroupNotFound},
+		{off, awserrors.ErrorELBv2InvalidConfigurationRequest},
+	} {
+		_, err := e.svc.CreateListener(ctx, &elbv2.CreateListenerInput{
+			LoadBalancerArn: lb.LoadBalancerArn, Protocol: aws.String("TCP"), Port: aws.Int64(80), DefaultActions: viaConfig(c.tg),
+		}, testAccountID)
+		code, _ := awsErrCode(t, err)
+		assert.Equal(t, c.code, code, aws.StringValue(c.tg.TargetGroupName))
+	}
+	listeners, err := e.svc.store.ListListeners(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, listeners)
+}
+
 func TestPreservationOffIsServedByTheVMRealization(t *testing.T) {
 	t.Parallel()
 	e := newOVNCreateEnv(t)

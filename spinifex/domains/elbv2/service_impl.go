@@ -3280,11 +3280,12 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 	}
 
 	// Validate listener-to-target-group protocol compatibility.
-	for _, a := range input.DefaultActions {
-		if a.Type != nil && *a.Type == ActionTypeForward && a.TargetGroupArn != nil {
-			tg, tgErr := s.store.GetTargetGroupByArn(ctx, *a.TargetGroupArn)
+	for _, sdk := range input.DefaultActions {
+		// Check the stored form: it also takes the group from ForwardConfig.
+		if a := listenerActionFromSDK(sdk); a.Type == ActionTypeForward && a.TargetGroupArn != "" {
+			tg, tgErr := s.store.GetTargetGroupByArn(ctx, a.TargetGroupArn)
 			if tgErr != nil {
-				slog.ErrorContext(ctx, "CreateListener: failed to get target group", "arn", *a.TargetGroupArn, "err", tgErr)
+				slog.ErrorContext(ctx, "CreateListener: failed to get target group", "arn", a.TargetGroupArn, "err", tgErr)
 				return nil, errors.New(awserrors.ErrorServerInternal)
 			}
 			if tg == nil || tg.AccountID != accountID {

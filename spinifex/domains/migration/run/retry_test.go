@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -451,4 +452,50 @@ func TestAPermitLeftBehindByAConsumeIsRepaired(t *testing.T) {
 	assert.Equal(t, int64(2), p.Gen)
 	assert.Equal(t, PermitReady, p.State, "the repaired permit is published after the next generation failed")
 	assert.Equal(t, int64(2), p.FailedEpoch)
+}
+
+// A retry whose plan creates an address that the restored state holds is
+// refused before any intent, and so is the next retry: no apply command runs
+// and the checkpoint stays where generation 1 left it.
+func TestARetryOfAPlanThatCreatesARestoredAddressIsRefusedAgain(t *testing.T) {
+	h := newHarness(t)
+	dest := newFakeDest()
+	e, w := applyExecutor(t, h, "node-a")
+	require.NoError(t, h.store.createPermit(t.Context(), &RetryPermit{AccountID: testAccount, MigrationID: testMigID, Role: applyRole, Gen: 1, State: PermitIdle}))
+	firstGen(t, h, e, w, dest, resWeb)
+	require.Equal(t, PermitReady, h.permit().State)
+	// The record no longer lists the address, so only the restored state can refuse its create.
+	h.update(func(m *Migration) {
+		m.Applied = slices.DeleteFunc(m.Applied, func(a AppliedResource) bool { return a.Address == resWeb.addr() })
+		ledger, err := ledgerDigest(m)
+		require.NoError(t, err)
+		m.Checkpoint.LedgerDigest = ledger
+	})
+	cp := h.record().Checkpoint
+	intent := *h.record().Intent
+	model := newTofuModel(dest, w, resWeb)
+	model.planLines = []string{planLine(resWeb, "create")}
+	svc, tofu := newService(t, h, "gw-1")
+	applies := func() int { return len(slices.DeleteFunc(w.commands(), func(c string) bool { return c != "apply" })) }
+	require.Equal(t, 1, applies(), "generation 1 applied once")
+
+	for gen := int64(2); gen <= 3; gen++ {
+		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole), "generation %d", gen)
+		scanAndJoin(t.Context(), e)
+		require.Equal(t, gen, h.record().ApplyGen)
+		scanAndJoin(t.Context(), e)
+
+		m := h.record()
+		require.Equal(t, ApplyFailed, m.ApplyState, m.StatusMessage)
+		assert.Equal(t, StatusFailed, m.Status)
+		assert.Contains(t, m.StatusMessage, "the restored state holds them")
+		assert.Equal(t, cp, m.Checkpoint, "the checkpoint pointer is unchanged")
+		assert.Equal(t, intent, *m.Intent, "no intent opens")
+		p := h.permit()
+		assert.Equal(t, PermitReady, p.State)
+		assert.Equal(t, gen, p.Gen)
+	}
+	assert.Equal(t, 1, applies(), "no generation after the first runs apply")
+	assert.Equal(t, 1, dest.createCount(resWeb.addr()))
+	assert.Zero(t, tofu.count(), "the gateway runs no command")
 }

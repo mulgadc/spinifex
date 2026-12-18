@@ -243,6 +243,13 @@ func encodeName(name string) string {
 // as the account, because a parameter name is unique only within an AWS
 // Region: the same name in two Regions is two parameters.
 //
+// Keys put the record type first and the account after it, the order Route 53
+// (zone.<account>.<id>, domains/route53/store.go) and SQS
+// (q.<account>.<id>, domains/sqs/queue/store.go) already use. The cost is
+// that an account's parameters sit under two prefixes, p.<account>. and
+// v.<account>., so removing them when the account closes takes two prefix
+// deletes rather than one.
+//
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html
 // and https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
 func historyPrefix(account, region string) string {

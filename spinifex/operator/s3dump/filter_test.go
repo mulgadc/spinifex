@@ -1,6 +1,7 @@
 package s3dump_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -187,16 +192,31 @@ func TestFilterMatchesAWSCLI(t *testing.T) {
 	fx := testpredastore.Start(t)
 	cli := newAWSCLI(t, fx)
 
+	// The setup goes through the SDK: each aws CLI start costs about a
+	// second of CPU, and only the dry runs below are under test.
+	client := s3.New(s3.Options{
+		Region:       fx.Region,
+		BaseEndpoint: aws.String("https://" + fx.Host),
+		UsePathStyle: true,
+		Credentials:  credentials.NewStaticCredentialsProvider(fx.AccessKey, fx.SecretKey, ""),
+	})
+	destBucket := filterBucket + "-dest"
+	for _, b := range []string{filterBucket, destBucket} {
+		_, err := client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: aws.String(b)})
+		// The fixture lives for the test binary, so a repeated run finds its buckets.
+		var owned *types.BucketAlreadyOwnedByYou
+		if !errors.As(err, &owned) {
+			require.NoError(t, err)
+		}
+	}
 	tree := t.TempDir()
 	for _, k := range filterKeys {
 		p := filepath.Join(tree, filepath.FromSlash(k))
 		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o750))
 		require.NoError(t, os.WriteFile(p, []byte(k), 0o600))
+		_, err := client.PutObject(t.Context(), &s3.PutObjectInput{Bucket: aws.String(filterBucket), Key: aws.String(k), Body: strings.NewReader(k)})
+		require.NoError(t, err)
 	}
-	cli.run(t, "s3", "mb", "s3://"+filterBucket)
-	cli.run(t, "s3", "sync", "--no-progress", tree, "s3://"+filterBucket+"/")
-	destBucket := filterBucket + "-dest"
-	cli.run(t, "s3", "mb", "s3://"+destBucket)
 
 	for i, c := range filterCases {
 		t.Run(c.name, func(t *testing.T) {

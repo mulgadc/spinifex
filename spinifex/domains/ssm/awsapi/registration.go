@@ -41,6 +41,10 @@ const (
 	OpDeleteParameter  = "DeleteParameter"
 	OpDeleteParameters = "DeleteParameters"
 
+	OpGetParametersByPath = "GetParametersByPath"
+	OpGetParameterHistory = "GetParameterHistory"
+	OpDescribeParameters  = "DescribeParameters"
+
 	OpLabelParameterVersion   = "LabelParameterVersion"
 	OpUnlabelParameterVersion = "UnlabelParameterVersion"
 
@@ -55,6 +59,9 @@ type Parameters interface {
 	Get(ctx context.Context, account, region, name string, sel ssm.Selector) (ssm.Parameter, error)
 	Decrypt(account, region string, p ssm.Parameter) (ssm.Parameter, error)
 	Delete(ctx context.Context, account, region, name string) error
+	History(ctx context.Context, account, region, name string) ([]ssm.Parameter, error)
+	List(ctx context.Context, account, region string) ([]ssm.Parameter, error)
+	ListPath(ctx context.Context, account, region, path string, recursive bool) ([]ssm.Parameter, error)
 	Label(ctx context.Context, account, region, name string, version int64, labels []string) (int64, error)
 	Unlabel(ctx context.Context, account, region, name string, version int64, labels []string) (removed, invalid []string, err error)
 	ListTags(ctx context.Context, account, region, name string) (map[string]string, error)
@@ -78,6 +85,10 @@ var operations = map[string]handler{
 	OpGetParameters:    getParameters,
 	OpDeleteParameter:  deleteParameter,
 	OpDeleteParameters: deleteParameters,
+
+	OpGetParametersByPath: getParametersByPath,
+	OpGetParameterHistory: getParameterHistory,
+	OpDescribeParameters:  describeParameters,
 
 	OpLabelParameterVersion:   labelParameterVersion,
 	OpUnlabelParameterVersion: unlabelParameterVersion,
@@ -109,6 +120,10 @@ var modelErrorCodes = []string{
 	awserrors.ErrorSSMTooManyTagsError,
 	awserrors.ErrorSSMInvalidResourceID,
 	awserrors.ErrorSSMInvalidKeyID,
+	awserrors.ErrorSSMInvalidNextToken,
+	awserrors.ErrorSSMInvalidFilterKey,
+	awserrors.ErrorSSMInvalidFilterOption,
+	awserrors.ErrorSSMInvalidFilterValue,
 	awserrors.ErrorSSMInvalidResourceType,
 }
 

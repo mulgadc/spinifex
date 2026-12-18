@@ -1,0 +1,372 @@
+package ssm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	acct   = "111122223333"
+	region = "ap-southeast-2"
+)
+
+type fixture struct {
+	store *Store
+	kv    jetstream.KeyValue
+	now   time.Time
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	clustersize.DeclareForTest(t, 1)
+	_, _, js := testutil.StartTestJetStream(t)
+	ctx := context.Background()
+	s, err := Open(ctx, js)
+	require.NoError(t, err)
+	kv, err := js.KeyValue(ctx, Bucket)
+	require.NoError(t, err)
+	f := &fixture{store: s, kv: kv, now: time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)}
+	s.Now = func() time.Time { return f.now }
+	return f
+}
+
+func (f *fixture) keys(t *testing.T, prefix string) []string {
+	t.Helper()
+	ks, err := f.kv.Keys(context.Background())
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return nil
+	}
+	require.NoError(t, err)
+	var out []string
+	for _, k := range ks {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (f *fixture) put(t *testing.T, name, value string) Parameter {
+	t.Helper()
+	p, err := f.store.Put(context.Background(), PutRequest{
+		Account: acct, Region: region, Name: name, Type: "String", Value: value, Overwrite: true, User: "arn:aws:iam::111122223333:user/leo",
+	})
+	require.NoError(t, err)
+	return p
+}
+
+func (f *fixture) get(name string, sel Selector) (Parameter, error) {
+	return f.store.Get(context.Background(), acct, region, name, sel)
+}
+
+func TestPutAndGet(t *testing.T) {
+	f := newFixture(t)
+	p, err := f.store.Put(context.Background(), PutRequest{
+		Account: acct, Region: region, Name: "/app/db/host", Type: "String", Value: "db.internal", Description: "primary", User: "arn:aws:iam::111122223333:user/leo",
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, int64(1), p.Version)
+	assert.Equal(t, "text", p.DataType)
+	assert.Equal(t, "Standard", p.Tier)
+	assert.Equal(t, f.now, p.LastModified)
+	assert.Equal(t, "arn:aws:iam::111122223333:user/leo", p.LastModifiedUser)
+
+	// One head and one version record, both under the account and Region so
+	// a listing can scope by prefix.
+	assert.Equal(t, []string{"p.111122223333.ap-southeast-2." + encodeName("/app/db/host")}, f.keys(t, "p."))
+	assert.Len(t, f.keys(t, "v.111122223333.ap-southeast-2."+encodeName("/app/db/host")+"."), 1)
+
+	got, err := f.get("/app/db/host", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, "db.internal", got.Value)
+	assert.Equal(t, "primary", got.Description)
+
+	_, err = f.store.Get(context.Background(), acct, "us-east-1", "/app/db/host", Selector{})
+	assert.ErrorIs(t, err, ErrParameterNotFound)
+	_, err = f.store.Get(context.Background(), "999988887777", region, "/app/db/host", Selector{})
+	assert.ErrorIs(t, err, ErrParameterNotFound)
+}
+
+// Names may hold dots, including repeated ones, which NATS would otherwise
+// read as empty key tokens.
+func TestPutNameWithDots(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "/a..b/c.d", "v")
+	got, err := f.get("/a..b/c.d", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, "v", got.Value)
+}
+
+// A refused Put leaves no version record behind, because the refusal is a
+// decided failure.
+func TestPutRefusalsWriteNothing(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Value: "v"})
+	assert.ErrorIs(t, err, ErrParameterTypeRequired)
+	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Type: "String", Value: "abc", AllowedPattern: `^\d+$`})
+	assert.ErrorIs(t, err, ErrInvalidAllowedPattern)
+	assert.Empty(t, f.keys(t, ""))
+
+	f.put(t, "n", "v1")
+	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Type: "String", Value: "v2"})
+	assert.ErrorIs(t, err, ErrParameterAlreadyExists)
+	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Type: "SecureString", Value: "v2", Overwrite: true})
+	assert.ErrorIs(t, err, ErrHierarchyTypeMismatch)
+	assert.Len(t, f.keys(t, "v."), 1)
+}
+
+func TestOverwriteInheritsFromLatest(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	_, err := f.store.Put(ctx, PutRequest{
+		Account: acct, Region: region, Name: "n", Type: "String", Value: "42", Description: "port", AllowedPattern: `^\d+$`, Tier: "Advanced",
+	})
+	require.NoError(t, err)
+
+	p, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Value: "43", Overwrite: true})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), p.Version)
+	assert.Equal(t, "String", p.Type)
+	assert.Equal(t, "port", p.Description)
+	assert.Equal(t, "Advanced", p.Tier)
+
+	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Value: "abc", Overwrite: true})
+	assert.ErrorIs(t, err, ErrInvalidAllowedPattern, "the inherited pattern applies")
+}
+
+func TestGetBySelector(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "n", "v1")
+	f.put(t, "n", "v2")
+	_, err := f.store.Label(context.Background(), acct, region, "n", 1, []string{"stable"})
+	require.NoError(t, err)
+
+	latest, err := f.get("n", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, "v2", latest.Value)
+
+	first, err := f.get("n", Selector{Version: 1})
+	require.NoError(t, err)
+	assert.Equal(t, "v1", first.Value)
+	assert.Equal(t, []string{"stable"}, first.Labels)
+
+	labelled, err := f.get("n", Selector{Label: "stable"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), labelled.Version)
+
+	_, err = f.get("n", Selector{Version: 3})
+	assert.ErrorIs(t, err, ErrParameterVersionNotFound)
+	_, err = f.get("n", Selector{Label: "missing"})
+	assert.ErrorIs(t, err, ErrParameterVersionNotFound)
+}
+
+// Versions are records of their own rather than KV revisions, which is why
+// the bucket keeps a history of one.
+func TestEachVersionIsItsOwnKey(t *testing.T) {
+	f := newFixture(t)
+	for i := range 3 {
+		f.put(t, "n", fmt.Sprint(i))
+	}
+	assert.Len(t, f.keys(t, "v."), 3)
+	assert.Len(t, f.keys(t, "p."), 1)
+
+	h, err := f.store.History(context.Background(), acct, region, "n")
+	require.NoError(t, err)
+	require.Len(t, h, 3)
+	for i, p := range h {
+		assert.Equal(t, int64(i+1), p.Version)
+		assert.Equal(t, fmt.Sprint(i), p.Value)
+	}
+}
+
+func TestVersionLimitDisplacesOldest(t *testing.T) {
+	f := newFixture(t)
+	for i := range maxParameterVersions + 1 {
+		f.put(t, "n", fmt.Sprint(i))
+	}
+	_, err := f.get("n", Selector{Version: 1})
+	assert.ErrorIs(t, err, ErrParameterVersionNotFound)
+	latest, err := f.get("n", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(maxParameterVersions+1), latest.Version)
+
+	// The displaced version's record is removed, not merely unreferenced.
+	assert.Len(t, f.keys(t, "v."), maxParameterVersions)
+}
+
+func TestVersionLimitRefusesLabelledOldest(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	for i := range maxParameterVersions {
+		f.put(t, "n", fmt.Sprint(i))
+	}
+	_, err := f.store.Label(ctx, acct, region, "n", 1, []string{"keep"})
+	require.NoError(t, err)
+
+	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Value: "x", Overwrite: true})
+	assert.ErrorIs(t, err, ErrParameterMaxVersionLimitExceeded)
+	assert.Len(t, f.keys(t, "v."), maxParameterVersions)
+
+	_, _, err = f.store.Unlabel(ctx, acct, region, "n", 1, []string{"keep"})
+	require.NoError(t, err)
+	p := f.put(t, "n", "x")
+	assert.Equal(t, int64(maxParameterVersions+1), p.Version)
+}
+
+func TestLabelMovesBetweenVersions(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "n", "v1")
+	f.put(t, "n", "v2")
+
+	v, err := f.store.Label(ctx, acct, region, "n", 1, []string{"prod"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), v)
+
+	v, err = f.store.Label(ctx, acct, region, "n", 0, []string{"prod"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), v, "zero labels the latest version")
+
+	first, err := f.get("n", Selector{Version: 1})
+	require.NoError(t, err)
+	assert.Empty(t, first.Labels)
+
+	_, err = f.store.Label(ctx, acct, region, "n", 9, []string{"prod"})
+	assert.ErrorIs(t, err, ErrParameterVersionNotFound)
+	_, err = f.store.Label(ctx, acct, region, "missing", 0, []string{"prod"})
+	assert.ErrorIs(t, err, ErrParameterNotFound)
+}
+
+func TestLabelLimit(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "n", "v")
+	labels := make([]string, maxLabelsPerVersion+1)
+	for i := range labels {
+		labels[i] = fmt.Sprintf("l%d", i)
+	}
+	_, err := f.store.Label(context.Background(), acct, region, "n", 1, labels[:maxLabelsPerVersion])
+	require.NoError(t, err)
+	_, err = f.store.Label(context.Background(), acct, region, "n", 1, labels[maxLabelsPerVersion:])
+	assert.ErrorIs(t, err, ErrParameterVersionLabelLimitExceeded)
+}
+
+func TestUnlabel(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "n", "v")
+	_, err := f.store.Label(ctx, acct, region, "n", 1, []string{"a", "b"})
+	require.NoError(t, err)
+
+	removed, invalid, err := f.store.Unlabel(ctx, acct, region, "n", 1, []string{"a", "a", "zzz"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, removed)
+	assert.Equal(t, []string{"zzz"}, invalid)
+
+	got, err := f.get("n", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b"}, got.Labels)
+
+	_, _, err = f.store.Unlabel(ctx, acct, region, "n", 9, []string{"b"})
+	assert.ErrorIs(t, err, ErrParameterVersionNotFound)
+}
+
+func TestListScopesToAccountAndRegion(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "/a", "1")
+	f.put(t, "/b", "1")
+	f.put(t, "/b", "2")
+	_, err := f.store.Put(ctx, PutRequest{Account: "999988887777", Region: region, Name: "/a", Type: "String", Value: "other"})
+	require.NoError(t, err)
+	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: "us-east-1", Name: "/a", Type: "String", Value: "other"})
+	require.NoError(t, err)
+
+	got, err := f.store.List(ctx, acct, region)
+	require.NoError(t, err)
+	slices.SortFunc(got, func(a, b Parameter) int { return strings.Compare(a.Name, b.Name) })
+	require.Len(t, got, 2)
+	assert.Equal(t, "/a", got[0].Name)
+	assert.Equal(t, "2", got[1].Value, "List returns the latest version")
+}
+
+func TestDeleteRemovesEveryRecord(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "n", "v1")
+	f.put(t, "n", "v2")
+
+	require.NoError(t, f.store.Delete(ctx, acct, region, "n"))
+	assert.Empty(t, f.keys(t, ""))
+	_, err := f.get("n", Selector{})
+	assert.ErrorIs(t, err, ErrParameterNotFound)
+	assert.ErrorIs(t, f.store.Delete(ctx, acct, region, "n"), ErrParameterNotFound)
+
+	p := f.put(t, "n", "fresh")
+	assert.Equal(t, int64(1), p.Version, "a recreated parameter starts again at version one")
+}
+
+// Concurrent overwrites each take a distinct version, and a writer that runs
+// out of attempts removes the record it wrote, so every version record left
+// is one the head names.
+func TestConcurrentOverwrites(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "n", "0")
+	const n = 8
+	versions := make([]int64, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			p, err := f.store.Put(context.Background(), PutRequest{Account: acct, Region: region, Name: "n", Value: fmt.Sprint(i), Overwrite: true})
+			versions[i], errs[i] = p.Version, err
+		})
+	}
+	wg.Wait()
+
+	seen := map[int64]bool{}
+	for i := range n {
+		if errs[i] != nil {
+			assert.ErrorIs(t, errs[i], ErrTooManyUpdates)
+			continue
+		}
+		assert.False(t, seen[versions[i]], "version %d granted twice", versions[i])
+		seen[versions[i]] = true
+	}
+	h, err := f.store.History(context.Background(), acct, region, "n")
+	require.NoError(t, err)
+	assert.Len(t, h, len(seen)+1)
+	assert.Len(t, f.keys(t, "v."), len(h))
+}
+
+func TestOpenRefusesNonDurableBucket(t *testing.T) {
+	clustersize.DeclareForTest(t, 1)
+	ctx := context.Background()
+	for name, cfg := range map[string]jetstream.KeyValueConfig{
+		"expiring": {Bucket: Bucket, History: 1, Storage: jetstream.FileStorage, TTL: time.Hour},
+		"memory":   {Bucket: Bucket, History: 1, Storage: jetstream.MemoryStorage},
+		"capped":   {Bucket: Bucket, History: 1, Storage: jetstream.FileStorage, MaxBytes: 1 << 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, js := testutil.StartTestJetStream(t)
+			_, err := js.CreateKeyValue(ctx, cfg)
+			require.NoError(t, err)
+			_, err = Open(ctx, js)
+			assert.Error(t, err, "opened a bucket that can lose records")
+		})
+	}
+}

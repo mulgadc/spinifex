@@ -1,0 +1,537 @@
+package ssm
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"slices"
+	"time"
+
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// Bucket is the control-plane KV bucket holding parameter heads and their
+// version records.
+const Bucket = "spinifex-ssm-parameters"
+
+// bucketHistory is how many NATS revisions the bucket keeps per key, not
+// the parameter key history. Every parameter version is a key
+// of its own (versionKey), written once and not updated, so no key ever
+// needs an older revision. Keeping one also means a deleted or overwritten
+// key leaves no old SecureString ciphertext behind in the stream. KV history
+// could not hold the versions anyway: NATS caps it at 64 per key
+// (jetstream.KeyValueMaxHistory), below maxParameterVersions.
+//
+// See https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/kv.go#L494.
+const bucketHistory = 1
+
+// maxParameterVersions is how many versions SSM retains per parameter before
+// a new one displaces the oldest. Each is a separate versionKey record.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-versions.html.
+const maxParameterVersions = 100
+
+// maxLabelsPerVersion is SSM's limit on labels attached to one version.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-labels.html.
+const maxLabelsPerVersion = 10
+
+// createAttempts bounds how often a write retries after losing a race.
+const createAttempts = 3
+
+// Errors the parameter store returns for a resolvable request. The API layer
+// maps each onto its SSM wire code.
+var (
+	ErrParameterNotFound                  = errors.New("parameter not found")
+	ErrParameterAlreadyExists             = errors.New("parameter already exists")
+	ErrParameterVersionNotFound           = errors.New("parameter version not found")
+	ErrParameterMaxVersionLimitExceeded   = errors.New("oldest parameter version has a label")
+	ErrParameterVersionLabelLimitExceeded = errors.New("parameter version has too many labels")
+	ErrParameterTypeRequired              = errors.New("parameter type is required on create")
+	ErrHierarchyTypeMismatch              = errors.New("parameter type cannot be changed")
+	ErrInvalidAllowedPattern              = errors.New("value does not match the allowed pattern")
+	// ErrTooManyUpdates means every attempt lost its race to a concurrent
+	// writer; nothing was written.
+	ErrTooManyUpdates = errors.New("too many concurrent updates")
+	// ErrUnavailable means the outcome could not be decided; the request may
+	// be retried.
+	ErrUnavailable = errors.New("parameter store unavailable")
+)
+
+// decidedErrs are the Put failures known to have committed nothing, after
+// which the version record written for the attempt can safely be removed.
+var decidedErrs = []error{
+	ErrParameterAlreadyExists,
+	ErrParameterMaxVersionLimitExceeded,
+	ErrParameterTypeRequired,
+	ErrHierarchyTypeMismatch,
+	ErrInvalidAllowedPattern,
+	ErrTooManyUpdates,
+}
+
+// domainErrs are the errors storeErr passes through unwrapped.
+var domainErrs = append([]error{
+	ErrParameterNotFound,
+	ErrParameterVersionNotFound,
+	ErrParameterVersionLabelLimitExceeded,
+	ErrUnavailable,
+}, decidedErrs...)
+
+// Parameter is one version of a parameter as stored. A version record is
+// written once and never changed; labels move between versions, so they live
+// in the head and are filled in on read.
+type Parameter struct {
+	Name             string    `json:"name"`
+	Version          int64     `json:"version"`
+	Type             string    `json:"type"`
+	DataType         string    `json:"dataType"`
+	Tier             string    `json:"tier"`
+	KeyID            string    `json:"keyId,omitempty"`
+	Description      string    `json:"description,omitempty"`
+	AllowedPattern   string    `json:"allowedPattern,omitempty"`
+	Policies         string    `json:"policies,omitempty"`
+	Value            string    `json:"value"`
+	LastModified     time.Time `json:"lastModified"`
+	LastModifiedUser string    `json:"lastModifiedUser"`
+	Labels           []string  `json:"-"`
+}
+
+// PutRequest is a validated-on-entry PutParameter. On an overwrite, an empty
+// field keeps the previous version's value, provisionally until characterised
+// against AWS.
+type PutRequest struct {
+	Account        string
+	Region         string
+	Name           string
+	Type           string
+	DataType       string
+	Tier           string
+	KeyID          string
+	Description    string
+	AllowedPattern string
+	Policies       string
+	Value          string
+	// User is the caller's ARN, recorded as the version's LastModifiedUser.
+	User      string
+	Overwrite bool
+}
+
+// Selector picks a version by number or by label. The zero value selects the
+// latest version.
+type Selector struct {
+	Version int64
+	Label   string
+}
+
+// head is a parameter's index: the versions it retains, oldest first, and
+// the labels attached to each. Every write to a parameter is a
+// compare-and-swap on its head, so the head decides which versions exist.
+type head struct {
+	Name     string       `json:"name"`
+	Versions []versionRef `json:"versions"`
+}
+
+// versionRef points a version number at its record. The ID is unique per Put
+// call rather than the version number, so a record left by a crashed or
+// losing writer never collides with the next writer's.
+type versionRef struct {
+	Version int64    `json:"version"`
+	ID      string   `json:"id"`
+	Labels  []string `json:"labels,omitempty"`
+}
+
+// index returns the position of version in h, or -1.
+func (h *head) index(version int64) int {
+	return slices.IndexFunc(h.Versions, func(r versionRef) bool { return r.Version == version })
+}
+
+// find resolves sel against h, reporting false when no version matches.
+func (h *head) find(sel Selector) (versionRef, bool) {
+	i := len(h.Versions) - 1
+	switch {
+	case sel.Version != 0:
+		i = h.index(sel.Version)
+	case sel.Label != "":
+		i = slices.IndexFunc(h.Versions, func(r versionRef) bool { return slices.Contains(r.Labels, sel.Label) })
+	}
+	if i < 0 {
+		return versionRef{}, false
+	}
+	return h.Versions[i], true
+}
+
+// Store is the parameter owner. Reads that answer a client go to the stream
+// leader, and every write commits by compare-and-swap on the parameter's head,
+// so a stale read or a lost race grants nothing.
+type Store struct {
+	heads    *kvstore.Store[head]
+	versions *kvstore.Store[Parameter]
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+}
+
+// Open opens or creates the bucket, refusing one that could lose records.
+// Parameters cannot be reconstructed, so a bucket that goes missing is an
+// error rather than one recreated empty.
+func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
+	const description = "SSM parameters and their versions"
+	kv, err := kvstore.GetOrCreateBucketWithOptions(ctx, js, kvstore.BucketOptions{
+		Name:        Bucket,
+		Description: description,
+		History:     bucketHistory,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if kv, err = kvstore.VerifyDurable(ctx, kv, Bucket); err != nil {
+		return nil, err
+	}
+	b := kvstore.NewOpenBucket(js, kv, kvstore.Config{
+		Name:        Bucket,
+		History:     bucketHistory,
+		Description: description,
+		Attempts:    createAttempts,
+		Exhausted:   func(string, int) error { return ErrTooManyUpdates },
+	})
+	return &Store{heads: kvstore.On[head](b), versions: kvstore.On[Parameter](b)}, nil
+}
+
+// encodeName makes a parameter name a single KV key token. SSM names may hold
+// dots, which NATS reads as token separators, and repeated dots, which it
+// refuses.
+func encodeName(name string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(name))
+}
+
+// headPrefix returns the key prefix under which an account's heads in region
+// live, for List to enumerate.
+func headPrefix(account, region string) string {
+	return "p." + account + "." + region + "."
+}
+
+func headKey(account, region, name string) string {
+	return headPrefix(account, region) + encodeName(name)
+}
+
+func versionKey(account, region, name, id string) string {
+	return "v." + account + "." + region + "." + encodeName(name) + "." + id
+}
+
+func (s *Store) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// Put creates the parameter, or with Overwrite adds a version to it. The
+// version record is written before the head that names it, so a crash between
+// them leaves a record nothing resolves rather than a head pointing nowhere.
+func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
+	id := rand.Text()
+	vk := versionKey(req.Account, req.Region, req.Name, id)
+	var (
+		written Parameter
+		dropped []versionRef
+	)
+	err := s.heads.Upsert(ctx, headKey(req.Account, req.Region, req.Name), func(h *head) (bool, error) {
+		dropped = nil
+		next, err := s.nextVersion(ctx, req, h)
+		if err != nil {
+			return false, err
+		}
+		if len(h.Versions) >= maxParameterVersions {
+			if len(h.Versions[0].Labels) > 0 {
+				return false, ErrParameterMaxVersionLimitExceeded
+			}
+			dropped = []versionRef{h.Versions[0]}
+			h.Versions = h.Versions[1:]
+		}
+		// Safe to re-run: every attempt writes the same key, and nothing
+		// resolves it until this attempt's head commits.
+		if err := s.versions.Set(ctx, vk, &next); err != nil {
+			return false, err
+		}
+		h.Name = req.Name
+		h.Versions = append(h.Versions, versionRef{Version: next.Version, ID: id})
+		written = next
+		return true, nil
+	})
+	if err != nil {
+		// Only a decided failure removes the record: after an ambiguous one
+		// the head may have committed, and would then point at nothing.
+		if isAny(err, decidedErrs) {
+			s.discard(ctx, vk)
+		}
+		return Parameter{}, storeErr(err)
+	}
+	for _, ref := range dropped {
+		s.discard(ctx, versionKey(req.Account, req.Region, req.Name, ref.ID))
+	}
+	return written, nil
+}
+
+// nextVersion builds the version req adds to h, inheriting from the latest
+// version on an overwrite and checking the value against the allowed pattern
+// that results.
+func (s *Store) nextVersion(ctx context.Context, req PutRequest, h *head) (Parameter, error) {
+	next := Parameter{
+		Name:             req.Name,
+		Version:          1,
+		Type:             req.Type,
+		DataType:         req.DataType,
+		Tier:             req.Tier,
+		KeyID:            req.KeyID,
+		Description:      req.Description,
+		AllowedPattern:   req.AllowedPattern,
+		Policies:         req.Policies,
+		Value:            req.Value,
+		LastModified:     s.now(),
+		LastModifiedUser: req.User,
+	}
+	if len(h.Versions) == 0 {
+		if next.Type == "" {
+			return Parameter{}, ErrParameterTypeRequired
+		}
+		next.DataType = cmp.Or(next.DataType, "text")
+		next.Tier = cmp.Or(next.Tier, "Standard")
+		return next, matchAllowedPattern(next.AllowedPattern, next.Value)
+	}
+	if !req.Overwrite {
+		return Parameter{}, ErrParameterAlreadyExists
+	}
+	latest := h.Versions[len(h.Versions)-1]
+	// Leader read: a lagging replica may not hold a record the head already
+	// names.
+	prev, _, err := s.versions.LeaderGet(ctx, versionKey(req.Account, req.Region, req.Name, latest.ID))
+	if err != nil {
+		return Parameter{}, fmt.Errorf("%w: read version %d: %w", ErrUnavailable, latest.Version, err)
+	}
+	if next.Type != "" && next.Type != prev.Type {
+		return Parameter{}, ErrHierarchyTypeMismatch
+	}
+	next.Version = latest.Version + 1
+	next.Type = prev.Type
+	next.DataType = cmp.Or(next.DataType, prev.DataType)
+	next.Tier = cmp.Or(next.Tier, prev.Tier)
+	next.KeyID = cmp.Or(next.KeyID, prev.KeyID)
+	next.Description = cmp.Or(next.Description, prev.Description)
+	next.AllowedPattern = cmp.Or(next.AllowedPattern, prev.AllowedPattern)
+	next.Policies = cmp.Or(next.Policies, prev.Policies)
+	return next, matchAllowedPattern(next.AllowedPattern, next.Value)
+}
+
+// matchAllowedPattern checks value against pattern. The pattern is compiled
+// as RE2, which accepts most but not all of the Java patterns AWS does.
+func matchAllowedPattern(pattern, value string) error {
+	if pattern == "" {
+		return nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidAllowedPattern, err)
+	}
+	if !re.MatchString(value) {
+		return ErrInvalidAllowedPattern
+	}
+	return nil
+}
+
+// Get returns the version sel picks, with its labels. A record that vanished
+// after its head was read was deleted or displaced concurrently, and is
+// reported as the parameter or the version not existing.
+func (s *Store) Get(ctx context.Context, account, region, name string, sel Selector) (Parameter, error) {
+	h, _, err := s.heads.LeaderGet(ctx, headKey(account, region, name))
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return Parameter{}, ErrParameterNotFound
+	}
+	if err != nil {
+		return Parameter{}, storeErr(err)
+	}
+	ref, ok := h.find(sel)
+	if !ok {
+		return Parameter{}, ErrParameterVersionNotFound
+	}
+	p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, name, ref.ID))
+	if errors.Is(err, kvstore.ErrNotFound) {
+		if sel == (Selector{}) {
+			return Parameter{}, ErrParameterNotFound
+		}
+		return Parameter{}, ErrParameterVersionNotFound
+	}
+	if err != nil {
+		return Parameter{}, storeErr(err)
+	}
+	p.Labels = slices.Clone(ref.Labels)
+	return *p, nil
+}
+
+// History returns every retained version, oldest first. A version displaced
+// while the history is read is left out.
+func (s *Store) History(ctx context.Context, account, region, name string) ([]Parameter, error) {
+	h, _, err := s.heads.LeaderGet(ctx, headKey(account, region, name))
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return nil, ErrParameterNotFound
+	}
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	out := make([]Parameter, 0, len(h.Versions))
+	for _, ref := range h.Versions {
+		p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, name, ref.ID))
+		if errors.Is(err, kvstore.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, storeErr(err)
+		}
+		p.Labels = slices.Clone(ref.Labels)
+		out = append(out, *p)
+	}
+	return out, nil
+}
+
+// List returns the latest version of every parameter the account holds in
+// region. It reads replicas, not the leader, so it may briefly lag a write;
+// filtering by path is the caller's.
+func (s *Store) List(ctx context.Context, account, region string) ([]Parameter, error) {
+	heads, err := s.heads.List(ctx, headPrefix(account, region))
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	out := make([]Parameter, 0, len(heads))
+	for _, h := range heads {
+		ref, ok := h.find(Selector{})
+		if !ok {
+			continue
+		}
+		p, _, err := s.versions.Get(ctx, versionKey(account, region, h.Name, ref.ID))
+		if errors.Is(err, kvstore.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, storeErr(err)
+		}
+		p.Labels = slices.Clone(ref.Labels)
+		out = append(out, *p)
+	}
+	return out, nil
+}
+
+// Delete removes the parameter. The head is claimed first, so once Delete
+// returns no read resolves the parameter; its version records are removed
+// after, and one that cannot be is logged rather than failing the delete.
+func (s *Store) Delete(ctx context.Context, account, region, name string) error {
+	h, notFound, err := s.heads.Claim(ctx, headKey(account, region, name))
+	if err != nil {
+		return storeErr(err)
+	}
+	if notFound {
+		return ErrParameterNotFound
+	}
+	for _, ref := range h.Versions {
+		s.discard(ctx, versionKey(account, region, name, ref.ID))
+	}
+	return nil
+}
+
+// Label attaches labels to version, or to the latest version when version is
+// zero, moving any of them from the version that held it. It returns the
+// version labelled.
+func (s *Store) Label(ctx context.Context, account, region, name string, version int64, labels []string) (int64, error) {
+	var labelled int64
+	err := s.heads.Mutate(ctx, headKey(account, region, name), func(h *head) (bool, error) {
+		i := len(h.Versions) - 1
+		if version != 0 {
+			i = h.index(version)
+		}
+		if i < 0 {
+			return false, ErrParameterVersionNotFound
+		}
+		for j := range h.Versions {
+			if j != i {
+				h.Versions[j].Labels = slices.DeleteFunc(h.Versions[j].Labels, func(l string) bool {
+					return slices.Contains(labels, l)
+				})
+			}
+		}
+		target := &h.Versions[i]
+		for _, l := range labels {
+			if !slices.Contains(target.Labels, l) {
+				target.Labels = append(target.Labels, l)
+			}
+		}
+		if len(target.Labels) > maxLabelsPerVersion {
+			return false, ErrParameterVersionLabelLimitExceeded
+		}
+		labelled = target.Version
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return 0, ErrParameterNotFound
+	}
+	if err != nil {
+		return 0, storeErr(err)
+	}
+	return labelled, nil
+}
+
+// Unlabel detaches labels from version. It returns the labels it removed and
+// those version did not carry, as UnlabelParameterVersion reports them.
+func (s *Store) Unlabel(ctx context.Context, account, region, name string, version int64, labels []string) (removed, invalid []string, err error) {
+	err = s.heads.Mutate(ctx, headKey(account, region, name), func(h *head) (bool, error) {
+		removed, invalid = nil, nil
+		i := h.index(version)
+		if i < 0 {
+			return false, ErrParameterVersionNotFound
+		}
+		ref := &h.Versions[i]
+		for _, l := range labels {
+			switch {
+			case slices.Contains(removed, l), slices.Contains(invalid, l):
+			case slices.Contains(ref.Labels, l):
+				removed = append(removed, l)
+			default:
+				invalid = append(invalid, l)
+			}
+		}
+		ref.Labels = slices.DeleteFunc(ref.Labels, func(l string) bool { return slices.Contains(removed, l) })
+		return len(removed) > 0, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return nil, nil, ErrParameterNotFound
+	}
+	if err != nil {
+		return nil, nil, storeErr(err)
+	}
+	return removed, invalid, nil
+}
+
+// discard removes a version record no head names any longer. A failure only
+// leaks the record, so it is logged rather than returned: the write it
+// follows has already succeeded.
+func (s *Store) discard(ctx context.Context, key string) {
+	if err := s.versions.Delete(ctx, key); err != nil {
+		slog.WarnContext(ctx, "ssm: version record left behind", "key", key, "err", err)
+	}
+}
+
+func isAny(err error, targets []error) bool {
+	return slices.ContainsFunc(targets, func(t error) bool { return errors.Is(err, t) })
+}
+
+// storeErr passes the store's own errors through and marks any other as
+// ErrUnavailable, so the API layer never answers a JetStream failure as a
+// client error.
+func storeErr(err error) error {
+	if isAny(err, domainErrs) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrUnavailable, err)
+}

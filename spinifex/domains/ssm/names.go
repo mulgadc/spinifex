@@ -38,18 +38,71 @@ const (
 	maxTagValueLength = 256
 )
 
-// tagPattern is the pattern the SSM reference gives both a tag's key and its
-// value: letters, whitespace, numbers and _ . : / = + - @.
+// tagPatternText is the pattern the SSM reference gives both a tag's key and
+// its value: letters, whitespace, numbers and _ . : / = + - @. AWS quotes it
+// verbatim when a tag fails it.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Tag.html.
-var tagPattern = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
+const tagPatternText = `^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$`
 
-// ErrInvalidTag is a tag key or value outside the length or pattern the SSM
-// reference gives the Tag shape. A request that fails a shape's constraints is
-// answered with ValidationException.
+var tagPattern = regexp.MustCompile(tagPatternText)
+
+// Tag is one key and value, in the order the request listed it.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Tag.html.
+type Tag struct {
+	Key   string
+	Value string
+}
+
+// ValidationError is a request that fails the constraints of the SSM API's
+// shapes. AWS answers it with ValidationException and the message Error
+// returns, naming every value that failed, where it sits in the request and
+// the constraint it broke.
+//
+// The message was captured from put-parameter against real AWS in
+// ap-southeast-2 on 2026-12-18:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags 'Key=k#,Value=v'
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags "Key=$(printf '%0129d' 0),Value=v"
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags "Key=k,Value=$(printf '%0257d' 0)"
+//
+// failed with, in turn (the long values shortened here):
+//
+//	1 validation error detected: Value 'k#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$
+//	1 validation error detected: Value '000…000' at 'tags.1.member.key' failed to satisfy constraint: Member must have length less than or equal to 128
+//	1 validation error detected: Value '000…000' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256
+//
+// and a delete-parameter afterwards found nothing. Provisionally until
+// characterised against AWS: the "N validation errors detected" form and
+// "; " separator for several failures, the order of two failures on one
+// value, the minimum-length wording, and RemoveTagsFromResource's
+// 'tagKeys.N.member' location.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/CommonErrors.html.
-var ErrInvalidTag = errors.New("tag key or value is not valid")
+type ValidationError struct {
+	Violations []Violation
+}
+
+// Violation is one value that failed one constraint. Constraint is the text
+// that follows "Member must".
+type Violation struct {
+	Value      string
+	Location   string
+	Constraint string
+}
+
+func (e *ValidationError) Error() string {
+	head := "1 validation error detected: "
+	if len(e.Violations) != 1 {
+		head = strconv.Itoa(len(e.Violations)) + " validation errors detected: "
+	}
+	parts := make([]string, len(e.Violations))
+	for i, v := range e.Violations {
+		parts[i] = "Value '" + v.Value + "' at '" + v.Location + "' failed to satisfy constraint: Member must " + v.Constraint
+	}
+	return head + strings.Join(parts, "; ")
+}
 
 // Errors returned for a name SSM refuses. ErrNameHasSpaces is the one whose
 // wire code the AWS reference names, ValidationException; the others are
@@ -167,39 +220,51 @@ func validLabel(l string) bool {
 	return !strings.ContainsFunc(l, func(r rune) bool { return r == '/' || invalidNameRune(r) })
 }
 
-// CheckTags returns ErrInvalidTag unless every key and value meets the Tag
-// shape's constraints.
+// CheckTags returns a *ValidationError naming every key and value that fails
+// the Tag shape's constraints, located as PutParameter and AddTagsToResource
+// locate them: tags.N.member.key and tags.N.member.value, N counting from 1.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Tag.html.
-func CheckTags(tags map[string]string) error {
-	for k, v := range tags {
-		if !validTagKey(k) || !validTagValue(v) {
-			return ErrInvalidTag
-		}
+func CheckTags(tags []Tag) error {
+	var vs []Violation
+	for i, t := range tags {
+		at := "tags." + strconv.Itoa(i+1) + ".member."
+		vs = appendTagViolations(vs, t.Key, at+"key", 1, maxTagKeyLength)
+		vs = appendTagViolations(vs, t.Value, at+"value", 0, maxTagValueLength)
 	}
-	return nil
+	return validationErr(vs)
 }
 
-// CheckTagKeys returns ErrInvalidTag unless every key meets the constraints
-// RemoveTagsFromResource gives TagKeys, which are a tag key's.
+// CheckTagKeys returns a *ValidationError naming every key that fails the
+// constraints RemoveTagsFromResource gives TagKeys, which are a tag key's.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_RemoveTagsFromResource.html.
 func CheckTagKeys(keys []string) error {
-	for _, k := range keys {
-		if !validTagKey(k) {
-			return ErrInvalidTag
-		}
+	var vs []Violation
+	for i, k := range keys {
+		vs = appendTagViolations(vs, k, "tagKeys."+strconv.Itoa(i+1)+".member", 1, maxTagKeyLength)
 	}
-	return nil
+	return validationErr(vs)
 }
 
-func validTagKey(k string) bool {
-	n := utf8.RuneCountInString(k)
-	return n >= 1 && n <= maxTagKeyLength && tagPattern.MatchString(k)
+func appendTagViolations(vs []Violation, s, location string, minLen, maxLen int) []Violation {
+	switch n := utf8.RuneCountInString(s); {
+	case n < minLen:
+		vs = append(vs, Violation{s, location, "have length greater than or equal to " + strconv.Itoa(minLen)})
+	case n > maxLen:
+		vs = append(vs, Violation{s, location, "have length less than or equal to " + strconv.Itoa(maxLen)})
+	}
+	if !tagPattern.MatchString(s) {
+		vs = append(vs, Violation{s, location, "satisfy regular expression pattern: " + tagPatternText})
+	}
+	return vs
 }
 
-func validTagValue(v string) bool {
-	return utf8.RuneCountInString(v) <= maxTagValueLength && tagPattern.MatchString(v)
+func validationErr(vs []Violation) error {
+	if len(vs) == 0 {
+		return nil
+	}
+	return &ValidationError{Violations: vs}
 }
 
 // invalidNameRune reports a rune outside a-zA-Z0-9_.- and the slash.

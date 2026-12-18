@@ -196,7 +196,7 @@ type PutRequest struct {
 	// User is the caller's ARN, recorded as the version's LastModifiedUser.
 	User      string
 	Overwrite bool
-	Tags      map[string]string
+	Tags      []Tag
 }
 
 // Selector picks a version by number or by label, as the name:version and
@@ -417,7 +417,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 			return false, err
 		}
 		if len(h.Versions) == 0 {
-			h.Tags = maps.Clone(req.Tags)
+			h.Tags = tagMap(nil, req.Tags)
 		}
 		h.Name = cmp.Or(h.Name, req.Name)
 		h.Latest = next
@@ -707,20 +707,16 @@ func (s *Store) ListTags(ctx context.Context, account, region, name string) (map
 }
 
 // AddTags adds tags to the parameter, replacing the value of any key it
-// already carries. It refuses with ErrInvalidTag a tag CheckTags rejects and
-// with ErrTooManyTags a result past maxTagsPerParameter.
+// already carries. It refuses with CheckTags's *ValidationError a tag SSM
+// rejects and with ErrTooManyTags a result past maxTagsPerParameter.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_AddTagsToResource.html.
-func (s *Store) AddTags(ctx context.Context, account, region, name string, tags map[string]string) error {
+func (s *Store) AddTags(ctx context.Context, account, region, name string, tags []Tag) error {
 	if err := CheckTags(tags); err != nil {
 		return err
 	}
 	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
-		merged := maps.Clone(h.Tags)
-		if merged == nil {
-			merged = map[string]string{}
-		}
-		maps.Copy(merged, tags)
+		merged := tagMap(h.Tags, tags)
 		if len(merged) > maxTagsPerParameter {
 			return false, ErrTooManyTags
 		}
@@ -737,7 +733,8 @@ func (s *Store) AddTags(ctx context.Context, account, region, name string, tags 
 }
 
 // RemoveTags removes the tags with the given keys. A key the parameter does
-// not carry is not an error; a key CheckTagKeys rejects is ErrInvalidTag.
+// not carry is not an error; a key SSM rejects is CheckTagKeys's
+// *ValidationError.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_RemoveTagsFromResource.html.
 func (s *Store) RemoveTags(ctx context.Context, account, region, name string, keys []string) error {
@@ -776,6 +773,22 @@ func storeErr(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// tagMap returns a copy of held with tags applied in order, a later tag
+// replacing an earlier one of the same key; nil if the result is empty.
+func tagMap(held map[string]string, tags []Tag) map[string]string {
+	if len(held)+len(tags) == 0 {
+		return nil
+	}
+	m := maps.Clone(held)
+	if m == nil {
+		m = make(map[string]string, len(tags))
+	}
+	for _, t := range tags {
+		m[t.Key] = t.Value
+	}
+	return m
 }
 
 // storeErrOrNil is storeErr for a call that may have succeeded.

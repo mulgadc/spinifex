@@ -490,7 +490,7 @@ func TestLatestVersionComesFromTheHistory(t *testing.T) {
 func TestTagsApplyOnCreate(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/app/db", Type: "String", Value: "v1", Tags: map[string]string{"Owner": "leo"}})
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/app/db", Type: "String", Value: "v1", Tags: []Tag{{"Owner", "leo"}}})
 	require.NoError(t, err)
 	f.put(t, "/app/db", "v2")
 
@@ -508,7 +508,7 @@ func TestTagsApplyOnCreate(t *testing.T) {
 func TestTagsWithOverwriteRefused(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	req := PutRequest{Account: acct, Region: region, Name: "/test/tags", Type: "String", Value: "v1", Overwrite: true, Tags: map[string]string{"k": "v"}}
+	req := PutRequest{Account: acct, Region: region, Name: "/test/tags", Type: "String", Value: "v1", Overwrite: true, Tags: []Tag{{"k", "v"}}}
 	_, err := f.store.Put(ctx, req)
 	assert.ErrorIs(t, err, ErrTagsWithOverwrite)
 	assert.Empty(t, f.keys(t, ""))
@@ -524,13 +524,13 @@ func TestAddAndRemoveTags(t *testing.T) {
 	ctx := context.Background()
 	f.put(t, "/app/db", "v")
 
-	tags := map[string]string{}
+	var tags []Tag
 	for i := range maxTagsPerParameter {
-		tags["k"+strconv.Itoa(i)] = "v"
+		tags = append(tags, Tag{"k" + strconv.Itoa(i), "v"})
 	}
 	require.NoError(t, f.store.AddTags(ctx, acct, region, "/app/db", tags))
-	require.NoError(t, f.store.AddTags(ctx, acct, region, "/app/db", map[string]string{"k0": "replaced"}), "replacing a key adds no tag")
-	err := f.store.AddTags(ctx, acct, region, "/app/db", map[string]string{"one-too-many": "v"})
+	require.NoError(t, f.store.AddTags(ctx, acct, region, "/app/db", []Tag{{"k0", "replaced"}}), "replacing a key adds no tag")
+	err := f.store.AddTags(ctx, acct, region, "/app/db", []Tag{{"one-too-many", "v"}})
 	assert.ErrorIs(t, err, ErrTooManyTags)
 
 	require.NoError(t, f.store.RemoveTags(ctx, acct, region, "/app/db", []string{"k1", "not-there"}))
@@ -539,7 +539,7 @@ func TestAddAndRemoveTags(t *testing.T) {
 	assert.Len(t, got, maxTagsPerParameter-1)
 	assert.Equal(t, "replaced", got["k0"])
 
-	assert.ErrorIs(t, f.store.AddTags(ctx, acct, region, "/missing", map[string]string{"k": "v"}), ErrParameterNotFound)
+	assert.ErrorIs(t, f.store.AddTags(ctx, acct, region, "/missing", []Tag{{"k", "v"}}), ErrParameterNotFound)
 	assert.ErrorIs(t, f.store.RemoveTags(ctx, acct, region, "/missing", []string{"k"}), ErrParameterNotFound)
 }
 
@@ -548,15 +548,15 @@ func TestAddAndRemoveTags(t *testing.T) {
 // TooManyTagsOnPutMessage for the command and the error AWS returned.
 func TestPutRefusesTooManyTags(t *testing.T) {
 	f := newFixture(t)
-	tags := map[string]string{}
+	var tags []Tag
 	for i := range maxTagsPerParameter + 1 {
-		tags["k"+strconv.Itoa(i)] = "v"
+		tags = append(tags, Tag{"k" + strconv.Itoa(i), "v"})
 	}
 	_, err := f.store.Put(context.Background(), PutRequest{Account: acct, Region: region, Name: "/test/tags51", Type: "String", Value: "v", Tags: tags})
 	assert.ErrorIs(t, err, ErrTooManyTags)
 	assert.Empty(t, f.keys(t, ""))
 
-	delete(tags, "k0")
+	tags = tags[1:]
 	_, err = f.store.Put(context.Background(), PutRequest{Account: acct, Region: region, Name: "/test/tags50", Type: "String", Value: "v", Tags: tags})
 	require.NoError(t, err)
 }
@@ -564,15 +564,16 @@ func TestPutRefusesTooManyTags(t *testing.T) {
 func TestInvalidTagsWriteNothing(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	bad := map[string]string{"k#": "v"}
+	bad := []Tag{{"k#", "v"}}
+	var ve *ValidationError
 
 	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/test/badtag", Type: "String", Value: "v", Tags: bad})
-	assert.ErrorIs(t, err, ErrInvalidTag)
+	assert.ErrorAs(t, err, &ve)
 	assert.Empty(t, f.keys(t, ""))
 
 	f.put(t, "/app/db", "v")
-	assert.ErrorIs(t, f.store.AddTags(ctx, acct, region, "/app/db", bad), ErrInvalidTag)
-	assert.ErrorIs(t, f.store.RemoveTags(ctx, acct, region, "/app/db", []string{""}), ErrInvalidTag)
+	assert.ErrorAs(t, f.store.AddTags(ctx, acct, region, "/app/db", bad), &ve)
+	assert.ErrorAs(t, f.store.RemoveTags(ctx, acct, region, "/app/db", []string{""}), &ve)
 	tags, err := f.store.ListTags(ctx, acct, region, "/app/db")
 	require.NoError(t, err)
 	assert.Empty(t, tags)

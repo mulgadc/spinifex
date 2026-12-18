@@ -90,35 +90,68 @@ func TestCheckLabels(t *testing.T) {
 }
 
 func TestCheckTags(t *testing.T) {
-	valid := []map[string]string{
+	valid := [][]Tag{
 		nil,
-		{"Owner": "DbAdmin"},
-		{"Stack": ""},
-		{"cost centre": "a_b.c:d/e=f+g-h@i"},
-		{"Région": "Ōsaka 2"},
-		{strings.Repeat("k", maxTagKeyLength): strings.Repeat("v", maxTagValueLength)},
-		{strings.Repeat("é", maxTagKeyLength): strings.Repeat("é", maxTagValueLength)},
+		{{"Owner", "DbAdmin"}},
+		{{"Stack", ""}},
+		{{"cost centre", "a_b.c:d/e=f+g-h@i"}},
+		{{"Région", "Ōsaka 2"}},
+		{{strings.Repeat("k", maxTagKeyLength), strings.Repeat("v", maxTagValueLength)}},
+		{{strings.Repeat("é", maxTagKeyLength), strings.Repeat("é", maxTagValueLength)}},
 	}
 	for _, tags := range valid {
 		assert.NoError(t, CheckTags(tags), "%v", tags)
 	}
 
-	invalid := []map[string]string{
-		{"": "v"},
-		{strings.Repeat("k", maxTagKeyLength+1): "v"},
-		{"k": strings.Repeat("v", maxTagValueLength+1)},
-		{"k#": "v"},
-		{"k": "v*"},
-		{"k\n": "v"},
+	invalid := [][]Tag{
+		{{"", "v"}},
+		{{strings.Repeat("k", maxTagKeyLength+1), "v"}},
+		{{"k", strings.Repeat("v", maxTagValueLength+1)}},
+		{{"k#", "v"}},
+		{{"k", "v*"}},
+		{{"k\n", "v"}},
 	}
 	for _, tags := range invalid {
-		assert.ErrorIs(t, CheckTags(tags), ErrInvalidTag, "%q", tags)
+		var ve *ValidationError
+		assert.ErrorAs(t, CheckTags(tags), &ve, "%q", tags)
 	}
+}
+
+// The messages AWS returned for put-parameter on 2026-12-18; see
+// ValidationError for the commands.
+func TestCheckTagsMessagesMatchAWS(t *testing.T) {
+	long129 := strings.Repeat("0", 129)
+	long257 := strings.Repeat("0", 257)
+	cases := []struct {
+		tags []Tag
+		want string
+	}{
+		{[]Tag{{"k#", "v"}}, `1 validation error detected: Value 'k#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$`},
+		{[]Tag{{long129, "v"}}, "1 validation error detected: Value '" + long129 + "' at 'tags.1.member.key' failed to satisfy constraint: Member must have length less than or equal to 128"},
+		{[]Tag{{"k", long257}}, "1 validation error detected: Value '" + long257 + "' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256"},
+	}
+	for _, c := range cases {
+		err := CheckTags(c.tags)
+		require.Error(t, err)
+		assert.Equal(t, c.want, err.Error())
+	}
+}
+
+func TestCheckTagsLocatesEachFailure(t *testing.T) {
+	var ve *ValidationError
+	require.ErrorAs(t, CheckTags([]Tag{{"ok", "ok"}, {"ok", "bad*"}, {"bad#", "ok"}}), &ve)
+	assert.Equal(t, []Violation{
+		{"bad*", "tags.2.member.value", "satisfy regular expression pattern: " + tagPatternText},
+		{"bad#", "tags.3.member.key", "satisfy regular expression pattern: " + tagPatternText},
+	}, ve.Violations)
+	assert.True(t, strings.HasPrefix(ve.Error(), "2 validation errors detected: "))
 }
 
 func TestCheckTagKeys(t *testing.T) {
 	require.NoError(t, CheckTagKeys([]string{"Owner", "cost centre"}))
-	assert.ErrorIs(t, CheckTagKeys([]string{"Owner", ""}), ErrInvalidTag)
-	assert.ErrorIs(t, CheckTagKeys([]string{strings.Repeat("k", maxTagKeyLength+1)}), ErrInvalidTag)
-	assert.ErrorIs(t, CheckTagKeys([]string{"k#"}), ErrInvalidTag)
+	var ve *ValidationError
+	require.ErrorAs(t, CheckTagKeys([]string{"Owner", ""}), &ve)
+	assert.Equal(t, []Violation{{"", "tagKeys.2.member", "have length greater than or equal to 1"}}, ve.Violations)
+	assert.ErrorAs(t, CheckTagKeys([]string{strings.Repeat("k", maxTagKeyLength+1)}), &ve)
+	assert.ErrorAs(t, CheckTagKeys([]string{"k#"}), &ve)
 }

@@ -345,6 +345,7 @@ func classes(inv AccountInventory) map[string]accountlifecyclev1.ClassReport {
 // of the sealed account. The other account, the shared CA and plugin cache,
 // the account's seal and cleanup obligation and other objects stay as they were.
 func TestS7_ARetireRemovesOnlyTheAccountsMigrationData(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	acct := testAccount
 	before := f.kvState()
@@ -390,6 +391,7 @@ func TestS7_ARetireRemovesOnlyTheAccountsMigrationData(t *testing.T) {
 // The inventory reads every declared class and writes nothing. After a
 // clean retirement it still sees new residue of the account.
 func TestTheInventoryReportsEachClassAndWritesNothing(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	kv, objects := f.kvState(), f.objectKeys("")
 
@@ -437,6 +439,7 @@ func TestTheInventoryReportsEachClassAndWritesNothing(t *testing.T) {
 // Without the proven seal of the caller's operation and fence, or while the
 // drain still has work, a retirement deletes nothing.
 func TestARetireDeletesNothingWithoutTheSealOrTheDrain(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	keys := keysOf(f.kvState())
 	objects := f.objectKeys("")
@@ -475,6 +478,7 @@ func TestARetireDeletesNothingWithoutTheSealOrTheDrain(t *testing.T) {
 // A record that this build cannot read whole stays byte for byte, and no
 // artifact or record of its account is removed while it is there.
 func TestARecordThisBuildCannotReadHoldsEverything(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	newer := `{"migrationId":"mig-4","accountId":"` + testAccount + `","copyState":"copied","volumes":[],"buckets":[],"applied":[],"planned":0,` +
 		`"status":"succeeded","phase":"complete","progress":100,"statusMessage":"","createdAt":0,"assessmentId":"asmt-2","connectionId":"conn-1","laterField":{"x":1}}`
@@ -566,6 +570,7 @@ func TestARetireResumesAfterEachInterruptedStage(t *testing.T) {
 // An object that is left after the last record is gone still holds the
 // retirement, and the obligation stays until a pass removes it.
 func TestAnObjectLeftAfterTheRecordsHoldsTheRetirement(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	acct := testAccount
 	for k := range mentions(f.kvState(), acct) {
@@ -587,6 +592,7 @@ func TestAnObjectLeftAfterTheRecordsHoldsTheRetirement(t *testing.T) {
 // A listing that fails on a later page, carries a common prefix or ends
 // early deletes nothing of the account and holds the retirement.
 func TestAnIncompleteListingHoldsTheRetirement(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	acct := testAccount
 	f.h.drain()
@@ -613,6 +619,7 @@ func TestAnIncompleteListingHoldsTheRetirement(t *testing.T) {
 // An object that no key builder makes and a key that is corrupt or of an
 // unknown shape hold the whole retirement.
 func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
+	t.Parallel()
 	acct := testAccount
 	object := func(k string) func(f *retireFixture) string {
 		return func(f *retireFixture) string { f.putObject(k); return k }
@@ -641,6 +648,7 @@ func TestUnknownAndCorruptDataHoldsTheRetirement(t *testing.T) {
 	}
 	for name, add := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newRetireFixture(t)
 			f.h.drain()
 			k := add(f)
@@ -755,6 +763,7 @@ func TestResidueAfterTheDrainHoldsTheRetirement(t *testing.T) {
 // With no resource key left, a sealed account is clean only when every
 // present process has dropped its sessions at the current seal.
 func TestASessionHolderKeepsASealedAccountFromClean(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	require.True(t, f.run().Clean)
 
@@ -837,6 +846,7 @@ func (o silentOwners) RetireWorkDir(context.Context, string, string, uint64) err
 // nothing and starts no object listing or gateway request: the artifact
 // class needs a full scan, so it is incomplete although the preview saw nothing.
 func TestAPreviewCountsTheRecordsAndStartsNoFullScan(t *testing.T) {
+	t.Parallel()
 	const acct = "777788889999"
 	f := newRetireFixture(t)
 	f.h.migration(acct, "mig-3", nil)
@@ -871,6 +881,7 @@ func TestAPreviewCountsTheRecordsAndStartsNoFullScan(t *testing.T) {
 // both job classes incomplete and counts the keys whose class the key shows.
 // A sealed account's migration class is incomplete: the preview takes no census.
 func TestAPreviewOfJobTokensOrASealIsIncomplete(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	f.resolve()
 	full := classes(f.inventory())
@@ -940,6 +951,7 @@ func (k *blockingCensusKV) wasEntered() bool {
 // Past its key bound a preview reports the class it could not count whole as
 // incomplete with the count it saw, and reads no further entry.
 func TestAPreviewPastItsBoundIsIncomplete(t *testing.T) {
+	t.Parallel()
 	const acct = "777788889999"
 	f := newRetireFixture(t)
 	f.h.migration(acct, "mig-3", nil)
@@ -956,6 +968,7 @@ func TestAPreviewPastItsBoundIsIncomplete(t *testing.T) {
 
 // A key listing that the store ends early is a store error, not a bound.
 func TestAPreviewWhoseListingEndsEarlyIsAStoreError(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	f.resolve()
 	f.kv.set("", "mig.")
@@ -968,6 +981,7 @@ func TestAPreviewWhoseListingEndsEarlyIsAStoreError(t *testing.T) {
 
 // The final read still lists the whole artifact prefix.
 func TestTheFullInventoryStillListsTheObjects(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	store := &blockedObjects{ObjectStore: f.objects, release: make(chan struct{})}
 	close(store.release)

@@ -702,3 +702,75 @@ func TestADR0020S10_OverlappingVPCsKeepTheirOwnFlows(t *testing.T) {
 		}
 	}
 }
+
+// closePort is the target port that answers and closes without reading.
+const closePort = 9003
+
+// tcpShots makes single-shot TCP connects that each send one line, and counts
+// the outcomes: a reply, an empty read with its state, or a failed connect.
+func tcpShots(t *testing.T, cl *ovnInstance, ip string, port, shots int) map[string]int {
+	t.Helper()
+	out := make(map[string]int)
+	for i := 0; i < shots; i++ {
+		rep, err := cl.call(tcpReq(ip, port, "hello"))
+		switch {
+		case err != nil:
+			out["call-error"]++
+		case rep.Status != "connected":
+			out["connect-"+rep.Status]++
+		case rep.Reply != "":
+			out["reply"]++
+		default:
+			out["empty-"+rep.Read]++
+		}
+	}
+	return out
+}
+
+// TestOVNNLB_ServerCloseWithUnreadDataResetsTheClient compares a server that reads the line before it answers with one that closes with the line unread, through the VIP and directly, from a same-subnet and a routed client. An NLB passes TCP through, so on AWS too the second server resets its client; only the first is asserted.
+func TestOVNNLB_ServerCloseWithUnreadDataResetsTheClient(t *testing.T) {
+	c, ami, itype := ovnSetup(t)
+	v := newOVNVPC(t, c, ami, itype, "10.226.0.0/16", "10.226.1.0/24", "10.226.2.0/24")
+	harness.AuthorizeTCPIngress(t, c, v.f.SecurityGroup, closePort)
+	apps := []*ovnInstance{v.launchApp(t, c, v.subnets[0], ""), v.launchApp(t, c, v.subnets[0], "")}
+	clients := []struct {
+		name string
+		cl   *ovnInstance
+	}{
+		{"same subnet", v.launchClient(t, c, v.subnets[0], "", "")},
+		{"routed", v.launchClient(t, c, v.subnets[1], "", "")},
+	}
+	ids := []string{apps[0].id, apps[1].id}
+	lb := createOVNLB(t, c, "ovn-rst", []*elbv2.SubnetMapping{mapping(v.subnets[0], "")}, nil)
+	for _, port := range []int64{linePort, tcpPort, closePort} {
+		listen(t, c, lb, "TCP", port, v.targetGroup(t, c, fmt.Sprintf("ovn-rst-%d", port), "TCP", port, ids...))
+	}
+	vip := activeVIP(t, c, lb, "unread data reset")
+	harness.OnFailure(t, func() {
+		dumpNLBDataPath(t, c, nlbPath{vpcID: v.f.VPCID, clientID: clients[0].cl.id, vip: vip, port: linePort,
+			backends: []string{apps[0].privateIP, apps[1].privateIP}})
+	})
+	for _, k := range clients {
+		waitLine(t, k.cl, vip, linePort, "")
+	}
+
+	const shots = 20
+	for _, k := range clients {
+		paths := []struct {
+			name, ip string
+			port     int
+		}{
+			{"VIP:9002 read-first", vip, linePort},
+			{"VIP:9000 answer-shutdown-drain", vip, tcpPort},
+			{"VIP:9003 close-unread", vip, closePort},
+			{"direct:9003 close-unread", apps[0].privateIP, closePort},
+		}
+		for _, p := range paths {
+			got := tcpShots(t, k.cl, p.ip, p.port, shots)
+			t.Logf("OBSERVATION unread-reset: %s client, %s: %v", k.name, p.name, got)
+			if p.port == linePort {
+				assert.Equalf(t, map[string]int{"reply": shots}, got, "%s client: every connect through the VIP to the read-first server must get its reply", k.name)
+			}
+		}
+	}
+}

@@ -3,6 +3,7 @@
 #   HTTP:80   serves JSON {"instance_id": "<hostname>"} for ALB suites,
 #             and /__headers echoes the request headers
 #   TCP:9000  echoes <hostname> for NLB TCP suites (also UDP-TG TCP health check)
+#   TCP:9003  echoes <hostname> and closes without reading (shows the unread-data reset)
 #   UDP:9001  echoes <hostname> for NLB UDP suites
 #   TCP:9002  answers each line with "<instance-id> <peer-ip> <line>" and keeps the connection open
 INSTANCE_ID=$(hostname)
@@ -37,14 +38,36 @@ PYEOF
 nohup python3 /tmp/httpd.py > /dev/null 2>&1 &
 
 cat > /tmp/tcp_echo.py << 'PYEOF'
+import socket, socketserver, os
+class Handler(socketserver.StreamRequestHandler):
+    # Answer, then read what the client sent before the close: a close with
+    # unread data sends a reset, which can discard the answer at the client.
+    def handle(self):
+        self.wfile.write((os.uname()[1] + "\n").encode())
+        self.wfile.flush()
+        self.connection.shutdown(socket.SHUT_WR)
+        self.connection.settimeout(2)
+        try:
+            while self.connection.recv(4096):
+                pass
+        except OSError:
+            pass
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer(("0.0.0.0", 9000), Handler).serve_forever()
+PYEOF
+nohup python3 /tmp/tcp_echo.py > /dev/null 2>&1 &
+
+# TCP:9003 answers and closes without reading, the old 9000 behaviour, so a
+# test can show the reset that a close with unread data causes.
+cat > /tmp/tcp_close.py << 'PYEOF'
 import socketserver, os
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.wfile.write((os.uname()[1] + "\n").encode())
 socketserver.TCPServer.allow_reuse_address = True
-socketserver.TCPServer(("0.0.0.0", 9000), Handler).serve_forever()
+socketserver.TCPServer(("0.0.0.0", 9003), Handler).serve_forever()
 PYEOF
-nohup python3 /tmp/tcp_echo.py > /dev/null 2>&1 &
+nohup python3 /tmp/tcp_close.py > /dev/null 2>&1 &
 
 cat > /tmp/udp_echo.py << 'PYEOF'
 import socketserver, os

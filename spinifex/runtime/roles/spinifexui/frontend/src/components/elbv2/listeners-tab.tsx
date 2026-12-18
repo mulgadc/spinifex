@@ -5,7 +5,10 @@ import { useState } from "react"
 
 import { DeleteConfirmationDialog } from "@/components/delete-confirmation-dialog"
 import { PanelField, PanelFields } from "@/components/detail-panel"
-import { ListenerEditForm } from "@/components/elbv2/listener-edit-form"
+import {
+  ListenerEditForm,
+  listenerLabel,
+} from "@/components/elbv2/listener-edit-form"
 import { ListenerRulesTab } from "@/components/elbv2/listener-rules-tab"
 import { ErrorBanner } from "@/components/error-banner"
 import { Button } from "@/components/ui/button"
@@ -25,6 +28,7 @@ import {
   type CreateListenerFormData,
   type LbType,
   protocolsForType,
+  targetGroupFitsType,
 } from "@/types/elbv2"
 
 interface ListenersTabProps {
@@ -54,6 +58,8 @@ export function ListenersTab({
   lbType,
 }: ListenersTabProps) {
   const protocols = protocolsForType(lbType)
+  // A gateway listener has no protocol, no port and no rules.
+  const gateway = lbType === "gateway"
 
   const [
     { data: listenersData },
@@ -81,7 +87,9 @@ export function ListenersTab({
 
   const listeners = listenersData.Listeners ?? []
   const allTgs = tgsData.TargetGroups ?? []
-  const vpcTgs = allTgs.filter((tg) => tg.VpcId === vpcId)
+  const vpcTgs = allTgs.filter(
+    (tg) => tg.VpcId === vpcId && targetGroupFitsType(lbType, tg.Protocol),
+  )
   const certificates = certsData.CertificateSummaryList ?? []
   const sslPolicies = sslPoliciesData.SslPolicies ?? []
 
@@ -113,8 +121,8 @@ export function ListenersTab({
     try {
       await createMutation.mutateAsync({
         loadBalancerArn,
-        protocol: data.protocol,
-        port: data.port,
+        protocol: gateway ? undefined : data.protocol,
+        port: gateway ? undefined : data.port,
         defaultTargetGroupArn: data.defaultTargetGroupArn,
         certificateArn: data.certificateArn,
         sslPolicy: data.sslPolicy,
@@ -134,8 +142,8 @@ export function ListenersTab({
       await modifyMutation.mutateAsync({
         listenerArn: editTarget.ListenerArn,
         loadBalancerArn,
-        protocol: data.protocol,
-        port: data.port,
+        protocol: gateway ? undefined : data.protocol,
+        port: gateway ? undefined : data.port,
         defaultTargetGroupArn: data.defaultTargetGroupArn,
         certificateArn: data.certificateArn,
         sslPolicy: data.sslPolicy,
@@ -190,23 +198,25 @@ export function ListenersTab({
           {listeners.map((listener) => {
             const arn = listener.ListenerArn ?? ""
             const rulesOpen = rulesOpenArn === arn
-            const name = `${listener.Protocol}:${listener.Port}`
+            const name = listenerLabel(listener)
 
             return (
               <li className="rounded-md border bg-card" key={arn}>
                 <div className="flex items-center justify-between gap-2 py-1 pr-1 pl-3">
                   <span className="text-sm font-medium">{name}</span>
                   <div className="flex gap-1">
-                    <Button
-                      aria-label={`${rulesOpen ? "Hide" : "Show"} rules for listener ${name}`}
-                      onClick={() => {
-                        setRulesOpenArn(rulesOpen ? undefined : arn)
-                      }}
-                      size="sm"
-                      variant="ghost"
-                    >
-                      {rulesOpen ? "Hide rules" : "Rules"}
-                    </Button>
+                    {!gateway && (
+                      <Button
+                        aria-label={`${rulesOpen ? "Hide" : "Show"} rules for listener ${name}`}
+                        onClick={() => {
+                          setRulesOpenArn(rulesOpen ? undefined : arn)
+                        }}
+                        size="sm"
+                        variant="ghost"
+                      >
+                        {rulesOpen ? "Hide rules" : "Rules"}
+                      </Button>
+                    )}
                     <Button
                       aria-label={`Edit listener ${name}`}
                       onClick={() => {
@@ -295,7 +305,7 @@ export function ListenersTab({
       <DeleteConfirmationDialog
         description={
           deleteTarget
-            ? `Delete listener ${deleteTarget.Protocol}:${deleteTarget.Port}? This cannot be undone.`
+            ? `Delete listener ${listenerLabel(deleteTarget)}? This cannot be undone.`
             : ""
         }
         isPending={deleteMutation.isPending}

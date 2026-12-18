@@ -4,6 +4,7 @@ import { useState } from "react"
 import {
   Controller,
   type DeepPartialSkipArrayKey,
+  type UseFormReturn,
   useForm,
   useWatch,
 } from "react-hook-form"
@@ -50,21 +51,23 @@ import {
   type TargetGroupProtocol,
   createLoadBalancerSchema,
   createTargetGroupSchema,
+  DEFAULT_HEALTH_CHECK,
   defaultProtocolForType,
   isSecureProtocol,
+  LB_TYPES,
   protocolsForType,
+  targetGroupFitsType,
+  targetGroupProtocolFields,
 } from "@/types/elbv2"
 
 import { CreateLoadBalancerListenerSection } from "./create-load-balancer-listener-section"
 
-// The target-group protocol the wizard creates for a given listener protocol.
-// HTTP and HTTPS both forward to an HTTP target group; secure NLB (TLS) and TCP
-// terminate at a TCP one.
-const LB_TYPES: readonly LbType[] = ["application", "network"]
-
 // Beside the button, since the field that failed may be scrolled out of view.
 const INVALID_FIELDS = new Error("Fix the highlighted fields above.")
 
+// The target-group protocol the wizard creates for a given listener protocol.
+// HTTP and HTTPS both forward to an HTTP target group; secure NLB (TLS) and TCP
+// terminate at a TCP one.
 function targetGroupProtocolFor(
   protocol: ListenerProtocolValue,
 ): TargetGroupProtocol {
@@ -81,6 +84,54 @@ function targetGroupProtocolFor(
   }
 
   return "HTTP"
+}
+
+// The protocols of a default target group that the listener can forward to:
+// HTTPS terminates at an HTTP group, and TLS at a TCP one.
+function targetGroupProtocolsFor(type: LbType): readonly TargetGroupProtocol[] {
+  if (type === "gateway") {
+    return ["GENEVE"]
+  }
+
+  return type === "network"
+    ? ["TCP", "UDP", "TLS", "TCP_UDP"]
+    : ["HTTP", "HTTPS"]
+}
+
+function SchemeField({
+  form,
+}: {
+  form: UseFormReturn<CreateLoadBalancerFormData>
+}) {
+  return (
+    <Field>
+      <FieldTitle>Scheme</FieldTitle>
+      <Controller
+        control={form.control}
+        name="scheme"
+        render={({ field }) => (
+          <RadioGroup
+            aria-label="Scheme"
+            className="flex w-auto"
+            onValueChange={field.onChange}
+            value={field.value}
+          >
+            <Label>
+              <RadioGroupItem
+                aria-label="Internet-facing"
+                value="internet-facing"
+              />
+              Internet-facing
+            </Label>
+            <Label>
+              <RadioGroupItem aria-label="Internal" value="internal" />
+              Internal
+            </Label>
+          </RadioGroup>
+        )}
+      />
+    </Field>
+  )
 }
 
 interface CreateLoadBalancerPageProps {
@@ -151,16 +202,7 @@ export function CreateLoadBalancerPage({
       protocol: "HTTP",
       port: 80,
       vpcId: vpcs[0]?.VpcId ?? "",
-      healthCheck: {
-        protocol: "HTTP",
-        path: "/",
-        port: "traffic-port",
-        intervalSeconds: 30,
-        timeoutSeconds: 5,
-        healthyThresholdCount: 5,
-        unhealthyThresholdCount: 2,
-        matcher: "200",
-      },
+      healthCheck: { ...DEFAULT_HEALTH_CHECK },
       tags: [],
     },
   })
@@ -183,26 +225,25 @@ export function CreateLoadBalancerPage({
   const listenerProtocol = useWatch({ control, name: "listener.protocol" })
   const tgMode = useWatch({ control, name: "listener.targetGroupMode" })
 
-  const isNlb = lbType === "network"
-  const isSecure = isSecureProtocol(listenerProtocol)
+  const gateway = lbType === "gateway"
+  const isSecure = !gateway && isSecureProtocol(listenerProtocol)
   const listenerProtocols = protocolsForType(lbType)
-
-  // The default target group's protocol must match the listener's L4/L7 family;
-  // HTTPS terminates at an HTTP target group, secure NLB (TLS) at a TCP one.
-  const targetGroupProtocols = isNlb
-    ? ["TCP", "UDP", "TLS", "TCP_UDP"]
-    : ["HTTP", "HTTPS"]
+  const targetGroupProtocols = targetGroupProtocolsFor(lbType)
 
   const vpcSubnets = allSubnets.filter((s) => s.VpcId === selectedVpc)
   const vpcSgs = allSgs.filter((g) => g.VpcId === selectedVpc)
-  const vpcTgs = allTgs.filter((tg) => tg.VpcId === selectedVpc)
+  const vpcTgs = allTgs.filter(
+    (tg) =>
+      tg.VpcId === selectedVpc && targetGroupFitsType(lbType, tg.Protocol),
+  )
 
-  // Keep the inline target-group form's protocol + health-check protocol in step
-  // with the listener so the wizard submits a compatible pair.
-  const syncTargetGroupProtocol = (listenerProto: ListenerProtocolValue) => {
-    const tgProto = targetGroupProtocolFor(listenerProto)
+  // Keep the inline target group in step with the listener so the wizard
+  // submits a compatible pair.
+  const syncTargetGroupProtocol = (tgProto: TargetGroupProtocol) => {
+    const fields = targetGroupProtocolFields(tgProto, tgForm.getValues())
     tgForm.setValue("protocol", tgProto)
-    tgForm.setValue("healthCheck.protocol", tgProto === "HTTP" ? "HTTP" : "TCP")
+    tgForm.setValue("port", fields.port)
+    tgForm.setValue("healthCheck", fields.healthCheck)
   }
 
   const handleTypeChange = (next: LbType) => {
@@ -213,11 +254,14 @@ export function CreateLoadBalancerPage({
     setValue("listener.certificateArn", undefined)
     setValue("listener.sslPolicy", undefined)
 
-    if (next === "network") {
+    if (next !== "application") {
       setValue("securityGroupIds", [])
     }
 
-    syncTargetGroupProtocol(proto)
+    setValue("listener.existingTargetGroupArn", "")
+    syncTargetGroupProtocol(
+      next === "gateway" ? "GENEVE" : targetGroupProtocolFor(proto),
+    )
   }
 
   const handleProtocolChange = (next: ListenerProtocolValue) => {
@@ -226,7 +270,7 @@ export function CreateLoadBalancerPage({
     setValue("listener.port", fields.port)
     setValue("listener.certificateArn", fields.certificateArn)
     setValue("listener.sslPolicy", fields.sslPolicy)
-    syncTargetGroupProtocol(next)
+    syncTargetGroupProtocol(targetGroupProtocolFor(next))
   }
 
   // When the VPC changes, any previously-selected subnets/SGs/TGs from the old
@@ -352,38 +396,20 @@ export function CreateLoadBalancerPage({
                   />
                   Network (NLB)
                 </Label>
+                <Label>
+                  <RadioGroupItem
+                    aria-label="Gateway Load Balancer"
+                    value="gateway"
+                  />
+                  Gateway (GWLB)
+                </Label>
               </RadioGroup>
             )}
           />
         </Field>
 
-        <Field>
-          <FieldTitle>Scheme</FieldTitle>
-          <Controller
-            control={control}
-            name="scheme"
-            render={({ field }) => (
-              <RadioGroup
-                aria-label="Scheme"
-                className="flex w-auto"
-                onValueChange={field.onChange}
-                value={field.value}
-              >
-                <Label>
-                  <RadioGroupItem
-                    aria-label="Internet-facing"
-                    value="internet-facing"
-                  />
-                  Internet-facing
-                </Label>
-                <Label>
-                  <RadioGroupItem aria-label="Internal" value="internal" />
-                  Internal
-                </Label>
-              </RadioGroup>
-            )}
-          />
-        </Field>
+        {/* A Gateway Load Balancer has no scheme. */}
+        {!gateway && <SchemeField form={lbForm} />}
 
         <VpcSelectField
           control={control}
@@ -408,7 +434,7 @@ export function CreateLoadBalancerPage({
           <FieldError errors={[errors.subnetIds]} />
         </Field>
 
-        {!isNlb && (
+        {lbType === "application" && (
           <Field>
             <FieldTitle>Security groups</FieldTitle>
             <SecurityGroupPicker
@@ -427,6 +453,7 @@ export function CreateLoadBalancerPage({
         <CreateLoadBalancerListenerSection
           certificates={certificates}
           form={lbForm}
+          gateway={gateway}
           isSecure={isSecure}
           listenerProtocol={listenerProtocol}
           listenerProtocols={listenerProtocols}
@@ -476,22 +503,25 @@ export function CreateLoadBalancerPage({
   )
 }
 
+const LB_ABBREVIATIONS: Record<LbType, string> = {
+  application: "ALB",
+  network: "NLB",
+  gateway: "GWLB",
+}
+
 function buildCreateLbCommands(
   values: DeepPartialSkipArrayKey<CreateLoadBalancerFormData>,
   tgValues: DeepPartialSkipArrayKey<CreateTargetGroupFormData>,
 ): CliCommand[] {
   const lbTypeValue = values.type || "application"
+  const gateway = lbTypeValue === "gateway"
   const listener = values.listener ?? {}
-  const listenerProtocol = listener.protocol || "HTTP"
 
   const commands: CliCommand[] = []
 
   const comment: CommandPart = {
     type: "comment",
-    value:
-      lbTypeValue === "network"
-        ? "# Create NLB with listener and default target group\n\n"
-        : "# Create ALB with listener and default target group\n\n",
+    value: `# Create ${LB_ABBREVIATIONS[lbTypeValue]} with listener and default target group\n\n`,
   }
 
   // Either a create-target-group step (mode=new) or just a TG_ARN= assignment
@@ -527,33 +557,57 @@ function buildCreateLbCommands(
     })
   }
 
-  commands.push({
-    label: "Create Load Balancer",
-    parts: captureId(
-      "LB_ARN",
-      "AWS_PROFILE=spinifex aws elbv2 create-load-balancer",
-      [
-        ...commandFlag("\\\n  --name", values.name || "<Name>"),
-        ...commandFlag("\\\n  --scheme", values.scheme || "internet-facing"),
-        ...commandFlag("\\\n  --type", lbTypeValue),
-        ...optionalFlag("\\\n  --subnets", values.subnetIds?.join(" ")),
-        ...optionalFlag(
-          "\\\n  --security-groups",
-          values.securityGroupIds?.join(" "),
-        ),
-      ],
-      "LoadBalancers[0].LoadBalancerArn",
-    ),
-  })
+  commands.push(
+    {
+      label: "Create Load Balancer",
+      parts: captureId(
+        "LB_ARN",
+        "AWS_PROFILE=spinifex aws elbv2 create-load-balancer",
+        [
+          ...commandFlag("\\\n  --name", values.name || "<Name>"),
+          ...optionalFlag(
+            "\\\n  --scheme",
+            !gateway && (values.scheme || "internet-facing"),
+          ),
+          ...commandFlag("\\\n  --type", lbTypeValue),
+          ...optionalFlag("\\\n  --subnets", values.subnetIds?.join(" ")),
+          ...optionalFlag(
+            "\\\n  --security-groups",
+            !gateway && values.securityGroupIds?.join(" "),
+          ),
+        ],
+        "LoadBalancers[0].LoadBalancerArn",
+      ),
+    },
+    {
+      label: "Create Listener",
+      parts: listenerCommandParts(listener, gateway),
+    },
+  )
 
+  return commands
+}
+
+// A gateway listener has no protocol, port or certificate.
+function listenerCommandParts(
+  listener: NonNullable<
+    DeepPartialSkipArrayKey<CreateLoadBalancerFormData>["listener"]
+  >,
+  gateway: boolean,
+): CommandPart[] {
+  const listenerProtocol = listener.protocol || "HTTP"
   const listenerParts: CommandPart[] = [
     { type: "bin", value: "AWS_PROFILE=spinifex aws elbv2 create-listener" },
     ...variableFlag("\\\n  --load-balancer-arn", "LB_ARN"),
-    ...commandFlag("\\\n  --protocol", listenerProtocol),
-    ...commandFlag("\\\n  --port", listener.port ?? 80),
+    ...optionalFlag("\\\n  --protocol", !gateway && listenerProtocol),
+    ...optionalFlag("\\\n  --port", !gateway && (listener.port ?? 80)),
   ]
 
-  if (isSecureProtocol(listenerProtocol) && listener.certificateArn) {
+  if (
+    !gateway &&
+    isSecureProtocol(listenerProtocol) &&
+    listener.certificateArn
+  ) {
     listenerParts.push(
       ...commandFlag(
         "\\\n  --certificates",
@@ -572,7 +626,6 @@ function buildCreateLbCommands(
       'Type=forward,TargetGroupArn="$TG_ARN"',
     ),
   )
-  commands.push({ label: "Create Listener", parts: listenerParts })
 
-  return commands
+  return listenerParts
 }

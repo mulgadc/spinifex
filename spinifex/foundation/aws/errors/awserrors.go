@@ -847,6 +847,21 @@ var errorLookupByService = withNeutralValidationMessages(map[string]map[string]E
 	"rds": {
 		ErrorOperationNotSupported: {HTTPCode: 400, Message: "The specified RDS action is not supported in the RDS v1 API."},
 	},
+	// SSM sends ParameterNotFound with an empty message. It was tried against
+	// real AWS in ap-southeast-2 on 2026-12-19:
+	//
+	//	aws ssm get-parameter --region ap-southeast-2 --name /test/missing
+	//
+	// failed with:
+	//
+	//	An error occurred (ParameterNotFound) when calling the GetParameter operation:
+	//
+	// and delete-parameter on a missing name failed the same way on
+	// 2026-12-18. The other actions that return it are assumed to match,
+	// provisionally until characterised against AWS.
+	"ssm": {
+		ErrorSSMParameterNotFound: {HTTPCode: 400, Message: ""},
+	},
 	// Route 53 throttles with a 400, not the 503 the shared entry carries.
 	"route53": {
 		ErrorThrottling: {HTTPCode: 400, Message: "Rate exceeded."},

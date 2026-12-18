@@ -288,8 +288,15 @@ func enumViolations(vs []ssm.Violation, value, location string, allowed ...strin
 // namesViolations appends the violations of a Names list of one to ten
 // parameter names. A name outside 1 to 2048 characters is reported as one
 // failure of the whole list, listing every constraint a name carries, as AWS
-// reports a bad TagKeys entry; the wording for Names, and for a list of the
-// wrong size, is provisional until characterised against AWS.
+// reports a bad TagKeys entry; that wording for Names is provisional until
+// characterised against AWS. The wording for a list of the wrong size was
+// captured from real AWS in ap-southeast-2 on 2026-12-19:
+//
+//	aws ssm delete-parameters --region ap-southeast-2 --names /t1 /t2 /t3 /t4 /t5 /t6 /t7 /t8 /t9 /t10 /t11
+//
+// failed with:
+//
+//	1 validation error detected: Value '[/t1, /t2, /t3, /t4, /t5, /t6, /t7, /t8, /t9, /t10, /t11]' at 'names' failed to satisfy constraint: Member must have length less than or equal to 10
 func namesViolations(vs []ssm.Violation, names []string, present bool) []ssm.Violation {
 	if !present {
 		return append(vs, nullViolation("names"))

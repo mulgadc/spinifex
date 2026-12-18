@@ -33,7 +33,16 @@ type getParametersOutput struct {
 // getParameters returns each parameter the names select, and lists every
 // name that selects none as invalid. Both lists are in alphabetical order,
 // as the reference says the results are; the request is authorized on every
-// named parameter at once.
+// named parameter at once. Both are sent even when empty. That and the order
+// were captured from real AWS in ap-southeast-2 on 2026-12-19, with /test/a
+// at version 1 (account shown as 111122223333):
+//
+//	aws ssm get-parameters --region ap-southeast-2 --names /test/a
+//	aws ssm get-parameters --region ap-southeast-2 --names /test/missing /test/a /test/a:9 /test/b
+//
+// returned /test/a with "InvalidParameters": [] for the first, and /test/a
+// with "InvalidParameters": ["/test/a:9", "/test/b", "/test/missing"] for
+// the second.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParameters.html.
 func getParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
@@ -89,6 +98,10 @@ func getParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body 
 	return writeJSON(w, out)
 }
 
+// ARNNotSupportedMessage is the message AWS sends with the ValidationException
+// for an ARN given to DeleteParameter; see deleteParameter.
+const ARNNotSupportedMessage = "Parameter ARN is not supported for this operation."
+
 // deleteNameInput is the DeleteParameter request.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_DeleteParameter.html.
@@ -97,7 +110,19 @@ type deleteNameInput struct {
 }
 
 // deleteParameter deletes one parameter. The name is the parameter's own,
-// never its ARN; spaces at either end are removed, as SSM removes them.
+// never its ARN; spaces at either end are removed, as SSM removes them. An
+// ARN is refused with ARNNotSupportedMessage, as captured from real AWS in
+// ap-southeast-2 on 2026-12-19 (account shown as 111122223333):
+//
+//	aws ssm delete-parameter --region ap-southeast-2 --name arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/a
+//
+// failed with:
+//
+//	An error occurred (ValidationException) when calling the DeleteParameter
+//	operation: Parameter ARN is not supported for this operation.
+//
+// AWS's test for an ARN is not known; a name starting arn: is taken as one,
+// provisionally until characterised against AWS.
 func deleteParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in deleteNameInput
 	if err := decode(body, &in); err != nil {
@@ -115,6 +140,9 @@ func deleteParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, bod
 	name, err := deletableName(*in.Name)
 	if err != nil {
 		return storeError(err)
+	}
+	if strings.HasPrefix(name, "arn:") {
+		return validation(ARNNotSupportedMessage)
 	}
 	if err := authorize(inv, OpDeleteParameter, parameterARN(inv, name)); err != nil {
 		return err

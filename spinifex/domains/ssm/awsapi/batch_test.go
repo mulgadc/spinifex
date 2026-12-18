@@ -84,6 +84,15 @@ func TestDeleteParameter(t *testing.T) {
 
 	r = a.call(t, awsapi.OpDeleteParameter, map[string]any{"Name": "/app/x"})
 	assert.Equal(t, "ParameterNotFound", r.errorType)
+	assert.Contains(t, r.body, "message")
+	assert.Empty(t, r.body["message"])
+
+	a.put(t, map[string]any{"Name": "/app/y", "Type": "String", "Value": "v"})
+	r = a.call(t, awsapi.OpDeleteParameter, map[string]any{"Name": "arn:aws:ssm:ap-southeast-2:111122223333:parameter/app/y"})
+	assert.Equal(t, "ValidationException", r.errorType)
+	assert.Equal(t, awsapi.ARNNotSupportedMessage, r.message)
+	r = a.get(t, map[string]any{"Name": "/app/y"})
+	assert.Equal(t, http.StatusOK, r.status, "the refused delete removed nothing")
 
 	r = a.put(t, map[string]any{"Name": "/app/x", "Type": "String", "Value": "again"})
 	assert.Equal(t, float64(1), r.body["Version"], "a deleted name starts again at version 1")

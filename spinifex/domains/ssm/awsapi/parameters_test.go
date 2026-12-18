@@ -189,6 +189,8 @@ func TestModelErrorsKeepTheirNames(t *testing.T) {
 	r := a.get(t, map[string]any{"Name": "/missing"})
 	assert.Equal(t, http.StatusBadRequest, r.status)
 	assert.Equal(t, "ParameterNotFound", r.errorType)
+	assert.Contains(t, r.body, "message")
+	assert.Empty(t, r.body["message"], "AWS sends ParameterNotFound with an empty message")
 
 	a.put(t, map[string]any{"Name": "/dup", "Type": "String", "Value": "v"})
 	r = a.put(t, map[string]any{"Name": "/dup", "Type": "String", "Value": "v"})

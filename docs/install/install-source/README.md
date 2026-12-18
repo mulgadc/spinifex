@@ -34,7 +34,7 @@ This guide builds Spinifex from source. For production deployments, the [binary 
 
 - Ubuntu 26.04
 - Debian 13
-- Oracle Linux 10.2 or a later 10.x, on UEK R8, x86_64 only. Prepare the host with [Oracle Linux Hosts](/docs/install-oracle-linux) first; `make quickinstall` also enables the CodeReady Builder repository for `nbdkit-devel`.
+- Oracle Linux 10.2 or a later 10.x, on UEK R8, x86_64 only. `make quickinstall` also enables the CodeReady Builder repository for `nbdkit-devel`.
 
 ## Instructions
 

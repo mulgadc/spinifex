@@ -13,8 +13,8 @@ resources:
     url: "/docs/ebs-backup-and-restore"
   - title: "Spinifex Admin CLI"
     url: "/docs/spinifex-admin-cli"
-  - title: "Predastore Distributed Storage"
-    url: "/docs/predastore-distributed-storage"
+  - title: "Multi-Node Architecture"
+    url: "/docs/multi-node-architecture"
 ---
 
 # S3 Buckets

@@ -1818,3 +1818,31 @@ func TestAdminInitFlag_IPSecDefaultRendersExplicitFalse(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), "ipsec_enabled = false")
 }
+
+// Verifies: Q-527
+// Every node section records the address peers dial on the cluster plane: the
+// bind IP, else the cluster bind IP, and no key when neither differs from advertise.
+func TestSpinifexTomlTemplate_RendersEachNodesClusterDialAddress(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "spinifex.toml")
+	settings := admin.ConfigSettings{
+		Node: "node1", Az: "ap-southeast-2a", Port: "4432", Region: "ap-southeast-2",
+		BindIP: "0.0.0.0", AdvertiseIP: "203.0.113.1", ClusterBindIP: "10.0.0.1",
+		AccessKey: "AKIATEST", SecretKey: "SECRET", AccountID: "123456789012", NatsToken: "token", ConfigDir: dir,
+		OVNNBAddr: "tcp:127.0.0.1:6641", OVNSBAddr: "tcp:127.0.0.1:6642",
+		RemoteNodes: buildRemoteNodes(map[string]formation.NodeInfo{
+			"node1": {Name: "node1", BindIP: "0.0.0.0", ClusterIP: "10.0.0.1", AdvertiseIP: "203.0.113.1"},
+			"node2": {Name: "node2", BindIP: "10.0.0.2", AdvertiseIP: "203.0.113.2"},
+			"node3": {Name: "node3", BindIP: "0.0.0.0", ClusterIP: "10.0.0.3", AdvertiseIP: "203.0.113.3"},
+			"node4": {Name: "node4", BindIP: "203.0.113.4", AdvertiseIP: "203.0.113.4"},
+		}, "node1", ""),
+	}
+	require.NoError(t, admin.GenerateConfigFile(path, spinifexTomlTemplate, settings))
+
+	cfg, err := config.LoadConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, "10.0.0.1", cfg.Nodes["node1"].BindIP)
+	assert.Equal(t, "10.0.0.2", cfg.Nodes["node2"].BindIP)
+	assert.Equal(t, "10.0.0.3", cfg.Nodes["node3"].BindIP)
+	assert.Empty(t, cfg.Nodes["node4"].BindIP)
+}

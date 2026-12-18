@@ -138,8 +138,14 @@ Upgrading does not change that file, so add two settings by hand on every node:
 1. In `/etc/spinifex/predastore/predastore.toml`, add `tls_ca = "/etc/spinifex/ca.pem"` to every `[[host]]` table.
 2. Add `endpoint_port = 8474` to every `[[host.node]]` table with `role = "gate"`.
    Leave `version = 1` as it is.
-3. Re-run `setup.sh` on the node if it was upgraded without the `firewall` stage, so the host firewall accepts port 8474 from peers and the captured guest traffic.
-4. Restart Predastore with `sudo systemctl restart spinifex-predastore`.
+3. In `/etc/spinifex/spinifex.toml`, add `bind = "<LAN IP>"` to every `[nodes.<node>]` table, with the LAN IP of that node.
+   The VPC endpoint proxy then relays guest traffic to that node's gate on the LAN, not on its advertise address.
+   Without the key, the proxy uses the advertise address.
+4. Make sure that the gate accepts connections on the LAN IP.
+   The gate takes its address from `host` in `[nodes.<node>.predastore]` of `spinifex.toml`, then from the gate's `bind_addr` in `predastore.toml`, then from the `[[host]]` `bind_addr`.
+   The first value that is set must be `0.0.0.0` or the node's LAN IP.
+5. Re-run `setup.sh` on the node if it was upgraded without the `firewall` stage, so the host firewall accepts port 8474 from peers and the captured guest traffic.
+6. Restart Predastore and vpcd with `sudo systemctl restart spinifex-predastore spinifex-vpcd`.
 
 Once every node is done, `spx admin cluster status` shows level 2.
 If `spinifex-predastore` fails to start after the change, remove the two settings and restart it; `journalctl -u spinifex-predastore` names the setting it rejected.

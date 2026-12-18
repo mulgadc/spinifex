@@ -78,6 +78,9 @@ host = "{{.BindIP}}"
 {{- if .AdvertiseIP}}
 advertise = "{{.AdvertiseIP}}"
 {{- end}}
+{{- if .ClusterDialIP}}
+bind = "{{.ClusterDialIP}}"
+{{- end}}
 region = "{{.Region}}"
 az = "{{.Az}}"
 data_dir = "{{.DataDir}}"
@@ -230,6 +233,9 @@ internal_domain = "{{.NorthstarInternalDomain}}"
 [nodes.{{.Name}}]
 node = "{{.Name}}"
 host = "{{.Host}}"
+{{- if .BindIP}}
+bind = "{{.BindIP}}"
+{{- end}}
 region = "{{.Region}}"
 az = "{{.AZ}}"
 {{- if .Services}}

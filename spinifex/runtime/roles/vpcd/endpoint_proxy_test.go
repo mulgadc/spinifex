@@ -914,3 +914,53 @@ host = "0.0.0.0:8443"
 	require.NoError(t, err)
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.3")}, h.gateAsked)
 }
+
+// Verifies: Q-527
+// The proxy relays to the addressed node at its recorded cluster address, and
+// keeps the guest's destination for a node that records no usable one.
+func TestRelayToClusterPlane_DialsTheAddressedNodesBindAddress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spinifex.toml")
+	toml := `
+version = "1.0"
+epoch = 1
+node = "n1"
+
+[nodes.n1]
+node = "n1"
+advertise = "203.0.113.1"
+bind = "10.0.0.1"
+
+[nodes.n2]
+node = "n2"
+advertise = "203.0.113.2"
+
+[nodes.n3]
+node = "n3"
+advertise = "203.0.113.3"
+bind = "0.0.0.0"
+
+[nodes.n4]
+node = "n4"
+advertise = "203.0.113.4"
+bind = "203.0.113.4"
+`
+	require.NoError(t, os.WriteFile(path, []byte(toml), 0o600))
+	cc, err := config.LoadConfig(path)
+	require.NoError(t, err)
+
+	var dialled []netip.Addr
+	dial := relayToClusterPlane(func(_ context.Context, addr netip.Addr) (net.Conn, error) {
+		dialled = append(dialled, addr)
+		return nil, errors.New("not dialled")
+	}, cc, func() string { return "" })
+
+	for _, dst := range []string{"203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"} {
+		_, _ = dial(t.Context(), netip.MustParseAddr(dst))
+	}
+	assert.Equal(t, []netip.Addr{
+		netip.MustParseAddr("10.0.0.1"),
+		netip.MustParseAddr("203.0.113.2"),
+		netip.MustParseAddr("203.0.113.3"),
+		netip.MustParseAddr("203.0.113.4"),
+	}, dialled)
+}

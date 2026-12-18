@@ -1,6 +1,7 @@
 import type { RouteTable } from "@aws-sdk/client-ec2"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { useQuery } from "@tanstack/react-query"
+import { Link } from "@tanstack/react-router"
 import { Plus, Trash2 } from "lucide-react"
 import { useState } from "react"
 import { Controller, useForm, useWatch } from "react-hook-form"
@@ -34,6 +35,7 @@ import {
   ec2InternetGatewaysQueryOptions,
   ec2NatGatewaysQueryOptions,
   ec2TransitGatewaysByIdQueryOptions,
+  ec2VpcEndpointsQueryOptions,
   ec2VpcLiveTransitGatewayAttachmentsQueryOptions,
   ec2VpcPeeringConnectionsQueryOptions,
 } from "@/queries/ec2"
@@ -43,6 +45,25 @@ type RouteEntry = NonNullable<RouteTable["Routes"]>[number]
 
 function routeDestination(route: RouteEntry): string {
   return route.DestinationCidrBlock ?? route.DestinationPrefixListId ?? "—"
+}
+
+// DescribeRouteTables names an endpoint target in GatewayId, as AWS does.
+function RouteTargetCell({ route }: { route: RouteEntry }) {
+  const target = routeTarget(route)
+
+  if (target.startsWith("vpce-")) {
+    return (
+      <Link
+        className="font-mono text-xs text-primary hover:underline"
+        params={{ id: target }}
+        to="/ec2/describe-vpc-endpoints/$id"
+      >
+        {target}
+      </Link>
+    )
+  }
+
+  return <TruncatedText className="max-w-32 font-mono text-xs" text={target} />
 }
 
 export function routeTarget(route: RouteEntry): string {
@@ -74,12 +95,7 @@ function routeColumns(
     {
       id: "target",
       header: "Target",
-      cell: (route) => (
-        <TruncatedText
-          className="max-w-32 font-mono text-xs"
-          text={routeTarget(route)}
-        />
-      ),
+      cell: (route) => <RouteTargetCell route={route} />,
     },
     {
       id: "state",
@@ -170,6 +186,34 @@ function useTransitGatewayTargets(
   }
 }
 
+// The Gateway Load Balancer endpoints of the VPC that a route can target: a
+// route to an endpoint that is not yet available is refused.
+function useEndpointTargets(vpcId: string, enabled: boolean): RouteTargets {
+  const endpoints = useQuery({ ...ec2VpcEndpointsQueryOptions, enabled })
+
+  const usable = (endpoints.data?.VpcEndpoints ?? []).filter(
+    (e) =>
+      e.VpcEndpointType === "GatewayLoadBalancer" &&
+      e.VpcId === vpcId &&
+      // The SDK types the state in PascalCase; EC2 sends it in camelCase.
+      e.State?.toLowerCase() === "available",
+  )
+
+  return {
+    notice: pickerNotice(endpoints, usable.length === 0, {
+      loading: "Loading endpoints…",
+      failed: "Could not load endpoints",
+      empty: "No available Gateway Load Balancer endpoint is in this VPC.",
+    }),
+    targets: usable.map((e) => {
+      const id = e.VpcEndpointId ?? ""
+      const name = getNameTag(e.Tags)
+
+      return { id, label: name ? `${id} (${name})` : id }
+    }),
+  }
+}
+
 export function RouteTableRoutes({ rtb }: { rtb: RouteTable }) {
   const routeTableId = rtb.RouteTableId ?? ""
   const routes = rtb.Routes ?? []
@@ -209,7 +253,15 @@ export function RouteTableRoutes({ rtb }: { rtb: RouteTable }) {
     targetType === "tgw",
   )
 
-  const targetNotice = targetType === "tgw" ? transitGateways.notice : undefined
+  const endpoints = useEndpointTargets(rtb.VpcId ?? "", targetType === "vpce")
+
+  const targetNotice = {
+    igw: undefined,
+    nat: undefined,
+    pcx: undefined,
+    tgw: transitGateways.notice,
+    vpce: endpoints.notice,
+  }[targetType]
 
   const targets = {
     igw: attachedIgws.map((igw) => ({
@@ -231,6 +283,7 @@ export function RouteTableRoutes({ rtb }: { rtb: RouteTable }) {
       }
     }),
     tgw: transitGateways.targets,
+    vpce: endpoints.targets,
   }[targetType]
 
   const error = createRoute.error ?? deleteRoute.error
@@ -263,6 +316,8 @@ export function RouteTableRoutes({ rtb }: { rtb: RouteTable }) {
           values.targetType === "pcx" ? values.targetId : undefined,
         transitGatewayId:
           values.targetType === "tgw" ? values.targetId : undefined,
+        vpcEndpointId:
+          values.targetType === "vpce" ? values.targetId : undefined,
       })
     } catch {
       // Shown by the banner above the form.
@@ -325,6 +380,9 @@ export function RouteTableRoutes({ rtb }: { rtb: RouteTable }) {
                       <SelectItem value="nat">NAT gateway</SelectItem>
                       <SelectItem value="pcx">Peering connection</SelectItem>
                       <SelectItem value="tgw">Transit gateway</SelectItem>
+                      <SelectItem value="vpce">
+                        Gateway Load Balancer Endpoint
+                      </SelectItem>
                     </SelectContent>
                   </Select>
                 )}

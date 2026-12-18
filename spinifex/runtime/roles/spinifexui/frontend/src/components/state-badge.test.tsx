@@ -32,6 +32,23 @@ describe("StateBadge", () => {
     ).toHaveAttribute("data-tone", tone)
   })
 
+  // EC2 writes a VPC endpoint's state in camelCase.
+  it("splits a camelCase state into words and keeps its tone", () => {
+    render(<StateBadge state="pendingAcceptance" />)
+    expect(screen.getByText("pending-acceptance")).toHaveAttribute(
+      "data-tone",
+      "caution",
+    )
+  })
+
+  it("keeps a PascalCase state such as InService as one word", () => {
+    render(<StateBadge state="InService" />)
+    expect(screen.getByText("inservice")).toHaveAttribute(
+      "data-tone",
+      "success",
+    )
+  })
+
   it("shows every state lowercase, whatever case the API used", () => {
     render(<StateBadge state="DELETE_UNSUCCESSFUL" />)
     expect(screen.getByText("delete-unsuccessful")).toBeInTheDocument()

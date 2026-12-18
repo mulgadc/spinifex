@@ -118,6 +118,49 @@ function Policy({
   )
 }
 
+// A Gateway Load Balancer endpoint has a subnet and an interface in place of
+// route tables, a prefix list and a policy.
+export function isGwlbEndpoint(endpoint: VpcEndpoint): boolean {
+  return endpoint.VpcEndpointType === "GatewayLoadBalancer"
+}
+
+function GwlbFields({ endpoint }: { endpoint: VpcEndpoint }) {
+  const subnets = endpoint.SubnetIds ?? []
+  const interfaces = endpoint.NetworkInterfaceIds ?? []
+
+  return (
+    <>
+      <PanelField label="Subnet" mono>
+        {subnets.map((id) => (
+          <Link
+            className="block text-primary hover:underline"
+            key={id}
+            params={{ id }}
+            to="/ec2/describe-subnets/$id"
+          >
+            {id}
+          </Link>
+        ))}
+      </PanelField>
+      <PanelField copy={interfaces[0]} label="Network interface" mono>
+        {interfaces.join(", ")}
+      </PanelField>
+    </>
+  )
+}
+
+function GwlbRouting() {
+  return (
+    <PanelSection title="Routing">
+      <p className="text-sm text-muted-foreground">
+        To send traffic through the service, add a route with this endpoint as
+        its target in a route table of the VPC. The endpoint must be available
+        first.
+      </p>
+    </PanelSection>
+  )
+}
+
 function Overview({
   endpoint,
   onOpenForm,
@@ -126,10 +169,11 @@ function Overview({
   onOpenForm: (form: OpenForm) => void
 }) {
   const service = endpoint.ServiceName ?? ""
+  const gwlb = isGwlbEndpoint(endpoint)
 
   const { data: prefixLists } = useQuery({
     ...ec2ServicePrefixListQueryOptions(service),
-    enabled: service !== "",
+    enabled: service !== "" && !gwlb,
   })
 
   const prefixList = prefixLists?.PrefixLists?.[0]?.PrefixListId
@@ -157,9 +201,13 @@ function Overview({
               </Link>
             )}
           </PanelField>
-          <PanelField copy={prefixList} label="Prefix list" mono>
-            {prefixList}
-          </PanelField>
+          {gwlb ? (
+            <GwlbFields endpoint={endpoint} />
+          ) : (
+            <PanelField copy={prefixList} label="Prefix list" mono>
+              {prefixList}
+            </PanelField>
+          )}
           <PanelField label="Created">
             {endpoint.CreationTimestamp &&
               formatDateTime(endpoint.CreationTimestamp)}
@@ -169,18 +217,24 @@ function Overview({
           </PanelField>
         </PanelFields>
       </PanelSection>
-      <RouteTables
-        endpoint={endpoint}
-        onManage={() => {
-          onOpenForm("routeTables")
-        }}
-      />
-      <Policy
-        endpoint={endpoint}
-        onEdit={() => {
-          onOpenForm("policy")
-        }}
-      />
+      {gwlb ? (
+        <GwlbRouting />
+      ) : (
+        <>
+          <RouteTables
+            endpoint={endpoint}
+            onManage={() => {
+              onOpenForm("routeTables")
+            }}
+          />
+          <Policy
+            endpoint={endpoint}
+            onEdit={() => {
+              onOpenForm("policy")
+            }}
+          />
+        </>
+      )}
     </>
   )
 }
@@ -217,7 +271,11 @@ function Settings({
         </Button>
       </PanelSection>
       <ResourceDeleteDialog
-        description={`Delete ${id}? Its routes leave every route table it serves, and subnets that used them lose that path to the service. This cannot be undone.`}
+        description={
+          isGwlbEndpoint(endpoint)
+            ? `Delete ${id}? Its network interface is deleted, and the connection to the service ends. Remove every route to the endpoint first. This cannot be undone.`
+            : `Delete ${id}? Its routes leave every route table it serves, and subnets that used them lose that path to the service. This cannot be undone.`
+        }
         identifier={id}
         mutation={remove}
         onDeleted={onDeleted}

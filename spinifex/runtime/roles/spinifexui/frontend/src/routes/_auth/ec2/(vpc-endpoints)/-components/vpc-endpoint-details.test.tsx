@@ -287,4 +287,64 @@ describe("VpcEndpointDetails", () => {
       ),
     ).toStrictEqual(JSON.parse(CUSTOM))
   })
+
+  describe("Gateway Load Balancer endpoint", () => {
+    const GWLB_ENDPOINT = endpoint({
+      VpcEndpointId: "vpce-0a1b2c3d4e5f60708",
+      VpcEndpointType: "GatewayLoadBalancer",
+      ServiceName:
+        "com.amazonaws.vpce.ap-southeast-2.vpce-svc-0123456789abcdef0",
+      State: "Available",
+      RouteTableIds: [],
+      SubnetIds: ["subnet-a1"],
+      NetworkInterfaceIds: ["eni-0123"],
+    })
+
+    it("shows its subnet and interface, and no route table or policy controls", () => {
+      render(GWLB_ENDPOINT, ENFORCED)
+
+      expect(screen.getByText("subnet-a1")).toBeInTheDocument()
+      expect(screen.getByText("eni-0123")).toBeInTheDocument()
+      expect(
+        screen.queryByRole("button", { name: "Manage route tables" }),
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole("button", { name: "Edit policy" }),
+      ).not.toBeInTheDocument()
+      expect(sent("DescribePrefixListsCommand")).toStrictEqual([])
+    })
+
+    it("shows EC2's refusal while a route still targets the endpoint", async () => {
+      const user = userEvent.setup()
+      render(GWLB_ENDPOINT, ENFORCED, "settings")
+      sdk.send.mockImplementation(async (command) =>
+        command.constructor.name === "DeleteVpcEndpointsCommand"
+          ? {
+              Unsuccessful: [
+                {
+                  ResourceId: "vpce-0a1b2c3d4e5f60708",
+                  Error: {
+                    Code: "InvalidParameter",
+                    Message:
+                      "Endpoint must be removed from route table before deletion",
+                  },
+                },
+              ],
+            }
+          : {},
+      )
+
+      await user.click(screen.getByRole("button", { name: "Delete endpoint" }))
+
+      const dialog = screen.getByRole("alertdialog")
+
+      await user.click(within(dialog).getByRole("button", { name: "Delete" }))
+
+      await expect(
+        within(dialog).findByText(
+          /Endpoint must be removed from route table before deletion/,
+        ),
+      ).resolves.toBeInTheDocument()
+    })
+  })
 })

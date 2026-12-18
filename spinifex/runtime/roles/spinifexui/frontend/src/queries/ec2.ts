@@ -526,6 +526,21 @@ export const ec2GatewayEndpointServicesQueryOptions = queryOptions({
   staleTime: 60_000,
 })
 
+// One endpoint service by its name, as a consumer verifies it before creating
+// an endpoint. An unknown or hidden name answers InvalidServiceName.
+export const ec2EndpointServiceByNameQueryOptions = (serviceName: string) =>
+  queryOptions({
+    queryKey: ["ec2", "vpcEndpointServices", "name", serviceName],
+    queryFn: async () => {
+      const command = new DescribeVpcEndpointServicesCommand({
+        ServiceNames: [serviceName],
+      })
+
+      return await getEc2Client().send(command)
+    },
+    retry: false,
+  })
+
 // The AWS-managed prefix list named after a service, which its routes target.
 export const ec2ServicePrefixListQueryOptions = (serviceName: string) =>
   queryOptions({

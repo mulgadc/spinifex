@@ -110,8 +110,14 @@ const TONE_CLASSES: Record<StateTone, string> = {
 }
 
 // Lowercase with hyphens, as EC2 writes its states; the API value is untouched.
+// A camelCase state, such as a VPC endpoint's pendingAcceptance, gets hyphens
+// between its words; a PascalCase one, such as InService, does not.
 export function displayState(state: string): string {
-  return state.toLowerCase().replaceAll("_", "-")
+  const words = /^[a-z]/.test(state)
+    ? state.replaceAll(/(?<=[a-z])(?=[A-Z])/g, "-")
+    : state
+
+  return words.toLowerCase().replaceAll("_", "-")
 }
 
 export function getStateTone(state: string | undefined): StateTone {

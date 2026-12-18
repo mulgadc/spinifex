@@ -1551,9 +1551,13 @@ export function useCreateVpcEndpoint() {
 
   return useMutation({
     mutationFn: async (params: {
+      endpointType: "Gateway" | "GatewayLoadBalancer"
       vpcId: string
       serviceName: string
+      // Gateway type only.
       routeTableIds: string[]
+      // GatewayLoadBalancer type only.
+      subnetIds: string[]
       // Left out for the default full-access policy.
       policyDocument?: string
       name?: string
@@ -1562,11 +1566,12 @@ export function useCreateVpcEndpoint() {
     }) => {
       const command = new CreateVpcEndpointCommand({
         ClientToken: params.clientToken,
-        VpcEndpointType: "Gateway",
+        VpcEndpointType: params.endpointType,
         VpcId: params.vpcId,
         ServiceName: params.serviceName,
         RouteTableIds:
           params.routeTableIds.length > 0 ? params.routeTableIds : undefined,
+        SubnetIds: params.subnetIds.length > 0 ? params.subnetIds : undefined,
         PolicyDocument: params.policyDocument,
         TagSpecifications: buildTagSpec(
           ResourceType.vpc_endpoint,
@@ -1804,6 +1809,7 @@ export function useCreateRoute() {
       natGatewayId?: string
       vpcPeeringConnectionId?: string
       transitGatewayId?: string
+      vpcEndpointId?: string
     }) => {
       const command = new CreateRouteCommand({
         RouteTableId: params.routeTableId,
@@ -1812,6 +1818,7 @@ export function useCreateRoute() {
         NatGatewayId: params.natGatewayId,
         VpcPeeringConnectionId: params.vpcPeeringConnectionId,
         TransitGatewayId: params.transitGatewayId,
+        VpcEndpointId: params.vpcEndpointId,
       })
 
       return await getEc2Client().send(command)
@@ -1847,10 +1854,16 @@ export function useAssociateRouteTable() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async (params: { routeTableId: string; subnetId: string }) => {
+    // A subnet association, or an edge association with an internet gateway.
+    mutationFn: async (
+      params:
+        | { routeTableId: string; subnetId: string }
+        | { routeTableId: string; gatewayId: string },
+    ) => {
       const command = new AssociateRouteTableCommand({
         RouteTableId: params.routeTableId,
-        SubnetId: params.subnetId,
+        SubnetId: "subnetId" in params ? params.subnetId : undefined,
+        GatewayId: "gatewayId" in params ? params.gatewayId : undefined,
       })
 
       return await getEc2Client().send(command)

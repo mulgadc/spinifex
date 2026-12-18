@@ -119,7 +119,7 @@ func TestGetParameterHistory(t *testing.T) {
 	assert.Equal(t, "alias/aws/ssm", v1["KeyId"])
 	assert.Equal(t, testCaller, v1["LastModifiedUser"])
 	assert.Equal(t, []any{}, v1["Policies"])
-	assert.NotContains(t, v1, "Labels")
+	assert.Equal(t, []any{}, v1["Labels"], "AWS sends an empty Labels list")
 	assert.Equal(t, []any{"prod"}, v2["Labels"])
 
 	r = a.call(t, awsapi.OpGetParameterHistory, map[string]any{"Name": "/h", "MaxResults": 2, "NextToken": r.body["NextToken"]})
@@ -131,6 +131,12 @@ func TestGetParameterHistory(t *testing.T) {
 
 	r = a.call(t, awsapi.OpGetParameterHistory, map[string]any{"Name": "/missing"})
 	assert.Equal(t, "ParameterNotFound", r.errorType)
+
+	r = a.call(t, awsapi.OpGetParameterHistory, map[string]any{"Name": "/h:1"})
+	assert.Equal(t, "ParameterNotFound", r.errorType)
+
+	r = a.call(t, awsapi.OpGetParameterHistory, map[string]any{"Name": "/h", "MaxResults": 51})
+	assert.Equal(t, "1 validation error detected: Value '51' at 'maxResults' failed to satisfy constraint: Member must have value less than or equal to 50", r.message)
 }
 
 func TestDescribeParameters(t *testing.T) {

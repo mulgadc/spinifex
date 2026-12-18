@@ -33,6 +33,13 @@ func TestLabelParameterVersion(t *testing.T) {
 	r = a.call(t, awsapi.OpLabelParameterVersion, map[string]any{"Name": "/missing", "Labels": []string{"x"}})
 	assert.Equal(t, "ParameterNotFound", r.errorType)
 
+	r = a.call(t, awsapi.OpLabelParameterVersion, map[string]any{"Name": "arn:aws:ssm:ap-southeast-2:111122223333:parameter/l", "Labels": []string{"viaarn"}})
+	assert.Equal(t, "ValidationException", r.errorType)
+	assert.Equal(t, awsapi.ARNNotSupportedMessage, r.message)
+
+	r = a.call(t, awsapi.OpLabelParameterVersion, map[string]any{"Name": "/l", "Labels": []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"}})
+	assert.Equal(t, "1 validation error detected: Value '[a, b, c, d, e, f, g, h, i, j, k]' at 'labels' failed to satisfy constraint: Member must have length less than or equal to 10", r.message)
+
 	r = a.call(t, awsapi.OpLabelParameterVersion, map[string]any{"Name": "/l"})
 	assert.Equal(t, "ValidationException", r.errorType)
 	assert.Equal(t, "1 validation error detected: Value null at 'labels' failed to satisfy constraint: Member must not be null", r.message)

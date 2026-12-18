@@ -24,7 +24,17 @@ const (
 )
 
 // rangeViolations appends the violation of an integer member outside min and
-// max. The wording is provisional until characterised against AWS.
+// max. The wording for a value over the maximum was captured from real AWS in
+// ap-southeast-2 on 2026-12-19:
+//
+//	aws ssm get-parameter-history --region ap-southeast-2 --name /test/l --max-results 51
+//
+// failed with:
+//
+//	1 validation error detected: Value '51' at 'maxResults' failed to satisfy constraint: Member must have value less than or equal to 50
+//
+// The wording for a value under the minimum is provisional until
+// characterised against AWS.
 func rangeViolations(vs []ssm.Violation, value *int, location string, minValue, maxValue int) []ssm.Violation {
 	switch {
 	case value == nil:
@@ -201,7 +211,7 @@ type historyJSON struct {
 	DataType         string       `json:"DataType"`
 	Description      string       `json:"Description,omitempty"`
 	KeyID            string       `json:"KeyId,omitempty"`
-	Labels           []string     `json:"Labels,omitempty"`
+	Labels           []string     `json:"Labels"`
 	LastModifiedDate float64      `json:"LastModifiedDate"`
 	LastModifiedUser string       `json:"LastModifiedUser"`
 	Name             string       `json:"Name"`
@@ -218,9 +228,17 @@ type historyPage struct {
 }
 
 // getParameterHistory returns the retained versions of a parameter, oldest
-// first, as the reference's example lists them. A name carrying a version or
-// label selector names no parameter, provisionally until characterised
-// against AWS.
+// first, as the reference's example lists them. Labels and Policies are sent
+// as empty arrays when a version has none, and a name carrying a version or
+// label selector names no parameter. All three were captured from real AWS in
+// ap-southeast-2 on 2026-12-19, with /test/l at two versions and only the
+// second labelled:
+//
+//	aws ssm get-parameter-history --region ap-southeast-2 --name /test/l
+//	aws ssm get-parameter-history --region ap-southeast-2 --name /test/l:1
+//
+// listed version 1 with "Labels": [] and "Policies": [], version 2 with
+// "Labels": ["ok"], then failed with ParameterNotFound and an empty message.
 func getParameterHistory(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in getParameterHistoryInput
 	if err := decode(body, &in); err != nil {
@@ -264,7 +282,7 @@ func getParameterHistory(d Deps, w http.ResponseWriter, inv dispatch.Invocation,
 		}
 		out.Parameters = append(out.Parameters, historyJSON{
 			AllowedPattern: p.AllowedPattern, DataType: p.DataType, Description: p.Description, KeyID: p.KeyID,
-			Labels: p.Labels, LastModifiedDate: epochSeconds(p.LastModifiedDate), LastModifiedUser: p.LastModifiedUser,
+			Labels: nonNil(p.Labels), LastModifiedDate: epochSeconds(p.LastModifiedDate), LastModifiedUser: p.LastModifiedUser,
 			Name: p.Name, Policies: policies(p.Policies), Tier: p.Tier, Type: p.Type, Value: p.Value, Version: p.Version,
 		})
 	}

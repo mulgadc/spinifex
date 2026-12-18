@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -167,6 +168,8 @@ type applyTask struct {
 	creates []string
 	// from is the checkpoint that the run restored, or nil.
 	from *CheckpointPointer
+	// lbs are the load balancer addresses of the project, in generator order.
+	lbs []string
 }
 
 var _ applyRecorder = (*applyTask)(nil)
@@ -400,6 +403,11 @@ func (t *applyTask) run() error {
 		return err
 	}
 	t.runID, t.resources = runID, len(proj.Resources)
+	for _, r := range proj.Resources {
+		if strings.HasPrefix(r.Address, "aws_lb.") {
+			t.lbs = append(t.lbs, r.Address)
+		}
+	}
 	w := t.e.Workers.Open(runID, WorkerHooks{Issue: t.issue, Live: t.live, Revoke: t.revoke})
 	t.runner = &WorkerRunner{Worker: w, Region: t.e.Region}
 	steps := tofuRun{r: t, tofu: guardedRunner{next: t.runner, before: t.live},
@@ -677,6 +685,10 @@ func (t *applyTask) settle(ctx context.Context, err, cause error, last *WorkerRe
 	intent := *t.intent
 	t.mu.Unlock()
 	end := t.outcome(err, cause)
+	endpoint := ""
+	if err == nil {
+		endpoint = t.endpoint(last.State)
+	}
 	got, werr := t.write(ctx, true, func(cur *Migration) error {
 		if cur.Intent == nil || *cur.Intent != intent {
 			return errLostClaim
@@ -693,6 +705,9 @@ func (t *applyTask) settle(ctx context.Context, err, cause error, last *WorkerRe
 		settled := intent
 		settled.State = IntentSettled
 		cur.Checkpoint, cur.Intent = &ptr, &settled
+		if endpoint != "" {
+			cur.Endpoint = endpoint
+		}
 		return end(cur)
 	})
 	switch {
@@ -706,6 +721,30 @@ func (t *applyTask) settle(ctx context.Context, err, cause error, last *WorkerRe
 	t.published(got)
 	t.cleanRun(ctx)
 	return true
+}
+
+// endpoint is the DNS name of the first load balancer of the project, read
+// from the final state. It is empty when the project has none.
+func (t *applyTask) endpoint(state []byte) string {
+	if len(t.lbs) == 0 {
+		return ""
+	}
+	insts, err := stateInstances(state)
+	if err != nil {
+		slog.WarnContext(t.base, "migration apply: no endpoint, the state does not decode", "migrationId", t.id, "err", err)
+		return ""
+	}
+	for _, in := range insts {
+		if in.addr != t.lbs[0] {
+			continue
+		}
+		if dns, ok := in.attrs["dns_name"].(string); ok && dns != "" {
+			return dns
+		}
+		break
+	}
+	slog.WarnContext(t.base, "migration apply: no endpoint, the state has no DNS name", "migrationId", t.id, "address", t.lbs[0])
+	return ""
 }
 
 // cleanRun removes the worker state of this generation's run and its marker.

@@ -657,3 +657,39 @@ func TestPlainStringIsNotEncrypted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, p, same)
 }
+
+// Replays the put-parameter calls tried against real AWS on 2026-12-18; see
+// KeyIDWithoutSecureStringMessage and InvalidKeyIDMessage.
+func TestKeyID(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	put := func(name, typ, keyID string) error {
+		_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: name, Type: typ, Value: "s", KeyID: keyID})
+		return err
+	}
+
+	assert.ErrorIs(t, put("/test/plain", "String", defaultKeyID), ErrKeyIDWithoutSecureString)
+	assert.ErrorIs(t, put("/test/secure2", TypeSecureString, "alias/does-not-exist"), ErrInvalidKeyID)
+	assert.ErrorIs(t, put("/test/secure3", TypeSecureString, "1234abcd-12ab-34cd-56ef-1234567890ab"), ErrInvalidKeyID)
+	assert.ErrorIs(t, put("/test/secure4", TypeSecureString, "arn:aws:kms:us-east-1:"+acct+":alias/aws/ssm"), ErrInvalidKeyID, "another Region's alias")
+	assert.Empty(t, f.keys(t, ""))
+
+	require.NoError(t, put("/test/secure", TypeSecureString, defaultKeyID))
+	require.NoError(t, put("/test/arn", TypeSecureString, "arn:aws:kms:"+region+":"+acct+":alias/aws/ssm"))
+
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/test/secure", Value: "s2", Overwrite: true, KeyID: "alias/other"})
+	assert.ErrorIs(t, err, ErrInvalidKeyID, "an overwrite checks the KeyId against the parameter's type")
+	f.put(t, "/test/str", "v")
+	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/test/str", Value: "v2", Overwrite: true, KeyID: defaultKeyID})
+	assert.ErrorIs(t, err, ErrKeyIDWithoutSecureString)
+}
+
+func TestInvalidKeyIDMessage(t *testing.T) {
+	const tail = " (Service: AWSKMS; Status Code: 400; Error Code: NotFoundException; Request ID: rid; Proxy: null)"
+	assert.Equal(t, "Alias arn:aws:kms:ap-southeast-2:111122223333:alias/does-not-exist is not found."+tail,
+		InvalidKeyIDMessage("111122223333", "ap-southeast-2", "alias/does-not-exist", "rid"))
+	assert.Equal(t, "Alias arn:aws:kms:us-east-1:111122223333:alias/x is not found."+tail,
+		InvalidKeyIDMessage("111122223333", "ap-southeast-2", "arn:aws:kms:us-east-1:111122223333:alias/x", "rid"))
+	assert.Equal(t, "Key 'arn:aws:kms:ap-southeast-2:111122223333:key/k1' does not exist"+tail,
+		InvalidKeyIDMessage("111122223333", "ap-southeast-2", "k1", "rid"))
+}

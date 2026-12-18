@@ -65,11 +65,61 @@ const TypeSecureString = "SecureString"
 // defaultKeyID is the key a SecureString is encrypted under when PutParameter
 // names none: the AWS managed key with the aws/ssm alias. Spinifex has no KMS,
 // so every SecureString is sealed under the deployment master key and KeyID
-// only records the name AWS would report: this alias form provisionally,
-// until characterised against AWS.
+// only records the name AWS reports. That name was checked against real AWS
+// in ap-southeast-2 on 2026-12-18:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/secure --type SecureString --value s
+//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Name,Values=/test/secure --query 'Parameters[0].KeyId'
+//
+// printed "alias/aws/ssm".
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/secure-string-parameter-kms-encryption.html.
 const defaultKeyID = "alias/aws/ssm"
+
+// KeyIDWithoutSecureStringMessage is the message AWS sends with the
+// ValidationException for ErrKeyIDWithoutSecureString. It was captured from
+// real AWS in ap-southeast-2 on 2026-12-18:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/plain --type String --value s --key-id alias/aws/ssm
+//
+// failed with "ValidationException ... KeyId is required for SecureString type
+// parameter only." and created no parameter, even though it names the
+// default key.
+const KeyIDWithoutSecureStringMessage = "KeyId is required for SecureString type parameter only."
+
+// InvalidKeyIDMessage is the message AWS sends with InvalidKeyId for a KeyId
+// that names no key. Parameter Store relays the error KMS returned, request
+// ID included. It was captured from real AWS in ap-southeast-2 on 2026-12-18
+// (account shown here as 111122223333, request ID left out):
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/secure2 --type SecureString --value s --key-id alias/does-not-exist
+//
+// failed with:
+//
+//	An error occurred (InvalidKeyId) when calling the PutParameter operation:
+//	Alias arn:aws:kms:ap-southeast-2:111122223333:alias/does-not-exist is not
+//	found. (Service: AWSKMS; Status Code: 400; Error Code: NotFoundException;
+//	Request ID: …; Proxy: null)
+//
+// and created no parameter. That is the form for an alias, given bare or as
+// an ARN. For a key ID or key ARN the wording is provisionally KMS's "Key
+// '<key ARN>' does not exist", until characterised against AWS.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html.
+func InvalidKeyIDMessage(account, region, keyID, requestID string) string {
+	var head string
+	switch prefix := "arn:aws:kms:" + region + ":" + account + ":"; {
+	case strings.HasPrefix(keyID, "alias/"):
+		head = "Alias " + prefix + keyID + " is not found."
+	case strings.HasPrefix(keyID, "arn:") && strings.Contains(keyID, ":alias/"):
+		head = "Alias " + keyID + " is not found."
+	case strings.HasPrefix(keyID, "arn:"):
+		head = "Key '" + keyID + "' does not exist"
+	default:
+		head = "Key '" + prefix + "key/" + keyID + "' does not exist"
+	}
+	return head + " (Service: AWSKMS; Status Code: 400; Error Code: NotFoundException; Request ID: " + requestID + "; Proxy: null)"
+}
 
 // Errors the parameter store returns for a resolvable request. The API layer
 // maps each onto its SSM wire code.
@@ -82,6 +132,14 @@ var (
 	ErrParameterTypeRequired              = errors.New("parameter type is required on create")
 	ErrHierarchyTypeMismatch              = errors.New("parameter type cannot be changed")
 	ErrInvalidAllowedPattern              = errors.New("value does not match the allowed pattern")
+	// ErrKeyIDWithoutSecureString is a PutParameter naming a KeyId for a
+	// type other than SecureString; AWS answers ValidationException with
+	// KeyIDWithoutSecureStringMessage.
+	ErrKeyIDWithoutSecureString = errors.New("key id is only for secure string parameters")
+	// ErrInvalidKeyID is a KeyId naming a key that does not exist. Spinifex
+	// has no KMS, so that is every key but the aws/ssm default; AWS answers
+	// InvalidKeyId with InvalidKeyIDMessage.
+	ErrInvalidKeyID = errors.New("key id names no key")
 	// ErrTooManyTags is a parameter that would carry more than
 	// maxTagsPerParameter tags. AWS answers it with a different code per
 	// action: AddTagsToResource documents TooManyTagsError, and PutParameter
@@ -111,6 +169,8 @@ var decidedErrs = []error{
 	ErrParameterTypeRequired,
 	ErrHierarchyTypeMismatch,
 	ErrInvalidAllowedPattern,
+	ErrKeyIDWithoutSecureString,
+	ErrInvalidKeyID,
 	ErrTooManyUpdates,
 }
 
@@ -500,6 +560,9 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 		}
 		next.DataType = cmp.Or(next.DataType, "text")
 		next.Tier = cmp.Or(next.Tier, "Standard")
+		if err := checkKeyID(req, next.Type); err != nil {
+			return Parameter{}, err
+		}
 		if next.Type == TypeSecureString {
 			next.KeyID = cmp.Or(next.KeyID, defaultKeyID)
 		}
@@ -512,6 +575,9 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 	if next.Type != "" && next.Type != prev.Type {
 		return Parameter{}, ErrHierarchyTypeMismatch
 	}
+	if err := checkKeyID(req, prev.Type); err != nil {
+		return Parameter{}, err
+	}
 	next.Name = h.Name
 	next.Version = prev.Version + 1
 	next.Type = prev.Type
@@ -522,6 +588,23 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 	next.AllowedPattern = cmp.Or(next.AllowedPattern, prev.AllowedPattern)
 	next.Policies = cmp.Or(next.Policies, prev.Policies)
 	return next, matchAllowedPattern(next.AllowedPattern, next.Value)
+}
+
+// checkKeyID refuses a KeyId on a parameter of type typ other than
+// SecureString, and one naming any key but the aws/ssm default, bare or as
+// this account and Region's alias ARN; Spinifex has no other key. See
+// KeyIDWithoutSecureStringMessage and InvalidKeyIDMessage for what AWS
+// returned when tried.
+func checkKeyID(req PutRequest, typ string) error {
+	switch {
+	case req.KeyID == "":
+		return nil
+	case typ != TypeSecureString:
+		return ErrKeyIDWithoutSecureString
+	case req.KeyID == defaultKeyID, req.KeyID == "arn:aws:kms:"+req.Region+":"+req.Account+":"+defaultKeyID:
+		return nil
+	}
+	return ErrInvalidKeyID
 }
 
 // matchAllowedPattern checks value against pattern. The pattern is compiled

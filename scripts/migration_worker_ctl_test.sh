@@ -150,6 +150,18 @@ else
 fi
 
 reset
+touch "$TMP/clean-keeps"
+rm -rf "$TMP/var/lib/private/spinifex-migration-worker/$ID" "$TMP/var/lib/spinifex-migration-worker"
+ln -s "$TMP/gone" "$TMP/var/lib/private/spinifex-migration-worker/$ID"
+"$HELPER" clean "$ID" > /dev/null 2>&1 && rc=0 || rc=$?
+rm -f "$TMP/var/lib/private/spinifex-migration-worker/$ID"
+if [ "$rc" = 4 ]; then
+    pass "clean exits 4 when a dangling link stays in place of the state directory"
+else
+    fail "clean with a dangling link left (exit $rc)"
+fi
+
+reset
 touch "$TMP/clean-fails"
 "$HELPER" clean "$ID" > /dev/null 2>&1 && rc=0 || rc=$?
 if [ "$rc" != 0 ] && [ -d "$TMP/var/lib/private/spinifex-migration-worker/$ID" ]; then

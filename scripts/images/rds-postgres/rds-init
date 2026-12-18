@@ -731,6 +731,9 @@ bootstrap_master() {
 
     _rc=0
     apply_master_role || _rc=$?
+    if [ "${_rc}" -eq 0 ]; then
+        install_extension_guard || _rc=$?
+    fi
     if [ "${_rc}" -eq 0 ] && [ -n "${RDS_DB_NAME}" ]; then
         create_database || _rc=$?
     fi
@@ -857,6 +860,36 @@ CREATE ROLE :"master" WITH LOGIN NOSUPERUSER CREATEDB CREATEROLE;
 ALTER ROLE :"master" WITH LOGIN NOSUPERUSER CREATEDB CREATEROLE PASSWORD :'password';
 GRANT :"grp" TO :"master" WITH ADMIN OPTION;
 SQL
+}
+
+# The image marks some extensions trusted so a non-superuser can run their
+# scripts; as on RDS, only rds_superuser members may create them. The guard is
+# owned by the bootstrap role and copied into each database made from template1.
+install_extension_guard() {
+    log "installing the CREATE EXTENSION guard"
+    for _guard_db in template1 postgres; do
+        {
+            printf '\\connect %s\n' "${_guard_db}"
+            cat <<'SQL'
+CREATE SCHEMA IF NOT EXISTS rds_guard;
+GRANT USAGE ON SCHEMA rds_guard TO PUBLIC;
+CREATE OR REPLACE FUNCTION rds_guard.create_extension_guard()
+RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $guard$
+BEGIN
+    IF NOT pg_has_role(current_user, 'rds_superuser', 'MEMBER') THEN
+        RAISE EXCEPTION 'permission denied to create extension'
+            USING ERRCODE = 'insufficient_privilege',
+                  HINT = 'Must be a member of rds_superuser to create an extension.';
+    END IF;
+END
+$guard$;
+DROP EVENT TRIGGER IF EXISTS rds_create_extension_guard;
+CREATE EVENT TRIGGER rds_create_extension_guard ON ddl_command_start
+    WHEN TAG IN ('CREATE EXTENSION')
+    EXECUTE FUNCTION rds_guard.create_extension_guard();
+SQL
+        } | psql_bootstrap || return $?
+    done
 }
 
 # As on AWS, an instance created without a DBName gets no initial database.

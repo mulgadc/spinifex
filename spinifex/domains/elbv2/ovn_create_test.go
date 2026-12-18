@@ -207,6 +207,24 @@ func TestCreateLoadBalancer_OVNClaimsTheRequestedAddress(t *testing.T) {
 	assert.Equal(t, 400, status)
 }
 
+// Two subnets in one Availability Zone are refused before any record is stored.
+func TestCreateLoadBalancer_OVNRefusesTwoSubnetsInOneZone(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	ctx := context.Background()
+	sn, err := e.vpcSvc.GetSubnet(testAccountID, e.subnetA)
+	require.NoError(t, err)
+	other := e.subnet(t, "10.0.9.0/24", sn.AvailabilityZone)
+
+	_, err = e.svc.CreateLoadBalancer(ctx, ovnInput("ovn-one-zone", e.subnetA, other), testAccountID)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	assert.Equal(t, 400, status)
+	all, err := e.svc.store.ListLoadBalancers(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, all)
+}
+
 func TestCreateLoadBalancer_OVNAddressErrors(t *testing.T) {
 	t.Parallel()
 	e := newOVNCreateEnv(t)

@@ -88,6 +88,10 @@ func (s *ELBv2ServiceImpl) planOVNCreate(ctx context.Context, subnets, groups []
 		} else if sn.VpcId != plan.vpcID {
 			return plan, awserrors.Errorf(awserrors.ErrorInvalidSubnet, "The subnets must belong to the same VPC")
 		}
+		if slices.ContainsFunc(plan.zones, func(z AvailZoneInfo) bool { return z.ZoneName == sn.AvailabilityZone }) {
+			return plan, awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
+				"A load balancer cannot be attached to multiple subnets in the same Availability Zone")
+		}
 		plan.cidrs[id] = sn.CidrBlock
 		plan.zones = append(plan.zones, AvailZoneInfo{ZoneName: sn.AvailabilityZone, SubnetId: id})
 	}

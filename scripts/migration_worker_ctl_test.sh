@@ -18,23 +18,40 @@ fail() { echo "  FAIL - $1"; fails=$((fails + 1)); }
 echo "-- migration worker helper: argument checks"
 
 HELPER="$TMP/helper"
+ID=0123456789abcdef
 awk '/tee "\$\{MIGRATION_WORKER_CTL_HELPER\}"/ { on = 1; next } on && /^HELPER$/ { exit } on { print }' "$SETUP" |
-    sed "s#/usr/bin/systemctl#$TMP/systemctl#g" > "$HELPER"
+    sed -e "s#/usr/bin/systemctl#$TMP/systemctl#g" -e "s#\"/var/lib/#\"$TMP/var/lib/#g" > "$HELPER"
 chmod +x "$HELPER"
 grep -q '^unit="spinifex-migration-worker@' "$HELPER" || { echo "could not extract the helper from setup.sh" >&2; exit 1; }
 
+# The stub answers show with the state in $TMP/active, and clean removes the
+# state directories unless $TMP/clean-keeps exists.
 cat > "$TMP/systemctl" <<EOF
 #!/bin/sh
 echo "\$*" >> "$TMP/calls"
-case "\$*" in *" stop "*) [ -e "$TMP/stop-fails" ] && exit 5 ;; esac
+case "\$*" in
+    *" stop "*) [ -e "$TMP/stop-fails" ] && exit 5 ;;
+    "show "*) cat "$TMP/active" ;;
+    *" clean "*)
+        [ -e "$TMP/clean-fails" ] && exit 6
+        [ -e "$TMP/clean-keeps" ] || rm -rf "$TMP/var/lib/private/spinifex-migration-worker/$ID" "$TMP/var/lib/spinifex-migration-worker/$ID"
+        ;;
+esac
 exit 0
 EOF
 chmod +x "$TMP/systemctl"
 
-ID=0123456789abcdef
 UNIT="spinifex-migration-worker@$ID.service"
 
-reset() { rm -f "$TMP/calls" "$TMP/stop-fails"; touch "$TMP/calls"; }
+reset() {
+    rm -f "$TMP/calls" "$TMP/stop-fails" "$TMP/clean-fails" "$TMP/clean-keeps"
+    touch "$TMP/calls"
+    echo inactive > "$TMP/active"
+    mkdir -p "$TMP/var/lib/private/spinifex-migration-worker/$ID/project"
+    rm -rf "$TMP/var/lib/spinifex-migration-worker"
+    mkdir -p "$TMP/var/lib"
+    ln -s private/spinifex-migration-worker "$TMP/var/lib/spinifex-migration-worker"
+}
 
 # refuses <description> <args...> — exit 2 and no systemctl call at all.
 refuses() {
@@ -77,10 +94,74 @@ else
     fail "failed stop (exit $rc, calls: $(cat "$TMP/calls"))"
 fi
 
+show="-p ActiveState --value -- $UNIT"
+clean="--no-ask-password clean --what=state -- $UNIT"
+for active in inactive failed; do
+    reset
+    echo "$active" > "$TMP/active"
+    "$HELPER" clean "$ID" && rc=0 || rc=$?
+    if [ "$rc" = 0 ] && [ "$(cat "$TMP/calls")" = "show $show
+$clean" ] && [ ! -e "$TMP/var/lib/private/spinifex-migration-worker/$ID" ]; then
+        pass "clean of a unit that is $active removes its state directory and exits 0"
+    else
+        fail "clean of a unit that is $active (exit $rc, calls: $(cat "$TMP/calls"))"
+    fi
+done
+
+for active in active activating deactivating reloading ""; do
+    reset
+    echo "$active" > "$TMP/active"
+    "$HELPER" clean "$ID" > /dev/null 2>&1 && rc=0 || rc=$?
+    if [ "$rc" = 3 ] && [ "$(cat "$TMP/calls")" = "show $show" ] && [ -d "$TMP/var/lib/private/spinifex-migration-worker/$ID" ]; then
+        pass "clean refuses a unit that is '$active'"
+    else
+        fail "clean of a unit that is '$active' (exit $rc, calls: $(cat "$TMP/calls"))"
+    fi
+done
+
+reset
+touch "$TMP/clean-keeps"
+"$HELPER" clean "$ID" > /dev/null 2>&1 && rc=0 || rc=$?
+if [ "$rc" = 4 ]; then
+    pass "clean exits 4 when the state directory is still present"
+else
+    fail "clean with the directory left (exit $rc)"
+fi
+
+reset
+touch "$TMP/clean-keeps"
+rm -rf "$TMP/var/lib/private/spinifex-migration-worker/$ID"
+"$HELPER" clean "$ID" > /dev/null 2>&1 && rc=0 || rc=$?
+if [ "$rc" = 0 ]; then
+    pass "clean exits 0 when only the parent link of the state directories stays"
+else
+    fail "clean with only the parent link left (exit $rc)"
+fi
+
+reset
+touch "$TMP/clean-keeps"
+rm -rf "$TMP/var/lib/private/spinifex-migration-worker/$ID" "$TMP/var/lib/spinifex-migration-worker"
+mkdir -p "$TMP/var/lib/spinifex-migration-worker/$ID"
+"$HELPER" clean "$ID" > /dev/null 2>&1 && rc=0 || rc=$?
+if [ "$rc" = 4 ]; then
+    pass "clean exits 4 when the public state directory is still present"
+else
+    fail "clean with the public directory left (exit $rc)"
+fi
+
+reset
+touch "$TMP/clean-fails"
+"$HELPER" clean "$ID" > /dev/null 2>&1 && rc=0 || rc=$?
+if [ "$rc" != 0 ] && [ -d "$TMP/var/lib/private/spinifex-migration-worker/$ID" ]; then
+    pass "a failed systemctl clean fails the helper"
+else
+    fail "failed systemctl clean (exit $rc)"
+fi
+
 refuses "no arguments"
 refuses "one argument" start
 refuses "a third argument" start "$ID" extra
-for verb in restart kill edit set-property show reset-failed enable mask Start ""; do
+for verb in restart kill edit set-property show reset-failed enable mask Start Clean ""; do
     refuses "the verb '$verb'" "$verb" "$ID"
 done
 refuses "a path in the ID" start ../x
@@ -92,6 +173,10 @@ refuses "a glob in the ID" start '0123456789abcde*'
 refuses "a space in the ID" start '0123456789 abcde'
 refuses "an empty ID" start ""
 refuses "an option as the ID" start --no-block
+refuses "a path as the clean ID" clean ../x
+refuses "a 15-character clean ID" clean 0123456789abcde
+refuses "an option as the clean ID" clean --what=all
+refuses "a clean with a third argument" clean "$ID" --what=all
 
 line='spinifex-daemon ALL=(root) NOPASSWD: ${MIGRATION_WORKER_CTL_HELPER}'
 if grep -qxF "$line" "$SETUP" &&

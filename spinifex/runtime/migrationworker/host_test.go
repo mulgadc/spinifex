@@ -39,13 +39,20 @@ func TestSystemHostRunsOnlyTheHelperAsRoot(t *testing.T) {
 
 	require.NoError(t, h.Start(t.Context(), testRunID))
 	require.NoError(t, h.Stop(t.Context(), testRunID))
+	require.NoError(t, h.Clean(t.Context(), testRunID))
 	require.Error(t, h.Start(t.Context(), "../etc/passwd00"))
 	require.Error(t, h.Stop(t.Context(), "0123456789ABCDEF"))
+	require.Error(t, h.Clean(t.Context(), "--what=all000000"))
+	require.Error(t, (&mw.Launcher{Host: h}).Clean(t.Context(), "../x"))
 
 	assert.Equal(t, []string{
 		"root " + mw.HelperPath + " start " + testRunID,
 		"root " + mw.HelperPath + " stop " + testRunID,
+		"root " + mw.HelperPath + " clean " + testRunID,
 	}, e.calls)
+
+	e.err = errors.New("exit status 2: verb not permitted: clean")
+	require.Error(t, (&mw.Launcher{Host: h}).Clean(t.Context(), testRunID), "an older helper fails the clean")
 }
 
 func TestSystemHostReadsTheUnit(t *testing.T) {

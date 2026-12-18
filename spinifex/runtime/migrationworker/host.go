@@ -24,10 +24,14 @@ type Unit struct {
 	ActiveState  string
 }
 
-// Host starts, stops and reads worker units. Only Start and Stop need privilege.
+// Host starts, stops, cleans and reads worker units. Only Start, Stop and
+// Clean need privilege.
 type Host interface {
 	Start(ctx context.Context, runID string) error
 	Stop(ctx context.Context, runID string) error
+	// Clean removes the state directory of a stopped unit. It returns nil
+	// only when the directory is gone.
+	Clean(ctx context.Context, runID string) error
 	Unit(ctx context.Context, runID string) (Unit, error)
 	// Running lists the run IDs of the worker units that systemd has loaded.
 	Running(ctx context.Context) ([]string, error)
@@ -102,6 +106,16 @@ func (h *SystemHost) Stop(ctx context.Context, runID string) error {
 		return errors.New("invalid run ID")
 	}
 	_, err := h.exec(ctx, true, h.helper(), "stop", runID)
+	return err
+}
+
+// Clean runs the helper's clean verb, which refuses a unit that is not
+// stopped and exits 0 only when the state directory is gone.
+func (h *SystemHost) Clean(ctx context.Context, runID string) error {
+	if !ValidRunID(runID) {
+		return errors.New("invalid run ID")
+	}
+	_, err := h.exec(ctx, true, h.helper(), "clean", runID)
 	return err
 }
 

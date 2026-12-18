@@ -1370,17 +1370,19 @@ SUDOERS
 # The daemon starts and stops a migration worker through this helper only. A
 # NOPASSWD systemctl grant takes any unit name, so the template is fixed here
 # and only a run ID is an input. stop also clears the instance's failed state.
+# clean removes the state directory of a stopped instance and exits 0 only
+# when that directory is gone.
 install_migration_worker_ctl_helper() {
     $SUDO install -d -m 0755 /usr/local/lib/spinifex
     $SUDO tee "${MIGRATION_WORKER_CTL_HELPER}" > /dev/null << 'HELPER'
 #!/bin/sh
-# Starts or stops one migration worker unit. Runs as root under a NOPASSWD
-# grant, so it acts on spinifex-migration-worker@<run-id> only.
+# Starts, stops or cleans one migration worker unit. Runs as root under a
+# NOPASSWD grant, so it acts on spinifex-migration-worker@<run-id> only.
 set -eu
 PATH=/usr/bin:/bin
 
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 <start|stop> <run-id>" >&2
+    echo "usage: $0 <start|stop|clean> <run-id>" >&2
     exit 2
 fi
 verb=$1
@@ -1399,6 +1401,20 @@ case "${verb}" in
         /usr/bin/systemctl --no-ask-password stop -- "${unit}" || rc=$?
         /usr/bin/systemctl --no-ask-password reset-failed -- "${unit}" 2> /dev/null || true
         exit "${rc}"
+        ;;
+    clean)
+        private_state="/var/lib/private/spinifex-migration-worker/${id}"
+        public_state="/var/lib/spinifex-migration-worker/${id}"
+        state=$(/usr/bin/systemctl show -p ActiveState --value -- "${unit}")
+        case "${state}" in
+            inactive|failed) ;;
+            *) echo "unit is ${state}" >&2; exit 3 ;;
+        esac
+        /usr/bin/systemctl --no-ask-password clean --what=state -- "${unit}"
+        if [ -e "${private_state}" ] || [ -L "${private_state}" ] || [ -e "${public_state}" ] || [ -L "${public_state}" ]; then
+            echo "the state directory of ${unit} is still present" >&2
+            exit 4
+        fi
         ;;
     *) echo "verb not permitted: ${verb}" >&2; exit 2 ;;
 esac

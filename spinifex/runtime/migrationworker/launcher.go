@@ -225,6 +225,14 @@ func mkdirAll(dir, rel string) error {
 	return nil
 }
 
+// Clean removes the private state of a stopped run. An older helper refuses
+// the verb, so the state and its marker stay.
+func (l *Launcher) Clean(ctx context.Context, runID string) error {
+	ctx, cancel := context.WithTimeout(ctx, UnitStopTimeout+HelperSlack)
+	defer cancel()
+	return l.Host.Clean(ctx, runID)
+}
+
 // Cleanup stops the worker units and removes the run directories that a
 // daemon which ended without stopping them left behind. Their sessions are
 // revoked by the run's recovery, by label.

@@ -131,6 +131,21 @@ func errText(err error) string {
 	return err.Error()
 }
 
+// netnsInterfaces names the interfaces of this process's network namespace.
+func netnsInterfaces() ([]string, error) {
+	b, err := os.ReadFile("/proc/self/net/dev")
+	if err != nil {
+		return nil, err
+	}
+	names := []string{}
+	for _, line := range strings.Split(string(b), "\n") {
+		if name, _, ok := strings.Cut(line, ":"); ok {
+			names = append(names, strings.TrimSpace(name))
+		}
+	}
+	return names, nil
+}
+
 func status() map[string]string {
 	m := map[string]string{}
 	f, err := os.Open("/proc/self/status")
@@ -176,12 +191,26 @@ func denied(p string) (bool, string) {
 func checkPaths(s Scenario) {
 	for _, p := range []string{"/etc/spinifex", "/var/lib/spinifex", "/var/log/spinifex", "/run/spinifex",
 		"/var/lib/spinifex/spinifex", "/etc/spinifex/spinifex.toml", "/etc/spinifex/server.key", "/run/spinifex/probe",
-		"/var/lib/private", "/root/.aws/credentials", "/home"} {
+		"/root/.aws/credentials", "/home"} {
 		ok, d := denied(p)
 		check("b-denied-"+p, ok, d)
 	}
-	_, err := os.ReadDir(migrationworker.MountDir)
-	check("b-own-mount-is-readable", err == nil, errText(err))
+	// systemd shows a DynamicUser unit only its own private state directory.
+	own := filepath.Base(os.Getenv("HOME"))
+	names := []string{}
+	entries, err := os.ReadDir("/var/lib/private/spinifex-migration-worker")
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	check("b-private-state-shows-only-own-run", err == nil && len(names) == 1 && names[0] == own,
+		strings.Join(names, ",")+" "+errText(err))
+	// The run directory is 0711: the sockets are reachable, the listing is not.
+	_, err = os.ReadDir(migrationworker.MountDir)
+	check("b-own-mount-is-not-listable", err != nil, errText(err))
+	for _, sock := range []string{migrationworker.CredSocket, migrationworker.NetSocket} {
+		_, err = os.Stat(filepath.Join(migrationworker.MountDir, sock))
+		check("b-own-mount-reaches-"+sock, err == nil, errText(err))
+	}
 	f, err := os.Create(filepath.Join(migrationworker.MountDir, "write-probe"))
 	if err == nil {
 		_ = f.Close()
@@ -280,12 +309,10 @@ func checkNetwork(s Scenario) {
 		}
 		check("e-"+name+"-socket-refused", errors.Is(err, syscall.EAFNOSUPPORT), errText(err))
 	}
-	ifaces, _ := net.Interfaces()
-	names := []string{}
-	for _, i := range ifaces {
-		names = append(names, i.Name)
-	}
-	check("e-only-loopback", len(names) == 1 && names[0] == "lo", strings.Join(names, ","))
+	// net.Interfaces needs netlink, which the unit refuses; read the netns.
+	names, err := netnsInterfaces()
+	check("e-only-loopback", err == nil && len(names) == 1 && names[0] == "lo",
+		strings.Join(names, ",")+" "+errText(err))
 	for _, target := range []string{net.JoinHostPort(s.Addr, closedPort), net.JoinHostPort(s.Addr, natsPort),
 		net.JoinHostPort(s.Addr, "22"), metadataAddr, "localhost:" + gatewayPort} {
 		code, err := proxyConnect(target)

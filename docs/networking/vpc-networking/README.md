@@ -143,7 +143,7 @@ Upgrading does not change these files, so add the settings by hand on every node
    Without the key, the proxy uses the advertise address.
 4. Make sure that the gate accepts connections on the LAN IP.
    The gate listens on `host` in `[nodes.<node>.predastore]` of `spinifex.toml`, which Predastore needs to start.
-   Set it to `"0.0.0.0:8443"` or `"<LAN IP>:8443"`.
+   Set it to `"0.0.0.0:8443"`. Use `"<LAN IP>:8443"` only for a node that gets `bind` in step 5, because a node without `bind` is still dialled at its advertise address.
 5. Make sure that the node certificate holds the LAN IP.
    Run `openssl x509 -in /etc/spinifex/server.pem -noout -ext subjectAltName` and look for `IP Address:<LAN IP>`.
    If the LAN IP is not there, do not add `bind` for that node on any node, because vpcd verifies the gate against the LAN IP. The proxy then keeps the advertise address for that node.

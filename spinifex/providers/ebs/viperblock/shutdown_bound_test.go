@@ -45,6 +45,8 @@ func startSleeper(t *testing.T) int {
 // uses all of it, so no later volume may start a check, and no nbdkit that
 // could not be checked may be killed. Every engine still detaches.
 func TestShutdownIdleCheckSharesOneDeadline(t *testing.T) {
+	overrideWait(t, &idleCheckTimeout, 500*time.Millisecond)
+	overrideWait(t, &idleCheckCleanup, 100*time.Millisecond)
 	logs := captureLogs(t)
 	calls := fakeSS(t)
 	cfg := &Config{}

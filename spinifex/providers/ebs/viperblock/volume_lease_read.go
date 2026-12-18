@@ -137,11 +137,11 @@ func (k *leaderReadKV) Create(ctx context.Context, key string, value []byte, opt
 // leaseReplyGrace is how long a lease read or write waits for more answers
 // after the first. A deposed leader that has not learned of its successor
 // still answers the stream's reads and refuses its writes, from a stale state.
-const leaseReplyGrace = time.Second
+var leaseReplyGrace = time.Second
 
 // leaseRequestTimeout bounds a lease request whose caller set no deadline, as
 // the JetStream client does, so a lost reply cannot hold a mount for ever.
-const leaseRequestTimeout = 5 * time.Second
+var leaseRequestTimeout = 5 * time.Second
 
 // leaseRemovedError is a delete or purge marker read through the leader, at a
 // revision. It reads as jetstream.ErrKeyNotFound, as KeyValue.Get reports it.

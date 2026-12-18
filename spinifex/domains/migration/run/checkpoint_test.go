@@ -3,6 +3,8 @@ package run
 import (
 	"bytes"
 	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"encoding/json"
 	"maps"
 	"strconv"
@@ -256,4 +258,42 @@ func TestTheProjectDigestIsTheSameOnEachNode(t *testing.T) {
 	extra := maps.Clone(one)
 	extra["extra.tf"] = nil
 	assert.NotEqual(t, projectDigest(one), projectDigest(extra))
+}
+
+// The seal of each node is derived from the shared master key under one
+// label, so a checkpoint that one node seals opens on another. The raw master
+// key and another master key do not open it.
+func TestTheSealOfOneNodeOpensOnAnother(t *testing.T) {
+	master := bytes.Repeat([]byte{3}, masterkey.MasterKeySize)
+	nodeA, err := SealFromMasterKey(master)
+	require.NoError(t, err)
+	nodeB, err := SealFromMasterKey(bytes.Clone(master))
+	require.NoError(t, err)
+	plain := testState(1)
+	key := "migration/acct/mig/checkpoints/" + digestOf(plain) + ".state"
+	sealed, err := sealObject(nodeA, key, plain)
+	require.NoError(t, err)
+
+	got, err := openObject(nodeB, key, digestOf(plain), MaxStateBytes, sealed)
+	require.NoError(t, err)
+	assert.Equal(t, plain, got)
+
+	want, err := hkdf.Key(sha256.New, master, nil, "spinifex-migration-private-v1", masterkey.MasterKeySize)
+	require.NoError(t, err)
+	labelled, err := masterkey.NewAEAD(want)
+	require.NoError(t, err)
+	_, err = openObject(labelled, key, digestOf(plain), MaxStateBytes, sealed)
+	require.NoError(t, err, "the key is HKDF-SHA256 of the master key with the label")
+
+	raw, err := masterkey.NewAEAD(master)
+	require.NoError(t, err)
+	_, err = openObject(raw, key, digestOf(plain), MaxStateBytes, sealed)
+	require.ErrorContains(t, err, "does not open", "the raw master key is not the seal key")
+	other, err := SealFromMasterKey(bytes.Repeat([]byte{4}, masterkey.MasterKeySize))
+	require.NoError(t, err)
+	_, err = openObject(other, key, digestOf(plain), MaxStateBytes, sealed)
+	require.ErrorContains(t, err, "does not open")
+
+	_, err = SealFromMasterKey(master[:16])
+	require.Error(t, err)
 }

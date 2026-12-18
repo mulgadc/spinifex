@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 )
 
@@ -193,6 +195,23 @@ func openObject(aead cipher.AEAD, key, digest string, limit int, raw []byte) ([]
 		return bad("its digest does not match")
 	}
 	return plain, nil
+}
+
+// SealLabel names the key of the private apply objects among the keys
+// derived from the cluster master key.
+const SealLabel = "spinifex-migration-private-v1"
+
+// SealFromMasterKey makes the seal of the private apply objects. Each node
+// derives the same key from the shared master key, so any node opens them.
+func SealFromMasterKey(master []byte) (cipher.AEAD, error) {
+	if len(master) != masterkey.MasterKeySize {
+		return nil, fmt.Errorf("the master key must be %d bytes, not %d", masterkey.MasterKeySize, len(master))
+	}
+	key, err := hkdf.Key(sha256.New, master, nil, SealLabel, masterkey.MasterKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive the seal key: %w", err)
+	}
+	return masterkey.NewAEAD(key)
 }
 
 // putPrivate seals and stores one private object and reads back its size.

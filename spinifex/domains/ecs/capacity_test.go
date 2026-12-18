@@ -161,7 +161,12 @@ func TestProvisionCapacity_LeavesCustomerRoleUnchanged(t *testing.T) {
 	assert.NotContains(t, iam.RolePolicies, ecsInstanceRoleName)
 	require.NotNil(t, captured)
 	require.NotNil(t, captured.IamInstanceProfile)
-	assert.NotEmpty(t, aws.StringValue(captured.IamInstanceProfile.Arn))
+	assert.Equal(t, "arn:aws:iam::"+testAccountID+":instance-profile/"+ecsInstanceRoleName,
+		aws.StringValue(captured.IamInstanceProfile.Arn))
+	profile := iam.Profiles[ecsInstanceRoleName]
+	require.NotNil(t, profile)
+	require.Len(t, profile.Roles, 1)
+	assert.Equal(t, ecsInstanceRoleName, aws.StringValue(profile.Roles[0].RoleName))
 }
 
 func TestProvisionCapacity_DefaultsAndCount(t *testing.T) {

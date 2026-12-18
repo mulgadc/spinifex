@@ -64,30 +64,63 @@ func heartbeatCurrent(h *Heartbeat, now time.Time) bool {
 	return err == nil && now.UTC().Sub(written.UTC()) <= instancecache.NodeStaleAfter
 }
 
-// run publishes this node's heartbeat and keeps it current until the check
-// ends, so a peer starting on another build at the same time sees it. A
-// refusal wraps errStartupPermanent; any other failure is retried.
-func (c *buildCheck) run(ctx context.Context) error {
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
+// run publishes this node's heartbeat and keeps it current, so a peer
+// starting on another build at the same time sees it. A build below the
+// record refuses before it publishes, so a node that restarts on it does not
+// look live. On success the returned handoff stops the publishing; until it is
+// called the heartbeat stays current. A refusal wraps errStartupPermanent; any
+// other failure is retried.
+func (c *buildCheck) run(ctx context.Context) (handoff func(), err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	publishing := false
-	return retryStartCheck(ctx, c.sleep, func() error {
+	handoff = func() {
+		cancel()
+		if publishing {
+			<-done
+		}
+	}
+	err = retryStartCheck(ctx, c.sleep, func() error {
+		if !publishing {
+			if err := c.admit(ctx); err != nil {
+				return err
+			}
+		}
 		if err := c.publish(); err != nil {
 			return fmt.Errorf("publish heartbeat: %w", err)
 		}
 		if !publishing {
 			publishing = true
-			go c.keepPublishing(ctx)
+			go c.keepPublishing(ctx, done)
 		}
-		err := c.once(ctx)
-		if errors.Is(err, releasebuild.ErrRefused) {
-			return fmt.Errorf("%w: %w", errStartupPermanent, err)
-		}
-		return err
+		return permanent(c.once(ctx))
 	})
+	if err != nil {
+		handoff()
+		return nil, err
+	}
+	return handoff, nil
 }
 
-func (c *buildCheck) keepPublishing(ctx context.Context) {
+// admit checks this build against the record only.
+func (c *buildCheck) admit(ctx context.Context) error {
+	recorded, _, err := c.store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = releasebuild.Admit(c.own, recorded, c.multiNode)
+	return permanent(err)
+}
+
+func permanent(err error) error {
+	if errors.Is(err, releasebuild.ErrRefused) {
+		return fmt.Errorf("%w: %w", errStartupPermanent, err)
+	}
+	return err
+}
+
+func (c *buildCheck) keepPublishing(ctx context.Context, done chan<- struct{}) {
+	defer close(done)
 	t := time.NewTicker(c.interval)
 	defer t.Stop()
 	for {
@@ -210,6 +243,7 @@ func retryStartCheck(ctx context.Context, sleep func(context.Context, time.Durat
 }
 
 // checkReleaseBuild runs the start check against the record and the peers.
+// Its heartbeat stays current until the steady heartbeat starts.
 func (d *Daemon) checkReleaseBuild() error {
 	store, err := d.jsManager.ReleaseBuildStore(d.ctx)
 	if err != nil {
@@ -227,5 +261,10 @@ func (d *Daemon) checkReleaseBuild() error {
 		sleep:     startCheckSleep,
 		interval:  heartbeatInterval,
 	}
-	return c.run(d.ctx)
+	handoff, err := c.run(d.ctx)
+	if err != nil {
+		return err
+	}
+	d.startBeatHandoff = handoff
+	return nil
 }

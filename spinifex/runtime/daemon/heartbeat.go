@@ -26,8 +26,14 @@ func (d *Daemon) startHeartbeat() {
 	}
 
 	own := d.connectHeartbeat()
+	if d.clusterConfig != nil {
+		go d.runGatewayReadiness()
+	}
 
 	go func() {
+		if d.startBeatHandoff != nil {
+			d.startBeatHandoff()
+		}
 		// Fire immediately on startup
 		var retry <-chan time.Time
 		if !d.publishHeartbeat() {

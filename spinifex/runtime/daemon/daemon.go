@@ -209,6 +209,10 @@ type Daemon struct {
 	elbv2Service          *elbv2domain.ELBv2ServiceImpl
 	// advertisedReady is the gateway endpoint readiness the heartbeat last reported.
 	advertisedReady    atomic.Bool
+	// formationReady is the last evaluation of every node's readiness.
+	formationReady formationReadiness
+	// startBeatHandoff stops the start check's heartbeat; the steady one follows.
+	startBeatHandoff func()
 	eksService         *ekscluster.EKSServiceImpl
 	ecsService         *ecsdomain.Service
 	ecsScheduler       *ecsdomain.Scheduler

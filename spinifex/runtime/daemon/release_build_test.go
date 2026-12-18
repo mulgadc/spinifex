@@ -85,6 +85,15 @@ func (b *beats) check(store *releasebuild.Store, node, build string, peers ...st
 	}
 }
 
+// start runs the check and, when it passes, hands off to the steady heartbeat.
+func (c *buildCheck) start(ctx context.Context) error {
+	handoff, err := c.run(ctx)
+	if err == nil {
+		handoff()
+	}
+	return err
+}
+
 func recorded(t *testing.T, store *releasebuild.Store) string {
 	t.Helper()
 	build, _, err := store.Read(t.Context())
@@ -111,7 +120,7 @@ func TestBuildCheck_FirstStartRecordsTheBuildAndFencesTheLegacyLevel(t *testing.
 	require.NoError(t, err)
 	b := newBeats()
 
-	require.NoError(t, b.check(store, "n1", "v1.27.0", "n2").run(t.Context()))
+	require.NoError(t, b.check(store, "n1", "v1.27.0", "n2").start(t.Context()))
 	assert.Equal(t, "v1.27.0", recorded(t, store))
 	assert.Equal(t, releasebuild.FenceLevel, legacyLevel(t, kv))
 	h, err := b.read(t.Context(), "n1")
@@ -127,13 +136,49 @@ func TestBuildCheck_RaisesTheRecordAndRefusesBelowIt(t *testing.T) {
 	require.NoError(t, store.Write(t.Context(), "v1.27.0", 0))
 	b := newBeats()
 
-	require.NoError(t, b.check(store, "n1", "v1.27.0-4-gabc1234", "n2").run(t.Context()))
+	require.NoError(t, b.check(store, "n1", "v1.27.0-4-gabc1234", "n2").start(t.Context()))
 	assert.Equal(t, "v1.27.0-4-gabc1234", recorded(t, store))
 
-	err := newBeats().check(store, "n2", "v1.27.0", "n1").run(t.Context())
+	b2 := newBeats()
+	err := b2.check(store, "n2", "v1.27.0", "n1").start(t.Context())
 	require.ErrorIs(t, err, errStartupPermanent)
 	assert.ErrorContains(t, err, "v1.27.0-4-gabc1234")
 	assert.Equal(t, "v1.27.0-4-gabc1234", recorded(t, store), "a refused start writes nothing")
+	_, err = b2.read(t.Context(), "n2")
+	assert.ErrorIs(t, err, jetstream.ErrKeyNotFound, "a build below the record refuses before it looks live, so recovery is not held off")
+}
+
+// A node that passed the check keeps its build heartbeat current until the
+// steady heartbeat takes over, so a slow boot does not let another build start.
+func TestBuildCheck_KeepsBeatingUntilTheHandoff(t *testing.T) {
+	store, _ := clusterConfigKV(t)
+	var mu sync.Mutex
+	published := 0
+	b := newBeats()
+	c := b.check(store, "n1", "v1.27.0", "n2")
+	c.interval = time.Millisecond
+	c.publish = func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		published++
+		return nil
+	}
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return published
+	}
+
+	handoff, err := c.run(t.Context())
+	require.NoError(t, err)
+	after := count()
+	require.Eventually(t, func() bool { return count() > after+2 }, 5*time.Second, time.Millisecond,
+		"the build heartbeat stops when the check returns")
+
+	handoff()
+	stopped := count()
+	<-time.After(20 * time.Millisecond)
+	assert.Equal(t, stopped, count(), "the build heartbeat goes on after the handoff")
 }
 
 // A current peer on another build refuses the start once the wait for it to
@@ -148,7 +193,7 @@ func TestBuildCheck_RefusesAPeerOnAnotherBuild(t *testing.T) {
 		return b.read(ctx, node)
 	}
 
-	err := c.run(t.Context())
+	err := c.start(t.Context())
 	require.ErrorIs(t, err, errStartupPermanent)
 	assert.ErrorContains(t, err, "node n2 runs v1.27.0 but this node runs v1.28.0")
 	assert.Equal(t, "v1.27.0", recorded(t, store))
@@ -163,7 +208,7 @@ func TestBuildCheck_WaitsOutAStoppedPeersHeartbeat(t *testing.T) {
 	b.put("n2", "v1.27.0")
 	start := b.clock()
 
-	require.NoError(t, b.check(store, "n1", "v1.28.0", "n2").run(t.Context()))
+	require.NoError(t, b.check(store, "n1", "v1.28.0", "n2").start(t.Context()))
 	assert.Greater(t, b.clock().Sub(start), instancecache.NodeStaleAfter)
 	assert.Equal(t, "v1.28.0", recorded(t, store))
 }
@@ -198,10 +243,12 @@ func TestBuildCheck_TwoBuildsStartingTogetherDoNotBothStart(t *testing.T) {
 		running[node] = true
 		mu.Unlock()
 		wg.Go(func() {
-			errs[i] = c.run(t.Context())
-			mu.Lock()
-			running[node] = false
-			mu.Unlock()
+			// A node that starts keeps beating; a refused one stops.
+			if errs[i] = c.start(t.Context()); errs[i] != nil {
+				mu.Lock()
+				running[node] = false
+				mu.Unlock()
+			}
 		})
 	}
 	wg.Wait()
@@ -219,10 +266,10 @@ func TestBuildCheck_TwoBuildsStartingTogetherDoNotBothStart(t *testing.T) {
 func TestBuildCheck_ABuildWithNoVersionRefusesOnAFormation(t *testing.T) {
 	store, _ := clusterConfigKV(t)
 	b := newBeats()
-	require.NoError(t, b.check(store, "n1", "dev").run(t.Context()))
+	require.NoError(t, b.check(store, "n1", "dev").start(t.Context()))
 	assert.Empty(t, recorded(t, store), "an unversioned build records nothing")
 
-	err := b.check(store, "n1", "dev", "n2").run(t.Context())
+	err := b.check(store, "n1", "dev", "n2").start(t.Context())
 	require.ErrorIs(t, err, errStartupPermanent)
 }
 
@@ -240,7 +287,7 @@ func TestBuildCheck_ALostSwapRereadsTheRecord(t *testing.T) {
 		}
 		return b.read(ctx, node)
 	}
-	err := c.run(t.Context())
+	err := c.start(t.Context())
 	require.ErrorIs(t, err, errStartupPermanent, "the reread finds a newer build")
 	assert.Equal(t, "v1.28.0", recorded(t, store))
 }

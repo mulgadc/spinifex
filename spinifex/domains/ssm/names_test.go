@@ -1,0 +1,90 @@
+package ssm
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The cases are the examples the SSM user guide gives for its name
+// constraints, plus the edges of each limit.
+func TestCheckName(t *testing.T) {
+	deepest := "/Level-1/L2/L3/L4/L5/L6/L7/L8/L9/L10/L11/L12/L13/L14/parameter-name"
+	// The ARN before a name in us-east-2 is 45 characters, leaving 966 for
+	// the name itself.
+	longest := strings.Repeat("a", maxNameLength-45)
+	for _, tc := range []struct {
+		name string
+		want string
+		err  error
+	}{
+		{name: "MyParameter1", want: "MyParameter1"},
+		{name: "/MyParameter2", want: "/MyParameter2"},
+		{name: "/Dev/Production/East/Project-ABC/MyParameter", want: "/Dev/Production/East/Project-ABC/MyParameter"},
+		{name: "  /padded  ", want: "/padded"},
+		{name: deepest, want: deepest},
+		{name: longest, want: longest},
+		{name: "/a b", err: ErrNameHasSpaces},
+		{name: "", err: ErrInvalidName},
+		{name: "/", err: ErrInvalidName},
+		{name: "/bad:name", err: ErrInvalidName},
+		{name: "MyParameter3/L1", err: ErrInvalidName},
+		{name: "awsTestParameter", err: ErrInvalidName},
+		{name: "SSM-testparameter", err: ErrInvalidName},
+		{name: "/aws/testparam1", err: ErrInvalidName},
+		{name: longest + "a", err: ErrInvalidName},
+		{name: "/Level-1/L2/L3/L4/L5/L6/L7/L8/L9/L10/L11/L12/L13/L14/L15/L16/parameter-name", err: ErrHierarchyLevelLimitExceeded},
+	} {
+		got, err := CheckName("us-east-2", "111122223333", tc.name)
+		if tc.err != nil {
+			assert.ErrorIs(t, err, tc.err, tc.name)
+			continue
+		}
+		require.NoError(t, err, tc.name)
+		assert.Equal(t, tc.want, got, tc.name)
+	}
+}
+
+func TestParseReference(t *testing.T) {
+	for _, tc := range []struct {
+		ref  string
+		name string
+		sel  Selector
+		err  error
+	}{
+		{ref: "/app/db", name: "/app/db"},
+		{ref: "/app/db:3", name: "/app/db", sel: Selector{Version: 3}},
+		{ref: "/app/db:prod", name: "/app/db", sel: Selector{Label: "prod"}},
+		{ref: "arn:aws:ssm:us-east-2:111122223333:parameter/app/db", name: "/app/db"},
+		{ref: "arn:aws:ssm:us-east-2:111122223333:parameter/MyGitHubPassword:2", name: "/MyGitHubPassword", sel: Selector{Version: 2}},
+		{ref: "/aws/service/global-infrastructure/regions", name: "/aws/service/global-infrastructure/regions"},
+		{ref: "/app/db:0", err: ErrParameterVersionNotFound},
+		{ref: "/app/db:", err: ErrParameterVersionNotFound},
+		{ref: "/app/db:99999999999999999999", err: ErrParameterVersionNotFound},
+		{ref: "/app db", err: ErrNameHasSpaces},
+		{ref: ":3", err: ErrInvalidName},
+		{ref: "arn:aws:sqs:us-east-2:111122223333:queue", err: ErrInvalidName},
+		{ref: "arn:aws:ssm:us-east-2:999988887777:parameter/app/db", err: ErrParameterNotFound},
+		{ref: "arn:aws:ssm:us-west-2:111122223333:parameter/app/db", err: ErrParameterNotFound},
+	} {
+		name, sel, err := ParseReference("us-east-2", "111122223333", tc.ref)
+		if tc.err != nil {
+			assert.ErrorIs(t, err, tc.err, tc.ref)
+			continue
+		}
+		require.NoError(t, err, tc.ref)
+		assert.Equal(t, tc.name, name, tc.ref)
+		assert.Equal(t, tc.sel, sel, tc.ref)
+	}
+}
+
+func TestCheckLabels(t *testing.T) {
+	valid, invalid := CheckLabels([]string{
+		"Production", "release_1.2-rc", strings.Repeat("l", maxLabelLength),
+		"", "1st", "awsLabel", "SSMlabel", "has/slash", "has space", strings.Repeat("l", maxLabelLength+1),
+	})
+	assert.Equal(t, []string{"Production", "release_1.2-rc", strings.Repeat("l", maxLabelLength)}, valid)
+	assert.Len(t, invalid, 7)
+}

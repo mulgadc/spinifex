@@ -179,6 +179,8 @@ type ovnReply struct {
 	FromIP  string `json:"from_ip"`
 	Entry   string `json:"entry"`
 	RC      int    `json:"rc"`
+	// LocalPort is the source port of an opened session.
+	LocalPort int `json:"local_port"`
 }
 
 func (in *ovnInstance) url() string { return fmt.Sprintf("http://%s:%d/", in.publicIP, triggerPort) }
@@ -681,26 +683,31 @@ func TestADR0020S10_OverlappingVPCsKeepTheirOwnFlows(t *testing.T) {
 	}
 	require.NotEqual(t, sides[0].target.id, sides[1].target.id)
 
-	if cluster, err := harness.ClusterFromEnv(); err != nil {
-		t.Logf("chassis of the two clients not checked: %v", err)
-	} else {
-		n0 := harness.InstanceHostingNode(t, cluster, sides[0].client.id)
-		n1 := harness.InstanceHostingNode(t, cluster, sides[1].client.id)
-		if n0 == nil || n1 == nil {
-			t.Logf("chassis of the two clients not found (node 0 %v, node 1 %v)", n0, n1)
-		} else {
-			t.Logf("client chassis: %s and %s", n0.Name, n1.Name)
-			require.Equal(t, n0.Name, n1.Name, "both clients must run on one chassis")
-		}
-	}
+	cluster, err := harness.ClusterFromEnv()
+	require.NoError(t, err, "the overlap gate needs the chassis of both clients")
+	n0 := harness.InstanceHostingNode(t, cluster, sides[0].client.id)
+	n1 := harness.InstanceHostingNode(t, cluster, sides[1].client.id)
+	require.Truef(t, n0 != nil && n1 != nil, "chassis of the two clients not found (node 0 %v, node 1 %v)", n0, n1)
+	t.Logf("client chassis: %s and %s", n0.Name, n1.Name)
+	require.Equal(t, n0.Name, n1.Name, "both clients must run on one chassis")
 
 	for i := range sides {
 		waitLine(t, sides[i].client, sides[i].vip, linePort, sides[i].target.id)
 	}
+	// Both clients hold one open flow from the same source port, so the two
+	// flows have identical five-tuples on one chassis at the same time.
+	const sport = 47001
+	for i, s := range sides {
+		rep := s.client.mustCall(t, map[string]any{"op": "open", "id": "overlap", "ip": s.vip, "port": linePort, "sport": sport, "timeout": 5})
+		require.Equalf(t, "connected", rep.Status, "VPC %d: open the flow: %s", i, rep.Error)
+		require.Equalf(t, sport, rep.LocalPort, "VPC %d: source port", i)
+		cl := s.client
+		t.Cleanup(func() { _, _ = cl.call(map[string]any{"op": "close", "id": "overlap"}) })
+	}
 	const rounds = 5
 	for r := 0; r < rounds; r++ {
 		for i, s := range sides {
-			rep := s.client.mustCall(t, tcpReq(s.vip, linePort, fmt.Sprintf("round-%d", r)))
+			rep := s.client.mustCall(t, map[string]any{"op": "xchg", "id": "overlap", "send": fmt.Sprintf("round-%d", r), "timeout": 10})
 			host, peer, _ := lineReply(rep.Reply)
 			assert.Equalf(t, s.target.id, host, "VPC %d round %d: the client must reach only its own target", i, r)
 			assert.Equalf(t, clientIP, peer, "VPC %d round %d: the target must see its own client", i, r)

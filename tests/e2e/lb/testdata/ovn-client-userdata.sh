@@ -67,13 +67,18 @@ def op_open(req):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(float(req.get("timeout", 5)))
     try:
+        # A fixed source port lets two clients send identical five-tuples.
+        if req.get("sport"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", int(req["sport"])))
         s.connect((addr(req), int(req["port"])))
     except OSError as e:
         s.close()
         return {"status": status_of(e), "error": str(e)}
     with LOCK:
         SESSIONS[req["id"]] = s
-    return {"status": "connected", "local_ip": s.getsockname()[0], "peer_ip": s.getpeername()[0]}
+    return {"status": "connected", "local_ip": s.getsockname()[0], "local_port": s.getsockname()[1],
+            "peer_ip": s.getpeername()[0]}
 
 def op_xchg(req):
     with LOCK:

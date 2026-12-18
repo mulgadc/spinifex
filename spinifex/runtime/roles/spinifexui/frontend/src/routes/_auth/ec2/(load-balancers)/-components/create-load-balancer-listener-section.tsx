@@ -183,6 +183,8 @@ function ExistingTargetGroupField({
 
 interface CreateLoadBalancerListenerSectionProps {
   form: LbForm
+  // A gateway listener has no protocol, port or certificate.
+  gateway: boolean
   tgForm: UseFormReturn<CreateTargetGroupFormData>
   listenerProtocol: ListenerProtocolValue
   listenerProtocols: readonly ListenerProtocolValue[]
@@ -200,6 +202,7 @@ interface CreateLoadBalancerListenerSectionProps {
 // The wizard's first listener and its default target group, new or existing.
 export function CreateLoadBalancerListenerSection({
   form,
+  gateway,
   tgForm,
   listenerProtocol,
   listenerProtocols,
@@ -222,59 +225,63 @@ export function CreateLoadBalancerListenerSection({
         First listener &amp; default target group
       </h2>
 
-      <Field>
-        <FieldTitle>
-          <label htmlFor="listener-protocol">Protocol</label>
-        </FieldTitle>
-        <Controller
-          control={control}
-          name="listener.protocol"
-          render={({ field }) => (
-            <Select
-              onValueChange={(next: ListenerProtocolValue | null) => {
-                if (next) {
-                  onProtocolChange(next)
-                }
-              }}
-              value={field.value}
-            >
-              <SelectTrigger className="w-full" id="listener-protocol">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {listenerProtocols.map((p) => (
-                  <SelectItem key={p} value={p}>
-                    {p}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+      {!gateway && (
+        <>
+          <Field>
+            <FieldTitle>
+              <label htmlFor="listener-protocol">Protocol</label>
+            </FieldTitle>
+            <Controller
+              control={control}
+              name="listener.protocol"
+              render={({ field }) => (
+                <Select
+                  onValueChange={(next: ListenerProtocolValue | null) => {
+                    if (next) {
+                      onProtocolChange(next)
+                    }
+                  }}
+                  value={field.value}
+                >
+                  <SelectTrigger className="w-full" id="listener-protocol">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {listenerProtocols.map((p) => (
+                      <SelectItem key={p} value={p}>
+                        {p}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            />
+          </Field>
+
+          <Field>
+            <FieldTitle>
+              <label htmlFor="listener-port">Port</label>
+            </FieldTitle>
+            <Input
+              aria-invalid={!!errors.listener?.port}
+              id="listener-port"
+              inputMode="numeric"
+              type="number"
+              {...register("listener.port", { valueAsNumber: true })}
+            />
+            <FieldError errors={[errors.listener?.port]} />
+          </Field>
+
+          {isSecure && (
+            <SecureListenerFields
+              certificates={certificates}
+              form={form}
+              listenerProtocol={listenerProtocol}
+              onImportCertificate={onImportCertificate}
+              sslPolicies={sslPolicies}
+            />
           )}
-        />
-      </Field>
-
-      <Field>
-        <FieldTitle>
-          <label htmlFor="listener-port">Port</label>
-        </FieldTitle>
-        <Input
-          aria-invalid={!!errors.listener?.port}
-          id="listener-port"
-          inputMode="numeric"
-          type="number"
-          {...register("listener.port", { valueAsNumber: true })}
-        />
-        <FieldError errors={[errors.listener?.port]} />
-      </Field>
-
-      {isSecure && (
-        <SecureListenerFields
-          certificates={certificates}
-          form={form}
-          listenerProtocol={listenerProtocol}
-          onImportCertificate={onImportCertificate}
-          sslPolicies={sslPolicies}
-        />
+        </>
       )}
 
       <Field>

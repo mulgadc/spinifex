@@ -322,6 +322,105 @@ describe("CreateLoadBalancerPage", () => {
     })
   })
 
+  it("selecting Gateway sends no scheme, groups, protocol or port, and a GENEVE group", async () => {
+    const user = userEvent.setup()
+    sdk.setHandler("CreateTargetGroupCommand", () => ({
+      TargetGroups: [{ TargetGroupArn: "arn:tg:geneve" }],
+    }))
+    sdk.setHandler("CreateLoadBalancerCommand", () => ({
+      LoadBalancers: [{ LoadBalancerArn: "arn:lb:gwy" }],
+    }))
+    sdk.setHandler("CreateListenerCommand", () => ({ Listeners: [] }))
+
+    renderWithClient(<CreateLoadBalancerPage onClose={onClose} />, seedClient())
+
+    await user.click(
+      screen.getByRole("radio", { name: "Gateway Load Balancer" }),
+    )
+
+    expect(screen.queryByRole("radio", { name: "Internal" })).toBeNull()
+    expect(screen.queryByText("Security groups")).toBeNull()
+    expect(document.querySelector("#listener-protocol")).toBeNull()
+    expect(document.querySelector("#listener-port")).toBeNull()
+    expect(screen.getByLabelText("Port", { selector: "#tg-port" })).toHaveValue(
+      6081,
+    )
+
+    await user.type(
+      screen.getByLabelText("Name", { selector: "#lb-name" }),
+      "inspection",
+    )
+    await user.type(
+      screen.getByLabelText("Name", { selector: "#tg-name" }),
+      "appliances",
+    )
+    await user.click(screen.getByRole("switch", { name: "Subnet subnet-a" }))
+    await user.click(
+      screen.getByRole("button", { name: "Create Load Balancer" }),
+    )
+
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledWith("arn:lb:gwy")
+    })
+
+    const createCalls = sdk.send.mock.calls.filter((call) =>
+      call[0].constructor.name.startsWith("Create"),
+    )
+    const inputOf = (name: string) =>
+      createCalls.find((call) => call[0].constructor.name === name)?.[0].input
+
+    expect(inputOf("CreateTargetGroupCommand")).toMatchObject({
+      Protocol: "GENEVE",
+      Port: 6081,
+      HealthCheckProtocol: "TCP",
+      HealthCheckPort: "80",
+      HealthCheckIntervalSeconds: 10,
+    })
+    expect(inputOf("CreateLoadBalancerCommand")).toStrictEqual({
+      Name: "inspection",
+      Type: "gateway",
+      IpAddressType: "ipv4",
+      Subnets: ["subnet-a"],
+      SecurityGroups: undefined,
+      Tags: undefined,
+    })
+    expect(inputOf("CreateListenerCommand")).toStrictEqual({
+      LoadBalancerArn: "arn:lb:gwy",
+      DefaultActions: [{ Type: "forward", TargetGroupArn: "arn:tg:geneve" }],
+    })
+  })
+
+  it("offers only GENEVE groups as the existing group of a gateway", async () => {
+    const user = userEvent.setup()
+    const qc = seedClient()
+    qc.setQueryData(elbv2TargetGroupsQueryOptions.queryKey, {
+      TargetGroups: [
+        EXISTING_TG,
+        {
+          TargetGroupArn: "arn:tg:geneve",
+          TargetGroupName: "appliances",
+          Protocol: "GENEVE",
+          Port: 6081,
+          VpcId: VPC_ID,
+        },
+      ],
+      $metadata: {},
+    })
+
+    renderWithClient(<CreateLoadBalancerPage onClose={onClose} />, qc)
+
+    await user.click(
+      screen.getByRole("radio", { name: "Gateway Load Balancer" }),
+    )
+    await user.click(screen.getByLabelText("Use existing"))
+    await user.click(await screen.findByLabelText("Target group"))
+
+    await expect(
+      screen.findByText(/appliances · GENEVE:6081/),
+    ).resolves.toBeInTheDocument()
+    expect(screen.queryByText(/existing-tg · HTTP:80/)).toBeNull()
+  })
+
   it("surfaces wizard failure with partial cleanup guidance when LB step fails", async () => {
     const user = userEvent.setup()
     sdk.setHandler("CreateTargetGroupCommand", () => ({

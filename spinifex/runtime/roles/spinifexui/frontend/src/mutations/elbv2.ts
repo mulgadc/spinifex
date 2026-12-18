@@ -1,5 +1,6 @@
 import {
   type Action,
+  type CreateLoadBalancerCommandInput,
   type CreateTargetGroupCommandInput,
   type RuleCondition,
   type TargetDescription,
@@ -393,6 +394,30 @@ export interface CreateLoadBalancerWizardParams {
   }
 }
 
+// AWS refuses a scheme or security groups on a Gateway Load Balancer.
+function loadBalancerInput(
+  lb: CreateLoadBalancerWizardParams["lb"],
+): CreateLoadBalancerCommandInput {
+  const gateway = lb.type === "gateway"
+  const securityGroups =
+    !gateway && lb.securityGroupIds.length > 0 ? lb.securityGroupIds : undefined
+
+  const input: CreateLoadBalancerCommandInput = {
+    Name: lb.name,
+    Type: lb.type,
+    IpAddressType: "ipv4",
+    Subnets: lb.subnetIds,
+    SecurityGroups: securityGroups,
+    Tags: toSdkTags(lb.tags),
+  }
+
+  if (!gateway) {
+    input.Scheme = lb.scheme
+  }
+
+  return input
+}
+
 export function useCreateLoadBalancerWizard() {
   const queryClient = useQueryClient()
 
@@ -442,18 +467,7 @@ export function useCreateLoadBalancerWizard() {
         currentStep = "creating load balancer"
 
         const lbResult = await client.send(
-          new CreateLoadBalancerCommand({
-            Name: params.lb.name,
-            Scheme: params.lb.scheme,
-            Type: params.lb.type,
-            IpAddressType: "ipv4",
-            Subnets: params.lb.subnetIds,
-            SecurityGroups:
-              params.lb.securityGroupIds.length > 0
-                ? params.lb.securityGroupIds
-                : undefined,
-            Tags: toSdkTags(params.lb.tags),
-          }),
+          new CreateLoadBalancerCommand(loadBalancerInput(params.lb)),
         )
 
         const loadBalancerArn = lbResult.LoadBalancers?.[0]?.LoadBalancerArn
@@ -468,16 +482,18 @@ export function useCreateLoadBalancerWizard() {
 
         // Step 3: create listener
         currentStep = "creating listener"
+        const listenerProtocol =
+          params.lb.type === "gateway" ? undefined : params.listener.protocol
+
         await client.send(
           new CreateListenerCommand({
             LoadBalancerArn: loadBalancerArn,
-            Protocol: params.listener.protocol,
-            Port: params.listener.port,
+            ...protocolPortFields(listenerProtocol, params.listener.port),
             DefaultActions: [
               { Type: "forward", TargetGroupArn: targetGroupArn },
             ],
             ...tlsListenerFields(
-              params.listener.protocol,
+              listenerProtocol,
               params.listener.certificateArn,
               params.listener.sslPolicy,
             ),

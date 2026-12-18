@@ -2140,11 +2140,12 @@ func (d *Daemon) startCluster() error {
 
 	// Before any cluster state is claimed: a build other than its running
 	// peers', or below the recorded one, would write what they do not read.
-	// A refusal exits so the unit shows failed rather than a healthy idle daemon.
+	// A refusal exits with exitReleaseRefused, which the unit does not restart,
+	// so the unit shows failed and this node's heartbeat goes stale.
 	if err := d.checkReleaseBuild(); err != nil {
 		if errors.Is(err, errStartupPermanent) {
 			slog.Error("Refusing to start: release build", "err", err)
-			d.exitFunc(1)
+			d.exitFunc(exitReleaseRefused)
 		}
 		return fmt.Errorf("release build: %w", err)
 	}

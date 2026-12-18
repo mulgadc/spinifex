@@ -3,11 +3,13 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	hostsystemd "github.com/mulgadc/spinifex/spinifex/operator/host/systemd"
 	"github.com/mulgadc/spinifex/spinifex/foundation/release/releasebuild"
 	instancecache "github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
 	"github.com/nats-io/nats.go/jetstream"
@@ -290,4 +292,11 @@ func TestBuildCheck_ALostSwapRereadsTheRecord(t *testing.T) {
 	err := c.start(t.Context())
 	require.ErrorIs(t, err, errStartupPermanent, "the reread finds a newer build")
 	assert.Equal(t, "v1.28.0", recorded(t, store))
+}
+
+// The daemon unit does not restart a release build refusal, so a node on the
+// wrong build stops, its heartbeat goes stale, and its peers can start.
+func TestReleaseRefusal_IsNotRestartedByTheDaemonUnit(t *testing.T) {
+	unit := hostsystemd.Units["spinifex-daemon.service"]
+	assert.Contains(t, unit, fmt.Sprintf("\nRestartPreventExitStatus=%d\n", exitReleaseRefused))
 }

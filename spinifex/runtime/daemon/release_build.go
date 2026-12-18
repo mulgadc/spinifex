@@ -43,6 +43,10 @@ func (m *JetStreamManager) AttachReleaseBuild(ctx context.Context) (*releasebuil
 	return releasebuild.NewStore(kvstore.LeaderKV(m.js, kv)), nil
 }
 
+// exitReleaseRefused is the exit code of a release build refusal. The daemon
+// unit lists it in RestartPreventExitStatus.
+const exitReleaseRefused = 78
+
 // buildCheck is the start check: this node's build must equal every current
 // peer's and must not be below the record.
 type buildCheck struct {

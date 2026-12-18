@@ -248,31 +248,16 @@ func checkOVNListenerGroup(lb *LoadBalancerRecord, tg *TargetGroupRecord) error 
 }
 
 // checkOVNGroupInUse refuses to turn preservation off on a group that a
-// listener of an OVN load balancer forwards to.
+// listener of an OVN load balancer forwards to. It reads only the keys of the
+// group and the listeners they name.
 func (s *ELBv2ServiceImpl) checkOVNGroupInUse(ctx context.Context, tgArn string) error {
-	listeners, err := s.store.ListListeners(ctx)
+	blocked, err := s.dependencyBlocks(ctx, dependencyTargetGroup, targetGroupID(tgArn), "")
 	if err != nil {
-		slog.ErrorContext(ctx, "failed to list listeners for a target group", "tgArn", tgArn, "err", err)
+		slog.ErrorContext(ctx, "failed to read the listeners of a target group", "tgArn", tgArn, "err", err)
 		return errors.New(awserrors.ErrorServerInternal)
 	}
-	for _, l := range listeners {
-		uses := false
-		for _, a := range l.DefaultActions {
-			if a.TargetGroupArn == tgArn {
-				uses = true
-			}
-		}
-		if !uses {
-			continue
-		}
-		lb, err := s.store.GetLoadBalancerByArn(ctx, l.LoadBalancerArn)
-		if err != nil {
-			slog.ErrorContext(ctx, "failed to get a load balancer for a target group", "tgArn", tgArn, "err", err)
-			return errors.New(awserrors.ErrorServerInternal)
-		}
-		if lb != nil && lb.Realization == RealizationOVN {
-			return preservationOffError(tgArn)
-		}
+	if blocked {
+		return preservationOffError(tgArn)
 	}
 	return nil
 }

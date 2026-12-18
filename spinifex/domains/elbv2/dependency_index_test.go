@@ -194,3 +194,82 @@ func TestNLBDependencySweepKeepsTheKeyOfALoadBalancerMissingFromAReplicaInventor
 	rc.sweepDependencyKeys(t.Context(), nil)
 	assert.Len(t, e.dependents(t, dependencySecurityGroup, g), 1, "a read error keeps the key")
 }
+
+// scanCountingKV counts full key listings of the ELBv2 bucket.
+type scanCountingKV struct {
+	jetstream.KeyValue
+	scans atomic.Int64
+}
+
+func (k *scanCountingKV) Keys(ctx context.Context, opts ...jetstream.WatchOpt) ([]string, error) {
+	k.scans.Add(1)
+	return k.KeyValue.Keys(ctx, opts...)
+}
+
+func (k *scanCountingKV) ListKeys(ctx context.Context, opts ...jetstream.WatchOpt) (jetstream.KeyLister, error) {
+	k.scans.Add(1)
+	return k.KeyValue.ListKeys(ctx, opts...)
+}
+
+func (e *deleteEnv) listener(t *testing.T, lb *elbv2.LoadBalancer, port int64, tg *elbv2.TargetGroup) string {
+	t.Helper()
+	out, err := e.svc.CreateListener(t.Context(), &elbv2.CreateListenerInput{
+		LoadBalancerArn: lb.LoadBalancerArn, Protocol: aws.String("TCP"), Port: aws.Int64(port), DefaultActions: forwardToGroup(tg),
+	}, testAccountID)
+	require.NoError(t, err)
+	return aws.StringValue(out.Listeners[0].ListenerArn)
+}
+
+func TestNLBPreservationOffCheckReadsNoListenerInventory(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	lb := e.create(t, ovnInput("dep-tg-scan", e.subnetA))
+	used := e.targetGroup(t, "dep-tg-used", "TCP", "instance")
+	unused := e.targetGroup(t, "dep-tg-unused", "TCP", "instance")
+	e.listener(t, lb, 80, used)
+	kv := &scanCountingKV{KeyValue: e.svc.store.kv}
+	e.svc.store.kv = kv
+	reads := countRecordReads(e)
+
+	require.NoError(t, e.setPreservation(unused, "false"))
+	code, _ := awsErrCode(t, e.setPreservation(used, "false"))
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code, "a group that an OVN listener uses keeps preservation")
+	assert.Zero(t, kv.scans.Load(), "the check lists no ELBv2 inventory")
+	assert.Equal(t, int64(1), reads.Load(), "only the load balancer of the one listener is read")
+}
+
+func TestNLBTargetGroupKeyFollowsTheListener(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	offset := setClock(e)
+	lb := e.create(t, ovnInput("dep-tg-follow", e.subnetA))
+	a := e.targetGroup(t, "dep-tg-a", "TCP", "instance")
+	b := e.targetGroup(t, "dep-tg-b", "TCP", "instance")
+	arn := e.listener(t, lb, 80, a)
+	aID, bID := targetGroupID(aws.StringValue(a.TargetGroupArn)), targetGroupID(aws.StringValue(b.TargetGroupArn))
+	listenerID := targetGroupID(arn)
+	require.Equal(t, []string{listenerID}, e.dependents(t, dependencyTargetGroup, aID))
+
+	_, err := e.svc.ModifyListener(t.Context(), &elbv2.ModifyListenerInput{ListenerArn: aws.String(arn), DefaultActions: forwardToGroup(b)}, testAccountID)
+	require.NoError(t, err)
+	require.NoError(t, e.setPreservation(a, "false"), "the listener no longer forwards to the old group")
+	require.NoError(t, e.setPreservation(a, "true"))
+	code, _ := awsErrCode(t, e.setPreservation(b, "false"))
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+
+	*offset = dependencyMarkTTL + time.Second
+	e.pass(t)
+	assert.Empty(t, e.dependents(t, dependencyTargetGroup, aID), "the sweep removes the old group's key")
+	assert.Equal(t, []string{listenerID}, e.dependents(t, dependencyTargetGroup, bID))
+
+	require.NoError(t, e.svc.store.deleteListenerDependencyKeys(t.Context(), &ListenerRecord{
+		ListenerID: listenerID, DefaultActions: []ListenerAction{{Type: ActionTypeForward, TargetGroupArn: aws.StringValue(b.TargetGroupArn)}},
+	}))
+	e.pass(t)
+	assert.Equal(t, []string{listenerID}, e.dependents(t, dependencyTargetGroup, bID), "the pass writes a lost key again")
+
+	_, err = e.svc.DeleteListener(t.Context(), &elbv2.DeleteListenerInput{ListenerArn: aws.String(arn)}, testAccountID)
+	require.NoError(t, err)
+	assert.Empty(t, e.dependents(t, dependencyTargetGroup, bID), "the delete removes the key after the listener")
+	require.NoError(t, e.setPreservation(b, "false"))
+}

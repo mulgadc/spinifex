@@ -3349,6 +3349,13 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 		slog.ErrorContext(ctx, "CreateListener: failed to snapshot cert usage", "lbArn", lb.LoadBalancerArn, "err", certsBeforeErr)
 	}
 
+	// The target groups are marked in use before the listener names them.
+	if isOVNNetworkLB(lb) {
+		if err := s.store.PutDependencyKeys(ctx, listenerID, dependencyTargetGroup, listenerTargetGroupIDs(record)); err != nil {
+			slog.ErrorContext(ctx, "CreateListener: failed to mark target groups in use", "listenerId", listenerID, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
 	if err := s.store.PutListener(ctx, record); err != nil {
 		slog.ErrorContext(ctx, "CreateListener: failed to persist record", "listenerId", listenerID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -3426,6 +3433,10 @@ func (s *ELBv2ServiceImpl) deleteListenerCascade(ctx context.Context, listener *
 	}
 	if err := s.store.DeleteListener(ctx, listener.ListenerID); err != nil {
 		return fmt.Errorf("delete listener %s: %w", listener.ListenerID, err)
+	}
+	// The keys go after the listener; a failed delete is left to the sweep.
+	if err := s.store.deleteListenerDependencyKeys(ctx, listener); err != nil {
+		slog.WarnContext(ctx, "deleteListenerCascade: failed to remove target group keys", "listenerId", listener.ListenerID, "err", err)
 	}
 
 	s.syncCertInUseIndex(ctx, listener.LoadBalancerArn, certsBefore)
@@ -3632,6 +3643,12 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 		updated.SslPolicy = policy
 	}
 
+	if isOVNNetworkLB(lb) {
+		if err := s.store.PutDependencyKeys(ctx, updated.ListenerID, dependencyTargetGroup, listenerTargetGroupIDs(&updated)); err != nil {
+			slog.ErrorContext(ctx, "ModifyListener: failed to mark target groups in use", "listenerId", updated.ListenerID, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
 	if err := s.store.PutListener(ctx, &updated); err != nil {
 		slog.ErrorContext(ctx, "ModifyListener: failed to persist record", "listenerId", updated.ListenerID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)

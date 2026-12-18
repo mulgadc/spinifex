@@ -13,14 +13,15 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// KeyPrefixDependency indexes the subnets and security groups that OVN network
-// load balancers name, so a delete check reads only the keys of its subject.
-// A key is idx.<kind>.<subject>.<lb-id>.
+// KeyPrefixDependency indexes the subnets, security groups and target groups
+// that OVN network load balancers use, so a check reads only its subject's keys.
+// A key is idx.<kind>.<subject>.<holder>; the holder is a load balancer or listener.
 const KeyPrefixDependency = "idx."
 
 const (
 	dependencySecurityGroup = "sg"
 	dependencySubnet        = "subnet"
+	dependencyTargetGroup   = "tg"
 )
 
 // dependencyMarkTTL is how long a key with no load balancer record still counts
@@ -55,15 +56,15 @@ func dependencySubjects(lb *LoadBalancerRecord, kind string) []string {
 	return nil
 }
 
-// PutDependencyKeys marks each subject of kind in use by lbID. A Put refreshes
+// PutDependencyKeys marks each subject of kind in use by holderID. A Put refreshes
 // the mark time, so the sweep keeps a key that a request has just written.
-func (s *Store) PutDependencyKeys(ctx context.Context, lbID, kind string, subjects []string) error {
+func (s *Store) PutDependencyKeys(ctx context.Context, holderID, kind string, subjects []string) error {
 	data, err := json.Marshal(dependencyMark{At: s.now()})
 	if err != nil {
 		return fmt.Errorf("marshal dependency mark: %w", err)
 	}
 	for _, subject := range subjects {
-		key := dependencyKey(kind, subject, lbID)
+		key := dependencyKey(kind, subject, holderID)
 		if _, err := s.kv.Put(ctx, key, data); err != nil {
 			return fmt.Errorf("kv put %s: %w", key, err)
 		}
@@ -127,27 +128,75 @@ func (s *Store) dependencyMarkAge(ctx context.Context, key string) (age time.Dur
 	return age, entry.Revision(), true, nil
 }
 
+// targetGroupID returns the short ID at the end of a target group ARN.
+func targetGroupID(arn string) string {
+	if i := strings.LastIndex(arn, "/"); i >= 0 {
+		return arn[i+1:]
+	}
+	return ""
+}
+
+// listenerTargetGroupIDs returns the IDs of the target groups that the
+// listener forwards to.
+func listenerTargetGroupIDs(l *ListenerRecord) []string {
+	var ids []string
+	for _, a := range l.DefaultActions {
+		if a.Type != ActionTypeForward || a.TargetGroupArn == "" {
+			continue
+		}
+		if id := targetGroupID(a.TargetGroupArn); id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// dependencyHolds reads the holder that a key names at the leader. exists is
+// false when the holder record is gone. A subnet or group key names a load
+// balancer; a target group key names a listener of an OVN load balancer.
+func (s *ELBv2ServiceImpl) dependencyHolds(ctx context.Context, kind, subject, holderID, accountID string) (exists, holds bool, err error) {
+	if kind == dependencyTargetGroup {
+		l, err := s.store.GetListener(ctx, holderID)
+		if err != nil || l == nil {
+			return false, false, err
+		}
+		if !slices.Contains(listenerTargetGroupIDs(l), subject) {
+			return true, false, nil
+		}
+		lb, err := s.store.GetLoadBalancerByArn(ctx, l.LoadBalancerArn)
+		if err != nil {
+			return true, false, err
+		}
+		return true, isOVNNetworkLB(lb), nil
+	}
+	rec, err := s.store.GetLoadBalancer(ctx, holderID)
+	if err != nil || rec == nil {
+		return false, false, err
+	}
+	return true, isOVNNetworkLB(rec) && (accountID == "" || rec.AccountID == accountID) &&
+		slices.Contains(dependencySubjects(rec, kind), subject), nil
+}
+
 // dependencyBlocks reports whether an OVN network load balancer uses subject.
 // It reads only the keys of the subject and the records they name. Any read
-// error is returned, so the caller refuses the delete.
+// error is returned, so the caller refuses the change.
 func (s *ELBv2ServiceImpl) dependencyBlocks(ctx context.Context, kind, subject, accountID string) (bool, error) {
 	ids, err := s.store.dependents(ctx, kind, subject)
 	if err != nil {
 		return false, err
 	}
-	for _, lbID := range ids {
-		rec, err := s.store.GetLoadBalancer(ctx, lbID)
+	for _, holderID := range ids {
+		exists, holds, err := s.dependencyHolds(ctx, kind, subject, holderID, accountID)
 		if err != nil {
 			return false, err
 		}
-		if rec != nil {
-			if isOVNNetworkLB(rec) && (accountID == "" || rec.AccountID == accountID) &&
-				slices.Contains(dependencySubjects(rec, kind), subject) {
-				return true, nil
-			}
+		if holds {
+			return true, nil
+		}
+		if exists {
 			continue
 		}
-		age, _, found, err := s.store.dependencyMarkAge(ctx, dependencyKey(kind, subject, lbID))
+		age, _, found, err := s.store.dependencyMarkAge(ctx, dependencyKey(kind, subject, holderID))
 		if err != nil {
 			return false, err
 		}
@@ -172,10 +221,27 @@ func (s *ELBv2ServiceImpl) SecurityGroupBlocksDeletion(ctx context.Context, acco
 	return s.dependencyBlocks(ctx, dependencySecurityGroup, groupID, accountID)
 }
 
-// sweepDependencyKeys removes keys older than dependencyMarkTTL whose record
-// is gone or no longer names the subject, and writes any missing key of a live
-// OVN load balancer. lbs is the inventory that the pass has just read.
-func (r *nlbIntentReconciler) sweepDependencyKeys(ctx context.Context, lbs []*LoadBalancerRecord) {
+// deleteListenerDependencyKeys removes the target group keys of a listener
+// that is gone. It deletes only keys that exist, so other listeners add nothing.
+func (s *Store) deleteListenerDependencyKeys(ctx context.Context, l *ListenerRecord) error {
+	var errs []error
+	for _, tgID := range listenerTargetGroupIDs(l) {
+		key := dependencyKey(dependencyTargetGroup, tgID, l.ListenerID)
+		if _, err := s.kv.Get(ctx, key); errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue
+		}
+		if err := s.kv.Delete(ctx, key); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			errs = append(errs, fmt.Errorf("kv delete %s: %w", key, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// sweepDependencyKeys removes keys older than dependencyMarkTTL whose holder
+// is gone or no longer names the subject, and writes any missing subnet or
+// group key of a live OVN load balancer. lbs is the inventory that the pass
+// has just read. It returns the keys it found, for the listener backfill.
+func (r *nlbIntentReconciler) sweepDependencyKeys(ctx context.Context, lbs []*LoadBalancerRecord) map[string]bool {
 	st := r.svc.store
 	byID := make(map[string]*LoadBalancerRecord, len(lbs))
 	for _, lb := range lbs {
@@ -183,11 +249,10 @@ func (r *nlbIntentReconciler) sweepDependencyKeys(ctx context.Context, lbs []*Lo
 			byID[lb.LoadBalancerID] = lb
 		}
 	}
-	present := map[string]bool{}
 	lister, err := st.kv.ListKeysFiltered(ctx, KeyPrefixDependency+">")
 	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
 		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list dependency keys", "err", err)
-		return
+		return nil
 	}
 	var keys []string
 	if lister != nil {
@@ -196,15 +261,16 @@ func (r *nlbIntentReconciler) sweepDependencyKeys(ctx context.Context, lbs []*Lo
 		}
 	}
 	if ctx.Err() != nil {
-		return
+		return nil
 	}
+	present := map[string]bool{}
 	for _, key := range keys {
-		kind, subject, lbID, ok := parseDependencyKey(key)
+		kind, subject, holderID, ok := parseDependencyKey(key)
 		if !ok {
 			continue
 		}
 		present[key] = true
-		if rec := byID[lbID]; rec != nil && slices.Contains(dependencySubjects(rec, kind), subject) {
+		if rec := byID[holderID]; rec != nil && slices.Contains(dependencySubjects(rec, kind), subject) {
 			continue
 		}
 		age, rev, found, err := st.dependencyMarkAge(ctx, key)
@@ -212,12 +278,11 @@ func (r *nlbIntentReconciler) sweepDependencyKeys(ctx context.Context, lbs []*Lo
 			continue
 		}
 		// The inventory can come from a lagging replica; the leader decides.
-		rec, err := st.GetLoadBalancer(ctx, lbID)
-		if err != nil || (isOVNNetworkLB(rec) && slices.Contains(dependencySubjects(rec, kind), subject)) {
+		if _, holds, err := r.svc.dependencyHolds(ctx, kind, subject, holderID, ""); err != nil || holds {
 			continue
 		}
 		if err := r.confirm(ctx); err != nil {
-			return
+			return present
 		}
 		if err := st.kv.Delete(ctx, key, jetstream.LastRevision(rev)); err != nil &&
 			!errors.Is(err, jetstream.ErrKeyNotFound) && !definiteKVConflict(err) {
@@ -240,6 +305,31 @@ func (r *nlbIntentReconciler) sweepDependencyKeys(ctx context.Context, lbs []*Lo
 			}
 			if err := st.PutDependencyKeys(ctx, lb.LoadBalancerID, kind, missing); err != nil {
 				slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to write a dependency key", "lbId", lb.LoadBalancerID, "err", err)
+			}
+		}
+	}
+	return present
+}
+
+// backfillListenerKeys writes any missing target group key of a listener of a
+// live OVN load balancer. present is nil when the sweep could not list keys.
+func (r *nlbIntentReconciler) backfillListenerKeys(ctx context.Context, listeners []*ListenerRecord, liveArns map[string]bool, present map[string]bool) {
+	if present == nil {
+		return
+	}
+	for _, l := range listeners {
+		if !liveArns[l.LoadBalancerArn] {
+			continue
+		}
+		var missing []string
+		for _, tgID := range listenerTargetGroupIDs(l) {
+			if !present[dependencyKey(dependencyTargetGroup, tgID, l.ListenerID)] {
+				missing = append(missing, tgID)
+			}
+		}
+		for _, tgID := range missing {
+			if err := r.svc.store.PutDependencyKeys(ctx, l.ListenerID, dependencyTargetGroup, []string{tgID}); err != nil {
+				slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to write a target group key", "listenerId", l.ListenerID, "err", err)
 			}
 		}
 	}

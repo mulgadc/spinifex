@@ -560,3 +560,20 @@ func TestPutRefusesTooManyTags(t *testing.T) {
 	_, err = f.store.Put(context.Background(), PutRequest{Account: acct, Region: region, Name: "/test/tags50", Type: "String", Value: "v", Tags: tags})
 	require.NoError(t, err)
 }
+
+func TestInvalidTagsWriteNothing(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	bad := map[string]string{"k#": "v"}
+
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/test/badtag", Type: "String", Value: "v", Tags: bad})
+	assert.ErrorIs(t, err, ErrInvalidTag)
+	assert.Empty(t, f.keys(t, ""))
+
+	f.put(t, "/app/db", "v")
+	assert.ErrorIs(t, f.store.AddTags(ctx, acct, region, "/app/db", bad), ErrInvalidTag)
+	assert.ErrorIs(t, f.store.RemoveTags(ctx, acct, region, "/app/db", []string{""}), ErrInvalidTag)
+	tags, err := f.store.ListTags(ctx, acct, region, "/app/db")
+	require.NoError(t, err)
+	assert.Empty(t, tags)
+}

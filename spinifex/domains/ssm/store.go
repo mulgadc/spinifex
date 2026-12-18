@@ -175,7 +175,8 @@ type Parameter struct {
 // against AWS.
 //
 // It carries every PutParameter request field. Tags apply only to a parameter
-// Put creates; an existing parameter is tagged through AddTags. Account,
+// Put creates; an existing parameter is tagged through AddTags. Put checks the
+// tags itself, with CheckTags, so no caller can store one SSM refuses. Account,
 // Region and User are not request fields: they come from the authenticated
 // caller, never from the request body.
 //
@@ -382,6 +383,9 @@ func (s *Store) now() time.Time {
 // between them leaves a record nothing resolves rather than a history
 // pointing nowhere.
 func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
+	if err := CheckTags(req.Tags); err != nil {
+		return Parameter{}, err
+	}
 	if len(req.Tags) > 0 && req.Overwrite {
 		return Parameter{}, ErrTagsWithOverwrite
 	}
@@ -703,11 +707,14 @@ func (s *Store) ListTags(ctx context.Context, account, region, name string) (map
 }
 
 // AddTags adds tags to the parameter, replacing the value of any key it
-// already carries, and refuses with ErrTooManyTags a result past
-// maxTagsPerParameter.
+// already carries. It refuses with ErrInvalidTag a tag CheckTags rejects and
+// with ErrTooManyTags a result past maxTagsPerParameter.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_AddTagsToResource.html.
 func (s *Store) AddTags(ctx context.Context, account, region, name string, tags map[string]string) error {
+	if err := CheckTags(tags); err != nil {
+		return err
+	}
 	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
 		merged := maps.Clone(h.Tags)
 		if merged == nil {
@@ -730,10 +737,13 @@ func (s *Store) AddTags(ctx context.Context, account, region, name string, tags 
 }
 
 // RemoveTags removes the tags with the given keys. A key the parameter does
-// not carry is not an error.
+// not carry is not an error; a key CheckTagKeys rejects is ErrInvalidTag.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_RemoveTagsFromResource.html.
 func (s *Store) RemoveTags(ctx context.Context, account, region, name string, keys []string) error {
+	if err := CheckTagKeys(keys); err != nil {
+		return err
+	}
 	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
 		before := len(h.Tags)
 		maps.DeleteFunc(h.Tags, func(k, _ string) bool { return slices.Contains(keys, k) })

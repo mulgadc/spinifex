@@ -500,8 +500,9 @@ func TestTagsApplyOnCreate(t *testing.T) {
 	assert.ErrorIs(t, err, ErrParameterNotFound)
 }
 
-// AWS refuses Tags with Overwrite whether or not the parameter exists, as
-// put-parameter showed in ap-southeast-2 on 2026-12-18.
+// AWS refuses Tags with Overwrite whether or not the parameter exists. This
+// replays the put-parameter calls tried against real AWS on 2026-12-18; see
+// TagsWithOverwriteMessage for the commands and the error AWS returned.
 func TestTagsWithOverwriteRefused(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

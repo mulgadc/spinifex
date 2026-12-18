@@ -101,9 +101,23 @@ var domainErrs = append([]error{
 
 // TagsWithOverwriteMessage is the message AWS sends with the
 // ValidationException for ErrTagsWithOverwrite. The AWS reference does not
-// document the refusal; it was captured from put-parameter with --tags and
-// --overwrite in ap-southeast-2 on 2026-12-18, both for a new parameter and
-// for an existing one.
+// document the refusal, so it was tried against real AWS in ap-southeast-2 on
+// 2026-12-18. The parameter did not exist before the first call:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/tags --type String --value v1 --overwrite --tags Key=k,Value=v
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/tags --type String --value v2 --overwrite --tags Key=k,Value=v
+//	aws ssm delete-parameter --region ap-southeast-2 --name /test/tags
+//
+// Both put-parameter calls failed with:
+//
+//	An error occurred (ValidationException) when calling the PutParameter
+//	operation: Invalid request: tags and overwrite can't be used together. To
+//	create a parameter with tags, please remove overwrite flag. To update tags
+//	for an existing parameter, please use AddTagsToResource or
+//	RemoveTagsFromResource.
+//
+// and delete-parameter failed with ParameterNotFound, so the first call
+// created nothing: AWS refuses the pair whether or not the parameter exists.
 const TagsWithOverwriteMessage = "Invalid request: tags and overwrite can't be used together. To create a parameter with tags, please remove overwrite flag. To update tags for an existing parameter, please use AddTagsToResource or RemoveTagsFromResource."
 
 // Parameter is one version of a parameter as stored, with the fields of SSM's

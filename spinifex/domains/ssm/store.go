@@ -112,8 +112,19 @@ const KeyIDWithoutSecureStringMessage = "KeyId is required for SecureString type
 //	Request ID: …; Proxy: null)
 //
 // and created no parameter. That is the form for an alias, given bare or as
-// an ARN. For a key ID or key ARN the wording is provisionally KMS's "Key
-// '<key ARN>' does not exist", until characterised against AWS.
+// an ARN. A key ID or key ARN gets KMS's "Key '<key ARN>' does not exist", a
+// bare ID expanded to this account and Region's key ARN. That was captured
+// on 2026-12-19:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/k --type SecureString --value v --key-id 1234abcd-12ab-34cd-56ef-1234567890ab
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/k --type SecureString --value v --key-id arn:aws:kms:ap-southeast-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab
+//
+// both failed with:
+//
+//	An error occurred (InvalidKeyId) when calling the PutParameter operation:
+//	Key 'arn:aws:kms:ap-southeast-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab'
+//	does not exist (Service: AWSKMS; Status Code: 400; Error Code:
+//	NotFoundException; Request ID: …; Proxy: null)
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html.
 func InvalidKeyIDMessage(account, region, keyID, requestID string) string {
@@ -264,8 +275,16 @@ type Parameter struct {
 }
 
 // PutRequest is a validated-on-entry PutParameter. On an overwrite, an empty
-// field keeps the previous version's value, provisionally until characterised
-// against AWS.
+// field keeps the previous version's value. That was captured from real AWS
+// in ap-southeast-2 on 2026-12-19:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/inh --type String --value v1 --description d1 --allowed-pattern '^v.*'
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/inh --value v2 --overwrite
+//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Name,Values=/test/inh
+//
+// listed version 2 with "Description": "d1" and "AllowedPattern": "^v.*".
+// Description and AllowedPattern were the fields tried; DataType, Tier,
+// KeyId and Policies are assumed to be kept the same way.
 //
 // It carries every PutParameter request field. Tags apply only to a parameter
 // Put creates; an existing parameter is tagged through AddTags. Put checks the

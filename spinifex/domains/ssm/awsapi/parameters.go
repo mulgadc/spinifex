@@ -215,8 +215,15 @@ func getParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body [
 //	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Name,Values=/test-x --query 'Parameters[].Name'
 //
 // returned "test-x", "/test-x" and ["test-x"]: DescribeParameters keeps the
-// created form. GetParameters is assumed to echo as GetParameter does,
-// provisionally until characterised against AWS.
+// created form. GetParameters echoes too:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name test-y --type String --value v
+//	aws ssm get-parameters --region ap-southeast-2 --names /test-y --query 'Parameters[].Name'
+//	aws ssm get-parameters --region ap-southeast-2 --names test-y '/test/bad#'
+//
+// returned ["/test-y"], then test-y with "InvalidParameters": ["/test/bad#"]:
+// a name with a bad character is listed as invalid rather than failing the
+// request.
 func toParameterJSON(inv dispatch.Invocation, p ssm.Parameter, sel ssm.Selector) parameterJSON {
 	out := parameterJSON{
 		ARN:              parameterARN(inv, p.Name),

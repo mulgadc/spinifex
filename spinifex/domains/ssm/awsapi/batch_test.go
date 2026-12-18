@@ -162,4 +162,13 @@ func TestRootNameReadsEchoTheRequestedForm(t *testing.T) {
 	r = a.get(t, map[string]any{"Name": "/test/bad#"})
 	assert.Equal(t, "ValidationException", r.errorType)
 	assert.Equal(t, ssm.InvalidNameMessage, r.message)
+
+	r = a.call(t, awsapi.OpGetParameters, map[string]any{"Names": []string{"/test-x"}})
+	require.Equal(t, http.StatusOK, r.status, r.message)
+	assert.Equal(t, "/test-x", r.body["Parameters"].([]any)[0].(map[string]any)["Name"])
+
+	r = a.call(t, awsapi.OpGetParameters, map[string]any{"Names": []string{"test-x", "/test/bad#"}})
+	require.Equal(t, http.StatusOK, r.status, r.message)
+	assert.Equal(t, "test-x", r.body["Parameters"].([]any)[0].(map[string]any)["Name"])
+	assert.Equal(t, []string{"/test/bad#"}, names(t, r.body["InvalidParameters"]))
 }

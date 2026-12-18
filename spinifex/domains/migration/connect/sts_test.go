@@ -32,7 +32,9 @@ func stsServer(t *testing.T, status int, body string) *httptest.Server {
 var stsSession = issuer.Session{AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "secret", SessionToken: "session-token", Expiration: time.Now().Add(time.Hour)}
 
 func TestSTSReader(t *testing.T) {
+	t.Parallel()
 	t.Run("identity", func(t *testing.T) {
+		t.Parallel()
 		srv := stsServer(t, http.StatusOK, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult>
 <Arn>arn:aws:sts::111122223333:assumed-role/R/CN=spx-c</Arn><UserId>AROA:CN=spx-c</UserId><Account>111122223333</Account>
 </GetCallerIdentityResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetCallerIdentityResponse>`)
@@ -42,6 +44,7 @@ func TestSTSReader(t *testing.T) {
 	})
 
 	t.Run("AWS error is kept", func(t *testing.T) {
+		t.Parallel()
 		srv := stsServer(t, http.StatusForbidden, `<ErrorResponse><Error><Type>Sender</Type><Code>ExpiredToken</Code><Message>The security token included in the request is expired</Message></Error><RequestId>r</RequestId></ErrorResponse>`)
 		_, err := (&connect.STSReader{Endpoint: srv.URL}).GetCallerIdentity(t.Context(), "ap-southeast-2", stsSession, nil)
 		var awsErr *connect.AWSError
@@ -55,6 +58,7 @@ func TestSTSReader(t *testing.T) {
 	// The SDK retries a 503; the retry is checked again and stops unsent once
 	// the account is sealed.
 	t.Run("a retry is guarded", func(t *testing.T) {
+		t.Parallel()
 		var hits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
@@ -75,6 +79,7 @@ func TestSTSReader(t *testing.T) {
 	})
 
 	t.Run("unreachable", func(t *testing.T) {
+		t.Parallel()
 		srv := stsServer(t, http.StatusOK, "")
 		srv.Close()
 		_, err := (&connect.STSReader{Endpoint: srv.URL, HTTP: &http.Client{Timeout: time.Second}}).GetCallerIdentity(t.Context(), "ap-southeast-2", stsSession, nil)

@@ -350,7 +350,7 @@ func (m *JetStreamManager) ConfirmHeartbeatUnchanged(ctx context.Context, node s
 }
 
 // heartbeatWriteTimeout bounds one heartbeat write on its own connection.
-const heartbeatWriteTimeout = 5 * time.Second
+var heartbeatWriteTimeout = 5 * time.Second
 
 // SetHeartbeatConn writes heartbeats over nc from now on. It publishes to the
 // key's subject without binding the bucket, so it sends nothing but writes.

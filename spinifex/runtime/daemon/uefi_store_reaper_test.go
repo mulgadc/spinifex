@@ -356,6 +356,7 @@ func TestS7_UEFIStoreReaperLeavesTheStoreWhenTheTerminatedRecordExpired(t *testi
 // instance can never find a stale holder, and leaves every live store's
 // claim to the node that may still hold its unlanded variables.
 func TestUEFIStoreReaper_RemovesOnlyADeletedStoresClaim(t *testing.T) {
+	t.Parallel()
 	f := newUEFIReaperFixture(t)
 	const (
 		deleted = "i-00000000000deleted"
@@ -384,8 +385,9 @@ func TestUEFIStoreReaper_RemovesOnlyADeletedStoresClaim(t *testing.T) {
 	assert.Equal(t, "node-b", cur.Holder)
 }
 
-// failingClaims stands in for a sync bucket that does not answer.
-type failingClaims struct{}
+// failingClaims stands in for a sync bucket that does not answer. It is not
+// zero-size, so each one is a distinct store to the kvsync key registry.
+type failingClaims struct{ _ byte }
 
 func (failingClaims) Load(context.Context, string) ([]byte, uint64, error) {
 	return nil, 0, kvsync.ErrUnavailable
@@ -402,6 +404,7 @@ func (failingClaims) CompareAndDelete(context.Context, string, uint64) error {
 // A claim the reaper cannot remove keeps the store record, so the next sweep
 // still finds the obligation and finishes it.
 func TestUEFIStoreReaper_KeepsTheRecordUntilTheClaimIsRemoved(t *testing.T) {
+	t.Parallel()
 	f := newUEFIReaperFixture(t)
 	const id = "i-0000000000000000a"
 	f.writeTerminated(t, id, vm.TeardownPending)

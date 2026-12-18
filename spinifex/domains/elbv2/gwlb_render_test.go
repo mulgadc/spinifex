@@ -29,6 +29,9 @@ func setupActiveGateway(t *testing.T) activeGateway {
 	svc, _, _, subA1, _, _ := setupGatewayService(t)
 	out, err := svc.CreateLoadBalancer(context.Background(), gatewayInput("gw", subA1), testAccountID)
 	require.NoError(t, err)
+	// The node launch writes the record in the background; join it so its
+	// write lands before the active state is forced, not during a heartbeat.
+	svc.WaitLaunches()
 	lbArn := out.LoadBalancers[0].LoadBalancerArn
 	in := geneveGroupInput("g")
 	in.TargetType = aws.String("ip")

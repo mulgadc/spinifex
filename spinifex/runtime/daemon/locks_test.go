@@ -16,6 +16,7 @@ import (
 // registry panics on if two of them collide. vpcd and the gateway run in
 // processes of their own, so theirs are added by hand.
 func TestDaemonLocks_EveryOwnerHasItsOwnKey(t *testing.T) {
+	t.Parallel()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	store := kvstore.OpenSyncBucket(testutil.NewJetStream(t, nc))
 	assert.NotPanics(t, func() {
@@ -49,6 +50,7 @@ var upgradedBuckets = []string{
 // A cluster upgraded from the per-election buckets carries each of them, and
 // start removes every one while leaving other buckets alone.
 func TestDeleteObsoleteBuckets_RemovesEveryOldLeaseBucket(t *testing.T) {
+	t.Parallel()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	js := testutil.NewJetStream(t, nc)
 	for _, name := range append([]string{"spinifex-instance-state"}, upgradedBuckets...) {

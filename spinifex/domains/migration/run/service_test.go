@@ -67,6 +67,7 @@ func completeAssessment(t *testing.T, h *harness) {
 }
 
 func TestADR0003S8_StartMigrationReturnsBeforeCopy(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, _ := newService(t, h, "gw-1")
@@ -87,6 +88,7 @@ func TestADR0003S8_StartMigrationReturnsBeforeCopy(t *testing.T) {
 }
 
 func TestStartMigrationClientTokenGivesOneRecord(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, _ := newService(t, h, "gw-1")
@@ -112,6 +114,7 @@ func TestStartMigrationClientTokenGivesOneRecord(t *testing.T) {
 }
 
 func TestGetMigrationShowsExecutorProgressFromTheRecord(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.request(func(m *Migration) {
 		m.Progress = 33
@@ -141,6 +144,7 @@ func waitFor(t *testing.T, h *harness, what string, cond func(*Migration) bool) 
 }
 
 func TestApplyWatcherAppliesACopiedRecordWhenItHoldsTheSession(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, tofu := newService(t, h, "gw-1")
@@ -158,6 +162,7 @@ func TestApplyWatcherAppliesACopiedRecordWhenItHoldsTheSession(t *testing.T) {
 }
 
 func TestApplyWatcherMarksCopiedRecordFailedWithoutASession(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, tofu := newService(t, h, "gw-1")
@@ -173,6 +178,7 @@ func TestApplyWatcherMarksCopiedRecordFailedWithoutASession(t *testing.T) {
 }
 
 func TestApplyWatcherIgnoresARecordOfAnotherGateway(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, tofu := newService(t, h, "gw-2")
@@ -185,8 +191,10 @@ func TestApplyWatcherIgnoresARecordOfAnotherGateway(t *testing.T) {
 }
 
 func TestApplyWatcherEndsAnApplyThatARestartLost(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{PhasePlan, PhaseApply} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			svc, _ := newService(t, h, "gw-1")
 			copiedRecord(h, func(m *Migration) { m.Phase = phase })
@@ -201,11 +209,13 @@ func TestApplyWatcherEndsAnApplyThatARestartLost(t *testing.T) {
 }
 
 func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
+	t.Parallel()
 	failedApply := func(m *Migration) {
 		m.Status, m.Phase, m.ApplyStarted, m.ApplyNode = StatusFailed, PhaseApply, true, "gw-1"
 		m.Volumes = []VolumeCopy{{Status: StatusSucceeded, TargetVolumeID: "vol-1", CopyItem: generate.CopyItem{Address: "aws_ebs_volume.d"}}}
 	}
 	t.Run("another gateway after the apply started", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		completeAssessment(t, h)
 		svc, tofu := newService(t, h, "gw-2")
@@ -219,6 +229,7 @@ func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
 		assert.Equal(t, 0, tofu.count())
 	})
 	t.Run("same gateway", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		completeAssessment(t, h)
 		svc, tofu := newService(t, h, "gw-1")
@@ -229,6 +240,7 @@ func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
 		assert.Equal(t, 3, tofu.count())
 	})
 	t.Run("another gateway before the apply started", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		completeAssessment(t, h)
 		svc, _ := newService(t, h, "gw-2")
@@ -239,6 +251,7 @@ func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
 		assert.Equal(t, "gw-2", m.ApplyNode)
 	})
 	t.Run("not failed", func(t *testing.T) {
+		t.Parallel()
 		h := newHarness(t)
 		svc, _ := newService(t, h, "gw-1")
 		copiedRecord(h)
@@ -248,6 +261,7 @@ func TestRetryMigrationKeepsTheOpenTofuStateOnItsGateway(t *testing.T) {
 }
 
 func TestApplyFailureShowsTheError(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, tofu := newService(t, h, "gw-1")
@@ -271,6 +285,7 @@ func (keyedSessions) ContinueSession(_, _, userName, _ string) (*v1sts.Credentia
 }
 
 func TestRepeatedStartKeepsTheApplySessionOfTheFirstCaller(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, _ := newService(t, h, "gw-1")
@@ -295,6 +310,7 @@ func TestRepeatedStartKeepsTheApplySessionOfTheFirstCaller(t *testing.T) {
 }
 
 func TestOverlappingStartsBindTheSessionOfTheRecordWinner(t *testing.T) {
+	t.Parallel()
 	for range 20 {
 		h := newHarness(t)
 		completeAssessment(t, h)
@@ -327,6 +343,7 @@ func TestOverlappingStartsBindTheSessionOfTheRecordWinner(t *testing.T) {
 }
 
 func TestRetryRefusesAFailedRecordWhoseCopyNeverFinished(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	svc, tofu := newService(t, h, "gw-1")
@@ -340,6 +357,7 @@ func TestRetryRefusesAFailedRecordWhoseCopyNeverFinished(t *testing.T) {
 }
 
 func TestADR0003S8_RetryGeneratesTheProjectAfterItReturns(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-1", AccountID: testAccount, ConnectionID: "conn-1",
 		Status: StatusSucceeded}))
@@ -374,6 +392,7 @@ func (r *scriptedTofu) Run(_ context.Context, _ string, _ []string, handle func(
 }
 
 func TestADR0003S7_RetryAfterPartialApplyNeverRunsADestructivePlan(t *testing.T) {
+	t.Parallel()
 	for name, lines := range map[string][]string{
 		"replace": {
 			`{"type":"planned_change","change":{"resource":{"addr":"aws_instance.web"},"action":"replace"}}`,
@@ -388,6 +407,7 @@ func TestADR0003S7_RetryAfterPartialApplyNeverRunsADestructivePlan(t *testing.T)
 		"summary without a removal count": {`{"type":"change_summary","changes":{"add":1,"operation":"plan"}}`},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			h := newHarness(t)
 			completeAssessment(t, h)
 			svc, _ := newService(t, h, "gw-1")
@@ -411,6 +431,7 @@ func TestADR0003S7_RetryAfterPartialApplyNeverRunsADestructivePlan(t *testing.T)
 }
 
 func TestADR0003S8_StartReturnsWhileTheExecutorGenerates(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	h.request()
@@ -442,6 +463,7 @@ func TestADR0003S8_StartReturnsWhileTheExecutorGenerates(t *testing.T) {
 }
 
 func TestStartRefusesAnAssessmentWithoutAnAdmissionRecord(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	require.NoError(t, h.store.KV.Delete(t.Context(), admissionKey(testAccount, "asmt-1")))
@@ -454,6 +476,7 @@ func TestStartRefusesAnAssessmentWithoutAnAdmissionRecord(t *testing.T) {
 }
 
 func TestStartAdmissionDoesNotReadTheResourceMap(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
 	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-big", AccountID: testAccount, ConnectionID: "conn-1",
@@ -472,6 +495,7 @@ func TestStartAdmissionDoesNotReadTheResourceMap(t *testing.T) {
 
 // Verifies: ADR-0021:S8. A wildcard Allow stops the start before copy or apply.
 func TestS8_StartRefusesAWildcardAllowBeforeCopyOrApply(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	m := discovertest.Shop()
 	m.ByID()["arn:aws:iam::111122223333:policy/shop-s3"].ManagedPolicy.Document = `{"Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`
@@ -490,6 +514,7 @@ func TestS8_StartRefusesAWildcardAllowBeforeCopyOrApply(t *testing.T) {
 }
 
 func TestStartRefusesARoleWithAPermissionsBoundaryBeforeCopyOrApply(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	m := discovertest.Shop()
 	m.ByID()["arn:aws:iam::111122223333:role/shop-web"].Role.PermissionsBoundary = "arn:aws:iam::111122223333:policy/shop-boundary"

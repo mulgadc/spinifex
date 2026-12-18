@@ -10,11 +10,11 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 )
 
-const heartbeatInterval = 10 * time.Second
+var heartbeatInterval = 10 * time.Second
 
 // heartbeatRetry is how soon a failed heartbeat is sent again, so one is in
 // flight soon after the store recovers or a new leader is elected.
-const heartbeatRetry = 2 * time.Second
+var heartbeatRetry = 2 * time.Second
 
 // startHeartbeat launches a goroutine that publishes this daemon's heartbeat
 // to the cluster-state KV store every heartbeatInterval. It fires immediately

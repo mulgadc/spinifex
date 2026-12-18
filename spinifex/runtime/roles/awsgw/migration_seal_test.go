@@ -15,6 +15,7 @@ import (
 // The composed gateway reads the account seal for each AWS session and
 // reports its migration presence as a gateway, so a drain can see its work.
 func TestTheGatewayReportsItsMigrationPresence(t *testing.T) {
+	t.Parallel()
 	c := newMigrationCluster(t)
 	conns := c.deps.Connections.(*connect.Service)
 	gate, ok := conns.Admissions.(*accounttermination.Gate)

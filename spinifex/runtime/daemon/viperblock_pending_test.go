@@ -21,6 +21,7 @@ import (
 // memory.current within a minute, while its pending charge still runs, so it is counted twice.
 // A 75 GiB limit at 1024 MiB a volume holds 70 beside viperblock; counted twice, it refuses at 36.
 func TestRunInstancesBurstIsNotCountedTwice(t *testing.T) {
+	t.Parallel()
 	ns, _ := testutil.StartTestNATS(t)
 	daemon, memStore := createFullTestDaemonWithStore(t, ns.ClientURL())
 	seedTestAMI(t, memStore, daemon.config.Predastore.Bucket, "ami-burst")
@@ -94,6 +95,7 @@ func readingRoom(rm *ResourceManager, n int64) {
 // A launch whose greeting comes after the 5-minute window must end its own charge
 // only: a later launch's unopened drive stays charged while the reading binds.
 func TestViperblockLateSettleKeepsAnotherLaunchCharged(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 20)
 	readingRoom(rm, 2)
 	require.NoError(t, rm.allocate(micro))
@@ -113,6 +115,7 @@ func TestViperblockLateSettleKeepsAnotherLaunchCharged(t *testing.T) {
 
 // A drive that opens slowly stays charged until its greeting or the backstop.
 func TestViperblockSlowOpenStaysChargedUntilTheBackstop(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 20)
 	require.NoError(t, rm.allocate(micro))
 	rm.BindExport("i-slow")
@@ -124,6 +127,7 @@ func TestViperblockSlowOpenStaysChargedUntilTheBackstop(t *testing.T) {
 // A start that failed leaves the instance stopped and its old charge bound; the next
 // start's allocation replaces it, so its charge runs from its own admission.
 func TestViperblockSecondStartBindsAFreshCharge(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 20)
 	require.NoError(t, rm.allocate(micro))
 	rm.BindExport("i-s")
@@ -143,6 +147,7 @@ func TestViperblockSecondStartBindsAFreshCharge(t *testing.T) {
 // is swept and its slot reopens the queue, while a launch being terminated keeps its
 // charge, since it can still race to QEMU start. Read through the daemon's VM state.
 func TestViperblockSweepEndsOnlyARunningLaunchsCharge(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 20)
 	readingRoom(rm, 1)
 	rm.instanceTypes = map[string]*ec2.InstanceTypeInfo{"t3.micro": micro}
@@ -175,6 +180,7 @@ func TestViperblockSweepEndsOnlyARunningLaunchsCharge(t *testing.T) {
 // A launch binds before the handler inserts the instance, so an instance the VM
 // manager does not know keeps its charge until the backstop.
 func TestViperblockSweepKeepsAnUninsertedLaunchCharged(t *testing.T) {
+	t.Parallel()
 	rm, micro := gatedRM(t, 20)
 	rm.exportLive = func(string) (bool, bool) { return false, false }
 	require.NoError(t, rm.allocate(micro))

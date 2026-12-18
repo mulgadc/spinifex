@@ -46,6 +46,7 @@ func newTestCA(t *testing.T) *connect.CA {
 }
 
 func TestLoadOrCreateCA(t *testing.T) {
+	t.Parallel()
 	kv := testBucket(t)
 	key := testMasterKey(t)
 	first, err := connect.LoadOrCreateCA(t.Context(), kv, key, time.Now())
@@ -68,6 +69,7 @@ func TestLoadOrCreateCA(t *testing.T) {
 }
 
 func TestLoadCAReadsButNeverCreates(t *testing.T) {
+	t.Parallel()
 	kv := testBucket(t)
 	key := testMasterKey(t)
 	_, err := connect.LoadCA(t.Context(), kv, key)
@@ -167,6 +169,7 @@ func codeFor(account, connectionID string) string {
 }
 
 func TestServiceCreate(t *testing.T) {
+	t.Parallel()
 	svc, _, _ := newTestService(t)
 	ctx := t.Context()
 

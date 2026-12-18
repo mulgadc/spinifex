@@ -73,6 +73,7 @@ func TestLocalGatewayEndpointsReady_FollowsLocalVpcd(t *testing.T) {
 }
 
 func TestLocalGatewayEndpointsReady_NoNATSIsNotReady(t *testing.T) {
+	t.Parallel()
 	d := &Daemon{node: "n1"}
 	assert.False(t, d.localGatewayEndpointsReady())
 }

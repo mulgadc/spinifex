@@ -983,7 +983,7 @@ func (cfg *Config) Shutdown() {
 // Var so tests can shorten it.
 var idleCheckTimeout = 5 * time.Second
 
-const idleCheckCleanup = 500 * time.Millisecond
+var idleCheckCleanup = 500 * time.Millisecond
 
 // shutdownVolumes flushes each mounted volume's WAL on SIGTERM but only reaps
 // nbdkit for volumes with no attached guest (inUse false). Killing an nbdkit a

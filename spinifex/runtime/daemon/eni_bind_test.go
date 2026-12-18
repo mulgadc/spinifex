@@ -11,6 +11,7 @@ import (
 
 // The attach asks the vpcd of its own node, and returns only after the reply.
 func TestBindENIListeners_AsksThisNodesVPCD(t *testing.T) {
+	t.Parallel()
 	_, nc := testutil.StartTestNATS(t)
 	asked := make(chan string, 1)
 	sub, err := nc.Subscribe(guestmetadata.BindSubject("node-a"), func(m *nats.Msg) {
@@ -33,6 +34,7 @@ func TestBindENIListeners_AsksThisNodesVPCD(t *testing.T) {
 
 // An error reply from vpcd fails the bind, so the attach does not dispatch a task.
 func TestBindENIListeners_ErrorReplyFails(t *testing.T) {
+	t.Parallel()
 	_, nc := testutil.StartTestNATS(t)
 	sub, err := nc.Subscribe(guestmetadata.BindSubject("node-a"), func(m *nats.Msg) {
 		_ = m.Respond([]byte("DNS listeners of ime-0new not bound"))

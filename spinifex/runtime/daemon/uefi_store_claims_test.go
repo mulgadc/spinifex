@@ -18,6 +18,7 @@ import (
 // an absent beat is not found: one that exists but cannot be dated may be a
 // live node's, so it is an error the claim refuses on (ADR-0003:S7).
 func TestClusterHeartbeats_LastSeen(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: clusterv1.ClusterStateBucket})
 	require.NoError(t, err)
@@ -44,6 +45,7 @@ func TestClusterHeartbeats_LastSeen(t *testing.T) {
 // A bucket that cannot be read is an error, which the claim reads as a
 // holder that may be live.
 func TestClusterHeartbeats_UnreadableBucketIsAnError(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: clusterv1.ClusterStateBucket})
 	require.NoError(t, err)
@@ -105,6 +107,7 @@ func TestS7_HeartbeatALaggingReplicaMissesIsReadFromTheLeader(t *testing.T) {
 
 // A deleted heartbeat is no heartbeat, as an absent key is.
 func TestClusterHeartbeats_DeletedBeatIsNotFound(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: clusterv1.ClusterStateBucket})
 	require.NoError(t, err)
@@ -122,6 +125,7 @@ func TestClusterHeartbeats_DeletedBeatIsNotFound(t *testing.T) {
 // before it is returned, so a caller that decides at that now never acts on an
 // unchecked beat, however long it paused (ADR-0003:S7).
 func TestClusterHeartbeats_JudgesAtTheCallersClock(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: clusterv1.ClusterStateBucket})
 	require.NoError(t, err)

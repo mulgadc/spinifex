@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ import (
 // TestAFailedHeartbeatIsRetriedBeforeTheNextTick: a heartbeat that fails is
 // sent again within heartbeatRetry, not a whole interval later.
 func TestAFailedHeartbeatIsRetriedBeforeTheNextTick(t *testing.T) {
-	t.Parallel()
+	shortHeartbeatTimings(t)
 	jsm, f := newFaultInjectedJSM(t)
 	puts := &countingPutKV{KeyValue: f}
 	jsm.clusterKV = puts
@@ -117,6 +118,7 @@ func (k staleReadKV) Get(context.Context, string) (jetstream.KeyValueEntry, erro
 // is refused, so LastSeen reports an error and no claim is taken over; the
 // start path's refusal on that error is ADR-0003:S7's "heartbeat unreadable".
 func TestLastSeenDoesNotReportAStaleCopyOfALiveNode(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: clusterv1.ClusterStateBucket, History: 1})
 	require.NoError(t, err)
@@ -175,6 +177,10 @@ func splitCluster(t *testing.T) []*server.Server {
 		}
 		servers = append(servers, ns)
 	}
+	// A bucket created before the meta leader is elected waits out its timeout.
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(servers, (*server.Server).JetStreamIsLeader)
+	}, 30*time.Second, 20*time.Millisecond, "no JetStream meta leader was elected")
 	return servers
 }
 
@@ -207,6 +213,7 @@ func TestAHeartbeatNeedsAQuorumWhicheverServerCarriesIt(t *testing.T) {
 	last := d.rejoin.confirmedAt.Load()
 	servers[1].Shutdown()
 	require.Eventually(t, func() bool { return hb.ConnectedUrl() == servers[0].ClientURL() }, 10*time.Second, 50*time.Millisecond)
+	shortHeartbeatTimings(t)
 	gap := d.rejoin.unconfirmedFor(time.Now())
 	for range 3 {
 		assert.False(t, d.publishHeartbeat(), "a heartbeat with no quorum must not count")

@@ -347,8 +347,11 @@ type metadataPage struct {
 // describeParameters lists the caller's parameters in the Region that every
 // filter matches, in name order. The deprecated Filters act as Equals
 // filters alongside ParameterFilters. Spinifex shares no parameters between
-// accounts, so Shared lists none. The request is authorized without a
-// resource, as DescribeParameters names none.
+// accounts, so Shared lists none; an account sharing none gets the same from
+// AWS, which returned no parameters for describe-parameters --shared in
+// ap-southeast-2 on 2026-12-19. Each listed parameter carries its ARN and
+// "Policies": [], as the same day's run showed. The request is authorized
+// without a resource, as DescribeParameters names none.
 func describeParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in describeParametersInput
 	if err := decode(body, &in); err != nil {
@@ -408,8 +411,13 @@ func describeParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, 
 }
 
 // describeMatch reports whether p satisfies every filter. A tag filter with
-// no values matches a parameter carrying the tag key at all, provisionally
-// until characterised against AWS.
+// no values matches a parameter carrying the tag key at all, as real AWS in
+// ap-southeast-2 showed on 2026-12-19: with /test/d/a tagged env=dev and
+// /test/d/sub/b untagged,
+//
+//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=tag:env --query 'Parameters[].Name'
+//
+// returned ["/test/d/a"].
 func (d Deps) describeMatch(inv dispatch.Invocation, p ssm.Parameter, filters []stringFilter) (bool, error) {
 	var tags map[string]string
 	for _, f := range filters {

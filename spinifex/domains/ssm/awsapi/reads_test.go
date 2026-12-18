@@ -178,5 +178,15 @@ func TestDescribeParameters(t *testing.T) {
 
 	r = a.call(t, awsapi.OpDescribeParameters, map[string]any{"ParameterFilters": []map[string]any{{"Key": "Label", "Values": []string{"x"}}}})
 	assert.Equal(t, "InvalidFilterKey", r.errorType)
+	assert.Equal(t, "The following filter key is not valid: Label. Valid filter keys include: [Path, Name, Type, KeyId, Tier, DataType].", r.message)
+
+	r = a.call(t, awsapi.OpDescribeParameters, map[string]any{"ParameterFilters": []map[string]any{{"Key": "Type", "Option": "Contains", "Values": []string{"String"}}}})
+	assert.Equal(t, "The following filter option is not valid: Contains. Valid options include: [BeginsWith, Equals].", r.message)
+
+	r = a.call(t, awsapi.OpDescribeParameters, map[string]any{"ParameterFilters": []map[string]any{{"Key": "Path", "Option": "Equals", "Values": []string{"/test"}}}})
+	assert.Equal(t, "The following filter option is not valid: Equals. Valid options include: [Recursive, OneLevel].", r.message)
+
+	r = a.call(t, awsapi.OpDescribeParameters, map[string]any{"Filters": []map[string]any{{"Key": "Bogus", "Values": []string{"x"}}}})
+	assert.Equal(t, "1 validation error detected: Value 'Bogus' at 'filters.1.member.key' failed to satisfy constraint: Member must satisfy enum value set: [Name, KeyId, Type]", r.message)
 	assert.Contains(t, a.asked, "DescribeParameters *")
 }

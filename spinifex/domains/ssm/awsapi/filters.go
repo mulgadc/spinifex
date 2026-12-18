@@ -81,9 +81,15 @@ func filterViolations(vs []ssm.Violation, location string, filters []filterJSON)
 }
 
 // legacyFilterViolations appends the shape violations of a deprecated
-// ParametersFilter list: Key is one of Name, Type and KeyId, and Values is
-// required. The enum's listing order is provisional until characterised
-// against AWS.
+// ParametersFilter list: Key is one of Name, KeyId and Type, and Values is
+// required. The enum is listed as real AWS in ap-southeast-2 listed it on
+// 2026-12-19:
+//
+//	aws ssm describe-parameters --region ap-southeast-2 --filters Key=Bogus,Values=x
+//
+// failed with:
+//
+//	1 validation error detected: Value 'Bogus' at 'filters.1.member.key' failed to satisfy constraint: Member must satisfy enum value set: [Name, KeyId, Type]
 func legacyFilterViolations(vs []ssm.Violation, filters []legacyFilterJSON) []ssm.Violation {
 	for i, f := range filters {
 		at := "filters." + strconv.Itoa(i+1) + ".member."
@@ -95,7 +101,7 @@ func legacyFilterViolations(vs []ssm.Violation, filters []legacyFilterJSON) []ss
 		if f.Key == nil {
 			vs = append(vs, nullViolation(at+"key"))
 		} else {
-			vs = enumViolations(vs, *f.Key, at+"key", "Name", "Type", "KeyId")
+			vs = enumViolations(vs, *f.Key, at+"key", "Name", "KeyId", "Type")
 		}
 	}
 	return vs
@@ -121,49 +127,78 @@ func valuesViolations(vs []ssm.Violation, location string, values []string) []ss
 }
 
 // filterRules are the keys an action accepts, as its InvalidFilterKey message
-// lists them, and the options each key takes. The first option listed is the
-// default.
+// lists them, and the options each key takes.
 type filterRules struct {
 	keys    []string
-	options func(key string) (options []string, ok bool)
+	options func(key string) (keyOptions, bool)
 }
 
+// keyOptions are the options one filter key takes, in the order AWS's
+// InvalidFilterOption message lists them, and the option used when a filter
+// names none, which is not always the first listed.
+type keyOptions struct {
+	listed []string
+	def    string
+}
+
+// The keys and options are listed as real AWS in ap-southeast-2 listed them
+// on 2026-12-19:
+//
+//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Label,Values=x
+//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Type,Option=Contains,Values=String
+//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Path,Option=Equals,Values=/test
+//
+// failed with, in turn:
+//
+//	The following filter key is not valid: Label. Valid filter keys include: [Path, Name, Type, KeyId, Tier, DataType].
+//	The following filter option is not valid: Contains. Valid options include: [BeginsWith, Equals].
+//	The following filter option is not valid: Equals. Valid options include: [Recursive, OneLevel].
+//
+// GetParametersByPath's keys come from checkFilters' run. The listing for
+// Name, and for GetParametersByPath's Type and KeyId, is provisional until
+// characterised against AWS.
 var (
 	byPathFilters   = filterRules{keys: []string{"Type", "KeyId", "Label"}, options: byPathFilterRules}
-	describeFilters = filterRules{keys: []string{"Name", "Type", "KeyId", "Path", "Tier", "DataType", "tag"}, options: describeFilterRules}
+	describeFilters = filterRules{keys: []string{"Path", "Name", "Type", "KeyId", "Tier", "DataType"}, options: describeFilterRules}
+
+	equalsOrBeginsWith = keyOptions{listed: []string{optionBeginsWith, optionEquals}, def: optionEquals}
 )
 
 // byPathFilterRules are GetParametersByPath's: Type, KeyId and Label, with
 // Label taking only Equals.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParametersByPath.html.
-func byPathFilterRules(key string) ([]string, bool) {
+func byPathFilterRules(key string) (keyOptions, bool) {
 	switch key {
 	case "Type", "KeyId":
-		return []string{optionEquals, optionBeginsWith}, true
+		return equalsOrBeginsWith, true
 	case "Label":
-		return []string{optionEquals}, true
+		return keyOptions{listed: []string{optionEquals}, def: optionEquals}, true
 	}
-	return nil, false
+	return keyOptions{}, false
 }
 
 // describeFilterRules are DescribeParameters': every key but Label. Name also
-// takes Contains, and Path takes Recursive and OneLevel, OneLevel by default
-// provisionally until characterised against AWS. Name defaults to Equals, as
-// the user guide says.
+// takes Contains, and Path takes Recursive and OneLevel. Name defaults to
+// Equals, as the user guide says, and Path to OneLevel, as real AWS in
+// ap-southeast-2 showed on 2026-12-19: with /test/d/a and /test/d/sub/b,
+//
+//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Path,Values=/test/d --query 'Parameters[].Name'
+//
+// returned only ["/test/d/a"].
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ParameterStringFilter.html
 // and https://docs.aws.amazon.com/systems-manager/latest/userguide/parameter-search.html.
-func describeFilterRules(key string) ([]string, bool) {
+func describeFilterRules(key string) (keyOptions, bool) {
 	switch {
 	case key == "Name":
-		return []string{optionEquals, optionBeginsWith, optionContains}, true
+		return keyOptions{listed: []string{optionBeginsWith, optionEquals, optionContains}, def: optionEquals}, true
 	case key == "Path":
-		return []string{optionOneLevel, optionRecursive}, true
+		return keyOptions{listed: []string{optionRecursive, optionOneLevel}, def: optionOneLevel}, true
 	case key == "Type", key == "KeyId", key == "Tier", key == "DataType", strings.HasPrefix(key, "tag:"):
-		return []string{optionEquals, optionBeginsWith}, true
+		return equalsOrBeginsWith, true
 	}
-	return nil, false
+	return keyOptions{}, false
 }
 
 // checkFilters resolves filters under rules: a key the action does not take
@@ -181,22 +216,22 @@ func describeFilterRules(key string) ([]string, bool) {
 //	An error occurred (InvalidFilterOption) ...: The following filter option is not valid: BeginsWith. Valid options include: [Equals].
 //	An error occurred (InvalidFilterValue) ...: The following filter values are missing : null for filter key Type.
 //
-// The key list DescribeParameters gives, the option list for a key taking
-// more than one, and the value text for an empty Values list rather than an
-// absent one are provisional until characterised against AWS.
+// The value text for an empty Values list, rather than an absent one, is
+// provisional until characterised against AWS. See filterRules for the key
+// and option lists DescribeParameters gives.
 func checkFilters(filters []filterJSON, rules filterRules) ([]stringFilter, error) {
 	out := make([]stringFilter, 0, len(filters))
 	for _, f := range filters {
-		options, ok := rules.options(*f.Key)
+		opts, ok := rules.options(*f.Key)
 		if !ok {
 			return nil, awserrors.Errorf(awserrors.ErrorSSMInvalidFilterKey,
 				"The following filter key is not valid: %s. Valid filter keys include: [%s].", *f.Key, strings.Join(rules.keys, ", "))
 		}
-		option := options[0]
+		option := opts.def
 		if f.Option != nil {
-			if !slices.Contains(options, *f.Option) {
+			if !slices.Contains(opts.listed, *f.Option) {
 				return nil, awserrors.Errorf(awserrors.ErrorSSMInvalidFilterOption,
-					"The following filter option is not valid: %s. Valid options include: [%s].", *f.Option, strings.Join(options, ", "))
+					"The following filter option is not valid: %s. Valid options include: [%s].", *f.Option, strings.Join(opts.listed, ", "))
 			}
 			option = *f.Option
 		}

@@ -3,7 +3,9 @@
 package integration
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -355,4 +357,165 @@ func TestLambdaAliases_SignedAuthorization(t *testing.T) {
 	got, _, err := h.getAlias("alias-fn", "live")
 	require.NoError(t, err)
 	assert.Equal(t, "x", aws.StringValue(got.Description), "the denied update changed nothing")
+}
+
+// listAliases sends a signed ListAliases and returns the raw body too, to
+// show which members are on the wire.
+func (h *versionsHarness) listAliases(in *lambda.ListAliasesInput) (*lambda.ListAliasesOutput, string, int, error) {
+	req, out := h.cli.ListAliasesRequest(in)
+	var raw []byte
+	req.Handlers.Unmarshal.PushFront(func(r *request.Request) {
+		raw, _ = io.ReadAll(r.HTTPResponse.Body)
+		r.HTTPResponse.Body = io.NopCloser(bytes.NewReader(raw))
+	})
+	status, err := sendRaw(req)
+	return out, string(raw), status, err
+}
+
+func aliasNames(out *lambda.ListAliasesOutput) []string {
+	names := []string{}
+	for _, a := range out.Aliases {
+		names = append(names, aws.StringValue(a.Name))
+	}
+	return names
+}
+
+// The captured ListAliases cases on an unweighted fixture: the weighted
+// canary and the $LATEST edge of the capture are left out.
+func TestLambdaAliases_SignedListCapturedCases(t *testing.T) {
+	h := startVersionsHarness(t)
+	fnARN := aliasFixture(t, h, "alias-fn")
+	absentARN := strings.TrimSuffix(fnARN, "alias-fn") + "absent-fn"
+	beta, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("beta"), FunctionVersion: aws.String("2")})
+	require.NoError(t, err)
+	live, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"),
+		FunctionVersion: aws.String("1"), Description: aws.String("desc only")})
+	require.NoError(t, err)
+
+	// ListAliases.happy: name order and the same members as GetAlias.
+	out, raw, status, err := h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn")})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []*lambda.AliasConfiguration{beta, live}, out.Aliases)
+	assert.Nil(t, out.NextMarker)
+	assert.NotContains(t, raw, "NextMarker")
+
+	// ListAliases.maxItems1: NextMarker is the last returned name.
+	out, _, _, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), MaxItems: aws.Int64(1)})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"beta"}, aliasNames(out))
+	assert.Equal(t, "beta", aws.StringValue(out.NextMarker))
+
+	// ListAliases.filterVersion and .filterVersionNone
+	out, _, _, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), FunctionVersion: aws.String("1")})
+	require.NoError(t, err)
+	assert.Equal(t, []*lambda.AliasConfiguration{live}, out.Aliases)
+	out, raw, _, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), FunctionVersion: aws.String("99")})
+	require.NoError(t, err)
+	assert.Empty(t, out.Aliases)
+	assert.Contains(t, raw, `"Aliases":[]`, "an empty list is on the wire, not omitted")
+
+	// ListAliases.markerGarbage
+	out, raw, status, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), Marker: aws.String("not-a-marker")})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Empty(t, out.Aliases)
+	assert.Contains(t, raw, `"Aliases":[]`)
+
+	// ListAliases.maxItems0, .maxItems10001 and .notFound
+	_, _, status, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), MaxItems: aws.Int64(0)})
+	requireLambdaError(t, err, "ValidationException",
+		"1 validation error detected: Value '0' at 'maxItems' failed to satisfy constraint: Member must have value greater than or equal to 1")
+	assert.Equal(t, http.StatusBadRequest, status)
+	_, _, _, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), MaxItems: aws.Int64(10001)})
+	requireLambdaError(t, err, "ValidationException",
+		"1 validation error detected: Value '10001' at 'maxItems' failed to satisfy constraint: Member must have value less than or equal to 10000")
+	_, _, status, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("absent-fn")})
+	requireLambdaError(t, err, "ResourceNotFoundException", "Function not found: "+absentARN)
+	assert.Equal(t, http.StatusNotFound, status)
+
+	// Refusals this build makes on purpose.
+	_, _, status, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), FunctionVersion: aws.String("one")})
+	requireLambdaError(t, err, "InvalidParameterValueException", "The FunctionVersion one is not valid; it must be $LATEST or a version number.")
+	assert.Equal(t, http.StatusBadRequest, status)
+	for _, qualified := range []string{"alias-fn:1", fnARN + ":live"} {
+		_, _, _, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String(qualified)})
+		requireLambdaError(t, err, "InvalidParameterValueException", "")
+		assert.Contains(t, err.Error(), "at 'functionName'")
+	}
+}
+
+// A MaxItems=1 walk returns each alias once in name order, also when an
+// alias is created between pages, and the list follows the function ID.
+func TestLambdaAliases_SignedListWalkAndRecreation(t *testing.T) {
+	h := startVersionsHarness(t)
+	aliasFixture(t, h, "alias-fn")
+	for _, name := range []string{"delta", "alpha", "charlie", "bravo"} {
+		_, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String(name), FunctionVersion: aws.String("1")})
+		require.NoError(t, err)
+	}
+	walk := func(between func(page int)) []string {
+		t.Helper()
+		var seen []string
+		in := &lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), MaxItems: aws.Int64(1)}
+		for page := 0; ; page++ {
+			out, _, _, err := h.listAliases(in)
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(out.Aliases), 1)
+			seen = append(seen, aliasNames(out)...)
+			require.Less(t, page, 10, "the walk ends")
+			if out.NextMarker == nil {
+				return seen
+			}
+			if between != nil {
+				between(page)
+			}
+			in.Marker = out.NextMarker
+		}
+	}
+	assert.Equal(t, []string{"alpha", "bravo", "charlie", "delta"}, walk(nil))
+	walked := walk(func(page int) {
+		if page == 1 {
+			_, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("echo"), FunctionVersion: aws.String("2")})
+			require.NoError(t, err)
+		}
+	})
+	assert.Equal(t, []string{"alpha", "bravo", "charlie", "delta", "echo"}, walked, "an alias created after the marker is read once")
+
+	// DeleteFunction.aliasesAfter and .recreatedAliases
+	_, err := h.cli.DeleteFunction(&lambda.DeleteFunctionInput{FunctionName: aws.String("alias-fn")})
+	require.NoError(t, err)
+	_, _, _, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn")})
+	requireLambdaError(t, err, "ResourceNotFoundException", "")
+	h.create(t, "alias-fn")
+	out, raw, _, err := h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn")})
+	require.NoError(t, err)
+	assert.Empty(t, out.Aliases, "a recreated name does not inherit the aliases")
+	assert.Contains(t, raw, `"Aliases":[]`)
+}
+
+// ListAliases authorizes against the unqualified function ARN.
+func TestLambdaAliases_SignedListAuthorization(t *testing.T) {
+	h := startVersionsHarness(t)
+	fnARN := aliasFixture(t, h, "alias-fn")
+	_, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), FunctionVersion: aws.String("1")})
+	require.NoError(t, err)
+	const actions = `["lambda:ListAliases","lambda:GetFunction"]`
+
+	allowed := h.userClient(t, "alias-lister", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":`+actions+`,"Resource":"`+fnARN+`"}]}`)
+	require.Eventually(t, func() bool {
+		_, err = allowed.GetFunction(&lambda.GetFunctionInput{FunctionName: aws.String("alias-fn")})
+		return err == nil
+	}, 5*time.Second, 50*time.Millisecond, "the policy takes effect")
+	out, err := allowed.ListAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn")})
+	require.NoError(t, err)
+	assert.Len(t, out.Aliases, 1)
+
+	scoped := h.userClient(t, "alias-scoped-lister", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":`+actions+`,"Resource":"`+fnARN+`:live"}]}`)
+	require.Eventually(t, func() bool {
+		_, err = scoped.GetFunction(&lambda.GetFunctionInput{FunctionName: aws.String("alias-fn:live")})
+		return lambdaErrorCode(err) == "ResourceNotFoundException"
+	}, 5*time.Second, 50*time.Millisecond, "the scoped policy takes effect")
+	_, err = scoped.ListAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn")})
+	requireLambdaError(t, err, "AccessDenied", "")
 }

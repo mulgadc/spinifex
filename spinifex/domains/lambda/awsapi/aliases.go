@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -29,12 +30,17 @@ type AliasOwner interface {
 	GetAlias(ctx context.Context, req *function.GetAliasRequest, accountID string) (*function.Alias, error)
 	UpdateAlias(ctx context.Context, req *function.UpdateAliasRequest, accountID string) (*function.Alias, error)
 	DeleteAlias(ctx context.Context, req *function.DeleteAliasRequest, accountID string) error
+	ListAliases(ctx context.Context, req *function.ListAliasesRequest, accountID string) (*function.ListAliasesResponse, error)
 }
 
 var _ AliasOwner = (*function.MetaService)(nil)
 
 // aliasRoutes are served only when the composition supplies an AliasOwner.
 var aliasRoutes = []route{
+	{Method: "GET", Pattern: "/2015-03-31/functions/{FunctionName}/aliases", Action: "ListAliases",
+		Handler: func(ctx context.Context, d Deps, c *call) (reply, error) {
+			return d.listAliases(ctx, c)
+		}},
 	{Method: "POST", Pattern: "/2015-03-31/functions/{FunctionName}/aliases", Action: "CreateAlias",
 		Handler: func(ctx context.Context, d Deps, c *call) (reply, error) {
 			return d.createAlias(ctx, c)
@@ -63,6 +69,8 @@ const (
 	aliasVersionPattern = `(\$LATEST(\.PUBLISHED)?|[0-9]+)`
 	maxAliasNameLen     = 128
 	maxAliasVersionLen  = 1024
+	// defaultAliasPage is the page size when MaxItems is absent.
+	defaultAliasPage = 50
 )
 
 var (
@@ -301,4 +309,55 @@ func (d Deps) deleteAlias(ctx context.Context, c *call) (reply, error) {
 		return reply{}, aliasOwnerError(ctx, "delete", name, err)
 	}
 	return reply{Status: http.StatusNoContent}, nil
+}
+
+// listAliases implements ListAliases for the unqualified function, in name
+// order after Marker.
+func (d Deps) listAliases(ctx context.Context, c *call) (reply, error) {
+	name, err := aliasFunctionName(c)
+	if err != nil {
+		return reply{}, err
+	}
+	version, ok, err := singleQuery(c, "FunctionVersion", "functionVersion")
+	if err != nil {
+		return reply{}, err
+	}
+	if ok && (len(version) > maxAliasVersionLen || !aliasVersionRE.MatchString(version)) {
+		return reply{}, invalid("The FunctionVersion %s is not valid; it must be $LATEST or a version number.", version)
+	}
+	maxItems := defaultAliasPage
+	if v, ok, err := singleQuery(c, "MaxItems", "maxItems"); err != nil {
+		return reply{}, err
+	} else if ok {
+		n, err := strconv.Atoi(v)
+		switch {
+		case err != nil:
+			return reply{}, invalid("MaxItems %s is not an integer.", v)
+		case n < 1:
+			return reply{}, awserrors.Errorf(awserrors.ErrorValidationException,
+				"1 validation error detected: Value '%s' at 'maxItems' failed to satisfy constraint: Member must have value greater than or equal to 1", v)
+		case n > function.MaxAliasPage:
+			return reply{}, awserrors.Errorf(awserrors.ErrorValidationException,
+				"1 validation error detected: Value '%s' at 'maxItems' failed to satisfy constraint: Member must have value less than or equal to %d", v, function.MaxAliasPage)
+		}
+		maxItems = n
+	}
+	marker, _, err := singleQuery(c, "Marker", "marker")
+	if err != nil {
+		return reply{}, err
+	}
+	resp, err := d.Aliases.ListAliases(ctx, &function.ListAliasesRequest{
+		Region: c.Region, FunctionName: name, FunctionVersion: version, Marker: marker, MaxItems: maxItems,
+	}, c.AccountID)
+	if err != nil {
+		return reply{}, aliasOwnerError(ctx, "list", name, err)
+	}
+	out := &lambda.ListAliasesOutput{Aliases: make([]*lambda.AliasConfiguration, 0, len(resp.Aliases))}
+	for i := range resp.Aliases {
+		out.Aliases = append(out.Aliases, aliasConfiguration(c, name, &resp.Aliases[i]))
+	}
+	if resp.NextMarker != "" {
+		out.NextMarker = aws.String(resp.NextMarker)
+	}
+	return reply{Status: http.StatusOK, Body: out}, nil
 }

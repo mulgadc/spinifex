@@ -166,6 +166,14 @@ func (d Deps) serve(w http.ResponseWriter, inv dispatch.Invocation) error {
 		if name, q, err := resolveTarget(c, ""); err == nil {
 			resource = qualifiedFunctionARN(inv.Region, inv.AccountID, name, q)
 		}
+	case "ListAliases":
+		// URL.Query drops malformed pairs, so the query is parsed strictly.
+		if c.Query, err = url.ParseQuery(r.URL.RawQuery); err != nil {
+			return invalid("The request query string could not be parsed.")
+		}
+		if name, _, err := resolveFunctionName(inv.Region, inv.AccountID, params[0]); err == nil {
+			resource = functionARN(inv.Region, inv.AccountID, name)
+		}
 	case "UpdateFunctionCode", "PublishVersion", "CreateAlias", "GetAlias", "UpdateAlias", "DeleteAlias":
 		if name, _, err := resolveFunctionName(inv.Region, inv.AccountID, params[0]); err == nil {
 			resource = functionARN(inv.Region, inv.AccountID, name)

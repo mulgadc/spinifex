@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-var aliasActions = []string{"CreateAlias", "DeleteAlias", "GetAlias", "UpdateAlias"}
+var aliasActions = []string{"CreateAlias", "DeleteAlias", "GetAlias", "ListAliases", "UpdateAlias"}
 
 // The alias routes follow Deps.Aliases alone, not Deps.Versions.
 func TestRegistration_AliasOwnerAddsOnlyAliasActions(t *testing.T) {
@@ -31,6 +31,7 @@ func TestRegistration_AliasOwnerAddsOnlyAliasActions(t *testing.T) {
 	requests := map[string]*http.Request{
 		"CreateAlias": httptest.NewRequest(http.MethodPost, "/2015-03-31/functions/hello/aliases", nil),
 		"GetAlias":    httptest.NewRequest(http.MethodGet, "/2015-03-31/functions/hello/aliases/live", nil),
+		"ListAliases": httptest.NewRequest(http.MethodGet, "/2015-03-31/functions/hello/aliases", nil),
 		"UpdateAlias": httptest.NewRequest(http.MethodPut, "/2015-03-31/functions/hello/aliases/live", nil),
 		"DeleteAlias": httptest.NewRequest(http.MethodDelete, "/2015-03-31/functions/hello/aliases/live", nil),
 	}

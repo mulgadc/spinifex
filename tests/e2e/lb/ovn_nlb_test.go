@@ -215,6 +215,12 @@ func udpReq(ip string, port int) map[string]any {
 	return map[string]any{"op": "udp", "ip": ip, "port": port, "send": "ping", "timeout": 5}
 }
 
+// guestHostname is the hostname the guest takes from its private address. The
+// 9000 and 9001 echo servers answer with it.
+func guestHostname(ip string) string {
+	return "ip-" + strings.ReplaceAll(ip, ".", "-")
+}
+
 // lineReply splits an answer of the line server into host, peer address and line.
 func lineReply(reply string) (host, peer, line string) {
 	p := strings.SplitN(reply, " ", 3)
@@ -414,7 +420,7 @@ func TestADR0020S7_SameSubnetAndRoutedClientsReachTheVIP(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if u.Status != "reply" || u.Reply != app.id {
+			if u.Status != "reply" || u.Reply != guestHostname(app.privateIP) {
 				return fmt.Errorf("%s client: UDP status %q, answer %q (%s)", name, u.Status, u.Reply, u.Error)
 			}
 			assert.Equalf(t, vip, u.FromIP, "%s client: UDP replies must come from the VIP", name)

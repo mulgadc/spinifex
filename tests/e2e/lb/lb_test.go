@@ -1939,12 +1939,10 @@ func assertNoLBSystemVM(t *testing.T, c *harness.AWSClient, lb lbInfo, label str
 // delete removes the load balancer and silences the VIP.
 func runOVNInternalNLB(t *testing.T, c *harness.AWSClient, f *sharedFixture, lb lbInfo, label string, udp bool) {
 	t.Helper()
+	active := time.Now()
 	vips, dns := lbPrivateVIP(t, c, lb.ARN)
 	require.Lenf(t, vips, 1, "%s: DescribeLoadBalancers must report one private VIP", label)
 	vip := vips[0]
-	assertNoLBSystemVM(t, c, lb, label)
-	assertInternalDNS(t, c, lb.ARN, label)
-	assertLBDNSResolves(t, dns, vip, label)
 
 	probe := func() harness.TrafficResult {
 		if udp {
@@ -1952,18 +1950,29 @@ func runOVNInternalNLB(t *testing.T, c *harness.AWSClient, f *sharedFixture, lb 
 		}
 		return internalProbe(t, f, kindNLB, vip)
 	}
-	// Responders are keyed by guest hostname, so count distinct responders:
-	// one target serving every probe must fail.
+	// Full service is every probe answered and every target seen. Responders
+	// are keyed by guest hostname, so one target serving all probes fails.
 	require.GreaterOrEqualf(t, len(f.AppInstanceIDs), 2, "%s: needs two targets to show distribution", label)
+	const warmupLimit = 60 * time.Second
 	var r harness.TrafficResult
-	harness.EventuallyErr(t, func() error {
+	for attempt := 1; ; attempt++ {
+		start := time.Since(active)
 		r = probe()
-		if r.Unique() < len(f.AppInstanceIDs) {
-			return fmt.Errorf("%d of %d targets served probes (%d of %d succeeded): %v",
-				r.Unique(), len(f.AppInstanceIDs), r.Successful, r.Total, r.Distribution)
+		t.Logf("OBSERVATION nlb-warmup: %s attempt %d at %d ms after active: %d of %d succeeded, %d targets",
+			label, attempt, start.Milliseconds(), r.Successful, probesPerRun, r.Unique())
+		if r.Successful == probesPerRun && r.Unique() >= len(f.AppInstanceIDs) {
+			t.Logf("OBSERVATION nlb-warmup: %s full service %d ms after active", label, start.Milliseconds())
+			break
 		}
-		return nil
-	}, 3*time.Minute, 5*time.Second)
+		if time.Since(active) > warmupLimit {
+			t.Fatalf("%s: no full service within %s of active: %d of %d succeeded, %d of %d targets: %v",
+				label, warmupLimit, r.Successful, probesPerRun, r.Unique(), len(f.AppInstanceIDs), r.Distribution)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	assertNoLBSystemVM(t, c, lb, label)
+	assertInternalDNS(t, c, lb.ARN, label)
+	assertLBDNSResolves(t, dns, vip, label)
 	harness.AssertRoundRobin(t, r, len(f.AppInstanceIDs), probesPerRun/2, label)
 
 	_, err := c.ELBv2.DeleteLoadBalancer(&elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(lb.ARN)})

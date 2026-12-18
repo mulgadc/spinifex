@@ -69,6 +69,7 @@ func (h *heldFinalisation) await(t *testing.T, fence uint64) {
 // fences it and IAM refuses the old fence. All processes share the roster by
 // construction, so this fixture does not prove roster agreement.
 func TestARosterEditAloneDoesNotReleaseAPausedDeletion(t *testing.T) {
+	t.Parallel()
 	m := newMigrationCluster([]string{"node-1", "node-2"}, false)
 	gw := newDeleteAccountCluster(t, m.serve)
 	account := newTenantAccount(t, gw, "tenant@example.com").AccountID
@@ -146,11 +147,13 @@ func (m *migrationCluster) serveOnly(gateways, daemons []string) func(*testing.T
 // A gateway or daemon on the old release does not answer: the participant is
 // not clean, the account stays TERMINATING and no legacy stage runs.
 func TestAnOldReleaseProcessKeepsTheAccountTerminating(t *testing.T) {
+	t.Parallel()
 	for name, roster := range map[string]capability.Roster{
 		"old daemon":  {Gateways: []string{"node-1"}, Daemons: []string{"node-1", "node-2"}},
 		"old gateway": {Gateways: []string{"node-1", "node-2"}, Daemons: []string{"node-1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			m := newMigrationCluster(nil, false)
 			m.roster = roster
 			gw := newDeleteAccountCluster(t, m.serveOnly([]string{"node-1"}, []string{"node-1"}))
@@ -172,6 +175,7 @@ func TestAnOldReleaseProcessKeepsTheAccountTerminating(t *testing.T) {
 // the base result although an earlier deletion sealed the account. The base
 // never reads the migration bucket, so its records stay as residue.
 func TestARolledBackClusterDeletesAsTheBase(t *testing.T) {
+	t.Parallel()
 	base := baseDeletion(t)
 	m := newMigrationCluster([]string{"node-1"}, false)
 	gw := newDeleteAccountCluster(t, m.serve)

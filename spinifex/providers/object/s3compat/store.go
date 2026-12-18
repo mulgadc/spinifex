@@ -66,7 +66,7 @@ type Config struct {
 type Store struct {
 	client        *s3.Client
 	region        string
-	endpoint      string
+	endpoint      string // scheme and host only: the path can hold a token
 	idleTimeout   time.Duration
 	statusTimeout time.Duration
 
@@ -112,12 +112,12 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	if header <= 0 {
 		header = DefaultResponseHeaderTimeout
 	}
-	return &Store{client: client, completeClient: completeClient, region: cfg.Region, endpoint: endpoint, idleTimeout: idle, statusTimeout: header + idle}, nil
+	return &Store{client: client, completeClient: completeClient, region: cfg.Region, endpoint: schemeAndHost(endpoint), idleTimeout: idle, statusTimeout: header + idle}, nil
 }
 
 // normaliseEndpoint adds https to an endpoint with no scheme. It refuses a
 // scheme other than http or https, user information, a query and a fragment,
-// because Status shows the endpoint.
+// because they can hold a credential.
 func normaliseEndpoint(endpoint string) (string, error) {
 	if endpoint == "" {
 		return "", nil
@@ -138,6 +138,15 @@ func normaliseEndpoint(endpoint string) (string, error) {
 		return "", fmt.Errorf("%w: the endpoint URL must not hold user information, a query or a fragment", objectprovider.ErrInvalidArgument)
 	}
 	return endpoint, nil
+}
+
+// schemeAndHost drops the path of a URL, which can hold a proxy token.
+func schemeAndHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "endpoint"
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // loadAWSConfig reads no environment or shared file for static credentials.

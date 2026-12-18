@@ -57,6 +57,15 @@ func newService(t *testing.T, h *harness, node string) (*Service, *recordingTofu
 		Admissions: h.gate(node), RoleStarts: func() bool { return true }}, tofu
 }
 
+// legacyService is a gateway with daemon apply off: it admits the legacy
+// start and no job that passes a role.
+func legacyService(t *testing.T, h *harness, node string) (*Service, *recordingTofu) {
+	t.Helper()
+	svc, tofu := newService(t, h, node)
+	svc.RoleStarts = nil
+	return svc, tofu
+}
+
 var principal = Principal{AccountID: testAccount, PrincipalType: "user", UserName: "u"}
 
 func completeAssessment(t *testing.T, h *harness) {
@@ -69,7 +78,7 @@ func completeAssessment(t *testing.T, h *harness) {
 func TestADR0003S8_StartMigrationReturnsBeforeCopy(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc, _ := legacyService(t, h, "gw-1")
 
 	id, err := svc.StartMigration(t.Context(), principal, "asmt-1", "")
 	require.NoError(t, err)
@@ -89,7 +98,7 @@ func TestADR0003S8_StartMigrationReturnsBeforeCopy(t *testing.T) {
 func TestStartMigrationClientTokenGivesOneRecord(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc, _ := legacyService(t, h, "gw-1")
 
 	// An earlier request bound the token and stopped before it wrote the record.
 	bound, err := h.store.ClaimToken(t.Context(), testAccount, "tok", "mig-bound")
@@ -273,7 +282,7 @@ func (keyedSessions) ContinueSession(_, _, userName, _ string) (*v1sts.Credentia
 func TestRepeatedStartKeepsTheApplySessionOfTheFirstCaller(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc, _ := legacyService(t, h, "gw-1")
 	svc.Local = keyedSessions{}
 
 	first := principal
@@ -298,7 +307,7 @@ func TestOverlappingStartsBindTheSessionOfTheRecordWinner(t *testing.T) {
 	for range 20 {
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, _ := newService(t, h, "gw-1")
+		svc, _ := legacyService(t, h, "gw-1")
 		svc.Local = keyedSessions{}
 		var wg sync.WaitGroup
 		ids := make([]string, 4)
@@ -429,7 +438,7 @@ func TestADR0003S8_StartReturnsWhileTheExecutorGenerates(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the executor did not start to generate")
 	}
-	svc, _ := newService(t, h, "gw-1")
+	svc, _ := legacyService(t, h, "gw-1")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -445,7 +454,7 @@ func TestStartRefusesAnAssessmentWithoutAnAdmissionRecord(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
 	require.NoError(t, h.store.KV.Delete(t.Context(), admissionKey(testAccount, "asmt-1")))
-	svc, _ := newService(t, h, "gw-1")
+	svc, _ := legacyService(t, h, "gw-1")
 
 	_, err := svc.StartMigration(t.Context(), principal, "asmt-1", "")
 
@@ -463,7 +472,7 @@ func TestStartAdmissionDoesNotReadTheResourceMap(t *testing.T) {
 	assert.Less(t, len(raw.Value()), 256, "the admission record has a fixed size")
 	// The full record is gone: admission still answers from its own record.
 	require.NoError(t, h.store.KV.Delete(t.Context(), assessmentKey(testAccount, "asmt-big")))
-	svc, _ := newService(t, h, "gw-1")
+	svc, _ := legacyService(t, h, "gw-1")
 
 	_, err = svc.StartMigration(t.Context(), principal, "asmt-big", "")
 	require.ErrorIs(t, err, ErrRefused)

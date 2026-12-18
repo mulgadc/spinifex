@@ -328,3 +328,21 @@ func TestMigrationGatewayRestartHoldsAnUnprovedCreate(t *testing.T) {
 		})
 	}
 }
+
+// A gateway admits the starts and retries of role jobs, and its cleanup asks
+// every daemon, only when daemon apply is on.
+func TestTheGatewayAdmitsRoleJobsOnlyWithDaemonApply(t *testing.T) {
+	f := newRestartFixture(t)
+	js, err := jetstream.New(f.env.NATS)
+	require.NoError(t, err)
+	for _, on := range []bool{false, true} {
+		env := f.env
+		env.DaemonApply = on
+		deps, _ := awsgw.MigrationSetupForTest(t.Context(), js, f.key, env)
+		jobs, ok := deps.Jobs.(*run.Service)
+		require.True(t, ok)
+		require.NotNil(t, jobs.RoleStarts)
+		assert.Equal(t, on, jobs.RoleStarts(), "role starts with daemon apply %v", on)
+		assert.Equal(t, on, awsgw.GatewayCleanupConfigForTest(deps, env).DaemonApply)
+	}
+}

@@ -58,7 +58,7 @@ func (h *harness) revision() uint64 {
 func TestOnlyTheOwnersSealClosesTheProducers(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc, _ := legacyService(t, h, "gw-1")
 
 	require.ErrorIs(t, h.seal("op-0", 3), accounttermination.ErrOperationMismatch)
 	require.ErrorIs(t, h.seal("op-1", 2), accounttermination.ErrOperationMismatch)
@@ -76,7 +76,7 @@ func TestOnlyTheOwnersSealClosesTheProducers(t *testing.T) {
 func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 	t.Run("StartAssessment", func(t *testing.T) {
 		h := newHarness(t)
-		svc, _ := newService(t, h, "gw-1")
+		svc, _ := legacyService(t, h, "gw-1")
 		require.NoError(t, h.seal("op-1", 3))
 		_, err := svc.StartAssessment(t.Context(), principal, "conn-1", "", "tok")
 		require.ErrorIs(t, err, accounttermination.ErrSealed)
@@ -86,7 +86,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 	t.Run("StartMigration", func(t *testing.T) {
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, _ := newService(t, h, "gw-1")
+		svc, _ := legacyService(t, h, "gw-1")
 		require.NoError(t, h.seal("op-1", 3))
 		_, err := svc.StartMigration(t.Context(), principal, "asmt-1", "tok")
 		require.ErrorIs(t, err, accounttermination.ErrSealed)
@@ -96,7 +96,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 	t.Run("RetryMigration", func(t *testing.T) {
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, tofu := newService(t, h, "gw-1")
+		svc, tofu := legacyService(t, h, "gw-1")
 		copiedRecord(h, func(m *Migration) { m.Status, m.Phase = StatusFailed, PhaseApply })
 		rev := h.revision()
 		require.NoError(t, h.seal("op-1", 3))
@@ -118,7 +118,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 	t.Run("apply claim", func(t *testing.T) {
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, tofu := newService(t, h, "gw-1")
+		svc, tofu := legacyService(t, h, "gw-1")
 		svc.hold(testAccount, testMigID, "", localCredentials{})
 		copiedRecord(h)
 		rev := h.revision()
@@ -130,7 +130,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 	})
 	t.Run("lost apply end", func(t *testing.T) {
 		h := newHarness(t)
-		svc, _ := newService(t, h, "gw-1")
+		svc, _ := legacyService(t, h, "gw-1")
 		copiedRecord(h, func(m *Migration) { m.Phase = PhaseApply })
 		rev := h.revision()
 		require.NoError(t, h.seal("op-1", 3))
@@ -140,7 +140,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 	})
 	t.Run("status and results", func(t *testing.T) {
 		h := newHarness(t)
-		svc, _ := newService(t, h, "gw-1")
+		svc, _ := legacyService(t, h, "gw-1")
 		svc.results = &resultsWriter{store: h.store, now: h.clock.Now, interval: time.Hour, ctx: t.Context(),
 			jobs: map[string]*resultsJob{}, admit: svc.admit}
 		h.request(func(m *Migration) { m.Status = StatusSucceeded })
@@ -203,7 +203,7 @@ func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
 func TestACancelledStartWritesNothing(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc, _ := legacyService(t, h, "gw-1")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := svc.StartMigration(ctx, principal, "asmt-1", "tok")

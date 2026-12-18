@@ -459,8 +459,12 @@ func TestStartMigrationTokenMismatch(t *testing.T) {
 	f := newRoleFixture(t)
 	_, err := f.start(startBody("tok", f.roleARN))
 	require.NoError(t, err)
+	// The bare token is bound before daemon apply is on.
+	roleStarts := f.jobs.RoleStarts
+	f.jobs.RoleStarts = nil
 	_, err = f.start(`{"AssessmentId":"asmt-1","ClientToken":"bare"}`)
 	require.NoError(t, err)
+	f.jobs.RoleStarts = roleStarts
 	other := f.createRole("other", trustsMigration)
 	before := f.jobKeys()
 
@@ -569,5 +573,48 @@ func TestRetryMigrationChecksTheRoleOfTheJob(t *testing.T) {
 		delete(before, "mretry."+roleAccount+"."+id)
 		delete(after, "mretry."+roleAccount+"."+id)
 		assert.Equal(t, before, after, "the request writes only the permit")
+	})
+}
+
+// A gateway that does not admit role jobs refuses their start and retry with
+// the capability refusal and keeps the legacy start. Once it admits them, a
+// start must pass a role, and a start or retry with one is accepted.
+func TestAStartIsRefusedUntilSwitchedOnAndThenNeedsARole(t *testing.T) {
+	retry := func(f *roleFixture, id string) error {
+		_, err := f.call(f.deps(), "RetryMigration", `{"MigrationId":"`+id+`"}`)
+		return err
+	}
+	t.Run("off", func(t *testing.T) {
+		f := newRoleFixture(t)
+		id := f.failedRoleJob()
+		f.jobs.RoleStarts = func() bool { return false }
+		before := f.jobKeys()
+		_, err := f.start(startBody("tok", f.roleARN))
+		requireCode(t, err, awserrors.ErrorServiceUnavailable, "AWS migration is not ready on this cluster")
+		requireCode(t, retry(f, id), awserrors.ErrorServiceUnavailable, "AWS migration is not ready on this cluster")
+		assert.Equal(t, before, f.jobKeys(), "a refused role start or retry writes nothing")
+		assert.Equal(t, run.PermitReady, f.permitState(id))
+
+		legacy, err := f.start(`{"AssessmentId":"asmt-1","ClientToken":"legacy"}`)
+		require.NoError(t, err)
+		m, err := f.jobs.Store.GetMigration(t.Context(), roleAccount, legacy)
+		require.NoError(t, err)
+		assert.Nil(t, m.Role, "the legacy start keeps its path")
+	})
+	t.Run("on", func(t *testing.T) {
+		f := newRoleFixture(t)
+		id := f.failedRoleJob()
+		before := f.jobKeys()
+		_, err := f.start(`{"AssessmentId":"asmt-1","ClientToken":"legacy"}`)
+		requireCode(t, err, awserrors.ErrorValidationException, "ServiceRoleArn is required.")
+		assert.Equal(t, before, f.jobKeys(), "a start with no role writes nothing")
+
+		started, err := f.start(startBody("tok-2", f.roleARN))
+		require.NoError(t, err)
+		m, err := f.jobs.Store.GetMigration(t.Context(), roleAccount, started)
+		require.NoError(t, err)
+		require.NotNil(t, m.Role)
+		require.NoError(t, retry(f, id))
+		assert.Equal(t, run.PermitRequested, f.permitState(id))
 	})
 }

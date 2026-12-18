@@ -62,6 +62,9 @@ type migrationEnv struct {
 	// Roles and Trust check a role that a start passes. Nil refuses each one.
 	Roles passrole.Resolver
 	Trust func(accountID, roleARN string) (string, error)
+	// DaemonApply admits the starts and retries of jobs that pass a role,
+	// and a start must pass one. The cleanup then asks every daemon.
+	DaemonApply bool
 }
 
 func (env migrationEnv) recordReady() error {
@@ -125,14 +128,21 @@ const migrationCleanupRetry = 10 * time.Second
 // job service serves the work directory, so an apply and a retire share its lock.
 func startMigrationCleanup(ctx context.Context, js jetstream.JetStream, deps migrationawsapi.Deps, env migrationEnv) func() *migrationcleanup.Cleanup {
 	var started atomic.Pointer[migrationcleanup.Cleanup]
-	jobs, _ := deps.Jobs.(*run.Service)
-	cfg := migrationcleanup.Config{NC: env.NATS, JS: js, Role: migrationv1.RoleGateway, Node: env.NodeID,
-		Roster: env.Roster, Objects: env.Objects, Bucket: env.Bucket, WorkDir: env.WorkDir, WorkDirOwner: jobs}
+	cfg := gatewayCleanupConfig(js, deps, env)
 	go func() {
 		migrationcleanup.Run(ctx, cfg, migrationCleanupRetry, started.Store)
 		started.Store(nil)
 	}()
 	return started.Load
+}
+
+// gatewayCleanupConfig is this gateway's cleanup. It asks every daemon about
+// its apply work directory only when daemon apply is on.
+func gatewayCleanupConfig(js jetstream.JetStream, deps migrationawsapi.Deps, env migrationEnv) migrationcleanup.Config {
+	jobs, _ := deps.Jobs.(*run.Service)
+	return migrationcleanup.Config{NC: env.NATS, JS: js, Role: migrationv1.RoleGateway, Node: env.NodeID,
+		Roster: env.Roster, Objects: env.Objects, Bucket: env.Bucket, WorkDir: env.WorkDir, WorkDirOwner: jobs,
+		DaemonApply: env.DaemonApply}
 }
 
 // admissionsInstalled is true when both migration services admit each write
@@ -276,6 +286,7 @@ func migrationJobs(ctx context.Context, js jetstream.JetStream, svc *connect.Ser
 		NodeID:      env.NodeID,
 		Tofu:        &run.ExecRunner{},
 		Background:  ctx,
+		RoleStarts:  func() bool { return env.DaemonApply },
 		Config: run.Config{
 			Region: env.Region,
 			Endpoints: generate.Endpoints{EC2: env.GatewayURL, ELBv2: env.GatewayURL, IAM: env.GatewayURL,

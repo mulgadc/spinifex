@@ -758,6 +758,8 @@ func launchService(config *config.ClusterConfig) error {
 		Roster: capability.Roster{Gateways: config.NodesRunning("awsgw"), Daemons: config.NodesRunning("daemon")},
 		Roles:  iamdomain.NewRoleResolver(iamService),
 		Trust:  stsdomain.ServiceRoleTrust(iamService, migrationv1.ServicePrincipal),
+		// Off unless both migration settings are on, so the gateway keeps the legacy path.
+		DaemonApply: nodeConfig.Migration.DaemonApplyOn(),
 	}
 	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnvironment)
 	migrationCleanup := startMigrationCleanup(janitorCtx, js, migrationDeps, migrationEnvironment)

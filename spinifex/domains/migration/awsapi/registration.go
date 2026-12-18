@@ -152,6 +152,8 @@ func toAWSError(ctx context.Context, action string, err error) error {
 	case errors.Is(err, run.ErrStartMismatch):
 		return awserrors.Errorf(awserrors.ErrorIdempotentParameterMismatch,
 			"The client token is already used by a request with different parameters.")
+	case errors.Is(err, run.ErrRoleRequired):
+		return awserrors.Errorf(awserrors.ErrorValidationException, "ServiceRoleArn is required.")
 	case errors.Is(err, run.ErrNotFound):
 		return awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The job does not exist.")
 	case errors.Is(err, run.ErrRefused):

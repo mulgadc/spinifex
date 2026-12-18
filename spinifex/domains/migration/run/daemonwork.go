@@ -65,7 +65,7 @@ func writeMarker(dir, runID string) error {
 }
 
 func syncDir(dir string) error {
-	f, err := os.Open(dir) //nolint:gosec // a directory of this node's work root
+	f, err := os.Open(dir)
 	if err != nil {
 		return err
 	}

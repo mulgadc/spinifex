@@ -1,11 +1,11 @@
 package worker_test
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"bufio"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"

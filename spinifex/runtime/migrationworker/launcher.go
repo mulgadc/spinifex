@@ -290,7 +290,7 @@ type runState struct {
 	state      []byte
 	lock       []byte
 	planDigest string
-	conns     map[net.Conn]struct{}
+	conns      map[net.Conn]struct{}
 }
 
 func (r *runState) listen() error {

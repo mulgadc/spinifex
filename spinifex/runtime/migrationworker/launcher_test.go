@@ -2,7 +2,10 @@ package migrationworker_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -206,7 +209,7 @@ func (c *ctlConn) send(v any) error {
 
 // hello sends the worker's hello and returns the daemon's request.
 func (c *ctlConn) hello(id string) (mw.Request, error) {
-	if err := c.send(mw.Hello{Version: mw.Version, RunID: id}); err != nil {
+	if err := c.send(mw.Hello{Version: mw.CtlVersion, RunID: id}); err != nil {
 		return mw.Request{}, err
 	}
 	if !c.sc.Scan() {
@@ -338,7 +341,7 @@ func TestRunServesTheWorkerAndRevokesItsSession(t *testing.T) {
 		assert.NoError(t, ctl.exit(0, ""))
 	}
 
-	err := newLauncher(root, h, iss).Run(t.Context(), job)
+	_, err := newLauncher(root, h, iss).Run(t.Context(), job)
 	h.done()
 
 	require.NoError(t, err)
@@ -363,7 +366,7 @@ func TestRunReturnsTheWorkerError(t *testing.T) {
 		assert.NoError(t, ctl.exit(1, "tofu plan: exit status 1: Error: provider refused"))
 	}
 
-	err := newLauncher(root, h, iss).Run(t.Context(), newJob(iss))
+	_, err := newLauncher(root, h, iss).Run(t.Context(), newJob(iss))
 	h.done()
 
 	require.Error(t, err)
@@ -412,7 +415,7 @@ func TestRunRefusesAPeerOutsideTheUnit(t *testing.T) {
 				_, helloErr = ctl.hello(testRunID)
 			}
 
-			err := newLauncher(root, h, iss).Run(ctx, newJob(iss))
+			_, err := newLauncher(root, h, iss).Run(ctx, newJob(iss))
 			h.done()
 
 			require.Error(t, err)
@@ -442,7 +445,7 @@ func TestStopRevokesOnlyAfterTheUnitIsEmpty(t *testing.T) {
 			root := shortRoot(t)
 			h := newFakeHost(t, root)
 			h.keepPopulated = tc.keepPopulated
-			iss := &issuer{}
+			iss := &issuer{now: time.Unix(1_800_000_000, 0)}
 			var dialMu sync.Mutex
 			var dialAtRevoke []error
 			iss.revokeFn = func(n int) error {
@@ -472,7 +475,7 @@ func TestStopRevokesOnlyAfterTheUnitIsEmpty(t *testing.T) {
 				l.RevokeTimeout = 50 * time.Millisecond
 			}
 
-			err := l.Run(t.Context(), newJob(iss))
+			res, err := l.Run(t.Context(), newJob(iss))
 			h.done()
 
 			for _, want := range tc.wantErr {
@@ -481,6 +484,16 @@ func TestStopRevokesOnlyAfterTheUnitIsEmpty(t *testing.T) {
 			if len(tc.wantErr) == 0 {
 				require.NoError(t, err)
 			}
+			if len(tc.wantErr) == 0 {
+				require.NotNil(t, res.Stop, "a proven stop has a receipt")
+				sum := sha256.Sum256([]byte("ASIATESTSESSION0"))
+				assert.Equal(t, run.QuiescentReceipt{RunID: testRunID, ConnsJoined: true, UnitStopped: true,
+					CgroupEmpty: true, Revoked: 1, KeysDigest: hex.EncodeToString(sum[:]), StoppedAt: 1_800_000_000_000}, *res.Stop)
+			} else {
+				assert.Nil(t, res.Stop, "a stop that is not proven has no receipt")
+			}
+			require.NotNil(t, res.Exit)
+			assert.Equal(t, 0, *res.Exit)
 			if err != nil {
 				assert.NotContains(t, err.Error(), "ASIATESTSESSION0", "an error never names a key")
 			}
@@ -540,7 +553,7 @@ func TestARefusedCredentialRequestStopsTheRun(t *testing.T) {
 		assert.NoError(t, err)
 	}
 
-	err := newLauncher(root, h, iss).Run(t.Context(), newJob(iss))
+	_, err := newLauncher(root, h, iss).Run(t.Context(), newJob(iss))
 	h.done()
 
 	require.ErrorIs(t, err, mw.ErrCredentialRefused)
@@ -575,7 +588,8 @@ func TestTheRunRenewsItsSessionAndRevokesEachOne(t *testing.T) {
 		assert.NoError(t, ctl.exit(0, ""))
 	}
 
-	require.NoError(t, newLauncher(root, h, iss).Run(t.Context(), newJob(iss)))
+	_, err := newLauncher(root, h, iss).Run(t.Context(), newJob(iss))
+	require.NoError(t, err)
 	h.done()
 
 	assert.Equal(t, []string{"ASIATESTSESSION0", "ASIATESTSESSION0", "ASIATESTSESSION1"}, keys)
@@ -598,7 +612,8 @@ func TestRunRefusesABadJob(t *testing.T) {
 			job := newJob(iss)
 			edit(&job)
 
-			require.Error(t, newLauncher(root, h, iss).Run(t.Context(), job))
+			_, err := newLauncher(root, h, iss).Run(t.Context(), job)
+			require.Error(t, err)
 			assert.Empty(t, h.log())
 		})
 	}
@@ -623,5 +638,114 @@ func TestRunClearsAStaleRunDirectory(t *testing.T) {
 		assert.NoError(t, ctl.exit(0, ""))
 	}
 
-	require.NoError(t, newLauncher(root, h, iss).Run(t.Context(), newJob(iss)))
+	_, err := newLauncher(root, h, iss).Run(t.Context(), newJob(iss))
+	require.NoError(t, err)
+}
+
+// The run keeps the state that the worker returned only when its chunks are
+// within their bounds and match their end. Any other state is dropped.
+func TestTheLauncherKeepsOnlyAVerifiedState(t *testing.T) {
+	state := bytes.Repeat([]byte("s"), mw.MaxStateChunk+10)
+	sum := sha256.Sum256(state)
+	digest := hex.EncodeToString(sum[:])
+	plan := hex.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
+	good := func() ([][]byte, mw.StateEnd) {
+		return [][]byte{state[:mw.MaxStateChunk], state[mw.MaxStateChunk:]},
+			mw.StateEnd{Size: int64(len(state)), SHA256: digest, Lock: []byte("lock"), PlanDigest: plan}
+	}
+	for name, tc := range map[string]struct {
+		mutate func(chunks [][]byte, end mw.StateEnd) ([][]byte, mw.StateEnd)
+		keep   bool
+	}{
+		"a verified state": {mutate: func(c [][]byte, e mw.StateEnd) ([][]byte, mw.StateEnd) { return c, e }, keep: true},
+		"a chunk over its bound": {mutate: func(_ [][]byte, e mw.StateEnd) ([][]byte, mw.StateEnd) {
+			return [][]byte{state}, e
+		}},
+		"another digest": {mutate: func(c [][]byte, e mw.StateEnd) ([][]byte, mw.StateEnd) {
+			e.SHA256 = plan
+			return c, e
+		}},
+		"another size": {mutate: func(c [][]byte, e mw.StateEnd) ([][]byte, mw.StateEnd) {
+			e.Size--
+			return c, e
+		}},
+		"a missing chunk": {mutate: func(c [][]byte, e mw.StateEnd) ([][]byte, mw.StateEnd) { return c[:1], e }},
+		"a lock over its bound": {mutate: func(c [][]byte, e mw.StateEnd) ([][]byte, mw.StateEnd) {
+			e.Lock = bytes.Repeat([]byte("l"), run.MaxLockBytes+1)
+			return c, e
+		}},
+		"a bad plan digest": {mutate: func(c [][]byte, e mw.StateEnd) ([][]byte, mw.StateEnd) {
+			e.PlanDigest = "ABC"
+			return c, e
+		}},
+		"a state over its bound": {mutate: func(_ [][]byte, e mw.StateEnd) ([][]byte, mw.StateEnd) {
+			chunk := bytes.Repeat([]byte("s"), mw.MaxStateChunk)
+			var c [][]byte
+			for range run.MaxStateBytes/mw.MaxStateChunk + 1 {
+				c = append(c, chunk)
+			}
+			return c, e
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := shortRoot(t)
+			h := newFakeHost(t, root)
+			iss := &issuer{}
+			job := newJob(iss)
+			job.PlanDigest = plan
+			chunks, end := tc.mutate(good())
+			h.worker = func(dir string) {
+				ctl, err := dialCtl(dir)
+				if !assert.NoError(t, err) {
+					return
+				}
+				req, err := ctl.hello(testRunID)
+				assert.NoError(t, err)
+				assert.Equal(t, plan, req.PlanDigest)
+				assert.Equal(t, mw.CtlVersion, req.Version)
+				for _, c := range chunks {
+					assert.NoError(t, ctl.send(mw.Event{StateChunk: c}))
+				}
+				assert.NoError(t, ctl.send(mw.Event{StateEnd: &end}))
+				assert.NoError(t, ctl.exit(0, ""))
+			}
+
+			res, err := newLauncher(root, h, iss).Run(t.Context(), job)
+			h.done()
+
+			require.NoError(t, err)
+			require.NotNil(t, res.Stop)
+			if !tc.keep {
+				assert.Nil(t, res.State)
+				assert.Nil(t, res.Lock)
+				assert.Empty(t, res.PlanDigest)
+				return
+			}
+			assert.Equal(t, state, res.State)
+			assert.Equal(t, []byte("lock"), res.Lock)
+			assert.Equal(t, plan, res.PlanDigest)
+		})
+	}
+}
+
+// A worker of the first control version is refused before it gets a command.
+func TestTheLauncherRefusesAnOldWorker(t *testing.T) {
+	root := shortRoot(t)
+	h := newFakeHost(t, root)
+	iss := &issuer{}
+	h.worker = func(dir string) {
+		ctl, err := dialCtl(dir)
+		if !assert.NoError(t, err) {
+			return
+		}
+		assert.NoError(t, ctl.send(mw.Hello{Version: 1, RunID: testRunID}))
+		assert.False(t, ctl.sc.Scan(), "no command for an old worker")
+	}
+
+	res, err := newLauncher(root, h, iss).Run(t.Context(), newJob(iss))
+	h.done()
+
+	require.Error(t, err)
+	assert.Nil(t, res.Exit)
+	assert.Nil(t, res.State)
 }

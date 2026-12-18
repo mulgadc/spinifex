@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 )
@@ -44,13 +45,26 @@ type WorkerJob struct {
 	// Files is the project, by slash-separated path relative to the project.
 	Files map[string][]byte
 	Line  func(string)
+	// PlanDigest is the sha256 of the plan file that an apply must run.
+	PlanDigest string
+}
+
+// WorkerResult is what one worker command left: its exit, the state and the
+// lock file it returned, the plan digest after a plan, and the stop receipt.
+// Stop is nil unless the worker's stop was proven.
+type WorkerResult struct {
+	Exit       *int
+	State      []byte
+	Lock       []byte
+	PlanDigest string
+	Stop       *QuiescentReceipt
 }
 
 // Worker runs one OpenTofu command in an isolated worker with the run's
 // role session. It returns ErrWorkersRemain or ErrRevokeFailed when the
-// worker's stop is not proven.
+// worker's stop is not proven, with the result it has.
 type Worker interface {
-	RunWorker(ctx context.Context, job WorkerJob) error
+	RunWorker(ctx context.Context, job WorkerJob) (WorkerResult, error)
 }
 
 // WorkerRunner is the Runner that runs OpenTofu in a worker. The worker gets
@@ -58,6 +72,11 @@ type Worker interface {
 type WorkerRunner struct {
 	Worker Worker
 	Region string
+
+	mu    sync.Mutex
+	last  *WorkerResult
+	plan  string
+	files map[string][]byte
 }
 
 var _ Runner = (*WorkerRunner)(nil)
@@ -80,7 +99,38 @@ func (w *WorkerRunner) Run(ctx context.Context, dir string, env []string, line f
 	if err != nil {
 		return err
 	}
-	return w.Worker.RunWorker(ctx, WorkerJob{Args: args, Region: w.Region, Files: files, Line: line})
+	w.mu.Lock()
+	plan := ""
+	if args[0] == "apply" {
+		plan = w.plan
+	}
+	w.mu.Unlock()
+	res, err := w.Worker.RunWorker(ctx, WorkerJob{Args: args, Region: w.Region, Files: files, Line: line, PlanDigest: plan})
+	w.mu.Lock()
+	w.last, w.files = &res, files
+	if args[0] == "plan" {
+		w.plan = ""
+		if err == nil {
+			w.plan = res.PlanDigest
+		}
+	}
+	w.mu.Unlock()
+	return err
+}
+
+// Last returns the result of the last command and the project it was sent,
+// or nil when no command ran.
+func (w *WorkerRunner) Last() (*WorkerResult, map[string][]byte) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.last, w.files
+}
+
+// PlanDigest is the digest of the plan file of the last successful plan.
+func (w *WorkerRunner) PlanDigest() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.plan
 }
 
 // readWorkerProject reads the regular files under dir, without the provider

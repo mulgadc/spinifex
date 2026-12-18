@@ -1,8 +1,10 @@
 package worker_test
 
 import (
-	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,6 +63,7 @@ func serveCtl(t *testing.T, dir string, req mw.Request, closeAfterRequest bool) 
 		}
 		defer func() { _ = c.Close() }()
 		sc := bufio.NewScanner(c)
+		sc.Buffer(make([]byte, 64<<10), 4<<20)
 		if !sc.Scan() {
 			return
 		}
@@ -93,7 +96,8 @@ func (d *fakeDaemon) result() (mw.Hello, []mw.Event) {
 	return d.hello, d.events
 }
 
-// fakeTofu records how the worker ran OpenTofu.
+// fakeTofu records how the worker ran OpenTofu. It writes files into the
+// project as OpenTofu would.
 type fakeTofu struct {
 	path, dir string
 	env, args []string
@@ -101,10 +105,16 @@ type fakeTofu struct {
 	err       error
 	block     bool
 	ran       bool
+	write     map[string][]byte
 }
 
 func (f *fakeTofu) Run(ctx context.Context, dir string, env []string, line func(string), args ...string) error {
 	f.ran, f.dir, f.env, f.args = true, dir, env, args
+	for name, body := range f.write {
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o600); err != nil {
+			return err
+		}
+	}
 	line(`{"@message":"OpenTofu has been initialized"}`)
 	if f.block {
 		<-ctx.Done()
@@ -142,7 +152,7 @@ func TestRunRunsTheCommandWithoutACredential(t *testing.T) {
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "sentinel")
 	t.Setenv("SPINIFEX_MIGRATION_TOFU", "/bin/true")
 	dir := mountDir(t)
-	d := serveCtl(t, dir, mw.Request{Version: mw.Version, Args: initArgs, Region: "ap-southeast-2"}, false)
+	d := serveCtl(t, dir, mw.Request{Version: mw.CtlVersion, Args: initArgs, Region: "ap-southeast-2"}, false)
 	f := &fakeTofu{}
 	o, tofu := options(t, dir, f)
 	keep := filepath.Join(o.StateDir, "project", ".terraform", "providers", "aws")
@@ -152,11 +162,12 @@ func TestRunRunsTheCommandWithoutACredential(t *testing.T) {
 	require.NoError(t, worker.Run(t.Context(), testRunID, o))
 
 	hello, events := d.result()
-	assert.Equal(t, mw.Hello{Version: mw.Version, RunID: testRunID}, hello)
-	require.Len(t, events, 2)
+	assert.Equal(t, mw.Hello{Version: mw.CtlVersion, RunID: testRunID}, hello)
+	require.Len(t, events, 3)
 	assert.Equal(t, `{"@message":"OpenTofu has been initialized"}`, events[0].Line)
-	require.NotNil(t, events[1].Exit)
-	assert.Equal(t, 0, *events[1].Exit)
+	assert.Equal(t, &mw.StateEnd{SHA256: hexSum(nil)}, events[1].StateEnd, "a project with no state returns none")
+	require.NotNil(t, events[2].Exit)
+	assert.Equal(t, 0, *events[2].Exit)
 
 	assert.Equal(t, tofu, f.path, "the binary comes from the fixed list, not the environment")
 	assert.Equal(t, initArgs, f.args)
@@ -211,7 +222,7 @@ func TestRunReportsAFailure(t *testing.T) {
 			if tc.link {
 				require.NoError(t, os.Symlink("main.tf", filepath.Join(dir, mw.ProjectDir, "key.tf")))
 			}
-			d := serveCtl(t, dir, mw.Request{Version: mw.Version, Args: tc.args, Region: "r"}, false)
+			d := serveCtl(t, dir, mw.Request{Version: mw.CtlVersion, Args: tc.args, Region: "r"}, false)
 			f := &fakeTofu{err: tc.err}
 			o, _ := options(t, dir, f)
 			if tc.noTofu {
@@ -234,7 +245,7 @@ func TestRunReportsAFailure(t *testing.T) {
 // When the daemon closes the control connection, OpenTofu is stopped.
 func TestRunStopsWhenTheDaemonGoes(t *testing.T) {
 	dir := mountDir(t)
-	serveCtl(t, dir, mw.Request{Version: mw.Version, Args: initArgs, Region: "r"}, true)
+	serveCtl(t, dir, mw.Request{Version: mw.CtlVersion, Args: initArgs, Region: "r"}, true)
 	f := &fakeTofu{block: true}
 	o, _ := options(t, dir, f)
 
@@ -402,4 +413,98 @@ func TestProxyTunnelsThroughTheDaemonRelay(t *testing.T) {
 	_ = c.Close()
 
 	assert.Equal(t, []string{"gw.cluster:9999", "169.254.169.254:80"}, asked(), "a GET never reaches the relay")
+}
+
+func hexSum(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+var (
+	planArgs  = []string{"plan", "-input=false", "-no-color", "-json", "-out=tfplan"}
+	applyArgs = []string{"apply", "-input=false", "-no-color", "-json", "tfplan"}
+)
+
+// runOnce runs one command in the state directory of o and returns the
+// worker's events.
+func runOnce(t *testing.T, dir string, o worker.Options, req mw.Request) []mw.Event {
+	t.Helper()
+	d := serveCtl(t, dir, req, false)
+	require.NoError(t, worker.Run(t.Context(), testRunID, o))
+	_, events := d.result()
+	_ = os.Remove(filepath.Join(dir, mw.CtlSocket))
+	return events
+}
+
+// After each command the worker returns the state in bounded chunks with
+// its end, and after a plan the plan digest. It runs an apply only on the
+// plan file that the daemon names.
+func TestTheWorkerReturnsTheStateAndRefusesAnotherPlan(t *testing.T) {
+	dir := mountDir(t)
+	state := bytes.Repeat([]byte("s"), 2*mw.MaxStateChunk+5)
+	f := &fakeTofu{write: map[string][]byte{mw.StateFile: state, mw.LockFile: []byte("lock"), mw.PlanFile: []byte("plan-1")}}
+	o, _ := options(t, dir, f)
+
+	events := runOnce(t, dir, o, mw.Request{Version: mw.CtlVersion, Args: planArgs, Region: "r"})
+	require.Len(t, events, 6)
+	var got []byte
+	for _, ev := range events[1:4] {
+		assert.LessOrEqual(t, len(ev.StateChunk), mw.MaxStateChunk)
+		got = append(got, ev.StateChunk...)
+	}
+	assert.Equal(t, state, got)
+	assert.Equal(t, &mw.StateEnd{Size: int64(len(state)), SHA256: hexSum(state), Lock: []byte("lock"),
+		PlanDigest: hexSum([]byte("plan-1"))}, events[4].StateEnd)
+	assert.Equal(t, 0, *events[5].Exit)
+
+	f.write = map[string][]byte{mw.StateFile: []byte("{}")}
+	for name, tc := range map[string]struct {
+		digest string
+		change []byte
+		ok     bool
+	}{
+		"the named plan":          {digest: hexSum([]byte("plan-1")), ok: true},
+		"no digest":               {},
+		"another digest":          {digest: hexSum([]byte("plan-2"))},
+		"a plan changed on disk":  {digest: hexSum([]byte("plan-1")), change: []byte("plan-2")},
+		"a plan removed from dir": {digest: hexSum([]byte("plan-1")), change: []byte{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			planFile := filepath.Join(o.StateDir, "project", mw.PlanFile)
+			require.NoError(t, os.WriteFile(planFile, []byte("plan-1"), 0o600))
+			if tc.change != nil {
+				require.NoError(t, os.WriteFile(planFile, tc.change, 0o600))
+				if len(tc.change) == 0 {
+					require.NoError(t, os.Remove(planFile))
+				}
+			}
+			f.ran = false
+
+			events := runOnce(t, dir, o, mw.Request{Version: mw.CtlVersion, Args: applyArgs, Region: "r", PlanDigest: tc.digest})
+
+			last := events[len(events)-1]
+			require.NotNil(t, last.Exit)
+			assert.Equal(t, tc.ok, f.ran, "OpenTofu runs the apply only on the named plan")
+			if tc.ok {
+				assert.Equal(t, 0, *last.Exit)
+				return
+			}
+			assert.Equal(t, 1, *last.Exit)
+			end := events[len(events)-2].StateEnd
+			require.NotNil(t, end, "a refused apply still returns the state it had")
+			assert.Empty(t, end.PlanDigest)
+		})
+	}
+
+	t.Run("a state over its bound", func(t *testing.T) {
+		f.write = map[string][]byte{mw.StateFile: bytes.Repeat([]byte("s"), run.MaxStateBytes+1)}
+		events := runOnce(t, dir, o, mw.Request{Version: mw.CtlVersion, Args: initArgs, Region: "r"})
+		for _, ev := range events {
+			assert.Nil(t, ev.StateEnd)
+			assert.Nil(t, ev.StateChunk)
+		}
+		last := events[len(events)-1]
+		assert.Equal(t, 1, *last.Exit)
+		assert.Contains(t, last.Error, "return the state")
+	})
 }

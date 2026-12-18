@@ -6,6 +6,8 @@ package worker
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -158,14 +160,14 @@ func Run(ctx context.Context, runID string, o Options) error {
 	defer func() { _ = conn.Close() }()
 	c := &ctl{c: conn, sc: bufio.NewScanner(conn)}
 	c.sc.Buffer(make([]byte, 64<<10), 1<<20)
-	if err := c.send(mw.Hello{Version: mw.Version, RunID: runID}); err != nil {
+	if err := c.send(mw.Hello{Version: mw.CtlVersion, RunID: runID}); err != nil {
 		return err
 	}
 	if !c.sc.Scan() {
 		return fmt.Errorf("the daemon sent no command: %w", errors.Join(io.ErrUnexpectedEOF, c.sc.Err()))
 	}
 	var req mw.Request
-	if err := json.Unmarshal(c.sc.Bytes(), &req); err != nil || req.Version != mw.Version {
+	if err := json.Unmarshal(c.sc.Bytes(), &req); err != nil || req.Version != mw.CtlVersion {
 		return errors.New("the daemon sent a bad command")
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -176,11 +178,97 @@ func Run(ctx context.Context, runID string, o Options) error {
 		cancel()
 	}()
 	runErr := run1(ctx, c, req, o)
+	plan := runErr == nil && len(req.Args) > 0 && req.Args[0] == "plan"
+	if err := sendState(c, filepath.Join(o.StateDir, "project"), plan); err != nil {
+		runErr = errors.Join(runErr, fmt.Errorf("return the state: %w", err))
+	}
 	code, msg := 0, ""
 	if runErr != nil {
 		code, msg = 1, runErr.Error()
 	}
 	return c.send(mw.Event{Exit: &code, Error: msg})
+}
+
+// sendState returns the state in chunks, then its end with the lock file
+// and, after a plan, the plan digest. A project with no state sends an
+// empty state.
+func sendState(c *ctl, project string, plan bool) error {
+	root, err := os.OpenRoot(project)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	state, err := readBounded(root, mw.StateFile, run.MaxStateBytes)
+	if err != nil {
+		return err
+	}
+	lock, err := readBounded(root, mw.LockFile, run.MaxLockBytes)
+	if err != nil {
+		return err
+	}
+	end := mw.StateEnd{Size: int64(len(state)), SHA256: digest(state), Lock: lock}
+	if plan {
+		if end.PlanDigest, err = fileDigest(root, mw.PlanFile); err != nil {
+			return err
+		}
+	}
+	for b := state; len(b) > 0; {
+		n := min(len(b), mw.MaxStateChunk)
+		if err := c.send(mw.Event{StateChunk: b[:n]}); err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return c.send(mw.Event{StateEnd: &end})
+}
+
+// readBounded reads a regular file of at most limit bytes. A missing file
+// reads as empty.
+func readBounded(root *os.Root, name string, limit int) ([]byte, error) {
+	f, err := root.Open(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", name)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > limit {
+		return nil, fmt.Errorf("%s has more than %d bytes", name, limit)
+	}
+	return b, nil
+}
+
+func digest(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// fileDigest is the sha256 of a regular file in root.
+func fileDigest(root *os.Root, name string) (string, error) {
+	f, err := root.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", name)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func run1(ctx context.Context, c *ctl, req mw.Request, o Options) error {
@@ -194,6 +282,11 @@ func run1(ctx context.Context, c *ctl, req mw.Request, o Options) error {
 	project := filepath.Join(o.StateDir, "project")
 	if err := copyProject(filepath.Join(o.MountDir, mw.ProjectDir), project); err != nil {
 		return err
+	}
+	if req.Args[0] == "apply" {
+		if err := checkPlan(project, req.PlanDigest); err != nil {
+			return err
+		}
 	}
 	if err := os.WriteFile(filepath.Join(o.StateDir, "aws-config"), []byte(AWSConfig(req.Region)), 0o600); err != nil {
 		return err
@@ -209,6 +302,26 @@ func run1(ctx context.Context, c *ctl, req mw.Request, o Options) error {
 	go func() { _ = ServeProxy(ln, filepath.Join(o.MountDir, mw.NetSocket)) }()
 	line := func(l string) { _ = c.send(mw.Event{Line: l}) }
 	return o.Runner(tofu).Run(ctx, project, Env(o.StateDir, o.MountDir, req.Region, ln.Addr().String()), line, req.Args...)
+}
+
+// checkPlan refuses an apply unless the plan file is the one the daemon names.
+func checkPlan(project, want string) error {
+	if want == "" {
+		return errors.New("an apply needs the digest of its plan")
+	}
+	root, err := os.OpenRoot(project)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	got, err := fileDigest(root, mw.PlanFile)
+	if err != nil {
+		return fmt.Errorf("read the plan: %w", err)
+	}
+	if got != want {
+		return errors.New("the plan file is not the plan that the daemon named")
+	}
+	return nil
 }
 
 // copyProject copies the daemon's project into the state directory. Files

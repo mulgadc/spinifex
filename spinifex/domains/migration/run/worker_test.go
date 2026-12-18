@@ -13,12 +13,20 @@ import (
 )
 
 // workerLog records the jobs a WorkerRunner hands to its worker.
-type workerLog struct{ jobs []run.WorkerJob }
+type workerLog struct {
+	jobs []run.WorkerJob
+	plan string
+	err  error
+}
 
-func (w *workerLog) RunWorker(_ context.Context, job run.WorkerJob) error {
+func (w *workerLog) RunWorker(_ context.Context, job run.WorkerJob) (run.WorkerResult, error) {
 	w.jobs = append(w.jobs, job)
 	job.Line("from the worker")
-	return nil
+	res := run.WorkerResult{}
+	if job.Args[0] == "plan" {
+		res.PlanDigest = w.plan
+	}
+	return res, w.err
 }
 
 var _ run.Worker = (*workerLog)(nil)
@@ -123,4 +131,32 @@ func TestWorkerEndpoints(t *testing.T) {
 		_, err := run.WorkerEndpoints(e)
 		assert.Error(t, err, name)
 	}
+}
+
+// An apply gets the plan digest of the last successful plan, and a failed
+// plan clears it, so a later apply cannot run an older plan.
+func TestWorkerRunnerHandsTheApplyTheLastPlanDigest(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "main.tf"), "terraform {}")
+	applyArgs := []string{"apply", "-input=false", "-no-color", "-json", "tfplan"}
+	w := &workerLog{plan: "digest-1"}
+	r := &run.WorkerRunner{Worker: w}
+	none, _ := r.Last()
+	assert.Nil(t, none)
+
+	require.NoError(t, r.Run(t.Context(), dir, nil, func(string) {}, planArgs...))
+	assert.Equal(t, "digest-1", r.PlanDigest())
+	require.NoError(t, r.Run(t.Context(), dir, nil, func(string) {}, applyArgs...))
+	assert.Empty(t, w.jobs[0].PlanDigest, "a plan gets no digest")
+	assert.Equal(t, "digest-1", w.jobs[1].PlanDigest)
+
+	w.err, w.plan = assert.AnError, "digest-2"
+	require.Error(t, r.Run(t.Context(), dir, nil, func(string) {}, planArgs...))
+	assert.Empty(t, r.PlanDigest())
+	w.err = nil
+	require.NoError(t, r.Run(t.Context(), dir, nil, func(string) {}, applyArgs...))
+	assert.Empty(t, w.jobs[3].PlanDigest)
+	last, files := r.Last()
+	require.NotNil(t, last)
+	assert.Equal(t, map[string][]byte{"main.tf": []byte("terraform {}")}, files)
 }

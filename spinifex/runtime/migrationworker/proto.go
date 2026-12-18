@@ -33,8 +33,11 @@ const (
 	// CAFile is the cluster CA that the provider trusts, relative to the run directory.
 	CAFile = "in/ca.pem"
 
-	// Version is the protocol version of every socket message.
+	// Version is the protocol version of the credential messages.
 	Version = 1
+	// CtlVersion is the protocol version of the control socket. Version 2
+	// returns the state, the lock file and the plan digest after each command.
+	CtlVersion = 2
 )
 
 // Stop bounds. UnitStopTimeout must equal the template's TimeoutStopSec, and
@@ -64,19 +67,43 @@ type Hello struct {
 }
 
 // Request is the daemon's answer to Hello: the one command the worker runs.
+// PlanDigest is the sha256 of the plan file that an apply must run.
 type Request struct {
-	Version int      `json:"Version"`
-	Args    []string `json:"Args"`
-	Region  string   `json:"Region"`
+	Version    int      `json:"Version"`
+	Args       []string `json:"Args"`
+	Region     string   `json:"Region"`
+	PlanDigest string   `json:"PlanDigest,omitempty"`
 }
 
-// Event is one message from the worker after the request: an output line, or
-// the exit of OpenTofu with its error. A run ends with the exit.
+// Event is one message from the worker after the request: an output line, a
+// part of the state, the end of the state, or the exit of OpenTofu with its
+// error. A run ends with the exit.
 type Event struct {
-	Line  string `json:"Line,omitempty"`
-	Exit  *int   `json:"Exit,omitempty"`
-	Error string `json:"Error,omitempty"`
+	Line       string    `json:"Line,omitempty"`
+	StateChunk []byte    `json:"StateChunk,omitempty"`
+	StateEnd   *StateEnd `json:"StateEnd,omitempty"`
+	Exit       *int      `json:"Exit,omitempty"`
+	Error      string    `json:"Error,omitempty"`
 }
+
+// StateEnd closes the state chunks: their total size and sha256, the lock
+// file and, after a plan, the sha256 of the plan file.
+type StateEnd struct {
+	Size       int64  `json:"Size"`
+	SHA256     string `json:"SHA256"`
+	Lock       []byte `json:"Lock,omitempty"`
+	PlanDigest string `json:"PlanDigest,omitempty"`
+}
+
+// MaxStateChunk bounds one state chunk.
+const MaxStateChunk = 1 << 20
+
+// State and plan files in the worker's project, relative to the project.
+const (
+	StateFile = "terraform.tfstate"
+	LockFile  = ".terraform.lock.hcl"
+	PlanFile  = "tfplan"
+)
 
 // MaxErrorBytes bounds the error text that the worker reports at its exit.
 const MaxErrorBytes = 8 << 10

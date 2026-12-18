@@ -53,15 +53,15 @@ type fakeWorker struct {
 	h WorkerHooks
 }
 
-func (w *fakeWorker) RunWorker(ctx context.Context, job WorkerJob) error {
+func (w *fakeWorker) RunWorker(ctx context.Context, job WorkerJob) (WorkerResult, error) {
 	w.f.mu.Lock()
 	w.f.args = append(w.f.args, job.Args[0])
 	step := w.f.step
 	w.f.mu.Unlock()
 	if step != nil {
-		return step(ctx, w, job)
+		return WorkerResult{}, step(ctx, w, job)
 	}
-	return w.standard(ctx, job)
+	return WorkerResult{}, w.standard(ctx, job)
 }
 
 // standard is the launcher's order: a claim check, a session, the command,

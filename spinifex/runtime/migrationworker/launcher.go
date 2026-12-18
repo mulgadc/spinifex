@@ -3,6 +3,8 @@ package migrationworker
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,6 +66,8 @@ type Job struct {
 	Revoke func(ctx context.Context, accessKeyIDs []string) error
 	// Line gets each output line of OpenTofu.
 	Line func(line string)
+	// PlanDigest is the sha256 of the plan file that an apply must run.
+	PlanDigest string
 }
 
 func (j *Job) validate() error {
@@ -106,15 +110,16 @@ func orDefault(v, d time.Duration) time.Duration {
 
 // Run runs the job's command in its worker unit and stops the unit. It returns
 // nil only when OpenTofu exited 0, the unit's cgroup is empty and every session
-// of the run is revoked. A failed revoke returns run.ErrRevokeFailed.
-func (l *Launcher) Run(ctx context.Context, job Job) error {
+// of the run is revoked. A failed revoke returns run.ErrRevokeFailed. The
+// result has a stop receipt only when the stop was proven.
+func (l *Launcher) Run(ctx context.Context, job Job) (run.WorkerResult, error) {
 	if err := job.validate(); err != nil {
-		return err
+		return run.WorkerResult{}, err
 	}
 	dir := filepath.Join(l.root(), job.RunID)
 	if err := l.prepare(dir, job); err != nil {
 		_ = os.RemoveAll(dir)
-		return err
+		return run.WorkerResult{}, err
 	}
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -123,7 +128,7 @@ func (l *Launcher) Run(ctx context.Context, job Job) error {
 	if err := r.listen(); err != nil {
 		r.closeListeners()
 		_ = os.RemoveAll(dir)
-		return err
+		return run.WorkerResult{}, err
 	}
 
 	var runErr error
@@ -139,7 +144,25 @@ func (l *Launcher) Run(ctx context.Context, job Job) error {
 		r.serve()
 		runErr = r.wait()
 	}
-	return errors.Join(runErr, r.stop())
+	keys, stopErr := r.stop()
+	return r.result(keys, stopErr), errors.Join(runErr, stopErr)
+}
+
+// result is what the run returned. The receipt counts and digests the
+// revoked keys but never holds them.
+func (r *runState) result(keys []string, stopErr error) run.WorkerResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	res := run.WorkerResult{Exit: r.exit, State: r.state, Lock: r.lock, PlanDigest: r.planDigest}
+	if stopErr != nil {
+		return res
+	}
+	sorted := slices.Clone(keys)
+	slices.Sort(sorted)
+	sum := sha256.Sum256([]byte(strings.Join(sorted, "\n")))
+	res.Stop = &run.QuiescentReceipt{RunID: r.job.RunID, ConnsJoined: true, UnitStopped: true, CgroupEmpty: true,
+		Revoked: len(keys), KeysDigest: hex.EncodeToString(sum[:]), StoppedAt: r.now().UnixMilli()}
+	return res
 }
 
 // prepare makes the run directory with the project and the CA. The worker
@@ -255,6 +278,10 @@ type runState struct {
 	exit      *int
 	exitErr   string
 	keys      []string
+	// The state, the lock file and the plan digest that the worker returned.
+	state      []byte
+	lock       []byte
+	planDigest string
 	conns     map[net.Conn]struct{}
 }
 
@@ -364,7 +391,7 @@ func (r *runState) wait() error {
 // stop refuses new requests, stops the unit, proves its cgroup empty and then
 // revokes every session issued to the run. It always revokes, even when a
 // process remains, but only a nil result is a clean stop.
-func (r *runState) stop() error {
+func (r *runState) stop() ([]string, error) {
 	r.mu.Lock()
 	r.stopping = true
 	conns := make([]net.Conn, 0, len(r.conns))
@@ -399,7 +426,7 @@ func (r *runState) stop() error {
 	if err := os.RemoveAll(r.dir); err != nil {
 		slog.Warn("migration worker: remove the run directory", "runId", r.job.RunID, "err", err)
 	}
-	return errors.Join(errs...)
+	return keys, errors.Join(errs...)
 }
 
 func (r *runState) cgroup() string {
@@ -485,17 +512,33 @@ func (r *runState) serveCtl(c net.Conn) {
 	sc.Buffer(make([]byte, 64<<10), maxMessage)
 	_ = c.SetReadDeadline(time.Now().Add(ioTimeout))
 	var hello Hello
-	if !sc.Scan() || json.Unmarshal(sc.Bytes(), &hello) != nil || hello.Version != Version || hello.RunID != r.job.RunID {
+	if !sc.Scan() || json.Unmarshal(sc.Bytes(), &hello) != nil || hello.Version != CtlVersion || hello.RunID != r.job.RunID {
 		r.refused(CtlSocket, errors.New("a bad hello"))
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	if err := writeJSON(c, Request{Version: Version, Args: r.job.Args, Region: r.job.Region}); err != nil {
+	req := Request{Version: CtlVersion, Args: r.job.Args, Region: r.job.Region, PlanDigest: r.job.PlanDigest}
+	if err := writeJSON(c, req); err != nil {
 		return
 	}
+	var st stateReader
 	for sc.Scan() {
 		var ev Event
 		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			continue
+		}
+		if ev.StateChunk != nil {
+			st.chunk(ev.StateChunk)
+			continue
+		}
+		if ev.StateEnd != nil {
+			if state, lock, plan, err := st.end(ev.StateEnd); err != nil {
+				slog.Warn("migration worker: state dropped", "runId", r.job.RunID, "err", err)
+			} else {
+				r.mu.Lock()
+				r.state, r.lock, r.planDigest = state, lock, plan
+				r.mu.Unlock()
+			}
 			continue
 		}
 		if ev.Exit != nil {
@@ -619,6 +662,63 @@ func (r *runState) serveNet(c net.Conn) {
 		_ = up.Close()
 	}()
 	_, _ = io.Copy(c, up)
+}
+
+// stateReader collects the state chunks of one command. Any bad chunk drops
+// the whole state.
+type stateReader struct {
+	buf    []byte
+	bad    error
+	closed bool
+}
+
+func (s *stateReader) chunk(b []byte) {
+	switch {
+	case s.bad != nil:
+	case s.closed:
+		s.bad = errors.New("a state chunk after the state end")
+	case len(b) > MaxStateChunk:
+		s.bad = fmt.Errorf("a state chunk of %d bytes, more than %d", len(b), MaxStateChunk)
+	case len(s.buf)+len(b) > run.MaxStateBytes:
+		s.bad, s.buf = fmt.Errorf("a state of more than %d bytes", run.MaxStateBytes), nil
+	default:
+		s.buf = append(s.buf, b...)
+	}
+}
+
+// end checks the chunks against their end and returns the state, the lock
+// file and the plan digest. A state of zero bytes is no state.
+func (s *stateReader) end(e *StateEnd) ([]byte, []byte, string, error) {
+	if s.closed {
+		return nil, nil, "", errors.New("a second state end")
+	}
+	s.closed = true
+	sum := sha256.Sum256(s.buf)
+	switch {
+	case s.bad != nil:
+		return nil, nil, "", s.bad
+	case e.Size != int64(len(s.buf)):
+		return nil, nil, "", fmt.Errorf("the state has %d bytes, but its end says %d", len(s.buf), e.Size)
+	case e.SHA256 != hex.EncodeToString(sum[:]):
+		return nil, nil, "", errors.New("the state digest does not match its end")
+	case len(e.Lock) > run.MaxLockBytes:
+		return nil, nil, "", fmt.Errorf("a lock file of more than %d bytes", run.MaxLockBytes)
+	case e.PlanDigest != "" && !validHex64(e.PlanDigest):
+		return nil, nil, "", errors.New("a bad plan digest")
+	}
+	state := s.buf
+	if len(state) == 0 {
+		state = nil
+	}
+	return state, e.Lock, e.PlanDigest, nil
+}
+
+func validHex64(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil && strings.ToLower(s) == s
 }
 
 func (r *runState) refused(socket string, err error) {

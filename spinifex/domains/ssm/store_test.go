@@ -88,8 +88,8 @@ func TestPutAndGet(t *testing.T) {
 
 	// One history and one version record, both under the account and Region so
 	// a listing can scope by prefix.
-	assert.Equal(t, []string{"p.111122223333.ap-southeast-2." + encodeName("/app/db/host")}, f.keys(t, "p."))
-	assert.Len(t, f.keys(t, "v.111122223333.ap-southeast-2."+encodeName("/app/db/host")+"."), 1)
+	assert.Equal(t, []string{"p.111122223333.ap-southeast-2." + segmentedName("/app/db/host")}, f.keys(t, "p."))
+	assert.Len(t, f.keys(t, "v.111122223333.ap-southeast-2."+segmentedName("/app/db/host")+"."), 1)
 
 	got, err := f.get("/app/db/host", Selector{})
 	require.NoError(t, err)
@@ -407,4 +407,49 @@ func TestSameNameInTwoRegionsIsTwoParameters(t *testing.T) {
 	got, err = f.get("/app/db", Selector{})
 	require.NoError(t, err)
 	assert.Equal(t, "sydney", got.Value)
+}
+
+// The segmented key layout gives each level of a name its own key token, so a
+// path read is a NATS filter over the levels.
+func TestSegmentedKeys(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "/app/prod/db", "v")
+	assert.Equal(t, []string{"p.111122223333.ap-southeast-2.YXBw.cHJvZA.ZGI"}, f.keys(t, "p."))
+}
+
+func TestListPath(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	for _, name := range []string{"/app", "/app/db", "/app/v1.2", "/app/prod/db", "/other/x", "root"} {
+		f.put(t, name, name)
+	}
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: "us-east-1", Name: "/app/db", Type: "String", Value: "elsewhere"})
+	require.NoError(t, err)
+
+	names := func(path string, recursive bool) []string {
+		got, err := f.store.ListPath(ctx, acct, region, path, recursive)
+		require.NoError(t, err)
+		var out []string
+		for _, p := range got {
+			out = append(out, p.Name)
+		}
+		slices.Sort(out)
+		return out
+	}
+	assert.Equal(t, []string{"/app/db", "/app/v1.2"}, names("/app", false), "a dot in a name is not a level")
+	assert.Equal(t, []string{"/app/db", "/app/prod/db", "/app/v1.2"}, names("/app", true))
+	assert.Equal(t, []string{"/app/db", "/app/prod/db", "/app/v1.2"}, names("/app/", true))
+	assert.Equal(t, []string{"/app", "root"}, names("/", false))
+	assert.Len(t, names("/", true), 6)
+	assert.Empty(t, names("/missing", true))
+}
+
+// An empty level is encoded as "=", because NATS refuses an empty key token.
+func TestEmptyLevelInName(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "/a//b", "v")
+	got, err := f.get("/a//b", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, "v", got.Value)
+	assert.Equal(t, []string{"p.111122223333.ap-southeast-2.YQ.=.Yg"}, f.keys(t, "p."))
 }

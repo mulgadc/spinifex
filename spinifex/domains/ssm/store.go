@@ -227,15 +227,41 @@ func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	return &Store{histories: kvstore.On[history](b), versions: kvstore.On[Parameter](b)}, nil
 }
 
-// encodeName makes a parameter name a single KV key token. SSM names may hold
-// dots, which NATS reads as token separators, and repeated dots, which it
-// refuses. The leading slash is dropped first, because SSM treats /TestParam1
+// segmentedName encodes a parameter name in the segmented key layout: one KV
+// key token for each level of the name's hierarchy, so /app/prod/db becomes
+// YXBw.cHJvZA.ZGI. NATS splits keys into tokens at each dot and filters them
+// with * for one token and > for any number at the end, so a path read such
+// as GetParametersByPath is a server-side filter (see pathFilter) rather than
+// a scan of every parameter.
+//
+// Each segment is base64url-encoded, because SSM names may hold dots, which
+// would otherwise make false levels, and an empty segment, as in /a//b,
+// becomes "=", which base64url never produces, because NATS refuses an empty
+// token. The leading slash is dropped first, because SSM treats /TestParam1
 // and TestParam1 as one parameter; CheckName refuses a name in a hierarchy
 // without one, so no two other names meet.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
-func encodeName(name string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(strings.TrimPrefix(name, "/")))
+func segmentedName(name string) string {
+	segments := strings.Split(strings.TrimPrefix(name, "/"), "/")
+	for i, s := range segments {
+		segments[i] = cmp.Or(base64.RawURLEncoding.EncodeToString([]byte(s)), "=")
+	}
+	return strings.Join(segments, ".")
+}
+
+// pathFilter returns the NATS filter matching the histories under path: its
+// direct children, or with recursive every descendant. A path of / selects
+// the root.
+func pathFilter(account, region, path string, recursive bool) string {
+	prefix := historyPrefix(account, region)
+	if path = strings.Trim(path, "/"); path != "" {
+		prefix += segmentedName(path) + "."
+	}
+	if recursive {
+		return prefix + ">"
+	}
+	return prefix + "*"
 }
 
 // historyPrefix returns the key prefix under which an account's histories
@@ -257,11 +283,11 @@ func historyPrefix(account, region string) string {
 }
 
 func historyKey(account, region, name string) string {
-	return historyPrefix(account, region) + encodeName(name)
+	return historyPrefix(account, region) + segmentedName(name)
 }
 
 func versionKey(account, region, name, id string) string {
-	return "v." + account + "." + region + "." + encodeName(name) + "." + id
+	return "v." + account + "." + region + "." + segmentedName(name) + "." + id
 }
 
 func (s *Store) now() time.Time {
@@ -441,15 +467,26 @@ func (s *Store) History(ctx context.Context, account, region, name string) ([]Pa
 }
 
 // List returns the latest version of every parameter the account holds in
-// region. It reads replicas, not the leader, so it may briefly lag a write;
-// filtering by path is the caller's.
+// region.
 func (s *Store) List(ctx context.Context, account, region string) ([]Parameter, error) {
-	histories, err := s.histories.List(ctx, historyPrefix(account, region))
+	return s.ListPath(ctx, account, region, "/", true)
+}
+
+// ListPath returns the latest version of each parameter under path, as
+// GetParametersByPath does: the path's direct children, or with recursive
+// every descendant. The segmented key layout lets NATS select the histories,
+// so only the parameters under path are read. Version records are read from
+// replicas, not the leader, so a listing may briefly lag a write.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParametersByPath.html.
+func (s *Store) ListPath(ctx context.Context, account, region, path string, recursive bool) ([]Parameter, error) {
+	items, _, err := s.histories.Snapshot(ctx, pathFilter(account, region, path, recursive))
 	if err != nil {
 		return nil, storeErr(err)
 	}
-	out := make([]Parameter, 0, len(histories))
-	for _, h := range histories {
+	out := make([]Parameter, 0, len(items))
+	for _, item := range items {
+		h := item.Value
 		ref, ok := h.find(Selector{})
 		if !ok {
 			continue

@@ -671,6 +671,7 @@ var (
 	ErrorSSMInternalServerError                = "InternalServerError"
 	ErrorSSMTooManyTagsError                   = "TooManyTagsError"
 	ErrorSSMInvalidResourceID                  = "InvalidResourceId"
+	ErrorSSMInvalidKeyID                       = "InvalidKeyId"
 )
 
 // ResolveErrorCode returns the first registered AWS error code in err's unwrap tree.
@@ -1509,6 +1510,7 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorSSMInternalServerError:                {HTTPCode: 500, Message: "An error occurred on the server side."},
 	ErrorSSMTooManyTagsError:                   {HTTPCode: 400, Message: "The Targets parameter includes too many tags. Remove one or more tags and try the command again."},
 	ErrorSSMInvalidResourceID:                  {HTTPCode: 400, Message: "The resource ID isn't valid. Verify that you entered the correct ID and try again."},
+	ErrorSSMInvalidKeyID:                       {HTTPCode: 400, Message: "The query key ID isn't valid."},
 
 	// Route 53.
 	ErrorNoSuchHostedZone:          {HTTPCode: 404, Message: "No hosted zone exists with the ID that you specified."},

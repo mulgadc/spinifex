@@ -669,6 +669,8 @@ var (
 	ErrorSSMInvalidAllowedPatternException     = "InvalidAllowedPatternException"
 	ErrorSSMTooManyUpdates                     = "TooManyUpdates"
 	ErrorSSMInternalServerError                = "InternalServerError"
+	ErrorSSMTooManyTagsError                   = "TooManyTagsError"
+	ErrorSSMInvalidResourceID                  = "InvalidResourceId"
 )
 
 // ResolveErrorCode returns the first registered AWS error code in err's unwrap tree.
@@ -1505,6 +1507,8 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorSSMInvalidAllowedPatternException:     {HTTPCode: 400, Message: "The request doesn't meet the regular expression requirement."},
 	ErrorSSMTooManyUpdates:                     {HTTPCode: 400, Message: "There are concurrent updates for a resource that supports one update at a time."},
 	ErrorSSMInternalServerError:                {HTTPCode: 500, Message: "An error occurred on the server side."},
+	ErrorSSMTooManyTagsError:                   {HTTPCode: 400, Message: "The Targets parameter includes too many tags. Remove one or more tags and try the command again."},
+	ErrorSSMInvalidResourceID:                  {HTTPCode: 400, Message: "The resource ID isn't valid. Verify that you entered the correct ID and try again."},
 
 	// Route 53.
 	ErrorNoSuchHostedZone:          {HTTPCode: 404, Message: "No hosted zone exists with the ID that you specified."},

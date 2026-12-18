@@ -257,9 +257,11 @@ type Config struct {
 	Host string `json:"Host" mapstructure:"host"` // Unique hostname or IP of this node
 	// AdvertiseIP is the off-host dial target. Empty falls back to Host for backward compat.
 	AdvertiseIP string `json:"AdvertiseIP" mapstructure:"advertise"`
+
 	// BindIP is the cluster-plane address peers dial for node-to-node traffic.
 	// Empty in a config written before the key existed.
-	BindIP      string `json:"BindIP,omitempty" mapstructure:"bind"`
+	BindIP string `json:"BindIP,omitempty" mapstructure:"bind"`
+
 	Region      string `json:"Region" mapstructure:"region"`
 	AZ          string `json:"AZ" mapstructure:"az"`
 	// AZShortCode overrides the Region's AZ ID prefix (the apse2 in apse2-az1). Empty uses AWS's table or the derived code.

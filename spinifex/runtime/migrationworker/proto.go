@@ -6,8 +6,9 @@ package migrationworker
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"slices"
 	"time"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 )
 
 const (
@@ -52,8 +53,8 @@ const (
 
 // Limits on what a run hands to the worker.
 const (
-	MaxProjectFiles = 1024
-	MaxProjectBytes = 64 << 20
+	MaxProjectFiles = run.WorkerMaxFiles
+	MaxProjectBytes = run.WorkerMaxBytes
 )
 
 // Hello is the worker's first message on the control socket.
@@ -95,22 +96,8 @@ type CredentialReply struct {
 	Error           string `json:"Error,omitempty"`
 }
 
-// commands are the only OpenTofu commands a worker runs, with their fixed flags.
-var commands = [][]string{
-	{"init", "-input=false", "-no-color", "-json"},
-	{"plan", "-input=false", "-no-color", "-json", "-out=tfplan"},
-	{"apply", "-input=false", "-no-color", "-json", "tfplan"},
-}
-
 // ValidArgs reports whether args is one of the fixed OpenTofu commands.
-func ValidArgs(args []string) bool {
-	for _, c := range commands {
-		if slices.Equal(c, args) {
-			return true
-		}
-	}
-	return false
-}
+func ValidArgs(args []string) bool { return run.ValidWorkerArgs(args) }
 
 // ValidRunID reports whether id is 16 lowercase hexadecimal characters.
 func ValidRunID(id string) bool {

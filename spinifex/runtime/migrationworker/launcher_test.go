@@ -38,6 +38,8 @@ type fakeHost struct {
 	worker func(dir string)
 	// keepPopulated leaves a process in the cgroup after the stop.
 	keepPopulated bool
+	// procs is the cgroup.procs of each start. Empty means this process.
+	procs string
 	dir           string
 
 	mu      sync.Mutex
@@ -55,7 +57,6 @@ func newFakeHost(t *testing.T, root string) *fakeHost {
 	cg := t.TempDir()
 	h := &fakeHost{SystemHost: mw.SystemHost{CgroupRoot: cg}, t: t, dir: filepath.Join(root, testRunID),
 		unit: mw.Unit{UID: os.Getuid(), MainPID: os.Getpid(), ControlGroup: testCgroup, ActiveState: "active"}}
-	h.writeCgroup(strconv.Itoa(os.Getpid())+"\n", "populated 1\n")
 	return h
 }
 
@@ -80,6 +81,11 @@ func (h *fakeHost) log() []string {
 
 func (h *fakeHost) Start(_ context.Context, id string) error {
 	h.record("start " + id)
+	procs := h.procs
+	if procs == "" {
+		procs = strconv.Itoa(os.Getpid()) + "\n"
+	}
+	h.writeCgroup(procs, "populated 1\n")
 	h.mu.Lock()
 	h.started++
 	h.mu.Unlock()
@@ -387,9 +393,7 @@ func TestRunRefusesAPeerOutsideTheUnit(t *testing.T) {
 			if tc.unit != nil {
 				tc.unit(&h.unit)
 			}
-			if tc.procs != "" {
-				h.writeCgroup(tc.procs, "populated 1\n")
-			}
+			h.procs = tc.procs
 			iss := &issuer{}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()

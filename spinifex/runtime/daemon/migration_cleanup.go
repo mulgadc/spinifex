@@ -2,10 +2,12 @@ package daemon
 
 import (
 	"log/slog"
+	"path/filepath"
 	"time"
 
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
@@ -34,7 +36,11 @@ func (d *Daemon) startMigrationCleanup() {
 		Roster: capability.Roster{Gateways: d.clusterConfig.NodesRunning("awsgw"), Daemons: d.clusterConfig.NodesRunning("daemon")},
 		Objects: objectstore.NewS3ObjectStoreFromConfig(netaddr.DialTarget(d.config.Predastore.Host),
 			d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey),
-		Bucket: d.config.Predastore.Bucket,
+		Bucket:         d.config.Predastore.Bucket,
+		DaemonWorkDirs: &run.DaemonWorkDirs{Clean: d.migrationWorkers().Clean},
+	}
+	if d.config.BaseDir != "" {
+		cfg.DaemonWorkDirs.Root = filepath.Join(d.config.BaseDir, "migration-apply")
 	}
 	d.shutdownWg.Go(func() {
 		migrationcleanup.Run(d.ctx, cfg, migrationCleanupRetry, func(c *migrationcleanup.Cleanup) {

@@ -206,3 +206,80 @@ func TestStartRefusesAnIncompleteConfig(t *testing.T) {
 		assert.Error(t, err, name)
 	}
 }
+
+func cfgKV(t *testing.T, cfg Config) jetstream.KeyValue {
+	t.Helper()
+	kv, err := connect.OpenBucket(t.Context(), cfg.JS)
+	require.NoError(t, err)
+	return kv
+}
+
+// retireHost is a gateway on node-1 that serves its job directory and holds
+// the seal of op-1 at fence 1, as the host of a retirement sees it.
+func retireHost(t *testing.T, c *cluster) (Config, string) {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, testAccount, "mig-1"), 0o700))
+	cfg := c.config(migrationv1.RoleGateway, "")
+	kv, err := connect.OpenBucket(t.Context(), cfg.JS)
+	require.NoError(t, err)
+	sealer := NewSealer(cfg.NC, cfg.JS, kv, cfg.Roster)
+	sealer.Accounts = terminating{operationID: "op-1"}
+	cfg.WorkDirOwner = &run.Service{NodeID: "node-1", Seals: sealer, Config: run.Config{WorkDir: dir}}
+	cl, err := Start(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(cl.Stop)
+	mark, err := json.Marshal(accounttermination.Mark{AccountID: testAccount, OperationID: "op-1", Fence: 1})
+	require.NoError(t, err)
+	for _, key := range []string{accounttermination.ObligationKey(testAccount), accounttermination.SealKey(testAccount)} {
+		_, err = cl.KV.Put(t.Context(), key, mark)
+		require.NoError(t, err)
+	}
+	cfg.Roster = capability.Roster{Gateways: []string{"node-1"}, Daemons: []string{"old-1"}}
+	return cfg, dir
+}
+
+// With daemon apply off, a daemon of an earlier build that serves no daemon
+// route does not hold the retirement of the gateway directories.
+func TestAnOldDaemonDoesNotHoldARetirementWhileDaemonApplyIsOff(t *testing.T) {
+	c := newCluster(t)
+	cfg, dir := retireHost(t, c)
+	w := workDirOwners(cfg)
+	assert.Nil(t, w.Daemons)
+	require.NoError(t, w.RetireWorkDir(t.Context(), testAccount, "op-1", 1))
+	assert.NoDirExists(t, filepath.Join(dir, testAccount))
+}
+
+// With daemon apply on, a daemon that does not answer holds the retirement,
+// and a started daemon cleans its run state before its directory goes.
+func TestAMissingDaemonHoldsARetirementWhileDaemonApplyIsOn(t *testing.T) {
+	c := newCluster(t)
+	cfg, dir := retireHost(t, c)
+	cfg.DaemonApply = true
+	err := workDirOwners(cfg).RetireWorkDir(t.Context(), testAccount, "op-1", 1)
+	require.ErrorIs(t, err, participant.ErrWorkDirUnanswered)
+	assert.Contains(t, err.Error(), "daemon old-1")
+
+	root := t.TempDir()
+	const runID = "0123456789abcdef"
+	runs := filepath.Join(root, testAccount, "mig-1", "runs")
+	require.NoError(t, os.MkdirAll(runs, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(runs, runID), nil, 0o600))
+	cleaned := make(chan string, 1)
+	dcfg := c.config(migrationv1.RoleDaemon, "")
+	dcfg.Node = "node-2"
+	sealer := NewSealer(dcfg.NC, dcfg.JS, cfgKV(t, dcfg), dcfg.Roster)
+	sealer.Accounts = terminating{operationID: "op-1"}
+	dcfg.DaemonWorkDirs = &run.DaemonWorkDirs{Root: root, Seals: sealer,
+		Clean: func(_ context.Context, id string) error { cleaned <- id; return nil }}
+	ctx, cancel := context.WithCancel(t.Context())
+	dl, err := Start(ctx, dcfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { cancel(); dl.Stop() })
+
+	cfg.Roster.Daemons = []string{"node-2"}
+	require.NoError(t, workDirOwners(cfg).RetireWorkDir(t.Context(), testAccount, "op-1", 1))
+	assert.Equal(t, runID, <-cleaned)
+	assert.NoDirExists(t, filepath.Join(root, testAccount))
+	assert.NoDirExists(t, filepath.Join(dir, testAccount))
+}

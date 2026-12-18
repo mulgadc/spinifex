@@ -29,7 +29,7 @@ const (
 	workDirGrace       = 150 * time.Millisecond
 )
 
-// A gateway's answer bounds stay below the requester's waits, so a slow
+// An owner's answer bounds stay below the requester's waits, so a slow
 // answer arrives as a failure and not as silence.
 const (
 	workDirPresentAnswer = 2 * time.Second
@@ -40,11 +40,13 @@ const (
 // answer from each owner.
 var ErrWorkDirUnanswered = errors.New("a work-directory owner did not answer")
 
-// WorkDirs asks each configured gateway about the account's OpenTofu work
-// directory. Gateways are the only processes that write one.
+// WorkDirs asks each configured gateway, and each daemon when daemons run
+// applies, about the account's OpenTofu work directory. Nil Daemons asks no
+// daemon, so a daemon of an earlier build cannot hold a retirement.
 type WorkDirs struct {
 	NC       *nats.Conn
 	Gateways []string
+	Daemons  []string
 	// Wait, RetireWait and Grace bound each fan-out. Zero uses the defaults.
 	Wait       time.Duration
 	RetireWait time.Duration
@@ -53,7 +55,7 @@ type WorkDirs struct {
 
 var _ run.WorkDirOwners = (*WorkDirs)(nil)
 
-// WorkDirPresent is true when any gateway holds the directory. A gateway
+// WorkDirPresent is true when any owner holds the directory. An owner
 // that does not answer, or cannot read its directory, is an error.
 func (w *WorkDirs) WorkDirPresent(ctx context.Context, accountID string) (bool, error) {
 	replies, err := w.fanOut(ctx, migrationv1.WorkDirActionPresent, migrationv1.WorkDirRequest{AccountID: accountID}, cmp.Or(w.Wait, workDirPresentWait))
@@ -67,14 +69,14 @@ func (w *WorkDirs) WorkDirPresent(ctx context.Context, accountID string) (bool, 
 			present = true
 		case migrationv1.WorkDirAbsent:
 		default:
-			return false, fmt.Errorf("%w: gateway %s cannot read its work directory", ErrWorkDirUnanswered, r.Node)
+			return false, fmt.Errorf("%w: %s %s cannot read its work directory", ErrWorkDirUnanswered, r.Role, r.Node)
 		}
 	}
 	return present, nil
 }
 
-// RetireWorkDir asks every gateway to remove the directory, each proving the
-// operation and fence first. A lost authority on any gateway is
+// RetireWorkDir asks every owner to remove the directory, each proving the
+// operation and fence first. A lost authority on any owner is
 // accounttermination.ErrUnknown, which ends the retirement pass.
 func (w *WorkDirs) RetireWorkDir(ctx context.Context, accountID, operationID string, fence uint64) error {
 	req := migrationv1.WorkDirRequest{AccountID: accountID, OperationID: operationID, Fence: fence}
@@ -87,15 +89,15 @@ func (w *WorkDirs) RetireWorkDir(ctx context.Context, accountID, operationID str
 		switch {
 		case r.State == migrationv1.WorkDirAbsent:
 		case r.Reason == migrationv1.WorkDirReasonAuthorityLost:
-			return fmt.Errorf("%w: gateway %s refused the retirement", accounttermination.ErrUnknown, r.Node)
+			return fmt.Errorf("%w: %s %s refused the retirement", accounttermination.ErrUnknown, r.Role, r.Node)
 		default:
-			failed = fmt.Errorf("gateway %s did not retire the work directory", r.Node)
+			failed = fmt.Errorf("%s %s did not retire the work directory", r.Role, r.Node)
 		}
 	}
 	return failed
 }
 
-// fanOut asks every gateway in parallel and returns one checked reply each.
+// fanOut asks every owner in parallel and returns one checked reply each.
 func (w *WorkDirs) fanOut(ctx context.Context, action string, req migrationv1.WorkDirRequest, wait time.Duration) ([]migrationv1.WorkDirReply, error) {
 	if w.NC == nil || len(w.Gateways) == 0 {
 		return nil, fmt.Errorf("%w: the gateway roster is unknown", ErrWorkDirUnanswered)
@@ -106,14 +108,21 @@ func (w *WorkDirs) fanOut(ctx context.Context, action string, req migrationv1.Wo
 	if wait <= 0 {
 		return nil, fmt.Errorf("%w: no time is left", ErrWorkDirUnanswered)
 	}
-	nodes := slices.Sorted(slices.Values(w.Gateways))
-	replies := make([]migrationv1.WorkDirReply, len(nodes))
-	errs := make([]error, len(nodes))
+	type owner struct{ role, node string }
+	var owners []owner
+	for _, n := range slices.Sorted(slices.Values(w.Gateways)) {
+		owners = append(owners, owner{migrationv1.RoleGateway, n})
+	}
+	for _, n := range slices.Sorted(slices.Values(w.Daemons)) {
+		owners = append(owners, owner{migrationv1.RoleDaemon, n})
+	}
+	replies := make([]migrationv1.WorkDirReply, len(owners))
+	errs := make([]error, len(owners))
 	var wg sync.WaitGroup
-	for i, node := range nodes {
+	for i, o := range owners {
 		wg.Go(func() {
 			r := req
-			r.Node, r.Role, r.CorrelationRef = node, migrationv1.RoleGateway, correlationRef()
+			r.Node, r.Role, r.CorrelationRef = o.node, o.role, correlationRef()
 			replies[i], errs[i] = w.ask(ctx, action, r, wait)
 		})
 	}
@@ -129,7 +138,7 @@ func (w *WorkDirs) fanOut(ctx context.Context, action string, req migrationv1.Wo
 func (w *WorkDirs) ask(ctx context.Context, action string, req migrationv1.WorkDirRequest, wait time.Duration) (migrationv1.WorkDirReply, error) {
 	var reply migrationv1.WorkDirReply
 	fail := func(why string) (migrationv1.WorkDirReply, error) {
-		return reply, fmt.Errorf("%w: gateway %s: %s", ErrWorkDirUnanswered, req.Node, why)
+		return reply, fmt.Errorf("%w: %s %s: %s", ErrWorkDirUnanswered, req.Role, req.Node, why)
 	}
 	if !migrationv1.ValidCapabilityNode(req.Node) {
 		return fail("invalid node ID")

@@ -1,0 +1,260 @@
+// Package awsapi is the public SSM Parameter Store adapter: AWS JSON 1.1,
+// served under the ssm signing service. It parses and validates each request,
+// authorizes it on the parameter ARN, then runs the parameter store.
+package awsapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"maps"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/mulgadc/bluebottle/pkg/sigv4"
+	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/envelope"
+)
+
+// ServiceName is the SigV4 credential-scope service SSM clients sign for.
+const ServiceName = "ssm"
+
+// TargetPrefix is the X-Amz-Target prefix of every SSM JSON 1.1 operation.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html.
+const TargetPrefix = "AmazonSSM."
+
+// Operation names the registration dispatches.
+const (
+	OpPutParameter = "PutParameter"
+	OpGetParameter = "GetParameter"
+)
+
+// Parameters is the parameter store capability the actions run against.
+type Parameters interface {
+	Put(ctx context.Context, req ssm.PutRequest) (ssm.Parameter, error)
+	Get(ctx context.Context, account, region, name string, sel ssm.Selector) (ssm.Parameter, error)
+	Decrypt(account, region string, p ssm.Parameter) (ssm.Parameter, error)
+}
+
+var _ Parameters = (*ssm.Store)(nil)
+
+// Deps are the capabilities the adapter dispatches to. A nil Parameters
+// answers every valid, authorized request with InternalServerError.
+type Deps struct {
+	Parameters Parameters
+}
+
+type handler func(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error
+
+var operations = map[string]handler{
+	OpPutParameter: putParameter,
+	OpGetParameter: getParameter,
+}
+
+// OperationNames lists every operation the registration dispatches, sorted.
+func OperationNames() []string {
+	return slices.Sorted(maps.Keys(operations))
+}
+
+// modelErrorCodes are the codes the SSM model defines, sent unchanged as the
+// error type rather than given the Exception suffix framework errors take.
+var modelErrorCodes = []string{
+	awserrors.ErrorSSMParameterNotFound,
+	awserrors.ErrorSSMParameterAlreadyExists,
+	awserrors.ErrorSSMParameterVersionNotFound,
+	awserrors.ErrorSSMParameterMaxVersionLimitExceeded,
+	awserrors.ErrorSSMParameterVersionLabelLimitExceeded,
+	awserrors.ErrorSSMParameterPatternMismatchException,
+	awserrors.ErrorSSMHierarchyLevelLimitExceeded,
+	awserrors.ErrorSSMHierarchyTypeMismatch,
+	awserrors.ErrorSSMInvalidAllowedPatternException,
+	awserrors.ErrorSSMTooManyUpdates,
+	awserrors.ErrorSSMInternalServerError,
+	awserrors.ErrorSSMTooManyTagsError,
+	awserrors.ErrorSSMInvalidResourceID,
+	awserrors.ErrorSSMInvalidKeyID,
+}
+
+// NewRegistration returns the public SSM JSON 1.1 registration.
+func NewRegistration(deps Deps) dispatch.Registration {
+	return dispatch.Registration{
+		Service:           ServiceName,
+		ResolveAction:     resolveAction,
+		Dispatch:          deps.dispatch,
+		Errors:            dispatch.ErrorEnvelopeJSON,
+		InternalErrorCode: awserrors.ErrorSSMInternalServerError,
+		ModelErrorCodes:   modelErrorCodes,
+		Inventory:         dispatch.Inventory{Registered: OperationNames()},
+	}
+}
+
+// resolveAction accepts only "AmazonSSM.<Operation>".
+func resolveAction(r *http.Request) string {
+	op, ok := strings.CutPrefix(r.Header.Get("X-Amz-Target"), TargetPrefix)
+	if !ok || strings.Contains(op, ".") {
+		return ""
+	}
+	return op
+}
+
+func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
+	r := inv.Request
+	h, ok := operations[resolveAction(r)]
+	if !ok {
+		return errors.New(awserrors.ErrorUnknownOperationException)
+	}
+	if inv.AccountID == "" || inv.Region == "" {
+		slog.ErrorContext(r.Context(), "SSM dispatch: no account or region in the invocation")
+		return errors.New(awserrors.ErrorSSMInternalServerError)
+	}
+	if d.Parameters == nil {
+		return errors.New(awserrors.ErrorSSMInternalServerError)
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, sigv4.MaxPayloadLen+1))
+	if err != nil {
+		return errors.New(awserrors.ErrorSerializationException)
+	}
+	if int64(len(body)) > sigv4.MaxPayloadLen {
+		return errors.New(awserrors.ErrorRequestEntityTooLarge)
+	}
+	return h(d, w, inv, body)
+}
+
+// decode reads exactly one JSON object into v: null, any other value, or
+// anything but whitespace after the object is a SerializationException.
+// Unknown members are ignored, provisionally until compared against AWS.
+func decode(body []byte, v any) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		trimmed = []byte("{}")
+	}
+	if trimmed[0] != '{' {
+		return errors.New(awserrors.ErrorSerializationException)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(v); err != nil {
+		return errors.New(awserrors.ErrorSerializationException)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New(awserrors.ErrorSerializationException)
+	}
+	return nil
+}
+
+// authorize reports a denial as AccessDeniedException, bare provisionally
+// until the message AWS sends is characterised.
+func authorize(inv dispatch.Invocation, action, resource string) error {
+	err := inv.Authorize(ServiceName, action, []string{resource}, nil)
+	if err == nil {
+		return nil
+	}
+	if code, ok := awserrors.ResolveErrorCode(err); ok && code == awserrors.ErrorAccessDenied {
+		return errors.New(awserrors.ErrorAccessDeniedException)
+	}
+	return err
+}
+
+func parameterARN(inv dispatch.Invocation, name string) string {
+	return arn.FormatSSMParameter(inv.Region, inv.AccountID, name)
+}
+
+// storeError maps a parameter store or name error to its SSM wire code. The
+// codes for ErrParameterTypeRequired, ErrInvalidName and ErrNameHasSpaces,
+// and the messages sent with the codes AWS documents without one, are
+// provisional until characterised against AWS.
+func storeError(err error) error {
+	if ve, ok := errors.AsType[*ssm.ValidationError](err); ok {
+		return validation(ve.Error())
+	}
+	switch {
+	case errors.Is(err, ssm.ErrParameterNotFound):
+		return errors.New(awserrors.ErrorSSMParameterNotFound)
+	case errors.Is(err, ssm.ErrParameterAlreadyExists):
+		return errors.New(awserrors.ErrorSSMParameterAlreadyExists)
+	case errors.Is(err, ssm.ErrParameterVersionNotFound):
+		return errors.New(awserrors.ErrorSSMParameterVersionNotFound)
+	case errors.Is(err, ssm.ErrParameterMaxVersionLimitExceeded):
+		return errors.New(awserrors.ErrorSSMParameterMaxVersionLimitExceeded)
+	case errors.Is(err, ssm.ErrParameterVersionLabelLimitExceeded):
+		return errors.New(awserrors.ErrorSSMParameterVersionLabelLimitExceeded)
+	case errors.Is(err, ssm.ErrHierarchyTypeMismatch):
+		return errors.New(awserrors.ErrorSSMHierarchyTypeMismatch)
+	case errors.Is(err, ssm.ErrInvalidAllowedPattern):
+		return errors.New(awserrors.ErrorSSMInvalidAllowedPatternException)
+	case errors.Is(err, ssm.ErrTooManyTags):
+		return validation(ssm.TooManyTagsOnPutMessage)
+	case errors.Is(err, ssm.ErrTagsWithOverwrite):
+		return validation(ssm.TagsWithOverwriteMessage)
+	case errors.Is(err, ssm.ErrKeyIDWithoutSecureString):
+		return validation(ssm.KeyIDWithoutSecureStringMessage)
+	case errors.Is(err, ssm.ErrParameterTypeRequired), errors.Is(err, ssm.ErrNameHasSpaces):
+		return errors.New(awserrors.ErrorValidationException)
+	case errors.Is(err, ssm.ErrInvalidName):
+		return errors.New(awserrors.ErrorSSMParameterPatternMismatchException)
+	case errors.Is(err, ssm.ErrHierarchyLevelLimitExceeded):
+		return errors.New(awserrors.ErrorSSMHierarchyLevelLimitExceeded)
+	case errors.Is(err, ssm.ErrTooManyUpdates):
+		return errors.New(awserrors.ErrorSSMTooManyUpdates)
+	}
+	return errors.New(awserrors.ErrorSSMInternalServerError)
+}
+
+func validation(message string) error {
+	return awserrors.Errorf(awserrors.ErrorValidationException, "%s", message)
+}
+
+// lengthViolations appends the violations of a string member's length
+// constraint, counted in characters.
+func lengthViolations(vs []ssm.Violation, value, location string, minLen, maxLen int) []ssm.Violation {
+	switch n := utf8.RuneCountInString(value); {
+	case n < minLen:
+		return append(vs, ssm.Violation{Value: value, Location: location, Constraint: "have length greater than or equal to " + strconv.Itoa(minLen)})
+	case n > maxLen:
+		return append(vs, ssm.Violation{Value: value, Location: location, Constraint: "have length less than or equal to " + strconv.Itoa(maxLen)})
+	}
+	return vs
+}
+
+// enumViolations appends a violation when value, if given, is not one of
+// allowed. The wording and the order the set is listed in are provisional
+// until characterised against AWS.
+func enumViolations(vs []ssm.Violation, value, location string, allowed ...string) []ssm.Violation {
+	if value == "" || slices.Contains(allowed, value) {
+		return vs
+	}
+	return append(vs, ssm.Violation{Value: value, Location: location, Constraint: "satisfy enum value set: [" + strings.Join(allowed, ", ") + "]"})
+}
+
+func nullViolation(location string) ssm.Violation {
+	return ssm.Violation{Location: location, Constraint: "not be null", Null: true}
+}
+
+func validationErr(vs []ssm.Violation) error {
+	if len(vs) == 0 {
+		return nil
+	}
+	return validation((&ssm.ValidationError{Violations: vs}).Error())
+}
+
+func writeJSON(w http.ResponseWriter, v any) error {
+	out, err := json.Marshal(v)
+	if err != nil {
+		return errors.New(awserrors.ErrorSSMInternalServerError)
+	}
+	w.Header().Set("Content-Type", envelope.JSONContentType)
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(out); err != nil {
+		slog.Error("SSM: failed to write response", "err", err)
+	}
+	return nil
+}

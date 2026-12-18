@@ -4,7 +4,9 @@ package viperblock
 
 import (
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
 	"github.com/nats-io/nats.go/jetstream"
@@ -187,11 +189,20 @@ func TestDetachedExpand_APublishDuringTheExpandKeepsItsMarker(t *testing.T) {
 		})
 		expanded <- err
 	}()
-	require.Equal(t, volumeID, <-held)
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(resume) }) })
+	select {
+	case got := <-held:
+		require.Equal(t, volumeID, got)
+	case err := <-expanded:
+		t.Fatalf("the expand returned before it held its engine: %v", err)
+	case <-time.After(60 * time.Second):
+		t.Fatal("the expand never held its engine")
+	}
 	_, err := c.third.PublishVolume(t.Context(), ebsprovider.PublishVolumeRequest{
 		Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, NodeID: "node-3",
 	})
-	close(resume)
+	release.Do(func() { close(resume) })
 	require.NoError(t, err, "the publish during the expand")
 	require.NoError(t, <-expanded)
 

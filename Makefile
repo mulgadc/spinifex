@@ -74,9 +74,12 @@ ui-baselines:
 	scripts/ui-playwright.sh baselines
 
 # GO commands
-VERSION ?= $(shell scripts/build-version.sh)
+# The version is computed once, on first use, and an empty one stops the build.
+ifeq ($(origin VERSION),undefined)
+VERSION = $(eval VERSION := $$(shell scripts/build-version.sh))$(if $(VERSION),$(VERSION),$(error scripts/build-version.sh printed no version))
+endif
 COMMIT  ?= $(shell git rev-parse --short HEAD)
-LDFLAGS := -s -w -X github.com/mulgadc/spinifex/spinifex/operator/cli.Version=$(VERSION) -X github.com/mulgadc/spinifex/spinifex/operator/cli.Commit=$(COMMIT)
+LDFLAGS = -s -w -X github.com/mulgadc/spinifex/spinifex/operator/cli.Version=$(VERSION) -X github.com/mulgadc/spinifex/spinifex/operator/cli.Commit=$(COMMIT)
 
 go_build:
 	@echo -e "\n....Building $(GO_PROJECT_NAME)"

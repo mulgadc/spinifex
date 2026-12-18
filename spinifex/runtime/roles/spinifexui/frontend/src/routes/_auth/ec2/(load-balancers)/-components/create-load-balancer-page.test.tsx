@@ -390,6 +390,37 @@ describe("CreateLoadBalancerPage", () => {
     })
   })
 
+  it("refuses a second gateway subnet before it creates the target group", async () => {
+    const user = userEvent.setup()
+    sdk.send.mockClear()
+    renderWithClient(<CreateLoadBalancerPage onClose={onClose} />, seedClient())
+
+    await user.click(
+      screen.getByRole("radio", { name: "Gateway Load Balancer" }),
+    )
+    await user.type(
+      screen.getByLabelText("Name", { selector: "#lb-name" }),
+      "inspection",
+    )
+    await user.type(
+      screen.getByLabelText("Name", { selector: "#tg-name" }),
+      "appliances",
+    )
+    await selectSubnets(user)
+    await user.click(
+      screen.getByRole("button", { name: "Create Load Balancer" }),
+    )
+
+    await expect(
+      screen.findByText("A Gateway Load Balancer takes 1 subnet"),
+    ).resolves.toBeInTheDocument()
+    expect(
+      sdk.send.mock.calls.filter((call) =>
+        call[0].constructor.name.startsWith("Create"),
+      ),
+    ).toStrictEqual([])
+  })
+
   it("offers only GENEVE groups as the existing group of a gateway", async () => {
     const user = userEvent.setup()
     const qc = seedClient()

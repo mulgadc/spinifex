@@ -210,12 +210,14 @@ describe("load-balancer detail route", () => {
     expect(screen.queryByText("Scheme")).toBeNull()
   })
 
-  it("keeps a Gateway Load Balancer's subnets and offers no security groups", async () => {
+  it("offers no subnet or security group change on a Gateway Load Balancer", async () => {
     renderDetails(GWLB, "settings")
 
     await expect(
-      screen.findByRole("switch", { name: "Subnet subnet-a" }),
-    ).resolves.toHaveAttribute("aria-disabled", "true")
+      screen.findByRole("button", { name: "Delete load balancer" }),
+    ).resolves.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Subnets" })).toBeNull()
+    expect(screen.queryByRole("switch", { name: "Subnet subnet-a" })).toBeNull()
     expect(screen.queryByRole("button", { name: "Security groups" })).toBeNull()
   })
 

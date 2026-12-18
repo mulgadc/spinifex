@@ -421,7 +421,9 @@ export function CreateLoadBalancerPage({
         />
 
         <Field>
-          <FieldTitle>Subnets (select at least 1)</FieldTitle>
+          <FieldTitle>
+            {gateway ? "Subnet (select 1)" : "Subnets (select at least 1)"}
+          </FieldTitle>
           <SwitchList
             emptyText="No subnets in the selected VPC."
             itemLabel="Subnet"

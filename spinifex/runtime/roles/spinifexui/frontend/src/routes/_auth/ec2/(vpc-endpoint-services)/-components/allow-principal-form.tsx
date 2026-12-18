@@ -4,8 +4,8 @@ import { useForm, useWatch } from "react-hook-form"
 import {
   CliCommandPanel,
   type CliCommand,
-  cliPlaceholder,
   commandFlag,
+  shellSingleQuote,
 } from "@/components/cli-command-panel"
 import { FormActions } from "@/components/form-actions"
 import { TextField } from "@/components/form-fields"
@@ -14,7 +14,10 @@ import { FormPanel } from "@/components/form-panel"
 import { useModifyVpcEndpointServicePermissions } from "@/mutations/ec2"
 import { type AllowPrincipalFormData, allowPrincipalSchema } from "@/types/ec2"
 
-function buildCommands(serviceId: string, principal: string): CliCommand[] {
+export function buildAllowPrincipalCommands(
+  serviceId: string,
+  principal: string,
+): CliCommand[] {
   return [
     {
       label: "Allow principal",
@@ -27,7 +30,7 @@ function buildCommands(serviceId: string, principal: string): CliCommand[] {
         ...commandFlag("\\\n  --service-id", serviceId),
         ...commandFlag(
           "\\\n  --add-allowed-principals",
-          cliPlaceholder(principal, "PrincipalArn"),
+          principal ? shellSingleQuote(principal) : "<PrincipalArn>",
         ),
       ],
     },
@@ -79,7 +82,9 @@ export function AllowPrincipalForm({
             placeholder="arn:aws:iam::123456789012:root"
             {...register("principal")}
           />
-          <CliCommandPanel commands={buildCommands(serviceId, principal)} />
+          <CliCommandPanel
+            commands={buildAllowPrincipalCommands(serviceId, principal)}
+          />
           <FormActions
             error={modify.error}
             errorMsg="Failed to allow principal"

@@ -22,11 +22,7 @@ interface SwitchListProps {
   // Caps the box at about five rows and scrolls the rest, for lists that grow
   // with the account, such as security groups.
   scroll?: boolean
-  // Rows that stay on and cannot be switched off.
-  lockedIds?: readonly string[]
 }
-
-const NO_LOCKED_IDS: readonly string[] = []
 
 // A boxed multi-select, one switch per row, for picking subnets, security
 // groups and the like. The form's switches and this list share one control.
@@ -38,7 +34,6 @@ export function SwitchList({
   itemLabel,
   mono = true,
   scroll = false,
-  lockedIds = NO_LOCKED_IDS,
 }: SwitchListProps) {
   const baseId = useId()
 
@@ -81,7 +76,6 @@ export function SwitchList({
             <Switch
               aria-label={`${itemLabel} ${item.label}`}
               checked={chosen.has(item.id)}
-              disabled={lockedIds.includes(item.id)}
               id={id}
               onCheckedChange={(checked) => {
                 onChange(

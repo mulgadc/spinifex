@@ -294,44 +294,49 @@ export type CreateRuleFormData = z.infer<typeof createRuleSchema>
 // LB wizard form. The inline "new target group" option is driven by a separate
 // `useForm<CreateTargetGroupFormData>` instance at the route level, so this
 // schema only validates the existing-TG branch. See create-load-balancer.tsx.
-export const createLoadBalancerSchema = z.object({
-  name: lbNameField,
-  type: z.enum(LB_TYPES),
-  scheme: z.enum(["internet-facing", "internal"]),
-  vpcId: z.string().min(1, "VPC is required"),
-  subnetIds: z.array(z.string()).min(1, "At least 1 subnet is required"),
-  securityGroupIds: z.array(z.string()),
-  tags: z.array(tagSchema),
-  listener: z
-    .object({
-      protocol: z.enum(ALL_LISTENER_PROTOCOLS),
-      port: portField,
-      targetGroupMode: z.enum(["new", "existing"]),
-      existingTargetGroupArn: z.string().optional(),
-      certificateArn: z.string().optional(),
-      sslPolicy: z.string().optional(),
-    })
-    .superRefine((value, ctx) => {
-      if (
-        value.targetGroupMode === "existing" &&
-        !value.existingTargetGroupArn
-      ) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["existingTargetGroupArn"],
-          message: "Target group is required",
-        })
-      }
+export const createLoadBalancerSchema = z
+  .object({
+    name: lbNameField,
+    type: z.enum(LB_TYPES),
+    scheme: z.enum(["internet-facing", "internal"]),
+    vpcId: z.string().min(1, "VPC is required"),
+    subnetIds: z.array(z.string()).min(1, "At least 1 subnet is required"),
+    securityGroupIds: z.array(z.string()),
+    tags: z.array(tagSchema),
+    listener: z
+      .object({
+        protocol: z.enum(ALL_LISTENER_PROTOCOLS),
+        port: portField,
+        targetGroupMode: z.enum(["new", "existing"]),
+        existingTargetGroupArn: z.string().optional(),
+        certificateArn: z.string().optional(),
+        sslPolicy: z.string().optional(),
+      })
+      .superRefine((value, ctx) => {
+        if (
+          value.targetGroupMode === "existing" &&
+          !value.existingTargetGroupArn
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["existingTargetGroupArn"],
+            message: "Target group is required",
+          })
+        }
 
-      if (isSecureProtocol(value.protocol) && !value.certificateArn) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["certificateArn"],
-          message: "A certificate is required for HTTPS/TLS",
-        })
-      }
-    }),
-})
+        if (isSecureProtocol(value.protocol) && !value.certificateArn) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["certificateArn"],
+            message: "A certificate is required for HTTPS/TLS",
+          })
+        }
+      }),
+  })
+  .refine((value) => value.type !== "gateway" || value.subnetIds.length <= 1, {
+    path: ["subnetIds"],
+    message: "A Gateway Load Balancer takes 1 subnet",
+  })
 
 export type CreateLoadBalancerFormData = z.infer<
   typeof createLoadBalancerSchema

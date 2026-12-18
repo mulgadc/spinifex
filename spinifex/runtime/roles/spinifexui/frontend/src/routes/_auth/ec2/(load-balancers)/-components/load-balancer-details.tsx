@@ -179,7 +179,6 @@ function SubnetsSection({ lb }: { lb: LoadBalancer }) {
       error={setSubnets.error}
       isPending={setSubnets.isPending}
       isSuccess={setSubnets.isSuccess}
-      addOnly={lb.Type === "gateway"}
       onSubmit={(subnetIds) => {
         setSubnets.mutate({ loadBalancerArn: arn, subnetIds })
       }}
@@ -253,11 +252,14 @@ function Settings({
 
   return (
     <>
-      <PanelSection title="Subnets">
-        <Loading>
-          <SubnetsSection lb={lb} />
-        </Loading>
-      </PanelSection>
+      {/* A Gateway Load Balancer keeps the one subnet it was made with. */}
+      {lb.Type !== "gateway" && (
+        <PanelSection title="Subnets">
+          <Loading>
+            <SubnetsSection lb={lb} />
+          </Loading>
+        </PanelSection>
+      )}
       {/* NLBs and Gateway Load Balancers carry no security groups. */}
       {lb.Type !== "network" && lb.Type !== "gateway" && (
         <PanelSection title="Security groups">

@@ -14,8 +14,6 @@ interface SubnetsEditorProps {
   isPending: boolean
   error?: Error | null
   isSuccess?: boolean
-  // Keeps the attached subnets on: the change can only add subnets.
-  addOnly?: boolean
 }
 
 // Rows for a subnet SwitchList, ordered by zone, with the name, zone and CIDR
@@ -47,7 +45,6 @@ export function SubnetsEditor({
   isPending,
   error,
   isSuccess,
-  addOnly = false,
 }: SubnetsEditorProps) {
   const initial = [...current]
   const [selected, setSelected] = useState<string[]>(initial)
@@ -89,16 +86,9 @@ export function SubnetsEditor({
           emptyText="No subnets in this VPC."
           itemLabel="Subnet"
           items={subnetSwitchItems(available)}
-          lockedIds={addOnly ? initial : undefined}
           onChange={setSelected}
           selected={selected}
         />
-        {addOnly && (
-          <p className="text-xs text-muted-foreground">
-            A Gateway Load Balancer cannot remove a subnet. You can only add
-            subnets.
-          </p>
-        )}
         {isEmpty && (
           <p className="text-xs text-destructive">
             At least one subnet is required.

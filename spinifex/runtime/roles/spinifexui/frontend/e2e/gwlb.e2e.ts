@@ -138,6 +138,7 @@ test("creates a Gateway Load Balancer with a GENEVE group and a bare listener", 
   await expect(panel.getByRole("radiogroup", { name: "Scheme" })).toHaveCount(0)
   await expect(panel.getByText("Security groups")).toHaveCount(0)
   await expect(panel.getByRole("combobox", { name: "Protocol" })).toHaveCount(1)
+  await expect(panel.getByText("Subnet (select 1)")).toBeVisible()
   await fontsReady(page)
   await expect(panel).toHaveScreenshot("gwlb-create-load-balancer.png")
 
@@ -152,6 +153,8 @@ test("creates a Gateway Load Balancer with a GENEVE group and a bare listener", 
   expect(lb?.get("Type")).toBe("gateway")
   expect(lb?.has("Scheme")).toBe(false)
   expect(lb?.has("SecurityGroups.member.1")).toBe(false)
+  expect(lb?.get("Subnets.member.1")).toBe(SUBNET_ID)
+  expect(lb?.has("Subnets.member.2")).toBe(false)
 
   const listener = calls.get("CreateListener")
   expect(listener?.get("LoadBalancerArn")).toBe(LB_ARN)

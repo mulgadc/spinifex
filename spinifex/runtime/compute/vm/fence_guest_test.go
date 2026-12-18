@@ -3,6 +3,7 @@ package vm
 import (
 	"os/exec"
 	"testing"
+	"time"
 
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/stretchr/testify/require"
@@ -12,6 +13,7 @@ import (
 func stubGuest(t *testing.T, id string) *exec.Cmd {
 	t.Helper()
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
 	cmd := exec.Command("sleep", "300")
 	require.NoError(t, cmd.Start())
 	// One reaper, so ProcessExited sees the kill and cleanup does not race a second Wait.

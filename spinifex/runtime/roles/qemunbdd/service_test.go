@@ -37,7 +37,7 @@ func TestLaunchService_ServesRealProviderOverNATS(t *testing.T) {
 		}
 		msg = m
 		return true
-	}, 5*time.Second, 50*time.Millisecond, "qemunbdd never answered %s", ebsprovider.CapabilitiesSubject)
+	}, 5*time.Second, 5*time.Millisecond, "qemunbdd never answered %s", ebsprovider.CapabilitiesSubject)
 
 	var resp ebsprovider.GetCapabilitiesResponse
 	require.NoError(t, json.Unmarshal(msg.Data, &resp))
@@ -77,7 +77,7 @@ func TestLaunchService_ScopesPublishToNodeID(t *testing.T) {
 		}
 		msg = m
 		return true
-	}, 5*time.Second, 50*time.Millisecond, "qemunbdd never answered %s", publishSubject)
+	}, 5*time.Second, 5*time.Millisecond, "qemunbdd never answered %s", publishSubject)
 
 	var resp ebsprovider.PublishVolumeResponse
 	require.NoError(t, json.Unmarshal(msg.Data, &resp))

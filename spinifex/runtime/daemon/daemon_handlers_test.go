@@ -2547,7 +2547,6 @@ func TestEnsureDefaultVPCInfrastructure_PendingAttachIsNotReDone(t *testing.T) {
 }
 
 func TestDelegateHandlers_VPC(t *testing.T) {
-	t.Parallel()
 	daemon := createVPCTestDaemon(t)
 
 	tests := []delegateHandlerCase{
@@ -2619,7 +2618,6 @@ func TestDelegateHandlers_VPC(t *testing.T) {
 }
 
 func TestDelegateHandlers_IGW(t *testing.T) {
-	t.Parallel()
 	daemon := createVPCTestDaemon(t)
 
 	tests := []delegateHandlerCase{
@@ -3719,7 +3717,6 @@ func TestHandleEC2TerminateStoppedInstance_WritesToTerminatedKV(t *testing.T) {
 // --- Bead 5: EIP daemon handler tests ---
 
 func TestDelegateHandlers_EIP(t *testing.T) {
-	t.Parallel()
 	daemon := createVPCTestDaemon(t)
 
 	_, nc, js := testutil.StartTestJetStream(t)
@@ -3775,7 +3772,6 @@ func TestDelegateHandlers_EIP(t *testing.T) {
 // --- Bead 6: Security Group daemon handler tests ---
 
 func TestDelegateHandlers_SecurityGroup(t *testing.T) {
-	t.Parallel()
 	daemon := createVPCTestDaemon(t)
 
 	// Create a VPC first so SG operations have a valid target
@@ -3852,7 +3848,6 @@ func TestDelegateHandlers_SecurityGroup(t *testing.T) {
 // --- Bead 7: Route Table daemon handler tests ---
 
 func TestDelegateHandlers_RouteTable(t *testing.T) {
-	t.Parallel()
 	daemon := createVPCTestDaemon(t)
 
 	// Route table service needs its own JetStream for KV buckets
@@ -4054,7 +4049,6 @@ func TestDelegateHandlers_PlacementGroup(t *testing.T) {
 // --- Bead 9: VPC attribute daemon handler tests (untested handlers) ---
 
 func TestDelegateHandlers_VPCAttributes(t *testing.T) {
-	t.Parallel()
 	daemon := createVPCTestDaemon(t)
 
 	// Create a VPC first

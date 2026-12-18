@@ -484,3 +484,58 @@ func TestLatestVersionComesFromTheHistory(t *testing.T) {
 	_, err = f.get("/app/db", Selector{Version: 1})
 	assert.ErrorIs(t, err, ErrParameterVersionNotFound, "an older version still needs its record")
 }
+
+func TestTagsApplyOnCreate(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/app/db", Type: "String", Value: "v1", Tags: map[string]string{"Owner": "leo"}})
+	require.NoError(t, err)
+	f.put(t, "/app/db", "v2")
+
+	tags, err := f.store.ListTags(ctx, acct, region, "/app/db")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"Owner": "leo"}, tags, "an overwrite keeps the tags")
+
+	_, err = f.store.ListTags(ctx, acct, region, "/missing")
+	assert.ErrorIs(t, err, ErrParameterNotFound)
+}
+
+// AWS refuses Tags with Overwrite whether or not the parameter exists, as
+// put-parameter showed in ap-southeast-2 on 2026-12-18.
+func TestTagsWithOverwriteRefused(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	req := PutRequest{Account: acct, Region: region, Name: "/test/tags", Type: "String", Value: "v1", Overwrite: true, Tags: map[string]string{"k": "v"}}
+	_, err := f.store.Put(ctx, req)
+	assert.ErrorIs(t, err, ErrTagsWithOverwrite)
+	assert.Empty(t, f.keys(t, ""))
+
+	f.put(t, "/test/tags", "v1")
+	_, err = f.store.Put(ctx, req)
+	assert.ErrorIs(t, err, ErrTagsWithOverwrite)
+	assert.Len(t, f.keys(t, "v."), 1)
+}
+
+func TestAddAndRemoveTags(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "/app/db", "v")
+
+	tags := map[string]string{}
+	for i := range maxTagsPerParameter {
+		tags["k"+strconv.Itoa(i)] = "v"
+	}
+	require.NoError(t, f.store.AddTags(ctx, acct, region, "/app/db", tags))
+	require.NoError(t, f.store.AddTags(ctx, acct, region, "/app/db", map[string]string{"k0": "replaced"}), "replacing a key adds no tag")
+	err := f.store.AddTags(ctx, acct, region, "/app/db", map[string]string{"one-too-many": "v"})
+	assert.ErrorIs(t, err, ErrTooManyTags)
+
+	require.NoError(t, f.store.RemoveTags(ctx, acct, region, "/app/db", []string{"k1", "not-there"}))
+	got, err := f.store.ListTags(ctx, acct, region, "/app/db")
+	require.NoError(t, err)
+	assert.Len(t, got, maxTagsPerParameter-1)
+	assert.Equal(t, "replaced", got["k0"])
+
+	assert.ErrorIs(t, f.store.AddTags(ctx, acct, region, "/missing", map[string]string{"k": "v"}), ErrParameterNotFound)
+	assert.ErrorIs(t, f.store.RemoveTags(ctx, acct, region, "/missing", []string{"k"}), ErrParameterNotFound)
+}

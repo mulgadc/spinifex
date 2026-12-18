@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -45,6 +46,11 @@ const maxParameterVersions = 100
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-labels.html.
 const maxLabelsPerVersion = 10
 
+// maxTagsPerParameter is how many tags SSM lets one parameter carry.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_AddTagsToResource.html.
+const maxTagsPerParameter = 50
+
 // createAttempts bounds how often a write retries after losing a race.
 const createAttempts = 3
 
@@ -59,6 +65,11 @@ var (
 	ErrParameterTypeRequired              = errors.New("parameter type is required on create")
 	ErrHierarchyTypeMismatch              = errors.New("parameter type cannot be changed")
 	ErrInvalidAllowedPattern              = errors.New("value does not match the allowed pattern")
+	ErrTooManyTags                        = errors.New("parameter has too many tags")
+	// ErrTagsWithOverwrite is a PutParameter carrying both Tags and
+	// Overwrite, which AWS refuses with a ValidationException and
+	// TagsWithOverwriteMessage, whether or not the parameter exists.
+	ErrTagsWithOverwrite = errors.New("tags and overwrite cannot be used together")
 	// ErrTooManyUpdates means every attempt lost its race to a concurrent
 	// writer; nothing was written.
 	ErrTooManyUpdates = errors.New("too many concurrent updates")
@@ -83,8 +94,17 @@ var domainErrs = append([]error{
 	ErrParameterNotFound,
 	ErrParameterVersionNotFound,
 	ErrParameterVersionLabelLimitExceeded,
+	ErrTooManyTags,
+	ErrTagsWithOverwrite,
 	ErrUnavailable,
 }, decidedErrs...)
+
+// TagsWithOverwriteMessage is the message AWS sends with the
+// ValidationException for ErrTagsWithOverwrite. The AWS reference does not
+// document the refusal; it was captured from put-parameter with --tags and
+// --overwrite in ap-southeast-2 on 2026-12-18, both for a new parameter and
+// for an existing one.
+const TagsWithOverwriteMessage = "Invalid request: tags and overwrite can't be used together. To create a parameter with tags, please remove overwrite flag. To update tags for an existing parameter, please use AddTagsToResource or RemoveTagsFromResource."
 
 // Parameter is one version of a parameter as stored, with the fields of SSM's
 // ParameterHistory. A version record is written once and never changed;
@@ -118,9 +138,10 @@ type Parameter struct {
 // field keeps the previous version's value, provisionally until characterised
 // against AWS.
 //
-// It carries every PutParameter request field but Tags, which the store does
-// not hold. Account, Region and User are not request fields: they come from
-// the authenticated caller, never from the request body.
+// It carries every PutParameter request field. Tags apply only to a parameter
+// Put creates; an existing parameter is tagged through AddTags. Account,
+// Region and User are not request fields: they come from the authenticated
+// caller, never from the request body.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html.
 type PutRequest struct {
@@ -138,6 +159,7 @@ type PutRequest struct {
 	// User is the caller's ARN, recorded as the version's LastModifiedUser.
 	User      string
 	Overwrite bool
+	Tags      map[string]string
 }
 
 // Selector picks a version by number or by label, as the name:version and
@@ -165,9 +187,10 @@ type Selector struct {
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-versions.html.
 type history struct {
-	Name     string       `json:"name"`
-	Latest   Parameter    `json:"latest"`
-	Versions []versionRef `json:"versions"`
+	Name     string            `json:"name"`
+	Latest   Parameter         `json:"latest"`
+	Versions []versionRef      `json:"versions"`
+	Tags     map[string]string `json:"tags,omitempty"`
 }
 
 // latest returns the newest version with its labels.
@@ -323,6 +346,9 @@ func (s *Store) now() time.Time {
 // between them leaves a record nothing resolves rather than a history
 // pointing nowhere.
 func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
+	if len(req.Tags) > 0 && req.Overwrite {
+		return Parameter{}, ErrTagsWithOverwrite
+	}
 	id := rand.Text()
 	vk := versionKey(req.Account, req.Region, id)
 	var (
@@ -346,6 +372,9 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 		// resolves it until this attempt's history commits.
 		if err := s.versions.Set(ctx, vk, &next); err != nil {
 			return false, err
+		}
+		if len(h.Versions) == 0 {
+			h.Tags = maps.Clone(req.Tags)
 		}
 		h.Name = cmp.Or(h.Name, req.Name)
 		h.Latest = next
@@ -607,6 +636,63 @@ func (s *Store) Unlabel(ctx context.Context, account, region, name string, versi
 	return removed, invalid, nil
 }
 
+// ListTags returns the parameter's tags.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ListTagsForResource.html.
+func (s *Store) ListTags(ctx context.Context, account, region, name string) (map[string]string, error) {
+	h, _, err := s.histories.LeaderGet(ctx, historyKey(account, region, name))
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return nil, ErrParameterNotFound
+	}
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	return maps.Clone(h.Tags), nil
+}
+
+// AddTags adds tags to the parameter, replacing the value of any key it
+// already carries, and refuses with ErrTooManyTags a result past
+// maxTagsPerParameter.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_AddTagsToResource.html.
+func (s *Store) AddTags(ctx context.Context, account, region, name string, tags map[string]string) error {
+	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
+		merged := maps.Clone(h.Tags)
+		if merged == nil {
+			merged = map[string]string{}
+		}
+		maps.Copy(merged, tags)
+		if len(merged) > maxTagsPerParameter {
+			return false, ErrTooManyTags
+		}
+		if maps.Equal(merged, h.Tags) {
+			return false, nil
+		}
+		h.Tags = merged
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return ErrParameterNotFound
+	}
+	return storeErrOrNil(err)
+}
+
+// RemoveTags removes the tags with the given keys. A key the parameter does
+// not carry is not an error.
+//
+// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_RemoveTagsFromResource.html.
+func (s *Store) RemoveTags(ctx context.Context, account, region, name string, keys []string) error {
+	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
+		before := len(h.Tags)
+		maps.DeleteFunc(h.Tags, func(k, _ string) bool { return slices.Contains(keys, k) })
+		return len(h.Tags) != before, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return ErrParameterNotFound
+	}
+	return storeErrOrNil(err)
+}
+
 // discard removes a version record no history names any longer. A failure only
 // leaks the record, so it is logged rather than returned: the write it
 // follows has already succeeded.
@@ -628,4 +714,12 @@ func storeErr(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// storeErrOrNil is storeErr for a call that may have succeeded.
+func storeErrOrNil(err error) error {
+	if err == nil {
+		return nil
+	}
+	return storeErr(err)
 }

@@ -122,7 +122,7 @@ func TestAllGatewayEndpointsReady(t *testing.T) {
 				}
 				return nil, jetstream.ErrKeyNotFound
 			}
-			got, err := allGatewayEndpointsReady(t.Context(), read, []string{"n1", "n2"}, now)
+			got, _, err := allGatewayEndpointsReady(t.Context(), read, []string{"n1", "n2"}, now)
 			if tc.err != nil {
 				require.ErrorIs(t, err, tc.err)
 			} else {
@@ -131,7 +131,26 @@ func TestAllGatewayEndpointsReady(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
-	got, err := allGatewayEndpointsReady(t.Context(), nil, nil, now)
+	got, _, err := allGatewayEndpointsReady(t.Context(), nil, nil, now)
 	require.NoError(t, err)
 	assert.False(t, got, "a formation with no configured node offers nothing")
+}
+
+// A ready result holds only until its oldest heartbeat goes stale, so a
+// request never reads readiness older than its evidence.
+func TestAllGatewayEndpointsReady_HoldsUntilTheOldestHeartbeatIsStale(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	read := func(_ context.Context, node string) (*Heartbeat, error) {
+		age := map[string]time.Duration{"n1": 2 * time.Second, "n2": 20 * time.Second}[node]
+		return &Heartbeat{Timestamp: now.Add(-age).Format(time.RFC3339), GatewayEndpointsReady: true}, nil
+	}
+	ready, until, err := allGatewayEndpointsReady(t.Context(), read, []string{"n1", "n2"}, now)
+	require.NoError(t, err)
+	require.True(t, ready)
+
+	var r formationReadiness
+	r.set(ready, until)
+	assert.True(t, r.holds(now.Add(instancecache.NodeStaleAfter-21*time.Second)))
+	assert.False(t, r.holds(now.Add(instancecache.NodeStaleAfter-20*time.Second)), "n2's heartbeat is stale by then")
+	assert.False(t, (&formationReadiness{}).holds(now), "nothing is ready before the first evaluation")
 }

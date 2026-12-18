@@ -876,3 +876,41 @@ func TestEndpointLoop_RunSubscribesOnlyForAValidNode(t *testing.T) {
 	_, err = nc.Request(projection.EndpointProxyStatusSubject("n1"), []byte(`{"node":"n1"}`), 2*time.Second)
 	require.NoError(t, err)
 }
+
+// Verifies: Q-527
+// A peer's gate is checked at the cluster-plane address its node section
+// records, not at the advertise address the guest dials.
+func TestEndpointLoop_APeersGateIsCheckedAtItsClusterAddress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spinifex.toml")
+	toml := `
+version = "1.0"
+epoch = 1
+node = "n1"
+
+[nodes.n1]
+node = "n1"
+advertise = "203.0.113.2"
+bind = "10.0.0.2"
+services = ["vpcd"]
+
+[nodes.n1.predastore]
+host = "0.0.0.0:8443"
+
+[nodes.n2]
+node = "n2"
+advertise = "203.0.113.3"
+bind = "10.0.0.3"
+
+[nodes.n2.predastore]
+host = "0.0.0.0:8443"
+`
+	require.NoError(t, os.WriteFile(path, []byte(toml), 0o600))
+	cc, err := config.LoadConfig(path)
+	require.NoError(t, err)
+
+	h := newLoopHarness(false)
+	h.loop.cluster = cc
+	_, err = h.loop.reconcile(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.3")}, h.gateAsked)
+}

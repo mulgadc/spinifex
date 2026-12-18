@@ -131,6 +131,7 @@ func TestCheckTagsMessagesMatchAWS(t *testing.T) {
 		{[]Tag{{long129, "v"}}, "1 validation error detected: Value '" + long129 + "' at 'tags.1.member.key' failed to satisfy constraint: Member must have length less than or equal to 128"},
 		{[]Tag{{"k", long257}}, "1 validation error detected: Value '" + long257 + "' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256"},
 		{[]Tag{{"k#", long257}}, "2 validation errors detected: Value '" + long257 + "' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256; Value 'k#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*)$"},
+		{[]Tag{{"a#", "v"}, {"b#", "v"}}, "2 validation errors detected: Value 'a#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*)$; Value 'b#' at 'tags.2.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*)$"},
 		{[]Tag{{"k", long256 + "#"}}, "2 validation errors detected: Value '" + long256 + "#' at 'tags.1.member.value' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*)$; Value '" + long256 + "#' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256"},
 	}
 	for _, c := range cases {

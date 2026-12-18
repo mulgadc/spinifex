@@ -86,11 +86,18 @@ type Tag struct {
 //	2 validation errors detected: Value '000…000#' at 'tags.1.member.value' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$; Value '000…000#' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256
 //	1 validation error detected: Value at 'tagKeys' failed to satisfy constraint: Member must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$]
 //
-// So a tag's value is reported before its key, a pattern failure before a
-// length failure, and a bad TagKeys entry as one failure of the whole list,
-// with no value quoted. Each order was seen in one run only, and the order
-// of failures in different tags has not been seen: CheckTags reports them in
-// request order, provisionally until characterised against AWS.
+// A third run showed failures in different tags reported in request order:
+//
+//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags 'Key=a#,Value=v' 'Key=b#,Value=v'
+//
+// failed with:
+//
+//	2 validation errors detected: Value 'a#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$; Value 'b#' at 'tags.2.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$
+//
+// So tags are reported in request order; within a tag, its value before its
+// key; on one value, a pattern failure before a length failure; and a bad
+// TagKeys entry as one failure of the whole list, with no value quoted. Each
+// order was seen in one run.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/CommonErrors.html.
 type ValidationError struct {

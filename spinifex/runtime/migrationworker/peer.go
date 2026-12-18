@@ -100,7 +100,7 @@ func (r *runState) admit(c net.Conn, ctl bool) error {
 // pidfdAlive polls the pidfd, which turns readable when its process exits.
 // Signal 0 would need the right to signal the worker's UID, which we lack.
 func pidfdAlive(pidfd int) (bool, error) {
-	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}} //nolint:gosec // G115: a kernel file descriptor is a C int, so it fits in int32.
 	for {
 		n, err := unix.Poll(fds, 0)
 		if errors.Is(err, unix.EINTR) {

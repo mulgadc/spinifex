@@ -1823,3 +1823,32 @@ func TestNATSPeersDialsAPeerWithoutANATSSectionOnItsNodeAddress(t *testing.T) {
 	assert.Equal(t, []string{"10.10.8.6:4333", "10.10.8.4:4333"}, c.NATSPeers("bottlebrush"))
 	assert.Equal(t, []string{"10.10.8.5:4333", "10.10.8.6:4222"}, c.NATSPeers("ironbark"))
 }
+
+// The daemon apply reads [migration] daemon_apply, is off by default, and
+// acts only while enabled is also on.
+func TestTheDaemonApplyNeedsBothMigrationSettings(t *testing.T) {
+	for _, tc := range []struct {
+		section string
+		enabled bool
+		apply   bool
+		on      bool
+	}{
+		{section: "", enabled: false, apply: false, on: false},
+		{section: "enabled = true", enabled: true, apply: false, on: false},
+		{section: "daemon_apply = true", enabled: false, apply: true, on: false},
+		{section: "enabled = true\ndaemon_apply = true", enabled: true, apply: true, on: true},
+	} {
+		t.Run(tc.section, func(t *testing.T) {
+			resetViper(t)
+			path := filepath.Join(t.TempDir(), "spinifex.toml")
+			toml := "node = \"n1\"\n\n[nodes.n1]\nregion = \"ap-southeast-2\"\n\n[nodes.n1.migration]\n" + tc.section + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(toml), 0600))
+			cfg, err := LoadConfig(path)
+			require.NoError(t, err)
+			m := cfg.Nodes["n1"].Migration
+			assert.Equal(t, tc.enabled, m.Enabled)
+			assert.Equal(t, tc.apply, m.DaemonApply)
+			assert.Equal(t, tc.on, m.DaemonApplyOn())
+		})
+	}
+}

@@ -32,12 +32,15 @@ const (
 	ProjectDir = "in/project"
 	// CAFile is the cluster CA that the provider trusts, relative to the run directory.
 	CAFile = "in/ca.pem"
+	// StateIn is the checkpoint state that init installs, relative to the run directory.
+	StateIn = "in/state"
 
 	// Version is the protocol version of the credential messages.
 	Version = 1
-	// CtlVersion is the protocol version of the control socket. Version 2
-	// returns the state, the lock file and the plan digest after each command.
-	CtlVersion = 2
+	// CtlVersion is the protocol version of the control socket. Version 3
+	// sends a checkpoint state into init and returns the state, the lock file
+	// and the plan digest after each command.
+	CtlVersion = 3
 )
 
 // Stop bounds. UnitStopTimeout must equal the template's TimeoutStopSec, and
@@ -68,11 +71,13 @@ type Hello struct {
 
 // Request is the daemon's answer to Hello: the one command the worker runs.
 // PlanDigest is the sha256 of the plan file that an apply must run.
+// StateDigest, set only for init, is the sha256 of the state in StateIn.
 type Request struct {
-	Version    int      `json:"Version"`
-	Args       []string `json:"Args"`
-	Region     string   `json:"Region"`
-	PlanDigest string   `json:"PlanDigest,omitempty"`
+	Version     int      `json:"Version"`
+	Args        []string `json:"Args"`
+	Region      string   `json:"Region"`
+	PlanDigest  string   `json:"PlanDigest,omitempty"`
+	StateDigest string   `json:"StateDigest,omitempty"`
 }
 
 // Event is one message from the worker after the request: an output line, a

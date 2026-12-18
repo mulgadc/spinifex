@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -44,7 +45,6 @@ func TestWorkerRunnerSendsTheProjectAndTheCommand(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "main.tf"), "terraform {}")
 	writeFile(t, filepath.Join(dir, "modules", "net", "vpc.tf"), "# vpc")
-	writeFile(t, filepath.Join(dir, "terraform.tfstate"), "{}")
 	writeFile(t, filepath.Join(dir, ".terraform", "providers", "aws"), "binary")
 	w := &workerLog{}
 	var lines []string
@@ -56,9 +56,24 @@ func TestWorkerRunnerSendsTheProjectAndTheCommand(t *testing.T) {
 	require.Len(t, w.jobs, 1)
 	assert.Equal(t, planArgs, w.jobs[0].Args)
 	assert.Equal(t, "ap-southeast-2", w.jobs[0].Region)
-	assert.Equal(t, map[string][]byte{"main.tf": []byte("terraform {}"), "modules/net/vpc.tf": []byte("# vpc"),
-		"terraform.tfstate": []byte("{}")}, w.jobs[0].Files)
+	assert.Equal(t, map[string][]byte{"main.tf": []byte("terraform {}"), "modules/net/vpc.tf": []byte("# vpc")}, w.jobs[0].Files)
 	assert.Equal(t, []string{"from the worker"}, lines)
+}
+
+// The checkpoint state goes only with init. A plan and an apply get none.
+func TestWorkerRunnerSendsTheStateOnlyWithInit(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "main.tf"), "terraform {}")
+	w := &workerLog{plan: strings.Repeat("a", 64)}
+	r := &run.WorkerRunner{Worker: w, State: []byte("state")}
+	for _, args := range [][]string{{"init", "-input=false", "-no-color", "-json"}, planArgs,
+		{"apply", "-input=false", "-no-color", "-json", "tfplan"}} {
+		require.NoError(t, r.Run(t.Context(), dir, nil, func(string) {}, args...))
+	}
+	require.Len(t, w.jobs, 3)
+	assert.Equal(t, []byte("state"), w.jobs[0].State)
+	assert.Nil(t, w.jobs[1].State)
+	assert.Nil(t, w.jobs[2].State)
 }
 
 // The worker runs only the fixed commands and never gets a credential
@@ -82,6 +97,12 @@ func TestWorkerRunnerRefuses(t *testing.T) {
 		}},
 		"a link inside the project": {prep: func(dir string) {
 			_ = os.Symlink("main.tf", filepath.Join(dir, "copy.tf"))
+		}},
+		"a state in the project": {prep: func(dir string) {
+			_ = os.WriteFile(filepath.Join(dir, "terraform.tfstate"), []byte("{}"), 0o600)
+		}},
+		"a state in a module": {prep: func(dir string) {
+			writeFile(t, filepath.Join(dir, "m", "terraform.tfstate"), "{}")
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {

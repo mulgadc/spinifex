@@ -68,6 +68,8 @@ type Job struct {
 	Line func(line string)
 	// PlanDigest is the sha256 of the plan file that an apply must run.
 	PlanDigest string
+	// State is a checkpoint state that init installs before it runs.
+	State []byte
 }
 
 func (j *Job) validate() error {
@@ -78,6 +80,10 @@ func (j *Job) validate() error {
 		return fmt.Errorf("the worker does not run the OpenTofu command %q", strings.Join(j.Args, " "))
 	case j.Issue == nil || j.Live == nil || j.Revoke == nil:
 		return errors.New("a worker job needs Issue, Live and Revoke")
+	case len(j.State) > 0 && j.Args[0] != "init":
+		return errors.New("only init installs a state")
+	case len(j.State) > run.MaxStateBytes:
+		return fmt.Errorf("the state has %d bytes, more than %d", len(j.State), run.MaxStateBytes)
 	case len(j.Files) > MaxProjectFiles:
 		return fmt.Errorf("the project has %d files, more than %d", len(j.Files), MaxProjectFiles)
 	}
@@ -85,6 +91,9 @@ func (j *Job) validate() error {
 	for name, body := range j.Files {
 		if !filepath.IsLocal(name) {
 			return fmt.Errorf("project file %q is outside the project", name)
+		}
+		if filepath.Base(name) == StateFile {
+			return fmt.Errorf("project file %q is a state; only init installs a state", name)
 		}
 		total += len(body)
 	}
@@ -203,6 +212,11 @@ func (l *Launcher) prepare(dir string, job Job) error {
 	}
 	if err := write(CAFile, job.CAPEM); err != nil {
 		return fmt.Errorf("write the cluster CA: %w", err)
+	}
+	if len(job.State) > 0 {
+		if err := write(StateIn, job.State); err != nil {
+			return fmt.Errorf("write the state: %w", err)
+		}
 	}
 	return nil
 }
@@ -526,6 +540,10 @@ func (r *runState) serveCtl(c net.Conn) {
 	}
 	_ = c.SetReadDeadline(time.Time{})
 	req := Request{Version: CtlVersion, Args: r.job.Args, Region: r.job.Region, PlanDigest: r.job.PlanDigest}
+	if len(r.job.State) > 0 {
+		sum := sha256.Sum256(r.job.State)
+		req.StateDigest = hex.EncodeToString(sum[:])
+	}
 	if err := writeJSON(c, req); err != nil {
 		return
 	}

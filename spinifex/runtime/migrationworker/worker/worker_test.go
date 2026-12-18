@@ -508,3 +508,78 @@ func TestTheWorkerReturnsTheStateAndRefusesAnotherPlan(t *testing.T) {
 		assert.Contains(t, last.Error, "return the state")
 	})
 }
+
+// The worker installs a state only at init, only into a new run, and only
+// when its digest is the one that the daemon named. A daemon of another
+// protocol version gets no command run.
+func TestTheWorkerInstallsOnlyTheNamedState(t *testing.T) {
+	state := []byte(`{"version":4,"serial":3}`)
+	stateIn := func(t *testing.T, dir string) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, mw.StateIn), state, 0o644))
+	}
+	t.Run("the named state", func(t *testing.T) {
+		dir := mountDir(t)
+		stateIn(t, dir)
+		f := &fakeTofu{}
+		o, _ := options(t, dir, f)
+		events := runOnce(t, dir, o, mw.Request{Version: mw.CtlVersion, Args: initArgs, Region: "r", StateDigest: hexSum(state)})
+		require.True(t, f.ran)
+		got, err := os.ReadFile(filepath.Join(o.StateDir, "project", mw.StateFile))
+		require.NoError(t, err)
+		assert.Equal(t, state, got)
+		st, err := os.Stat(filepath.Join(o.StateDir, "project", mw.StateFile))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+		assert.Equal(t, hexSum(state), events[len(events)-2].StateEnd.SHA256, "init returns the installed state")
+		assert.Equal(t, 0, *events[len(events)-1].Exit)
+	})
+	for name, tc := range map[string]struct {
+		req   mw.Request
+		setup func(t *testing.T, dir, stateDir string)
+		want  string
+	}{
+		"another digest": {req: mw.Request{Args: initArgs, StateDigest: hexSum([]byte("other"))}, want: "not the state"},
+		"no state file":  {req: mw.Request{Args: initArgs, StateDigest: hexSum(state)}, setup: func(t *testing.T, dir, _ string) { require.NoError(t, os.Remove(filepath.Join(dir, mw.StateIn))) }, want: "not the state"},
+		"an existing state": {req: mw.Request{Args: initArgs, StateDigest: hexSum(state)}, want: "already has a state",
+			setup: func(t *testing.T, _, stateDir string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(stateDir, "project"), 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(stateDir, "project", mw.StateFile), []byte("{}"), 0o600))
+			}},
+		"a state with a plan": {req: mw.Request{Args: planArgs, StateDigest: hexSum(state)}, want: "only init"},
+		"a project file named as the state": {req: mw.Request{Args: initArgs}, want: "is a state",
+			setup: func(t *testing.T, dir, _ string) {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, mw.ProjectDir, mw.StateFile), state, 0o644))
+			}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := mountDir(t)
+			stateIn(t, dir)
+			f := &fakeTofu{}
+			o, _ := options(t, dir, f)
+			if tc.setup != nil {
+				tc.setup(t, dir, o.StateDir)
+			}
+			before, _ := os.ReadFile(filepath.Join(o.StateDir, "project", mw.StateFile))
+			tc.req.Version, tc.req.Region = mw.CtlVersion, "r"
+			events := runOnce(t, dir, o, tc.req)
+			last := events[len(events)-1]
+			assert.False(t, f.ran, "OpenTofu does not run")
+			require.NotNil(t, last.Exit)
+			assert.Equal(t, 1, *last.Exit)
+			assert.Contains(t, last.Error, tc.want)
+			after, _ := os.ReadFile(filepath.Join(o.StateDir, "project", mw.StateFile))
+			assert.Equal(t, before, after, "the worker's state is not changed")
+		})
+	}
+	t.Run("a daemon of version 2", func(t *testing.T) {
+		dir := mountDir(t)
+		stateIn(t, dir)
+		f := &fakeTofu{}
+		o, _ := options(t, dir, f)
+		d := serveCtl(t, dir, mw.Request{Version: 2, Args: initArgs, Region: "r"}, false)
+		require.Error(t, worker.Run(t.Context(), testRunID, o))
+		assert.False(t, f.ran)
+		_, events := d.result()
+		assert.Empty(t, events)
+	})
+}

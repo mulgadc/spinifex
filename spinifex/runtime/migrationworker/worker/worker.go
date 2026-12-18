@@ -280,8 +280,21 @@ func run1(ctx context.Context, c *ctl, req mw.Request, o Options) error {
 		return run.ErrNoTofu
 	}
 	project := filepath.Join(o.StateDir, "project")
+	if req.StateDigest != "" {
+		if req.Args[0] != "init" {
+			return errors.New("only init installs a state")
+		}
+		if _, err := os.Lstat(filepath.Join(project, mw.StateFile)); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("the worker already has a state; it installs a state only into a new run")
+		}
+	}
 	if err := copyProject(filepath.Join(o.MountDir, mw.ProjectDir), project); err != nil {
 		return err
+	}
+	if req.StateDigest != "" {
+		if err := installState(o.MountDir, project, req.StateDigest); err != nil {
+			return err
+		}
 	}
 	if req.Args[0] == "apply" {
 		if err := checkPlan(project, req.PlanDigest); err != nil {
@@ -302,6 +315,34 @@ func run1(ctx context.Context, c *ctl, req mw.Request, o Options) error {
 	go func() { _ = ServeProxy(ln, filepath.Join(o.MountDir, mw.NetSocket)) }()
 	line := func(l string) { _ = c.send(mw.Event{Line: l}) }
 	return o.Runner(tofu).Run(ctx, project, Env(o.StateDir, o.MountDir, req.Region, ln.Addr().String()), line, req.Args...)
+}
+
+// installState writes the daemon's state into the project only when its
+// sha256 is the digest that the daemon named.
+func installState(mount, project, want string) error {
+	from, err := os.OpenRoot(mount)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = from.Close() }()
+	state, err := readBounded(from, mw.StateIn, run.MaxStateBytes)
+	if err != nil {
+		return fmt.Errorf("read the state: %w", err)
+	}
+	if len(state) == 0 || digest(state) != want {
+		return errors.New("the state is not the state that the daemon named")
+	}
+	to, err := os.OpenRoot(project)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = to.Close() }()
+	f, err := to.OpenFile(mw.StateFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("install the state: %w", err)
+	}
+	_, err = f.Write(state)
+	return errors.Join(err, f.Close())
 }
 
 // checkPlan refuses an apply unless the plan file is the one the daemon names.
@@ -348,6 +389,8 @@ func copyProject(src, dst string) error {
 			return to.MkdirAll(p, 0o700)
 		case !d.Type().IsRegular():
 			return fmt.Errorf("project file %s is not a regular file", p)
+		case d.Name() == mw.StateFile:
+			return fmt.Errorf("project file %s is a state; only init installs a state", p)
 		}
 		b, err := from.ReadFile(p)
 		if err != nil {

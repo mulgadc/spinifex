@@ -749,3 +749,57 @@ func TestTheLauncherRefusesAnOldWorker(t *testing.T) {
 	assert.Nil(t, res.Exit)
 	assert.Nil(t, res.State)
 }
+
+// An init with a state puts the state beside the project and names its
+// digest in the request. Only init takes a state, and no project file is a
+// state.
+func TestRunSendsTheStateOnlyIntoInit(t *testing.T) {
+	root := shortRoot(t)
+	h := newFakeHost(t, root)
+	iss := &issuer{}
+	state := []byte(`{"version":4}`)
+	job := newJob(iss)
+	job.Args, job.State = []string{"init", "-input=false", "-no-color", "-json"}, state
+	var req mw.Request
+	h.worker = func(dir string) {
+		body, err := os.ReadFile(filepath.Join(dir, mw.StateIn))
+		assert.NoError(t, err)
+		assert.Equal(t, state, body)
+		assert.Equal(t, os.FileMode(0o644), mode(t, filepath.Join(dir, mw.StateIn)))
+		assert.NoFileExists(t, filepath.Join(dir, mw.ProjectDir, mw.StateFile))
+		ctl, err := dialCtl(dir)
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer func() { _ = ctl.c.Close() }()
+		req, err = ctl.hello(testRunID)
+		assert.NoError(t, err)
+		assert.NoError(t, ctl.exit(0, ""))
+	}
+
+	_, err := newLauncher(root, h, iss).Run(t.Context(), job)
+	h.done()
+	require.NoError(t, err)
+	sum := sha256.Sum256(state)
+	assert.Equal(t, hex.EncodeToString(sum[:]), req.StateDigest)
+
+	for name, change := range map[string]func(j *mw.Job){
+		"a state with a plan": func(j *mw.Job) { j.Args = testArgs },
+		"a state over the bound": func(j *mw.Job) {
+			j.Args = []string{"init", "-input=false", "-no-color", "-json"}
+			j.State = make([]byte, run.MaxStateBytes+1)
+		},
+		"a project state":        func(j *mw.Job) { j.State, j.Files = nil, map[string][]byte{mw.StateFile: state} },
+		"a project state in dir": func(j *mw.Job) { j.State, j.Files = nil, map[string][]byte{"m/" + mw.StateFile: state} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost(t, root)
+			j := newJob(iss)
+			j.State = state
+			change(&j)
+			_, err := newLauncher(root, h, iss).Run(t.Context(), j)
+			require.Error(t, err)
+			assert.Empty(t, h.log(), "no worker starts")
+		})
+	}
+}

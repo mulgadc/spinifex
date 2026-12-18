@@ -21,6 +21,9 @@ const (
 	WorkerMaxBytes = 64 << 20
 )
 
+// stateFile is the OpenTofu state. The worker keeps it; a project never holds it.
+const stateFile = "terraform.tfstate"
+
 // workerCommands are the only OpenTofu commands a worker runs, with their fixed flags.
 var workerCommands = [][]string{
 	{"init", "-input=false", "-no-color", "-json"},
@@ -47,6 +50,8 @@ type WorkerJob struct {
 	Line  func(string)
 	// PlanDigest is the sha256 of the plan file that an apply must run.
 	PlanDigest string
+	// State is a checkpoint state that init installs, or nil.
+	State []byte
 }
 
 // WorkerResult is what one worker command left: its exit, the state and the
@@ -72,6 +77,8 @@ type Worker interface {
 type WorkerRunner struct {
 	Worker Worker
 	Region string
+	// State is the checkpoint state that the init of the run installs.
+	State []byte
 
 	mu    sync.Mutex
 	last  *WorkerResult
@@ -105,7 +112,11 @@ func (w *WorkerRunner) Run(ctx context.Context, dir string, env []string, line f
 		plan = w.plan
 	}
 	w.mu.Unlock()
-	res, err := w.Worker.RunWorker(ctx, WorkerJob{Args: args, Region: w.Region, Files: files, Line: line, PlanDigest: plan})
+	job := WorkerJob{Args: args, Region: w.Region, Files: files, Line: line, PlanDigest: plan}
+	if args[0] == "init" {
+		job.State = w.State
+	}
+	res, err := w.Worker.RunWorker(ctx, job)
 	w.mu.Lock()
 	w.last, w.files = &res, files
 	if args[0] == "plan" {
@@ -155,6 +166,9 @@ func readWorkerProject(dir string) (map[string][]byte, error) {
 		}
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("project file %s is not a regular file", p)
+		}
+		if d.Name() == stateFile {
+			return fmt.Errorf("project file %s is a state; only init installs a state", p)
 		}
 		if len(files) >= WorkerMaxFiles {
 			return fmt.Errorf("the project has more than %d files", WorkerMaxFiles)

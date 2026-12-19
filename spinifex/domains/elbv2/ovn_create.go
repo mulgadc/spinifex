@@ -20,6 +20,13 @@ type nlbVIPAllocator interface {
 	LookupVIP(ctx context.Context, subnetID, cidrBlock, token string) (string, error)
 	// ReleaseVIP frees ip only while token holds it.
 	ReleaseVIP(ctx context.Context, subnetID, ip, token string) error
+	// ReserveHealthSource returns the health check source address token holds in
+	// the subnet, reserving one if it holds none.
+	ReserveHealthSource(ctx context.Context, subnetID, cidrBlock, token string) (string, error)
+	// LookupHealthSource returns the health source address token holds, or "".
+	LookupHealthSource(ctx context.Context, subnetID, cidrBlock, token string) (string, error)
+	// ReleaseHealthSource frees ip only while token holds it.
+	ReleaseHealthSource(ctx context.Context, subnetID, ip, token string) error
 }
 
 var _ nlbVIPAllocator = (*ec2vpc.VPCServiceImpl)(nil)

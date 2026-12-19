@@ -36,6 +36,30 @@ type NLBIntent struct {
 	SecurityGroupIDs []string     `json:"security_group_ids"`
 	InboundRules     []NLBRule    `json:"inbound_rules"`
 	Mappings         []NLBMapping `json:"mappings"`
+	// HealthSources are sorted by SubnetID and HealthTargets by target group,
+	// IP and port. Both stay absent when no target needs a health check.
+	HealthSources []NLBHealthSource `json:"health_sources,omitempty"`
+	HealthTargets []NLBHealthTarget `json:"health_targets,omitempty"`
+}
+
+// NLBHealthSource is the address the NLB owns in one subnet as the source of
+// its native health checks. It is never a VIP.
+type NLBHealthSource struct {
+	SubnetID string `json:"subnet_id"`
+	IP       string `json:"ip"`
+}
+
+// NLBHealthTarget is one registered target of one target group, at its health
+// check port.
+type NLBHealthTarget struct {
+	TargetGroupID string `json:"target_group_id"`
+	IP            string `json:"ip"`
+	// Port is the health check port, with traffic-port resolved.
+	Port int `json:"port"`
+	// SubnetID is the VPC subnet that holds IP. It is empty outside the VPC.
+	SubnetID string `json:"subnet_id,omitempty"`
+	// Prober is true when the prober checks the target and OVN does not.
+	Prober bool `json:"prober,omitempty"`
 }
 
 // NLBRule is one inbound rule of the security groups of the load balancer, with

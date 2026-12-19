@@ -55,10 +55,11 @@ type vipReserver interface {
 
 var _ vipReserver = (*ec2vpc.VPCServiceImpl)(nil)
 
-// nlbRuleReader reads the inbound rules of one security group. A failure is an
-// error, never a short list.
+// nlbRuleReader reads the inbound and outbound rules of one security group. A
+// failure is an error, never a short list.
 type nlbRuleReader interface {
 	SecurityGroupIngressRules(ctx context.Context, accountID, groupID string) ([]ec2vpc.SGRule, error)
+	SecurityGroupEgressRules(ctx context.Context, accountID, groupID string) ([]ec2vpc.SGRule, error)
 }
 
 var _ nlbRuleReader = (*ec2vpc.VPCServiceImpl)(nil)
@@ -121,8 +122,9 @@ func listenerTargetGroupArn(l *ListenerRecord) string {
 
 // compileNLBIntent builds the intent of one network load balancer. It is pure:
 // equal input gives equal output. Generation is left at zero. tgs holds the
-// target groups by ARN; a group that is absent contributes nothing.
-func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs map[string]*TargetGroupRecord, subnets []nlbSubnet) (networkv1.NLBIntent, error) {
+// target groups by ARN; a group that is absent contributes nothing. health
+// holds the inputs of the choice between OVN and the prober for each target.
+func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs map[string]*TargetGroupRecord, subnets []nlbSubnet, health nlbHealthInputs) (networkv1.NLBIntent, error) {
 	type cidrAZ struct {
 		prefix netip.Prefix
 		az     string
@@ -211,6 +213,7 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 		})
 		out.Mappings = append(out.Mappings, m)
 	}
+	out.HealthTargets = compileHealthTargets(lb, healthCandidates(listeners, tgs, subnets), health)
 	return out, nil
 }
 
@@ -306,8 +309,13 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 		return
 	}
 	r.backfillListenerKeys(ctx, listeners, liveArns, present)
+	conflicts, err := r.buildHealthConflicts(ctx, ovn, listeners, vpcSubnets)
+	if err != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to index health check endpoints", "err", err)
+		return
+	}
 	for _, id := range ovn {
-		if err := r.reconcileOne(ctx, id, listeners, vpcSubnets); err != nil {
+		if err := r.reconcileOne(ctx, id, listeners, vpcSubnets, conflicts); err != nil {
 			slog.WarnContext(ctx, "ELBv2 NLB intent not written", "lbId", id, "err", err)
 		}
 	}
@@ -338,7 +346,7 @@ func (r *nlbIntentReconciler) vpcSubnetList(ctx context.Context, accountID, vpcI
 	return res.subnets, res.err
 }
 
-func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, listeners []*ListenerRecord, cache map[string]vpcSubnetsResult) error {
+func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, listeners []*ListenerRecord, cache map[string]vpcSubnetsResult, conflicts healthConflicts) error {
 	st := r.svc.store
 	lb, err := st.GetLoadBalancer(ctx, lbID)
 	if err != nil {
@@ -375,11 +383,18 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	if err != nil {
 		return err
 	}
-	intent, err := compileNLBIntent(lb, mine, tgs, subnets)
+	egress, err := r.egressRules(ctx, lb.AccountID, lbENIGroups(lb))
+	if err != nil {
+		return err
+	}
+	intent, err := compileNLBIntent(lb, mine, tgs, subnets, nlbHealthInputs{conflicts: conflicts, egress: egress})
 	if err != nil {
 		return err
 	}
 	if err := r.reserveVIPs(ctx, &intent, subnets, lb.RequestedAddresses); err != nil {
+		return err
+	}
+	if err := r.reserveHealthSources(ctx, &intent, subnets); err != nil {
 		return err
 	}
 	if intent.InboundRules, err = r.inboundRules(ctx, lb.AccountID, intent.SecurityGroupIDs); err != nil {

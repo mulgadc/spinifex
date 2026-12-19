@@ -123,3 +123,30 @@ func TestNLBIntent_DeletingJSON(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, decoded.Deleting)
 }
+
+func TestNLBIntent_HealthJSON(t *testing.T) {
+	golden := `{"format_version":1,"account_id":"1","vpc_id":"vpc-1","load_balancer_id":"abc","generation":1,` +
+		`"security_group_ids":null,"inbound_rules":null,"mappings":null,` +
+		`"health_sources":[{"subnet_id":"subnet-a","ip":"10.0.1.11"}],` +
+		`"health_targets":[{"target_group_id":"tg1","ip":"10.0.1.5","port":8443,"subnet_id":"subnet-a"},` +
+		`{"target_group_id":"tg1","ip":"192.0.2.9","port":80,"prober":true}]}`
+	in := networkv1.NLBIntent{
+		FormatVersion: networkv1.NLBIntentFormatVersion, AccountID: "1", VpcID: "vpc-1", LoadBalancerID: "abc", Generation: 1,
+		HealthSources: []networkv1.NLBHealthSource{{SubnetID: "subnet-a", IP: "10.0.1.11"}},
+		HealthTargets: []networkv1.NLBHealthTarget{
+			{TargetGroupID: "tg1", IP: "10.0.1.5", Port: 8443, SubnetID: "subnet-a"},
+			{TargetGroupID: "tg1", IP: "192.0.2.9", Port: 80, Prober: true},
+		},
+	}
+	marshaled, err := json.Marshal(in)
+	require.NoError(t, err)
+	assert.JSONEq(t, golden, string(marshaled))
+
+	decoded, err := networkv1.DecodeNLBIntent([]byte(golden))
+	require.NoError(t, err)
+	assert.Equal(t, in, decoded)
+
+	plain, err := json.Marshal(networkv1.NLBIntent{FormatVersion: 1})
+	require.NoError(t, err)
+	assert.NotContains(t, string(plain), "health_")
+}

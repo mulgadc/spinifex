@@ -123,6 +123,7 @@ func (r *nlbIntentReconciler) deletingIntent(ctx context.Context, lb *LoadBalanc
 	intent.Deleting = true
 	intent.SecurityGroupIDs = []string{}
 	intent.InboundRules = []networkv1.NLBRule{}
+	intent.HealthSources, intent.HealthTargets = nil, nil
 	byID := map[string]*networkv1.NLBMapping{}
 	for i := range intent.Mappings {
 		intent.Mappings[i].Listeners = []networkv1.NLBListener{}
@@ -186,7 +187,8 @@ func (r *nlbIntentReconciler) absentAt(ctx context.Context, lb *LoadBalancerReco
 	return applied.Absent && applied.Generation == gen && applied.VpcID == lb.VpcId, nil
 }
 
-// releaseVIPs frees the address that each mapping token holds, then looks again.
+// releaseVIPs frees the address that each mapping token holds, then the health
+// source of the load balancer in each subnet, then looks again.
 // It returns true when a token still holds an address, which a late reserve can
 // cause. A subnet that no longer exists has nothing to free.
 func (r *nlbIntentReconciler) releaseVIPs(ctx context.Context, lb *LoadBalancerRecord, subnets []nlbSubnet) (bool, error) {
@@ -223,7 +225,7 @@ func (r *nlbIntentReconciler) releaseVIPs(ctx context.Context, lb *LoadBalancerR
 			return true, nil
 		}
 	}
-	return false, nil
+	return r.releaseHealthSources(ctx, lb, subnets)
 }
 
 // removeRecords deletes the intent, the applied record, the health evidence and

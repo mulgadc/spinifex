@@ -63,7 +63,7 @@ func compileFor(t *testing.T, lb *LoadBalancerRecord, ls []*ListenerRecord, tgs 
 	for _, tg := range tgs {
 		byArn[tg.TargetGroupArn] = tg
 	}
-	out, err := compileNLBIntent(lb, ls, byArn, intentSubnets)
+	out, err := compileNLBIntent(lb, ls, byArn, intentSubnets, nlbHealthInputs{})
 	require.NoError(t, err)
 	return out
 }
@@ -183,7 +183,7 @@ func TestCompileNLBIntent_IsDeterministic(t *testing.T) {
 }
 
 func TestCompileNLBIntent_BadSubnetCIDRFails(t *testing.T) {
-	_, err := compileNLBIntent(intentLB(nil), nil, nil, []nlbSubnet{{ID: "subnet-a", CIDR: "nope", AZ: "az-a"}})
+	_, err := compileNLBIntent(intentLB(nil), nil, nil, []nlbSubnet{{ID: "subnet-a", CIDR: "nope", AZ: "az-a"}}, nlbHealthInputs{})
 	require.Error(t, err)
 }
 
@@ -502,6 +502,35 @@ func (f *fakeVIPs) ReserveVIPAt(_ context.Context, subnetID, cidr, token, reques
 	return requested, nil
 }
 
+func (f *fakeVIPs) ReserveHealthSource(_ context.Context, subnetID, cidr, token string) (string, error) {
+	f.calls = append(f.calls, "health "+token+"@"+subnetID+" "+cidr)
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.byToken == nil {
+		f.byToken = map[string]string{}
+	}
+	if ip, ok := f.byToken[token]; ok {
+		return ip, nil
+	}
+	f.next++
+	f.byToken[token] = cidr[:len(cidr)-len("0/24")] + strconv.Itoa(100+f.next)
+	return f.byToken[token], nil
+}
+
+func (f *fakeVIPs) LookupHealthSource(_ context.Context, subnetID, _, token string) (string, error) {
+	f.others = append(f.others, "LookupHealthSource "+token+"@"+subnetID)
+	return f.byToken[token], f.err
+}
+
+func (f *fakeVIPs) ReleaseHealthSource(_ context.Context, subnetID, ip, token string) error {
+	f.others = append(f.others, "ReleaseHealthSource "+token+"@"+subnetID+" "+ip)
+	if f.err == nil && f.byToken[token] == ip {
+		delete(f.byToken, token)
+	}
+	return f.err
+}
+
 // Verifies: ADR-0020:S7
 // The intent pass gives each mapping one private address, and a second pass keeps it.
 func TestADR0020S7_IntentPassReservesOneVIPPerMapping(t *testing.T) {
@@ -573,7 +602,12 @@ func TestDescribeLoadBalancers_OVNReportsVIPAndDNSName(t *testing.T) {
 
 type fakeRules struct {
 	byGroup map[string][]ec2vpc.SGRule
+	egress  map[string][]ec2vpc.SGRule
 	err     error
+}
+
+func (f *fakeRules) SecurityGroupEgressRules(_ context.Context, _, groupID string) ([]ec2vpc.SGRule, error) {
+	return f.egress[groupID], f.err
 }
 
 func (f *fakeRules) SecurityGroupIngressRules(_ context.Context, _, groupID string) ([]ec2vpc.SGRule, error) {

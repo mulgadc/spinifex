@@ -49,6 +49,12 @@ type nlbRow struct {
 	vips       map[string]string
 	selection  []string
 	externalID map[string]string
+	// monitor marks a row that only holds native health checks. It serves
+	// nothing and is no member of the load balancer group.
+	monitor bool
+	ipPorts map[string]string
+	// checks holds the options of the health check of each VIP key.
+	checks map[string]map[string]string
 }
 
 // ApplyNLBIntents makes the Northbound load balancer rows of one VPC match
@@ -56,11 +62,6 @@ type nlbRow struct {
 // A foreign row of an NLB row name makes it fail before it writes anything.
 func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (NLBApplyResult, error) {
 	var res NLBApplyResult
-	want, err := buildNLBRows(vpcID, intents)
-	if err != nil {
-		return res, err
-	}
-
 	var rows []nbdb.LoadBalancer
 	if err := c.client.List(ctx, &rows); err != nil {
 		return res, fmt.Errorf("list load balancers: %w", err)
@@ -74,6 +75,18 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 		return res, fmt.Errorf("list logical switches: %w", err)
 	}
 	subnetPorts, err := c.subnetRouterPorts(ctx, vpcID, switches)
+	if err != nil {
+		return res, err
+	}
+	targetPorts, err := c.nlbPortIndex(ctx, vpcID, switches)
+	if err != nil {
+		return res, err
+	}
+	hcs, err := c.listHealthChecks(ctx)
+	if err != nil {
+		return res, err
+	}
+	want, err := buildNLBRows(vpcID, intents, targetPorts)
 	if err != nil {
 		return res, err
 	}
@@ -94,6 +107,10 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 			return res, fmt.Errorf("load balancer name %s is held by %d rows", name, len(found))
 		}
 		if len(found) == 0 {
+			hcRefs, hcOps, err := c.healthInserts(w)
+			if err != nil {
+				return res, err
+			}
 			row := nbdb.LoadBalancer{
 				UUID:            namedUUID("nlb_", name),
 				Name:            name,
@@ -101,13 +118,18 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 				Vips:            w.vips,
 				SelectionFields: w.selection,
 				ExternalIDs:     w.externalID,
+				HealthCheck:     hcRefs,
+				IPPortMappings:  w.ipPorts,
 			}
 			op, err := c.client.Create(&row)
 			if err != nil {
 				return res, fmt.Errorf("create load balancer %s ops: %w", name, err)
 			}
+			inserts = append(inserts, hcOps...)
 			inserts = append(inserts, op...)
-			members = append(members, row.UUID)
+			if !w.monitor {
+				members = append(members, row.UUID)
+			}
 			res.Created++
 			continue
 		}
@@ -116,12 +138,24 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 			return res, fmt.Errorf("load balancer %s exists and is not owned by NLB %s of VPC %s", name, w.lbID, vpcID)
 		}
 		keep[cur.UUID] = true
-		members = append(members, cur.UUID)
-		if sameNLBRow(cur, w) {
+		if !w.monitor {
+			members = append(members, cur.UUID)
+		}
+		if sameNLBRow(cur, w, hcs) {
 			continue
 		}
 		upd := nbdb.LoadBalancer{UUID: cur.UUID, Protocol: &w.protocol, Vips: w.vips, SelectionFields: w.selection, ExternalIDs: w.externalID}
-		op, err := c.client.Where(&upd).Update(&upd, &upd.Protocol, &upd.Vips, &upd.SelectionFields, &upd.ExternalIDs)
+		fields := []any{&upd.Protocol, &upd.Vips, &upd.SelectionFields, &upd.ExternalIDs}
+		if w.monitor {
+			var hcOps []ovsdb.Operation
+			if upd.HealthCheck, hcOps, err = c.healthInserts(w); err != nil {
+				return res, err
+			}
+			inserts = append(inserts, hcOps...)
+			upd.IPPortMappings = w.ipPorts
+			fields = append(fields, &upd.HealthCheck, &upd.IPPortMappings)
+		}
+		op, err := c.client.Where(&upd).Update(&upd, fields...)
 		if err != nil {
 			return res, fmt.Errorf("update load balancer %s ops: %w", name, err)
 		}
@@ -164,8 +198,14 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 		}
 	}
 
+	serving := 0
+	for _, w := range want {
+		if !w.monitor {
+			serving++
+		}
+	}
 	var groupOps, switchOps, groupDeleteOps []ovsdb.Operation
-	if len(want) == 0 {
+	if serving == 0 {
 		if group != nil {
 			for i := range switches {
 				if !slices.Contains(switches[i].LoadBalancerGroup, group.UUID) {
@@ -382,20 +422,31 @@ func isVPCSubnetSwitch(ls *nbdb.LogicalSwitch, vpcID string) bool {
 	return ls.ExternalIDs[ExternalIDVPCID] == vpcID && ls.ExternalIDs[ExternalIDSubnetID] != ""
 }
 
-func sameNLBRow(cur *nbdb.LoadBalancer, w *nlbRow) bool {
+func sameNLBRow(cur *nbdb.LoadBalancer, w *nlbRow, hcs map[string]*nbdb.LoadBalancerHealthCheck) bool {
 	return cur.Protocol != nil && *cur.Protocol == w.protocol &&
 		maps.Equal(cur.Vips, w.vips) &&
 		slices.Equal(cur.SelectionFields, w.selection) &&
-		maps.Equal(cur.ExternalIDs, w.externalID)
+		maps.Equal(cur.ExternalIDs, w.externalID) &&
+		maps.Equal(cur.IPPortMappings, w.ipPorts) &&
+		sameHealth(cur, hcs, w)
+}
+
+func nlbExternalIDs(in networkv1.NLBIntent, vpcID string) map[string]string {
+	return map[string]string{
+		ExternalIDNLBID:         in.LoadBalancerID,
+		ExternalIDNLBAccount:    in.AccountID,
+		ExternalIDVPCID:         vpcID,
+		ExternalIDNLBGeneration: strconv.FormatUint(in.Generation, 10),
+	}
 }
 
 func sameSet(a, b []string) bool {
 	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
-// buildNLBRows computes the rows the intents ask for. A row without any VIP
-// is left out.
-func buildNLBRows(vpcID string, intents []networkv1.NLBIntent) (map[string]*nlbRow, error) {
+// buildNLBRows computes the rows the intents ask for, with the monitor rows of
+// the native health checks. A row without any VIP is left out.
+func buildNLBRows(vpcID string, intents []networkv1.NLBIntent, ports nlbPortIndex) (map[string]*nlbRow, error) {
 	want := make(map[string]*nlbRow)
 	seen := make(map[string]bool)
 	var errs []error
@@ -430,12 +481,7 @@ func buildNLBRows(vpcID string, intents []networkv1.NLBIntent) (map[string]*nlbR
 						lbID:     in.LoadBalancerID,
 						protocol: l.Protocol,
 						vips:     make(map[string]string),
-						externalID: map[string]string{
-							ExternalIDNLBID:         in.LoadBalancerID,
-							ExternalIDNLBAccount:    in.AccountID,
-							ExternalIDVPCID:         vpcID,
-							ExternalIDNLBGeneration: strconv.FormatUint(in.Generation, 10),
-						},
+						externalID: nlbExternalIDs(in, vpcID),
 					}
 					if sticky {
 						row.selection = []string{nbdb.LoadBalancerSelectionFieldsIPSrc}
@@ -454,6 +500,9 @@ func buildNLBRows(vpcID string, intents []networkv1.NLBIntent) (map[string]*nlbR
 				slices.Sort(backends)
 				row.vips[key] = strings.Join(slices.Compact(backends), ",")
 			}
+		}
+		if err := addMonitorRows(want, vpcID, in, ports); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
@@ -488,10 +537,6 @@ func (c *LiveClient) NLBOwnersByVPC(ctx context.Context) (map[string][]string, e
 // ApplyNLBIntents builds them, with no other row of that NLB left. An intent
 // that the cache does not yet show is absent from the result.
 func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]uint64, error) {
-	want, err := buildNLBRows(vpcID, intents)
-	if err != nil {
-		return nil, err
-	}
 	var rows []nbdb.LoadBalancer
 	if err := c.client.List(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("list load balancers: %w", err)
@@ -509,6 +554,18 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 		return nil, fmt.Errorf("list logical switches: %w", err)
 	}
 	subnetPorts, err := c.subnetRouterPorts(ctx, vpcID, switches)
+	if err != nil {
+		return nil, err
+	}
+	targetPorts, err := c.nlbPortIndex(ctx, vpcID, switches)
+	if err != nil {
+		return nil, err
+	}
+	hcs, err := c.listHealthChecks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	want, err := buildNLBRows(vpcID, intents, targetPorts)
 	if err != nil {
 		return nil, err
 	}
@@ -533,7 +590,7 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 				continue
 			}
 			expected++
-			if cur := byName[name]; cur == nil || !sameNLBRow(cur, w) {
+			if cur := byName[name]; cur == nil || !sameNLBRow(cur, w, hcs) {
 				ok = false
 				break
 			}

@@ -395,6 +395,18 @@ func (f failingVIPs) ReleaseVIP(context.Context, string, string, string) error {
 	return f.err
 }
 
+func (f failingVIPs) ReserveHealthSource(context.Context, string, string, string) (string, error) {
+	return "", f.err
+}
+
+func (f failingVIPs) LookupHealthSource(context.Context, string, string, string) (string, error) {
+	return "", f.err
+}
+
+func (f failingVIPs) ReleaseHealthSource(context.Context, string, string, string) error {
+	return f.err
+}
+
 var _ nlbVIPAllocator = failingVIPs{}
 
 // Operations on an OVN load balancer only change records and never touch a VM.

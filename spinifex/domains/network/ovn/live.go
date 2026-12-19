@@ -2,6 +2,8 @@ package ovn
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -1965,4 +1967,50 @@ func uuidSet(uuids []string) map[string]struct{} {
 		set[u] = struct{}{}
 	}
 	return set
+}
+
+// IncrementNBCfg adds one to NB_Global nb_cfg and returns the new value. The
+// add and the read share one transaction, so the value is the one this call set.
+func (c *LiveClient) IncrementNBCfg(ctx context.Context) (int64, error) {
+	all := []ovsdb.Condition{}
+	ops := []ovsdb.Operation{
+		{
+			Op:        ovsdb.OperationMutate,
+			Table:     "NB_Global",
+			Where:     all,
+			Mutations: []ovsdb.Mutation{{Column: "nb_cfg", Mutator: ovsdb.MutateOperationAdd, Value: 1}},
+		},
+		{
+			Op:      ovsdb.OperationSelect,
+			Table:   "NB_Global",
+			Where:   all,
+			Columns: []string{"nb_cfg"},
+		},
+	}
+	results, err := c.client.Transact(ctx, ops...)
+	if err == nil {
+		_, err = ovsdb.CheckOperationResults(results, ops)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("increment nb_cfg: %w", err)
+	}
+	if len(results) != len(ops) || len(results[1].Rows) != 1 {
+		return 0, errors.New("increment nb_cfg: NB_Global does not have exactly one row")
+	}
+	switch v := results[1].Rows[0]["nb_cfg"].(type) {
+	case int:
+		return int64(v), nil
+	case int64:
+		return v, nil
+	case float64:
+		return int64(v), nil
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return 0, fmt.Errorf("increment nb_cfg: decode %q: %w", v.String(), err)
+		}
+		return n, nil
+	default:
+		return 0, fmt.Errorf("increment nb_cfg: unexpected value type %T", v)
+	}
 }

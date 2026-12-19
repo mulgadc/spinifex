@@ -37,6 +37,7 @@ type nlbOVN interface {
 	ReadNLBApplied(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]uint64, error)
 	ReadNLBAbsent(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]bool, error)
 	NLBMonitorPorts(ctx context.Context, vpcID, lbID string) (map[string]string, error)
+	IncrementNBCfg(ctx context.Context) (int64, error)
 }
 
 var _ nlbOVN = (*ovn.LiveClient)(nil)
@@ -263,6 +264,7 @@ func (r *nlbRunner) pass(ctx context.Context) {
 		}
 	}
 
+	var entries []appliedEntry
 	vpcs := make(map[string]bool)
 	for vpc := range byVPC {
 		vpcs[vpc] = true
@@ -278,9 +280,14 @@ func (r *nlbRunner) pass(ctx context.Context) {
 			slog.DebugContext(ctx, "vpcd NLB: lease not confirmed, pass stopped", "err", err)
 			return
 		}
-		if err := r.realize(ctx, vpc, byVPC[vpc]); err != nil {
+		got, err := r.realize(ctx, vpc, byVPC[vpc])
+		if err != nil {
 			slog.WarnContext(ctx, "vpcd NLB: realize VPC failed", "vpc", vpc, "err", err)
 		}
+		entries = append(entries, got...)
+	}
+	if err := r.record(ctx, entries); err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: record applied generations failed", "err", err)
 	}
 }
 
@@ -301,11 +308,11 @@ func (r *nlbRunner) readNLBIntent(ctx context.Context, kv jetstream.KeyValue, ke
 	return in, nil
 }
 
-// realize writes the rows of one VPC, reads them back and records the applied
+// realize writes the rows of one VPC, reads them back and returns the applied
 // generation of each load balancer whose rows match. A deleting intent gets no
-// rows, so the same write removes what it left. Its absence is recorded only
+// rows, so the same write removes what it left. Its absence is returned only
 // after a read-back finds nothing of it.
-func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) error {
+func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) ([]appliedEntry, error) {
 	start := time.Now()
 	var live, deleting []networkv1.NLBIntent
 	for _, in := range intents {
@@ -317,7 +324,7 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 	}
 	res, err := r.ovn.ApplyNLBIntents(ctx, vpcID, live)
 	if err != nil {
-		return fmt.Errorf("apply: %w", err)
+		return nil, fmt.Errorf("apply: %w", err)
 	}
 	if res.Created+res.Updated+res.Pruned > 0 {
 		slog.InfoContext(ctx, "vpcd NLB: rows written", "vpc", vpcID,
@@ -325,7 +332,7 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 			"took_ms", otelsetup.Millis(time.Since(start)))
 	}
 	if len(intents) == 0 {
-		return nil
+		return nil, nil
 	}
 	var entries []appliedEntry
 	var applied map[string]uint64
@@ -334,64 +341,81 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 		var err error
 		applied, err = r.ovn.ReadNLBApplied(ctx, vpcID, live)
 		if err != nil {
-			return fmt.Errorf("read back: %w", err)
+			return nil, fmt.Errorf("read back: %w", err)
 		}
 		for _, in := range live {
 			if gen, ok := applied[in.LoadBalancerID]; ok {
-				entries = append(entries, appliedEntry{id: in.LoadBalancerID, generation: gen})
+				entries = append(entries, appliedEntry{vpc: vpcID, id: in.LoadBalancerID, generation: gen})
 			}
 		}
 	}
 	if len(deleting) > 0 {
 		absent, err := r.ovn.ReadNLBAbsent(ctx, vpcID, deleting)
 		if err != nil {
-			return fmt.Errorf("read back absence: %w", err)
+			return nil, fmt.Errorf("read back absence: %w", err)
 		}
 		for _, in := range deleting {
 			if absent[in.LoadBalancerID] {
-				entries = append(entries, appliedEntry{id: in.LoadBalancerID, generation: in.Generation, absent: true})
+				entries = append(entries, appliedEntry{vpc: vpcID, id: in.LoadBalancerID, generation: in.Generation, absent: true})
 				gone = append(gone, in)
 			}
 		}
 	}
-	recErr := r.record(ctx, vpcID, entries)
 	if err := r.recordHealth(ctx, vpcID, live, applied, gone); err != nil {
 		slog.WarnContext(ctx, "vpcd NLB: record target health failed", "vpc", vpcID, "err", err)
 	}
-	return recErr
+	return entries, nil
 }
 
 // appliedEntry is one applied record to store.
 type appliedEntry struct {
+	vpc        string
 	id         string
 	generation uint64
 	absent     bool
 }
 
-// record stores the applied records that differ from the stored ones.
-func (r *nlbRunner) record(ctx context.Context, vpcID string, entries []appliedEntry) error {
-	var kv jetstream.KeyValue
+// record stores the applied records that differ from the stored ones. One
+// increment of nb_cfg, made after the rows are committed, serves all of them.
+func (r *nlbRunner) record(ctx context.Context, entries []appliedEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	kv, err := kvstore.GetOrCreateBucket(ctx, r.js, networkv1.NLBAppliedBucket, nlbAppliedHistory)
+	if err != nil {
+		return fmt.Errorf("open applied bucket: %w", err)
+	}
 	var errs []error
+	var pending []appliedEntry
 	for _, e := range entries {
-		if kv == nil {
-			var err error
-			if kv, err = kvstore.GetOrCreateBucket(ctx, r.js, networkv1.NLBAppliedBucket, nlbAppliedHistory); err != nil {
-				return fmt.Errorf("open applied bucket: %w", err)
-			}
-		}
-		if entry, err := kv.Get(ctx, e.id); err == nil {
-			if cur, derr := networkv1.DecodeNLBApplied(entry.Value()); derr == nil && cur.Generation == e.generation && cur.VpcID == vpcID && cur.Absent == e.absent {
+		entry, err := kv.Get(ctx, e.id)
+		switch {
+		case err == nil:
+			if cur, derr := networkv1.DecodeNLBApplied(entry.Value()); derr == nil && cur.Generation == e.generation && cur.VpcID == e.vpc && cur.Absent == e.absent {
 				continue
 			}
-		} else if !errors.Is(err, jetstream.ErrKeyNotFound) {
+		case !errors.Is(err, jetstream.ErrKeyNotFound):
 			errs = append(errs, fmt.Errorf("read applied %s: %w", e.id, err))
 			continue
 		}
+		pending = append(pending, e)
+	}
+	if len(pending) == 0 {
+		return errors.Join(errs...)
+	}
+	if err := r.confirm(ctx); err != nil {
+		return errors.Join(append(errs, fmt.Errorf("lease not confirmed: %w", err))...)
+	}
+	nbCfg, err := r.ovn.IncrementNBCfg(ctx)
+	if err != nil {
+		return errors.Join(append(errs, fmt.Errorf("increment nb_cfg: %w", err))...)
+	}
+	for _, e := range pending {
 		if err := r.confirm(ctx); err != nil {
 			return errors.Join(append(errs, fmt.Errorf("lease not confirmed: %w", err))...)
 		}
 		data, err := json.Marshal(networkv1.NLBApplied{
-			FormatVersion: networkv1.NLBAppliedFormatVersion, LoadBalancerID: e.id, VpcID: vpcID, Generation: e.generation, Absent: e.absent,
+			FormatVersion: networkv1.NLBAppliedFormatVersion, LoadBalancerID: e.id, VpcID: e.vpc, Generation: e.generation, Absent: e.absent, NbCfg: nbCfg,
 		})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("encode applied %s: %w", e.id, err))
@@ -401,7 +425,7 @@ func (r *nlbRunner) record(ctx context.Context, vpcID string, entries []appliedE
 			errs = append(errs, fmt.Errorf("write applied %s: %w", e.id, err))
 			continue
 		}
-		slog.InfoContext(ctx, "vpcd NLB: generation applied", "lbId", e.id, "generation", e.generation, "absent", e.absent)
+		slog.InfoContext(ctx, "vpcd NLB: generation applied", "lbId", e.id, "generation", e.generation, "absent", e.absent, "nb_cfg", nbCfg)
 	}
 	return errors.Join(errs...)
 }

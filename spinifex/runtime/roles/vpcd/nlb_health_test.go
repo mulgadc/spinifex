@@ -325,21 +325,20 @@ func TestNLBHealth_LeaseLossStopsTheWrite(t *testing.T) {
 	h := newHealthEnv(t)
 	putIntent(t, h.createIntentBucket(t), healthIntent("nlb-h1", 1))
 	h.addMonitor(t, "10.0.0.5", "port-5", 80, "online", "tcp")
-	// The lease holds while the applied record is written and fails after.
+	// The lease holds while the rows are written and fails after.
 	h.runner.confirm = func(ctx context.Context) error {
-		if _, ok := h.appliedGeneration(t, "nlb-h1"); ok {
+		if len(h.owners(t)) > 0 {
 			return errors.New("lease lost")
 		}
 		return nil
 	}
 	require.Eventually(t, func() bool {
 		h.runner.pass(t.Context())
-		_, ok := h.appliedGeneration(t, "nlb-h1")
-		return ok
+		return len(h.owners(t)) > 0
 	}, 5*time.Second, 20*time.Millisecond)
 	// The pass gate fails now, so call the realizer step directly.
 	for range 3 {
-		_ = h.runner.realize(t.Context(), "vpc-a", []networkv1.NLBIntent{healthIntent("nlb-h1", 1)})
+		_, _ = h.runner.realize(t.Context(), "vpc-a", []networkv1.NLBIntent{healthIntent("nlb-h1", 1)})
 	}
 	_, _, ok := h.readHealth(t, "nlb-h1")
 	assert.False(t, ok, "no health record without a confirmed lease")

@@ -66,6 +66,7 @@ func (c *countingOVN) count(vpcID string) int {
 }
 
 type nlbEnv struct {
+	nb  *ovntest.NB
 	cli    *ovn.LiveClient
 	count  *countingOVN
 	js     jetstream.JetStream
@@ -76,6 +77,7 @@ type nlbEnv struct {
 func newNLBEnv(t *testing.T) *nlbEnv {
 	t.Helper()
 	nb := ovntest.StartNB(t)
+	ovntest.SeedNBGlobal(t, nb)
 	cli := ovn.NewLiveClient(nb.Endpoint)
 	require.NoError(t, cli.Connect(t.Context()))
 	t.Cleanup(cli.Close)
@@ -92,7 +94,7 @@ func newNLBEnv(t *testing.T) *nlbEnv {
 		}))
 	}
 	_, _, js := testutil.StartTestJetStream(t)
-	e := &nlbEnv{cli: cli, count: &countingOVN{nlbOVN: cli, applied: map[string]int{}}, js: js}
+	e := &nlbEnv{nb: nb, cli: cli, count: &countingOVN{nlbOVN: cli, applied: map[string]int{}}, js: js}
 	e.runner = &nlbRunner{
 		ovn: e.count, js: js, confirm: func(context.Context) error { return e.lease },
 		wake:      make(chan struct{}, 1),
@@ -451,4 +453,109 @@ func TestADR0020S10_DeletingIntentWithLostLeaseRecordsNothing(t *testing.T) {
 	gen, isAbsent, _ := e.appliedAbsent(t, "nlb-a1")
 	assert.Equal(t, uint64(1), gen)
 	assert.False(t, isAbsent)
+}
+
+// appliedRecord reads the stored applied record of one load balancer and its KV revision.
+func (e *nlbEnv) appliedRecord(t *testing.T, id string) (networkv1.NLBApplied, uint64) {
+	t.Helper()
+	kv, err := e.js.KeyValue(t.Context(), networkv1.NLBAppliedBucket)
+	require.NoError(t, err)
+	entry, err := kv.Get(t.Context(), id)
+	require.NoError(t, err)
+	a, err := networkv1.DecodeNLBApplied(entry.Value())
+	require.NoError(t, err)
+	return a, entry.Revision()
+}
+
+// One pass that records two load balancers of two VPCs increments nb_cfg once.
+func TestNLBPass_RecordsOneNBCfgForAllEntriesOfAPass(t *testing.T) {
+	e := newNLBEnv(t)
+	kv := e.createIntentBucket(t)
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
+	putIntent(t, kv, nlbIntentFor("nlb-a2", "vpc-a", "subnet-a", "10.0.0.11", 1))
+	putIntent(t, kv, nlbIntentFor("nlb-b1", "vpc-b", "subnet-b", "10.1.0.10", 1))
+
+	e.runner.pass(t.Context())
+
+	assert.Equal(t, 1, ovntest.NBCfg(t, e.nb))
+	for _, id := range []string{"nlb-a1", "nlb-a2", "nlb-b1"} {
+		a, _ := e.appliedRecord(t, id)
+		assert.Equal(t, int64(1), a.NbCfg, id)
+	}
+}
+
+// A pass that changes no record does not increment nb_cfg or write a record.
+func TestNLBPass_UnchangedPassDoesNotIncrementNBCfg(t *testing.T) {
+	e := newNLBEnv(t)
+	kv := e.createIntentBucket(t)
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
+	e.runner.pass(t.Context())
+	_, rev := e.appliedRecord(t, "nlb-a1")
+
+	e.runner.pass(t.Context())
+	e.runner.pass(t.Context())
+
+	assert.Equal(t, 1, ovntest.NBCfg(t, e.nb))
+	_, rev2 := e.appliedRecord(t, "nlb-a1")
+	assert.Equal(t, rev, rev2)
+}
+
+// A new generation of one load balancer increments once and changes only its record.
+func TestNLBPass_NewGenerationIncrementsOnceAndChangesOnlyItsRecord(t *testing.T) {
+	e := newNLBEnv(t)
+	kv := e.createIntentBucket(t)
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
+	putIntent(t, kv, nlbIntentFor("nlb-b1", "vpc-b", "subnet-b", "10.1.0.10", 1))
+	e.runner.pass(t.Context())
+	_, revB := e.appliedRecord(t, "nlb-b1")
+
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 2))
+	e.passUntilApplied(t, "nlb-a1", 2)
+
+	assert.Equal(t, 2, ovntest.NBCfg(t, e.nb))
+	a, _ := e.appliedRecord(t, "nlb-a1")
+	assert.Equal(t, int64(2), a.NbCfg)
+	b, revB2 := e.appliedRecord(t, "nlb-b1")
+	assert.Equal(t, int64(1), b.NbCfg)
+	assert.Equal(t, revB, revB2)
+}
+
+// A lost lease neither increments nb_cfg nor writes a record; the next pass does.
+func TestNLBPass_LostLeaseDoesNotIncrementNBCfg(t *testing.T) {
+	e := newNLBEnv(t)
+	kv := e.createIntentBucket(t)
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
+	// The lease holds for the rows and is gone when the records are due.
+	e.runner.confirm = func(context.Context) error {
+		if e.count.count("vpc-a") > 0 {
+			return errors.New("lease lost")
+		}
+		return nil
+	}
+	e.runner.pass(t.Context())
+	assert.Zero(t, ovntest.NBCfg(t, e.nb))
+	_, ok := e.appliedGeneration(t, "nlb-a1")
+	assert.False(t, ok)
+
+	e.runner.confirm = func(context.Context) error { return nil }
+	e.passUntilApplied(t, "nlb-a1", 1)
+	assert.Equal(t, 1, ovntest.NBCfg(t, e.nb))
+	a, _ := e.appliedRecord(t, "nlb-a1")
+	assert.Equal(t, int64(1), a.NbCfg)
+}
+
+// The absence record of a deleting intent carries the nb_cfg value as well.
+func TestNLBPass_AbsenceRecordCarriesNBCfg(t *testing.T) {
+	e := newNLBEnv(t)
+	kv := e.createIntentBucket(t)
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
+	e.runner.pass(t.Context())
+
+	putIntent(t, kv, deletingIntent("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 2))
+	e.passUntilApplied(t, "nlb-a1", 2)
+
+	a, _ := e.appliedRecord(t, "nlb-a1")
+	assert.True(t, a.Absent)
+	assert.Equal(t, int64(2), a.NbCfg)
+	assert.Equal(t, 2, ovntest.NBCfg(t, e.nb))
 }

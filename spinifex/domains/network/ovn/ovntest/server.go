@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/database/inmemory"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -155,4 +156,70 @@ func schemaModel(schema ovsdb.DatabaseSchema) (model.ClientDBModel, error) {
 		tables[name] = reflect.New(reflect.StructOf(fields)).Interface()
 	}
 	return model.NewClientDBModel(schema.Name, tables)
+}
+
+// SeedNBGlobal inserts the one NB_Global row that a real Northbound database
+// always holds. The row starts with nb_cfg 0.
+func SeedNBGlobal(t testing.TB, s *Server) {
+	t.Helper()
+	dbModel, err := nbdb.FullDatabaseModel()
+	if err != nil {
+		t.Fatalf("nbdb model: %v", err)
+	}
+	cli, err := client.NewOVSDBClient(dbModel, client.WithEndpoint(s.Endpoint))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer cli.Close()
+	op := ovsdb.Operation{Op: ovsdb.OperationInsert, Table: "NB_Global", Row: ovsdb.Row{}}
+	results, err := cli.Transact(ctx, op)
+	if err == nil {
+		_, err = ovsdb.CheckOperationResults(results, []ovsdb.Operation{op})
+	}
+	if err != nil {
+		t.Fatalf("seed NB_Global: %v", err)
+	}
+}
+
+// NBCfg reads nb_cfg of the one NB_Global row.
+func NBCfg(t testing.TB, s *Server) int {
+	t.Helper()
+	dbModel, err := nbdb.FullDatabaseModel()
+	if err != nil {
+		t.Fatalf("nbdb model: %v", err)
+	}
+	cli, err := client.NewOVSDBClient(dbModel, client.WithEndpoint(s.Endpoint))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer cli.Close()
+	op := ovsdb.Operation{Op: ovsdb.OperationSelect, Table: "NB_Global", Where: []ovsdb.Condition{}, Columns: []string{"nb_cfg"}}
+	results, err := cli.Transact(ctx, op)
+	if err == nil {
+		_, err = ovsdb.CheckOperationResults(results, []ovsdb.Operation{op})
+	}
+	if err != nil || len(results[0].Rows) != 1 {
+		t.Fatalf("select NB_Global: %v", err)
+	}
+	switch v := results[0].Rows[0]["nb_cfg"].(type) {
+	case nil:
+		return 0
+	case int:
+		return v
+	case float64:
+		return int(v)
+	default:
+		t.Fatalf("nb_cfg has type %T", v)
+		return 0
+	}
 }

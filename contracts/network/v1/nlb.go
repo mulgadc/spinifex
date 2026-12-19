@@ -153,6 +153,10 @@ type NLBApplied struct {
 	// Absent means vpcd read back that no OVN state of the load balancer
 	// remains at this generation.
 	Absent bool `json:"absent,omitempty"`
+	// NbCfg is the NB_Global.nb_cfg value set after the rows of this generation
+	// were committed. A chassis that reports this value or a later one has
+	// installed them.
+	NbCfg int64 `json:"nb_cfg,omitempty"`
 }
 
 // DecodeNLBApplied parses a stored applied record. It refuses a format version

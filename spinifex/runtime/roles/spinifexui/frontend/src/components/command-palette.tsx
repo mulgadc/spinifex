@@ -88,11 +88,12 @@ export function CommandPalette() {
   }
 
   const navigate = useNavigate()
-  const { isAdmin } = useAdmin()
+  const { isAdmin, hostedOperator } = useAdmin()
   const { theme, setTheme } = useTheme()
 
   const groups = visibleNav({
     isAdmin,
+    isHostedOperator: hostedOperator,
     ochreEnabled: isOchreEnabled(),
     migrationEnabled: isMigrationEnabled(),
   })

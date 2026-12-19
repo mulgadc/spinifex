@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { isStaleCredentialsError } from "./auth-error"
+import { isAuthorizationDenied, isStaleCredentialsError } from "./auth-error"
 
 // Build an SDK-shaped error: an Error whose `name` is the AWS error code.
 function sdkError(name: string): Error {
@@ -51,5 +51,24 @@ describe("isStaleCredentialsError", () => {
 
   it.each(nonAuthCases)("returns false for %s", (_label, value) => {
     expect(isStaleCredentialsError(value)).toBeFalsy()
+  })
+})
+
+describe("isAuthorizationDenied", () => {
+  it.each(["UnauthorizedOperation", "AccessDenied", "AccessDeniedException"])(
+    "returns true for %s",
+    (code) => {
+      expect(isAuthorizationDenied(sdkError(code))).toBeTruthy()
+    },
+  )
+
+  it.each([
+    ["stale credentials", sdkError("ExpiredToken")],
+    ["throttling", sdkError("Throttling")],
+    ["plain Error", new Error("gateway unreachable")],
+    ["network failure", new TypeError("Failed to fetch")],
+    ["null", null],
+  ])("returns false for %s", (_label, value) => {
+    expect(isAuthorizationDenied(value)).toBeFalsy()
   })
 })

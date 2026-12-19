@@ -88,16 +88,22 @@ func (r *Resolver) guardedDial(ctx context.Context, network, hostport string) (n
 	if slices.Contains(r.deniedHosts, NormalizeHost(host)) {
 		return nil, fmt.Errorf("%w: %s is a platform host", ErrEgressDenied, host)
 	}
-	addrs, err := r.lookup(ctx, host)
+	addrs, port, pinned, err := r.labDestination(host, port)
 	if err != nil {
-		return nil, fmt.Errorf("%w: resolve %s: %w", ErrUnreachable, host, err)
+		return nil, err
 	}
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf("%w: %s has no address", ErrUnreachable, host)
-	}
-	for _, a := range addrs {
-		if !permitted(a, r.denied) {
-			return nil, fmt.Errorf("%w: %s resolves to %s", ErrEgressDenied, host, a)
+	if !pinned {
+		addrs, err = r.lookup(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("%w: resolve %s: %w", ErrUnreachable, host, err)
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("%w: %s has no address", ErrUnreachable, host)
+		}
+		for _, a := range addrs {
+			if !permitted(a, r.denied) {
+				return nil, fmt.Errorf("%w: %s resolves to %s", ErrEgressDenied, host, a)
+			}
 		}
 	}
 	if err := r.checkDeniedHostAddrs(host, addrs); err != nil {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 import {
   getRegion,
+  isHostedSignInEnabled,
   isMigrationEnabled,
   isOchreEnabled,
   loadClusterConfig,
@@ -86,6 +87,27 @@ describe("isOchreEnabled", () => {
     expect(isOchreEnabled()).toBeTruthy()
   })
 
+  it("stays off for a hosted session when the node reports the flag on", async () => {
+    mockFetch({
+      ok: true,
+      json: async () => ({ region: "us-west-1", ochreEnabled: true }),
+    })
+    vi.resetModules()
+    vi.doMock("./hosted-session", () => ({
+      getHostedSession: () => ({
+        account: "000000000001",
+        arn: "arn:aws:sts::000000000001:assumed-role/console/user",
+        expiration: "2026-12-15T10:00:00Z",
+      }),
+    }))
+    const fresh = await import("./cluster-config")
+
+    await fresh.loadClusterConfig()
+
+    expect(fresh.isOchreEnabled()).toBeFalsy()
+    vi.doUnmock("./hosted-session")
+  })
+
   it("throws before the config has been loaded", async () => {
     vi.resetModules()
     const fresh = await import("./cluster-config")
@@ -122,10 +144,56 @@ describe("isMigrationEnabled", () => {
     expect(isOchreEnabled()).toBeFalsy()
   })
 
+  it("stays off for a hosted session when the node reports migration on", async () => {
+    mockFetch({
+      ok: true,
+      json: async () => ({ region: "us-west-1", migrationEnabled: true }),
+    })
+    vi.resetModules()
+    vi.doMock("./hosted-session", () => ({
+      getHostedSession: () => ({
+        account: "000000000001",
+        arn: "arn:aws:sts::000000000001:assumed-role/console/user",
+        expiration: "2026-12-15T10:00:00Z",
+      }),
+    }))
+    const fresh = await import("./cluster-config")
+
+    await fresh.loadClusterConfig()
+
+    expect(fresh.isMigrationEnabled()).toBeFalsy()
+    vi.doUnmock("./hosted-session")
+  })
+
   it("throws before the config has been loaded", async () => {
     vi.resetModules()
     const fresh = await import("./cluster-config")
 
     expect(() => fresh.isMigrationEnabled()).toThrow("has not been loaded")
+  })
+})
+
+describe("isHostedSignInEnabled", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it("is off when the node does not report the flag", async () => {
+    mockFetch({ ok: true, json: async () => ({ region: "us-west-1" }) })
+
+    await loadClusterConfig()
+
+    expect(isHostedSignInEnabled()).toBeFalsy()
+  })
+
+  it("is on when the node reports an active hosted profile", async () => {
+    mockFetch({
+      ok: true,
+      json: async () => ({ region: "us-west-1", hostedSignIn: true }),
+    })
+
+    await loadClusterConfig()
+
+    expect(isHostedSignInEnabled()).toBeTruthy()
   })
 })

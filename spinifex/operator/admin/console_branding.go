@@ -69,6 +69,10 @@ func (d Deps) putConsoleBranding(ctx context.Context, caller dispatch.Actor, bod
 		now = b.Now
 	}
 	next.UpdatedBy = actorName(caller)
+	if caller.PrincipalType == dispatch.PrincipalTypeAssumedRole {
+		// The session ARN names the role and the session that made the change.
+		next.UpdatedBy = caller.CallerARN
+	}
 	next.UpdatedAt = now().UTC().Format(time.RFC3339)
 
 	newRev, err := b.Store.Put(ctx, next)

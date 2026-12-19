@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	lbagent "github.com/mulgadc/spinifex/spinifex/agents/elbv2"
+	"github.com/mulgadc/spinifex/spinifex/domains/elbv2/healthrule"
 )
 
 // healthChecker processes target health reports from LB agents pushed via
@@ -21,19 +22,13 @@ type healthChecker struct {
 	onChanged func(ctx context.Context, tgIDs []string)
 
 	mu       sync.Mutex
-	counters map[string]*targetCounter // key: "tgID:targetId:port"
-}
-
-// targetCounter tracks consecutive pass/fail counts for threshold logic.
-type targetCounter struct {
-	consecutiveHealthy   int64
-	consecutiveUnhealthy int64
+	counters map[string]*healthrule.Counter // key: "tgID:targetId:port"
 }
 
 func newHealthChecker(store *Store) *healthChecker {
 	return &healthChecker{
 		store:    store,
-		counters: make(map[string]*targetCounter),
+		counters: make(map[string]*healthrule.Counter),
 	}
 }
 
@@ -97,17 +92,11 @@ func (hc *healthChecker) handleHealthReportDirect(ctx context.Context, report lb
 			key := fmt.Sprintf("%s:%s:%d", tg.TargetGroupID, target.Id, resolvedTargetPort(tg, *target))
 			ctr, ok := hc.counters[key]
 			if !ok {
-				ctr = &targetCounter{}
+				ctr = &healthrule.Counter{}
 				hc.counters[key] = ctr
 			}
 
-			if healthy {
-				ctr.consecutiveHealthy++
-				ctr.consecutiveUnhealthy = 0
-			} else {
-				ctr.consecutiveUnhealthy++
-				ctr.consecutiveHealthy = 0
-			}
+			ctr.Record(healthy)
 
 			newState, newDesc := evaluateHealth(target.HealthState, ctr, tg.HealthCheck)
 			if newState != target.HealthState {
@@ -190,44 +179,9 @@ func resolvedTargetPort(tg *TargetGroupRecord, t Target) int64 {
 	return t.Port
 }
 
-// evaluateHealth applies threshold logic to determine a target's new state.
-// From "initial", one healthy probe transitions to healthy (AWS fast-start);
-// from "healthy"/"unhealthy", full threshold counts are required.
-func evaluateHealth(current string, ctr *targetCounter, cfg HealthCheckConfig) (string, string) {
-	healthyThreshold := cfg.HealthyThreshold
-	if healthyThreshold == 0 {
-		healthyThreshold = DefaultHealthyThreshold
-	}
-	unhealthyThreshold := cfg.UnhealthyThreshold
-	if unhealthyThreshold == 0 {
-		unhealthyThreshold = DefaultUnhealthyThreshold
-	}
-
-	switch current {
-	case TargetHealthInitial:
-		if ctr.consecutiveHealthy >= 1 {
-			return TargetHealthHealthy, "Target is healthy"
-		}
-		if ctr.consecutiveUnhealthy >= unhealthyThreshold {
-			return TargetHealthUnhealthy, "Health check failed"
-		}
-		return current, "Target registration is in progress"
-
-	case TargetHealthHealthy:
-		if ctr.consecutiveUnhealthy >= unhealthyThreshold {
-			return TargetHealthUnhealthy, "Health check failed"
-		}
-		return current, "Target is healthy"
-
-	case TargetHealthUnhealthy:
-		if ctr.consecutiveHealthy >= healthyThreshold {
-			return TargetHealthHealthy, "Target is healthy"
-		}
-		return current, "Health check failed"
-
-	default:
-		return current, ""
-	}
+// evaluateHealth applies the shared threshold rule with the group's thresholds.
+func evaluateHealth(current string, ctr *healthrule.Counter, cfg HealthCheckConfig) (string, string) {
+	return healthrule.Evaluate(current, ctr, cfg.HealthyThreshold, cfg.UnhealthyThreshold)
 }
 
 // removeTarget cleans up counters for a deregistered target.

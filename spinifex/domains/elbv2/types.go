@@ -3,6 +3,8 @@ package elbv2
 import (
 	"maps"
 	"time"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/elbv2/healthrule"
 )
 
 const (
@@ -31,9 +33,9 @@ const (
 	TargetTypeIP       = "ip"
 
 	// Target health states.
-	TargetHealthInitial   = "initial"
-	TargetHealthHealthy   = "healthy"
-	TargetHealthUnhealthy = "unhealthy"
+	TargetHealthInitial   = healthrule.StateInitial
+	TargetHealthHealthy   = healthrule.StateHealthy
+	TargetHealthUnhealthy = healthrule.StateUnhealthy
 	TargetHealthDraining  = "draining"
 	TargetHealthUnused    = "unused"
 
@@ -96,8 +98,8 @@ const (
 	// Default health check values (ALB).
 	DefaultHealthCheckInterval           = 30
 	DefaultHealthCheckTimeout            = 5
-	DefaultHealthyThreshold              = 5
-	DefaultUnhealthyThreshold            = 2
+	DefaultHealthyThreshold              = healthrule.DefaultHealthyThreshold
+	DefaultUnhealthyThreshold            = healthrule.DefaultUnhealthyThreshold
 	DefaultHealthCheckPath               = "/"
 	DefaultHealthCheckPort               = "traffic-port"
 	DefaultHealthCheckProtocol           = ProtocolHTTP

@@ -168,3 +168,17 @@ func (n *nlbProbes) remove(ctx context.Context, match func(host.NLBProbeDevice) 
 	}
 	return errors.Join(errs...)
 }
+
+// plugged returns the probe ports plugged in on this node, by logical port name.
+func (n *nlbProbes) plugged() map[string]host.NLBProbePort {
+	if n == nil {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make(map[string]host.NLBProbePort, len(n.local))
+	for name, lp := range n.local {
+		out[name] = lp.want
+	}
+	return out
+}

@@ -68,6 +68,8 @@ type nlbRunner struct {
 	sbDown bool
 	// probes plugs the probe ports of this node. Nil plugs none.
 	probes *nlbProbes
+	// prober checks the prober targets through the plugged probe ports. Nil checks none.
+	prober *nlbProber
 
 	mu            sync.Mutex
 	watch         jetstream.KeyWatcher
@@ -118,7 +120,18 @@ func runNLBRealizer(ctx context.Context, o nlbOVN, js jetstream.JetStream, lease
 		health = sb
 	}
 	r := newNLBRunner(o, js, lease, ticker.C, health)
-	r.probes = probes
+	if probes != nil {
+		r.probes = probes
+		r.prober = newNLBProber(func() {
+			select {
+			case r.wake <- struct{}{}:
+			default:
+			}
+		})
+		probeTicker := time.NewTicker(nlbProbeTick)
+		defer probeTicker.Stop()
+		go r.prober.run(ctx, probeTicker.C)
+	}
 	if sb != nil {
 		sb.SetOnChange(func() {
 			select {
@@ -302,6 +315,15 @@ func (r *nlbRunner) pass(ctx context.Context) {
 			r.dropProbes(ctx)
 		} else {
 			r.probes.sync(ctx, probes, hold)
+			var live []networkv1.NLBIntent
+			for _, vpc := range slices.Sorted(maps.Keys(byVPC)) {
+				for _, in := range byVPC[vpc] {
+					if !in.Deleting {
+						live = append(live, in)
+					}
+				}
+			}
+			r.prober.set(proberTargets(live, r.probes.plugged()))
 		}
 	}
 	if err := r.record(ctx, entries); err != nil {
@@ -409,6 +431,7 @@ func holdVPC(hold map[string]bool, owners []string, intents []networkv1.NLBInten
 
 // dropProbes removes every probe port of this node after it lost the lease.
 func (r *nlbRunner) dropProbes(ctx context.Context) {
+	r.prober.reset()
 	if err := r.probes.clear(ctx); err != nil {
 		slog.WarnContext(ctx, "vpcd NLB: remove probe ports after lease loss failed", "err", err)
 	}

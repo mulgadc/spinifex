@@ -234,14 +234,17 @@ func TestNLBHealth_UDPMonitorRowIsIgnored(t *testing.T) {
 	h.passUntilHealth(t, "nlb-h1", map[string]string{"tg-1/10.0.0.5": "unknown", "tg-1/10.0.0.6": "online"})
 }
 
-func TestNLBHealth_ProberTargetsAreNotRecorded(t *testing.T) {
+// A prober target is unknown while no prober on this node has decided it, even
+// when a Service_Monitor row exists for the same endpoint.
+func TestNLBHealth_ProberTargetIsUnknownWithoutAProberResult(t *testing.T) {
 	h := newHealthEnv(t)
 	in := healthIntent("nlb-h1", 1)
 	in.HealthTargets[1].Prober = true
 	putIntent(t, h.createIntentBucket(t), in)
 	h.addMonitor(t, "10.0.0.5", "port-5", 80, "online", "tcp")
+	h.addMonitor(t, "10.0.0.6", "port-6", 80, "online", "tcp")
 
-	h.passUntilHealth(t, "nlb-h1", map[string]string{"tg-1/10.0.0.5": "online"})
+	h.passUntilHealth(t, "nlb-h1", map[string]string{"tg-1/10.0.0.5": "online", "tg-1/10.0.0.6": "unknown"})
 }
 
 func TestNLBHealth_ObservedAtMovesOnlyWithTheStatus(t *testing.T) {

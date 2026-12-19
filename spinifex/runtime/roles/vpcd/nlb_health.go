@@ -97,12 +97,12 @@ func (r *nlbRunner) buildHealth(ctx context.Context, vpcID string, in networkv1.
 		Generation: in.Generation, Targets: []networkv1.NLBTargetStatus{},
 	}
 	for _, t := range in.HealthTargets {
-		if t.Prober {
-			continue
-		}
 		status := networkv1.NLBTargetUnknown
-		if lport := ports[t.IP]; lport != "" {
-			status = monitorStatus(monitors[monitorKey{t.IP, lport, t.Port}])
+		switch {
+		case t.Prober:
+			status = r.prober.status(proberKey{in.LoadBalancerID, t.TargetGroupID, t.IP, t.Port})
+		case ports[t.IP] != "":
+			status = monitorStatus(monitors[monitorKey{t.IP, ports[t.IP], t.Port}])
 		}
 		// The status is read after the registration, whatever the clocks say.
 		observed := now

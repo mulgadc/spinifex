@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/guestmetadata"
 	ec2igw "github.com/mulgadc/spinifex/spinifex/domains/ec2/igw"
@@ -871,6 +872,13 @@ func launchService(cfg *Config) error {
 		go connectSBWithRetry(loopCtx, nlbSBClient, sbRetryInterval)
 	}
 	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder), nlbSBClient)
+
+	// Every node flushes its own conntrack entries of NLB targets no longer served.
+	flushSub, err := newNLBFlusher(host.NewExecRunner(), liveClient).subscribe(loopCtx, nc)
+	if err != nil {
+		return fmt.Errorf("subscribe %s: %w", networkv1.NLBFlushSubject, err)
+	}
+	defer func() { _ = flushSub.Unsubscribe() }()
 
 	// Per-host ovn-controller wedge watchdog. Not leader-gated: a stale-SB wedge is
 	// local to this chassis and usually strikes a non-leader placement host, so the

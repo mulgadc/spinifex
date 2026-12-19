@@ -431,6 +431,16 @@ func (r *nlbIntentReconciler) applyTargetHealth(ctx context.Context, lb *LoadBal
 		if changed, _ := mutate(&probe); !changed {
 			continue
 		}
+		if targetGroupAttr(tg, attrUnhealthyTermination) == "true" {
+			for i, t := range probe.Targets {
+				if t.HealthState != TargetHealthUnhealthy || tg.Targets[i].HealthState == TargetHealthUnhealthy {
+					continue
+				}
+				if err := r.putFlushPending(ctx, lb, tg, t, flushReasonUnhealthy); err != nil {
+					return wrote, err
+				}
+			}
+		}
 		if err := r.confirm(ctx); err != nil {
 			return wrote, fmt.Errorf("leadership not confirmed: %w", err)
 		}

@@ -249,6 +249,8 @@ type nlbIntentReconciler struct {
 	rules   nlbRuleReader
 	// confirm returns nil only while this node still holds the leader lease.
 	confirm func(ctx context.Context) error
+	// noFlushConn is set once the missing NATS connection has been logged.
+	noFlushConn bool
 }
 
 // confirmLease confirms leadership at the stream leader for the current holding.
@@ -296,7 +298,6 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 		slog.DebugContext(ctx, "ELBv2 NLB intent pass skipped: leadership not confirmed", "err", err)
 		return
 	}
-	r.expireDrained(ctx)
 	lbs, err := st.ListLoadBalancersStrict(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list load balancers", "err", err)
@@ -316,6 +317,18 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 			liveArns[lb.LoadBalancerArn] = true
 		}
 	}
+	var listeners []*ListenerRecord
+	var listenersErr error
+	if len(ovn) > 0 {
+		listeners, listenersErr = st.ListListeners(ctx)
+	}
+	if listenersErr == nil {
+		r.expireDrained(ctx, ovnGroupUsers(lbs, listeners))
+	}
+	live := map[string]bool{}
+	for _, id := range ovn {
+		live[id] = true
+	}
 	vpcSubnets := map[string]vpcSubnetsResult{}
 	for _, lb := range deleting {
 		if err := r.reapDeleting(ctx, lb, vpcSubnets); err != nil {
@@ -325,11 +338,11 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 	r.sweepOrphanApplied(ctx)
 	present := r.sweepDependencyKeys(ctx, lbs)
 	if len(ovn) == 0 {
+		r.publishFlushes(ctx, live)
 		return
 	}
-	listeners, err := st.ListListeners(ctx)
-	if err != nil {
-		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list listeners", "err", err)
+	if listenersErr != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list listeners", "err", listenersErr)
 		return
 	}
 	r.backfillListenerKeys(ctx, listeners, liveArns, present)
@@ -343,6 +356,7 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 			slog.WarnContext(ctx, "ELBv2 NLB intent not written", "lbId", id, "err", err)
 		}
 	}
+	r.publishFlushes(ctx, live)
 }
 
 type vpcSubnetsResult struct {
@@ -437,6 +451,9 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	gen, err := r.store(ctx, intent)
 	if err != nil || gen == 0 {
 		return err
+	}
+	if err := r.resolveFlushes(ctx, lb, gen, intent, tgs); err != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB pending flushes not resolved", "lbId", lb.LoadBalancerID, "err", err)
 	}
 	return r.activate(ctx, lb, gen)
 }

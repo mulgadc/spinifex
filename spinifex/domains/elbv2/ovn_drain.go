@@ -18,8 +18,10 @@ func networkTargetProtocol(protocol string) bool {
 }
 
 // expireDrained removes each draining target of a network target group whose
-// deregistration delay has passed. Gateway targets have their own reaper.
-func (r *nlbIntentReconciler) expireDrained(ctx context.Context) {
+// deregistration delay has passed. When the group asks for connection
+// termination, it first records a pending flush for each OVN load balancer
+// that uses the group. Gateway targets have their own reaper.
+func (r *nlbIntentReconciler) expireDrained(ctx context.Context, users map[string][]*LoadBalancerRecord) {
 	st := r.svc.store
 	now := r.svc.clockNow().UTC()
 	tgs, err := st.ListTargetGroups(ctx)
@@ -37,6 +39,10 @@ func (r *nlbIntentReconciler) expireDrained(ctx context.Context) {
 		if err := r.confirm(ctx); err != nil {
 			slog.DebugContext(ctx, "ELBv2 NLB intent pass: drain expiry stopped: leadership not confirmed", "err", err)
 			return
+		}
+		if err := r.flushDrainedTargets(ctx, tg, users[tg.TargetGroupID], now); err != nil {
+			slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to record pending flush; target kept", "tgId", tg.TargetGroupID, "err", err)
+			continue
 		}
 		_, err := st.UpdateTargetGroup(ctx, tg.TargetGroupID, func(rec *TargetGroupRecord) (bool, error) {
 			delay := deregistrationDelay(rec)

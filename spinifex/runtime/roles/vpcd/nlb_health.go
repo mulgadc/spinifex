@@ -75,7 +75,7 @@ type monitorKey struct {
 }
 
 // buildHealth builds the health record of one applied intent. prev carries the
-// time of each status that has not changed.
+// time of each status that has not changed since the target was registered.
 func (r *nlbRunner) buildHealth(ctx context.Context, vpcID string, in networkv1.NLBIntent, monitors map[monitorKey]*sbdb.ServiceMonitor, prev *networkv1.NLBHealth) (networkv1.NLBHealth, error) {
 	ports, err := r.ovn.NLBMonitorPorts(ctx, vpcID, in.LoadBalancerID)
 	if err != nil {
@@ -104,8 +104,12 @@ func (r *nlbRunner) buildHealth(ctx context.Context, vpcID string, in networkv1.
 		if lport := ports[t.IP]; lport != "" {
 			status = monitorStatus(monitors[monitorKey{t.IP, lport, t.Port}])
 		}
+		// The status is read after the registration, whatever the clocks say.
 		observed := now
-		if old, ok := before[targetKey{t.TargetGroupID, t.IP, t.Port}]; ok && old.Status == status {
+		if observed.Before(t.RegisteredAt) {
+			observed = t.RegisteredAt
+		}
+		if old, ok := before[targetKey{t.TargetGroupID, t.IP, t.Port}]; ok && old.Status == status && !old.ObservedAt.Before(t.RegisteredAt) {
 			observed = old.ObservedAt
 		}
 		h.Targets = append(h.Targets, networkv1.NLBTargetStatus{

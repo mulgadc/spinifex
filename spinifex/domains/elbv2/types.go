@@ -281,6 +281,10 @@ type Target struct {
 	HealthDesc  string `json:"health_desc"`  // Reason for current state
 	PrivateIP   string `json:"private_ip"`   // Instance ENI IP, or the target IP for ip-type TGs
 
+	// RegisteredAt is when the target was added or registered again after
+	// draining. A status observed before it does not describe this registration.
+	RegisteredAt time.Time `json:"registered_at,omitzero"`
+
 	// DeregisteredAt is when a draining gateway target was deregistered.
 	DeregisteredAt time.Time `json:"deregistered_at,omitzero"`
 }

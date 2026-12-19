@@ -267,6 +267,60 @@ func TestNLBHealth_ObservedAtMovesOnlyWithTheStatus(t *testing.T) {
 	}
 }
 
+func TestNLBHealth_ReRegisteredTargetTakesANewObservedAt(t *testing.T) {
+	h := newHealthEnv(t)
+	kv := h.createIntentBucket(t)
+	putIntent(t, kv, healthIntent("nlb-h1", 1))
+	h.addMonitor(t, "10.0.0.5", "port-5", 80, "online", "tcp")
+	h.addMonitor(t, "10.0.0.6", "port-6", 80, "online", "tcp")
+	want := map[string]string{"tg-1/10.0.0.5": "online", "tg-1/10.0.0.6": "online"}
+	h.passUntilHealth(t, "nlb-h1", want)
+
+	// The target 10.0.0.5 registered again after the status was first seen.
+	in := healthIntent("nlb-h1", 2)
+	in.HealthTargets[0].RegisteredAt = healthT0.Add(time.Minute)
+	putIntent(t, kv, in)
+	t2 := healthT0.Add(2 * time.Minute)
+	h.setClock(t2)
+	require.Eventually(t, func() bool {
+		h.runner.pass(t.Context())
+		rec, _, _ := h.readHealth(t, "nlb-h1")
+		return rec.Generation == 2
+	}, 5*time.Second, 20*time.Millisecond)
+
+	rec, _, _ := h.readHealth(t, "nlb-h1")
+	for _, tg := range rec.Targets {
+		if tg.IP == "10.0.0.5" {
+			assert.True(t, tg.ObservedAt.Equal(t2), "the old time does not describe the new registration")
+		} else {
+			assert.True(t, tg.ObservedAt.Equal(healthT0), "a target registered earlier keeps its time")
+		}
+	}
+}
+
+func TestNLBHealth_ClockBehindRegistrationStampsTheRegistrationTime(t *testing.T) {
+	h := newHealthEnv(t)
+	kv := h.createIntentBucket(t)
+	in := healthIntent("nlb-h1", 1)
+	reg := healthT0.Add(time.Minute)
+	in.HealthTargets[0].RegisteredAt = reg
+	putIntent(t, kv, in)
+	h.addMonitor(t, "10.0.0.5", "port-5", 80, "online", "tcp")
+	h.addMonitor(t, "10.0.0.6", "port-6", 80, "online", "tcp")
+	want := map[string]string{"tg-1/10.0.0.5": "online", "tg-1/10.0.0.6": "online"}
+	h.passUntilHealth(t, "nlb-h1", want)
+
+	rec, rev, _ := h.readHealth(t, "nlb-h1")
+	for _, tg := range rec.Targets {
+		if tg.IP == "10.0.0.5" {
+			assert.True(t, tg.ObservedAt.Equal(reg), "a status read after the registration is not older than it")
+		}
+	}
+	h.runner.pass(t.Context())
+	_, rev2, _ := h.readHealth(t, "nlb-h1")
+	assert.Equal(t, rev, rev2, "an unchanged status is not written again")
+}
+
 func TestNLBHealth_LeaseLossStopsTheWrite(t *testing.T) {
 	h := newHealthEnv(t)
 	putIntent(t, h.createIntentBucket(t), healthIntent("nlb-h1", 1))

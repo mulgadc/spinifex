@@ -228,8 +228,8 @@ func (r *nlbIntentReconciler) releaseVIPs(ctx context.Context, lb *LoadBalancerR
 	return r.releaseHealthSources(ctx, lb, subnets)
 }
 
-// removeRecords deletes the intent, the applied record, the health evidence and
-// last the load balancer record.
+// removeRecords deletes the intent, the applied record, the target status
+// record, the health evidence and last the load balancer record.
 func (r *nlbIntentReconciler) removeRecords(ctx context.Context, lb *LoadBalancerRecord) error {
 	st := r.svc.store
 	id := lb.LoadBalancerID
@@ -242,6 +242,11 @@ func (r *nlbIntentReconciler) removeRecords(ctx context.Context, lb *LoadBalance
 	if st.appliedKV != nil {
 		if err := st.appliedKV.Delete(ctx, id); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 			return fmt.Errorf("delete applied record: %w", err)
+		}
+	}
+	if st.healthKV != nil {
+		if err := st.healthKV.Delete(ctx, id); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return fmt.Errorf("delete target status record: %w", err)
 		}
 	}
 	if err := st.DeleteLBHealth(ctx, id); err != nil {

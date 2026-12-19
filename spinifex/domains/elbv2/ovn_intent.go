@@ -36,6 +36,7 @@ const (
 	targetAZAll = "all"
 
 	nlbIntentHistory      = 10
+	nlbHealthHistory      = 1
 	nlbIntentPassInterval = 30 * time.Second
 )
 
@@ -161,6 +162,32 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 		Mappings:         []networkv1.NLBMapping{},
 	}
 
+	out.HealthTargets = compileHealthTargets(lb, healthCandidates(listeners, tgs, subnets), health)
+	proberTargets := map[nlbHealthKey]bool{}
+	for _, ht := range out.HealthTargets {
+		if ht.Prober {
+			proberTargets[nlbHealthKey{tg: ht.TargetGroupID, ip: ht.IP, port: ht.Port}] = true
+		}
+	}
+	// A group with no healthy natively checked target serves all its targets.
+	failOpen := map[string]bool{}
+	for _, tg := range tgs {
+		if tg == nil {
+			continue
+		}
+		healthy := false
+		for _, t := range tg.Targets {
+			ip, err := netip.ParseAddr(t.PrivateIP)
+			if t.HealthState == TargetHealthDraining || t.PrivateIP == "" || err != nil {
+				continue
+			}
+			if t.HealthState == TargetHealthHealthy && !proberTargets[targetHealthKey(tg, t, ip)] {
+				healthy = true
+			}
+		}
+		failOpen[tg.TargetGroupID] = !healthy
+	}
+
 	azs := slices.Clone(lb.AvailZones)
 	slices.SortFunc(azs, func(a, b AvailZoneInfo) int { return cmp.Compare(a.SubnetId, b.SubnetId) })
 	for _, az := range azs {
@@ -176,6 +203,9 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 			for _, t := range tg.Targets {
 				ip, err := netip.ParseAddr(t.PrivateIP)
 				if t.HealthState == TargetHealthDraining || t.PrivateIP == "" || err != nil {
+					continue
+				}
+				if !failOpen[tg.TargetGroupID] && t.HealthState != TargetHealthHealthy && !proberTargets[targetHealthKey(tg, t, ip)] {
 					continue
 				}
 				if zone := targetAZ(ip); !crossZone && zone != targetAZAll && zone != az.ZoneName {
@@ -213,7 +243,6 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 		})
 		out.Mappings = append(out.Mappings, m)
 	}
-	out.HealthTargets = compileHealthTargets(lb, healthCandidates(listeners, tgs, subnets), health)
 	return out, nil
 }
 
@@ -387,9 +416,19 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	if err != nil {
 		return err
 	}
-	intent, err := compileNLBIntent(lb, mine, tgs, subnets, nlbHealthInputs{conflicts: conflicts, egress: egress})
+	inputs := nlbHealthInputs{conflicts: conflicts, egress: egress}
+	intent, err := compileNLBIntent(lb, mine, tgs, subnets, inputs)
 	if err != nil {
 		return err
+	}
+	changed, err := r.applyTargetHealth(ctx, lb, intent.HealthTargets, tgs)
+	if err != nil {
+		return err
+	}
+	if changed {
+		if intent, err = compileNLBIntent(lb, mine, tgs, subnets, inputs); err != nil {
+			return err
+		}
 	}
 	if err := r.reserveVIPs(ctx, &intent, subnets, lb.RequestedAddresses); err != nil {
 		return err

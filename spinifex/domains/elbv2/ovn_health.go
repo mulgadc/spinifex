@@ -3,6 +3,7 @@ package elbv2
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -12,6 +13,7 @@ import (
 
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // nlbHealthToken names the health source reservation of one load balancer in
@@ -104,7 +106,7 @@ func healthCandidates(listeners []*ListenerRecord, tgs map[string]*TargetGroupRe
 			}
 			port, ok := healthPort(tg, t)
 			c := healthCandidate{
-				target: networkv1.NLBHealthTarget{TargetGroupID: tg.TargetGroupID, IP: ip.String(), Port: port, Prober: true},
+				target: networkv1.NLBHealthTarget{TargetGroupID: tg.TargetGroupID, IP: ip.String(), Port: port, Prober: true, RegisteredAt: t.RegisteredAt},
 				tcp:    tcp && ok,
 				settings: healthUse{
 					interval: hc.IntervalSeconds, limit: hc.TimeoutSeconds,
@@ -306,4 +308,178 @@ func (r *nlbIntentReconciler) releaseHealthSources(ctx context.Context, lb *Load
 		}
 	}
 	return false, nil
+}
+
+// nlbHealthKey names one natively checked target by group, address and health
+// check port, as the status record of vpcd does.
+type nlbHealthKey struct {
+	tg   string
+	ip   string
+	port int
+}
+
+// targetHealthKey is the key of target t, whose address is ip, at its health
+// check port. A port that is not a number gives port zero.
+func targetHealthKey(tg *TargetGroupRecord, t Target, ip netip.Addr) nlbHealthKey {
+	port, ok := healthPort(tg, t)
+	if !ok {
+		port = 0
+	}
+	return nlbHealthKey{tg: tg.TargetGroupID, ip: ip.String(), port: port}
+}
+
+// readNLBHealth returns the status of each natively checked target of the load
+// balancer, with the time it was first seen. A missing, undecodable or foreign
+// record gives an empty map: no status is known.
+func (r *nlbIntentReconciler) readNLBHealth(ctx context.Context, lb *LoadBalancerRecord) map[nlbHealthKey]networkv1.NLBTargetStatus {
+	st := r.svc.store
+	if st.healthGet == nil {
+		return nil
+	}
+	entry, err := st.healthGet(ctx, lb.LoadBalancerID)
+	if err != nil {
+		if !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrBucketNotFound) {
+			slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to read target status", "lbId", lb.LoadBalancerID, "err", err)
+		}
+		return nil
+	}
+	rec, err := networkv1.DecodeNLBHealth(entry.Value())
+	if err != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB intent pass: target status record is not readable", "lbId", lb.LoadBalancerID, "err", err)
+		return nil
+	}
+	if rec.VpcID != lb.VpcId {
+		return nil
+	}
+	out := make(map[nlbHealthKey]networkv1.NLBTargetStatus, len(rec.Targets))
+	for _, t := range rec.Targets {
+		ip := t.IP
+		if a, err := netip.ParseAddr(ip); err == nil {
+			ip = a.String()
+		}
+		out[nlbHealthKey{tg: t.TargetGroupID, ip: ip, port: t.Port}] = t
+	}
+	return out
+}
+
+// applyNLBStatus returns the change that sets the state of each natively
+// checked target from its status. An unknown status, a status seen before the
+// target was registered, and a missing status keep the stored state. A
+// draining target is never changed.
+func applyNLBStatus(native map[nlbHealthKey]bool, status map[nlbHealthKey]networkv1.NLBTargetStatus) func(*TargetGroupRecord) (bool, error) {
+	return func(rec *TargetGroupRecord) (bool, error) {
+		changed := false
+		for i := range rec.Targets {
+			t := &rec.Targets[i]
+			ip, err := netip.ParseAddr(t.PrivateIP)
+			if t.HealthState == TargetHealthDraining || t.PrivateIP == "" || err != nil {
+				continue
+			}
+			key := targetHealthKey(rec, *t, ip)
+			if !native[key] {
+				continue
+			}
+			s, ok := status[key]
+			if !ok || s.ObservedAt.Before(t.RegisteredAt) {
+				continue
+			}
+			var state, desc string
+			switch s.Status {
+			case networkv1.NLBTargetOnline:
+				state, desc = TargetHealthHealthy, "Target is healthy"
+			case networkv1.NLBTargetOffline:
+				state, desc = TargetHealthUnhealthy, "Health check failed"
+			default:
+				continue
+			}
+			if t.HealthState == state {
+				continue
+			}
+			t.HealthState, t.HealthDesc = state, desc
+			changed = true
+		}
+		return changed, nil
+	}
+}
+
+// applyTargetHealth writes the OVN status of the natively checked targets onto
+// the target groups of the load balancer, and replaces the records in tgs with
+// the stored result. It returns true when a state changed.
+func (r *nlbIntentReconciler) applyTargetHealth(ctx context.Context, lb *LoadBalancerRecord, targets []networkv1.NLBHealthTarget, tgs map[string]*TargetGroupRecord) (bool, error) {
+	status := r.readNLBHealth(ctx, lb)
+	if len(status) == 0 {
+		return false, nil
+	}
+	native := map[string]map[nlbHealthKey]bool{}
+	for _, ht := range targets {
+		if ht.Prober {
+			continue
+		}
+		if native[ht.TargetGroupID] == nil {
+			native[ht.TargetGroupID] = map[nlbHealthKey]bool{}
+		}
+		native[ht.TargetGroupID][nlbHealthKey{tg: ht.TargetGroupID, ip: ht.IP, port: ht.Port}] = true
+	}
+	wrote := false
+	for arn, tg := range tgs {
+		if tg == nil || len(native[tg.TargetGroupID]) == 0 {
+			continue
+		}
+		mutate := applyNLBStatus(native[tg.TargetGroupID], status)
+		probe := *tg
+		probe.Targets = slices.Clone(tg.Targets)
+		if changed, _ := mutate(&probe); !changed {
+			continue
+		}
+		if err := r.confirm(ctx); err != nil {
+			return wrote, fmt.Errorf("leadership not confirmed: %w", err)
+		}
+		updated, err := r.svc.store.UpdateTargetGroup(ctx, tg.TargetGroupID, mutate)
+		if errors.Is(err, ErrTargetGroupNotFound) {
+			continue
+		}
+		if err != nil {
+			return wrote, fmt.Errorf("write target health of %s: %w", tg.TargetGroupID, err)
+		}
+		if updated != nil {
+			tgs[arn] = updated
+			wrote = true
+		}
+	}
+	return wrote, nil
+}
+
+// ovnServedTargetGroups returns the IDs of the target groups that a listener
+// of a live OVN network load balancer forwards to. Any error is returned: a
+// partial set would let a second writer touch an OVN target.
+func (s *Store) ovnServedTargetGroups(ctx context.Context) (map[string]bool, error) {
+	lbs, err := s.ListLoadBalancersStrict(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list load balancers: %w", err)
+	}
+	live := map[string]bool{}
+	for _, lb := range lbs {
+		if isOVNNetworkLB(lb) && lb.State != StateDeleting {
+			live[lb.LoadBalancerArn] = true
+		}
+	}
+	out := map[string]bool{}
+	if len(live) == 0 {
+		return out, nil
+	}
+	listeners, err := listByPrefixStrict[ListenerRecord](ctx, s.kv, KeyPrefixListener)
+	if err != nil {
+		return nil, fmt.Errorf("list listeners: %w", err)
+	}
+	for _, l := range listeners {
+		if !live[l.LoadBalancerArn] {
+			continue
+		}
+		for _, a := range l.DefaultActions {
+			if _, id, ok := strings.CutLast(a.TargetGroupArn, "/"); ok && id != "" {
+				out[id] = true
+			}
+		}
+	}
+	return out, nil
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 
 	lbagent "github.com/mulgadc/spinifex/spinifex/agents/elbv2"
@@ -60,6 +61,14 @@ func (hc *healthChecker) handleHealthReportDirect(ctx context.Context, report lb
 		slog.WarnContext(ctx, "healthChecker: failed to list target groups", "lbId", report.LBID, "err", err)
 		return
 	}
+
+	// An OVN load balancer has its own writer of target state.
+	ovn, err := hc.store.ovnServedTargetGroups(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "healthChecker: failed to find target groups of OVN load balancers", "lbId", report.LBID, "err", err)
+		return
+	}
+	tgs = slices.DeleteFunc(tgs, func(tg *TargetGroupRecord) bool { return ovn[tg.TargetGroupID] })
 
 	// Collect changed TGs under the lock; persist outside to avoid holding it across KV I/O.
 	hc.mu.Lock()

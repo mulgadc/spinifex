@@ -3,6 +3,7 @@ package networkv1
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 const (
@@ -60,6 +61,9 @@ type NLBHealthTarget struct {
 	SubnetID string `json:"subnet_id,omitempty"`
 	// Prober is true when the prober checks the target and OVN does not.
 	Prober bool `json:"prober,omitempty"`
+	// RegisteredAt is when the target was registered. A status observed before
+	// it does not describe this registration. Zero means unknown.
+	RegisteredAt time.Time `json:"registered_at,omitzero"`
 }
 
 // NLBRule is one inbound rule of the security groups of the load balancer, with

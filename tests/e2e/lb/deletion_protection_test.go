@@ -19,7 +19,7 @@ import (
 // it keeps serving, then the delete succeeds once protection is off.
 func runDeletionProtectionSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture) {
 	t.Helper()
-	skipOnOVN(t, "OVN NLB target health is not built yet; it returns in step 11")
+	skipOnOVN(t, "the case reads the address with lbENI, which an OVN NLB has no ENI for; it needs lbPrivateVIP")
 	label := "NLB deletion protection"
 
 	tgArn := createTargetGroup(t, c, f, "lb-e2e-nlb-prot-tg", "TCP", tcpPort, "")

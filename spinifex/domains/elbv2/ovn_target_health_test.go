@@ -96,6 +96,33 @@ func TestADR0020S9_NoHealthyTargetFailsOpen(t *testing.T) {
 }
 
 // Verifies: ADR-0020:S9
+// With cross-zone off, each zone fails open on its own targets; with it on, the group decides.
+func TestADR0020S9_NoHealthyTargetInZoneFailsOpenInThatZone(t *testing.T) {
+	unhealthy := func(ip string) Target {
+		tg := intentTarget(ip, 80)
+		tg.HealthState = TargetHealthUnhealthy
+		return tg
+	}
+	targets := []Target{intentTarget("10.0.1.5", 80), unhealthy("10.0.1.6"), unhealthy("10.0.2.5"), unhealthy("10.0.2.6")}
+	ls := []*ListenerRecord{intentListener("l1", ProtocolTCP, 443, intentTGArn)}
+	ips := func(bs []networkv1.NLBBackend) []string {
+		var out []string
+		for _, b := range bs {
+			out = append(out, b.IP)
+		}
+		return out
+	}
+
+	off := compileFor(t, noGroupsLB(), ls, intentTG(intentTGArn, nil, targets...))
+	assert.Equal(t, []string{"10.0.1.5"}, ips(backendsOf(t, off, "subnet-a", "tcp", 443)))
+	assert.Equal(t, []string{"10.0.2.5", "10.0.2.6"}, ips(backendsOf(t, off, "subnet-b", "tcp", 443)))
+
+	on := compileFor(t, noGroupsLB(), ls, intentTG(intentTGArn, map[string]string{AttrCrossZone: "true"}, targets...))
+	assert.Equal(t, []string{"10.0.1.5"}, ips(backendsOf(t, on, "subnet-a", "tcp", 443)))
+	assert.Equal(t, []string{"10.0.1.5"}, ips(backendsOf(t, on, "subnet-b", "tcp", 443)))
+}
+
+// Verifies: ADR-0020:S9
 // Health lives on the target group, so a listener change does not send a target back to initial.
 func TestADR0020S9_ListenerChangeKeepsTargetHealth(t *testing.T) {
 	e := newStatusEnv(t, initialTarget("10.0.1.5"), initialTarget("10.0.1.6"))

@@ -19,7 +19,6 @@ import (
 // it keeps serving, then the delete succeeds once protection is off.
 func runDeletionProtectionSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture) {
 	t.Helper()
-	skipOnOVN(t, "the case reads the address with lbENI, which an OVN NLB has no ENI for; it needs lbPrivateVIP")
 	label := "NLB deletion protection"
 
 	tgArn := createTargetGroup(t, c, f, "lb-e2e-nlb-prot-tg", "TCP", tcpPort, "")
@@ -37,7 +36,7 @@ func runDeletionProtectionSuite(t *testing.T, c *harness.AWSClient, f *sharedFix
 	})
 
 	harness.WaitForTargetsHealthy(t, c, tgArn, 2, label, 2*time.Minute)
-	priv := privateIP(lbENI(t, c, "net", lb))
+	priv := nlbPrivateAddress(t, c, lb)
 	require.NotEmpty(t, priv, label+" needs private IP")
 
 	_, err := c.ELBv2.DeleteLoadBalancer(&elbv2.DeleteLoadBalancerInput{LoadBalancerArn: aws.String(lb.ARN)})
@@ -50,7 +49,7 @@ func runDeletionProtectionSuite(t *testing.T, c *harness.AWSClient, f *sharedFix
 	require.NoError(t, err)
 	require.Len(t, listeners.Listeners, 1, "the listener must survive a refused delete")
 	assert.Equal(t, listener, aws.StringValue(listeners.Listeners[0].ListenerArn))
-	assert.Equal(t, priv, privateIP(lbENI(t, c, "net", lb)), "the ENI and its address must survive a refused delete")
+	assert.Equal(t, priv, nlbPrivateAddress(t, c, lb), "the private address must survive a refused delete")
 	runInternalTrafficViaClient(t, c, f, kindNLB, priv)
 
 	setDeletionProtection(t, c, lb.ARN, false)
@@ -59,6 +58,18 @@ func runDeletionProtectionSuite(t *testing.T, c *harness.AWSClient, f *sharedFix
 	waitForLBGone(t, c, lb.ARN, 60*time.Second)
 	_, err = c.ELBv2.DescribeLoadBalancers(&elbv2.DescribeLoadBalancersInput{LoadBalancerArns: []*string{aws.String(lb.ARN)}})
 	require.Truef(t, errors.As(err, &aerr) && aerr.Code() == "LoadBalancerNotFound", "LB must be gone, got %v", err)
+}
+
+// nlbPrivateAddress is the private address of an internal NLB: the VIP on the
+// OVN realization, else the address of the system VM's ENI.
+func nlbPrivateAddress(t *testing.T, c *harness.AWSClient, lb lbInfo) string {
+	t.Helper()
+	if nlbOnOVN() {
+		vips, _ := lbPrivateVIP(t, c, lb.ARN)
+		require.Len(t, vips, 1, "DescribeLoadBalancers must report one private VIP")
+		return vips[0]
+	}
+	return privateIP(lbENI(t, c, "net", lb))
 }
 
 func setDeletionProtection(t *testing.T, c *harness.AWSClient, arn string, on bool) {

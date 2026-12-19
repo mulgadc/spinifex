@@ -169,25 +169,6 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 			proberTargets[nlbHealthKey{tg: ht.TargetGroupID, ip: ht.IP, port: ht.Port}] = true
 		}
 	}
-	// A group with no healthy natively checked target serves all its targets.
-	failOpen := map[string]bool{}
-	for _, tg := range tgs {
-		if tg == nil {
-			continue
-		}
-		healthy := false
-		for _, t := range tg.Targets {
-			ip, err := netip.ParseAddr(t.PrivateIP)
-			if t.HealthState == TargetHealthDraining || t.PrivateIP == "" || err != nil {
-				continue
-			}
-			if t.HealthState == TargetHealthHealthy && !proberTargets[targetHealthKey(tg, t, ip)] {
-				healthy = true
-			}
-		}
-		failOpen[tg.TargetGroupID] = !healthy
-	}
-
 	azs := slices.Clone(lb.AvailZones)
 	slices.SortFunc(azs, func(a, b AvailZoneInfo) int { return cmp.Compare(a.SubnetId, b.SubnetId) })
 	for _, az := range azs {
@@ -199,13 +180,16 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 				continue
 			}
 			crossZone := crossZoneEnabled(lb, tg)
-			backends := []networkv1.NLBBackend{}
+			type candidate struct {
+				ip       netip.Addr
+				port     int64
+				eligible bool
+			}
+			var cands []candidate
+			failOpen := true
 			for _, t := range tg.Targets {
 				ip, err := netip.ParseAddr(t.PrivateIP)
 				if t.HealthState == TargetHealthDraining || t.PrivateIP == "" || err != nil {
-					continue
-				}
-				if !failOpen[tg.TargetGroupID] && t.HealthState != TargetHealthHealthy && !proberTargets[targetHealthKey(tg, t, ip)] {
 					continue
 				}
 				if zone := targetAZ(ip); !crossZone && zone != targetAZAll && zone != az.ZoneName {
@@ -215,7 +199,17 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 				if port == 0 {
 					port = tg.Port
 				}
-				backends = append(backends, networkv1.NLBBackend{IP: ip.String(), Port: int(port)})
+				prober := proberTargets[targetHealthKey(tg, t, ip)]
+				healthy := t.HealthState == TargetHealthHealthy && !prober
+				failOpen = failOpen && !healthy
+				cands = append(cands, candidate{ip: ip, port: port, eligible: healthy || prober})
+			}
+			// The targets this zone serves fail open when none is healthy.
+			backends := []networkv1.NLBBackend{}
+			for _, c := range cands {
+				if failOpen || c.eligible {
+					backends = append(backends, networkv1.NLBBackend{IP: c.ip.String(), Port: int(c.port)})
+				}
 			}
 			slices.SortFunc(backends, func(a, b networkv1.NLBBackend) int {
 				return cmp.Or(cmp.Compare(a.IP, b.IP), cmp.Compare(a.Port, b.Port))

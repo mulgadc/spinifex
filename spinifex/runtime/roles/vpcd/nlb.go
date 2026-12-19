@@ -70,11 +70,16 @@ func newNLBRunner(o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, ticks <
 		confirm:   confirmNLBLease(lease),
 		openWatch: func(ctx context.Context) (jetstream.KeyWatcher, error) { return intents.Watch(ctx, ">") },
 		listKeys:  func(ctx context.Context, kv jetstream.KeyValue) ([]string, error) { return kv.Keys(ctx) },
-		leaderGet: func(ctx context.Context, kv jetstream.KeyValue, key string) (jetstream.KeyValueEntry, error) {
-			return kvstore.LeaderKV(js, kv).Get(ctx, key)
-		},
+		leaderGet: leaderIntentGet(js),
 		ticks:     ticks,
 		wake:      make(chan struct{}, 1),
+	}
+}
+
+// leaderIntentGet reads one intent of kv from the stream leader.
+func leaderIntentGet(js jetstream.JetStream) func(ctx context.Context, kv jetstream.KeyValue, key string) (jetstream.KeyValueEntry, error) {
+	return func(ctx context.Context, kv jetstream.KeyValue, key string) (jetstream.KeyValueEntry, error) {
+		return kvstore.LeaderKV(js, kv).Get(ctx, key)
 	}
 }
 

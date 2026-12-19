@@ -97,9 +97,7 @@ func newNLBEnv(t *testing.T) *nlbEnv {
 		ovn: e.count, js: js, confirm: func(context.Context) error { return e.lease },
 		wake:      make(chan struct{}, 1),
 		listKeys:  func(ctx context.Context, kv jetstream.KeyValue) ([]string, error) { return kv.Keys(ctx) },
-		leaderGet: func(ctx context.Context, kv jetstream.KeyValue, key string) (jetstream.KeyValueEntry, error) {
-			return kvstore.LeaderKV(js, kv).Get(ctx, key)
-		},
+		leaderGet: leaderIntentGet(js),
 	}
 	return e
 }

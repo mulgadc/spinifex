@@ -198,6 +198,7 @@ func TestNLBDependencySweepKeepsTheKeyOfALoadBalancerMissingFromAReplicaInventor
 // scanCountingKV counts full key listings of the ELBv2 bucket.
 type scanCountingKV struct {
 	jetstream.KeyValue
+
 	scans atomic.Int64
 }
 

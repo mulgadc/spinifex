@@ -130,8 +130,8 @@ func (s *Store) dependencyMarkAge(ctx context.Context, key string) (age time.Dur
 
 // targetGroupID returns the short ID at the end of a target group ARN.
 func targetGroupID(arn string) string {
-	if i := strings.LastIndex(arn, "/"); i >= 0 {
-		return arn[i+1:]
+	if _, id, ok := strings.CutLast(arn, "/"); ok {
+		return id
 	}
 	return ""
 }

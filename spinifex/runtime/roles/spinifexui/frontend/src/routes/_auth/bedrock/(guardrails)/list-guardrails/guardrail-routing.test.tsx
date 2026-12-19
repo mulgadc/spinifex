@@ -13,7 +13,7 @@ import {
 } from "@tanstack/react-router"
 import { render, screen, waitFor } from "@testing-library/react"
 import { act } from "react"
-import { describe, expect, it, vi } from "vitest"
+import { beforeAll, describe, expect, it, vi } from "vitest"
 
 const mockBedrockSend = vi.hoisted(() => vi.fn())
 
@@ -81,12 +81,12 @@ const GUARDRAIL = {
   updatedAt: new Date("2026-01-02T00:00:00Z"),
 } satisfies GetGuardrailCommandOutput
 
-function seedSend() {
+function seedSend(guardrail: GetGuardrailCommandOutput = GUARDRAIL) {
   mockBedrockSend.mockImplementation(
     async (command: { constructor: { name: string } }) => {
       switch (command.constructor.name) {
         case "GetGuardrailCommand": {
-          return GUARDRAIL
+          return guardrail
         }
 
         case "ListGuardrailsCommand": {
@@ -125,6 +125,26 @@ function renderAppAt(path: string) {
 }
 
 describe("guardrail detail/edit route nesting", () => {
+  // Code splitting loads each route component on its first visit. Load them
+  // once here, so a test's time budget covers rendering, not the cold import.
+  beforeAll(async () => {
+    const router = createRouter({
+      routeTree,
+      context: { queryClient: createTestQueryClient() },
+    })
+    const paths = [
+      `/bedrock/list-guardrails/${GUARDRAIL_ID}`,
+      `/bedrock/list-guardrails/${GUARDRAIL_ID}/edit`,
+    ]
+    await Promise.all(
+      paths
+        .flatMap((path) => router.matchRoutes(path))
+        .map(async (match) => {
+          await router.loadRouteChunk(router.routesById[match.routeId])
+        }),
+    )
+  })
+
   it("navigating to the edit URL mounts the edit form, not the detail page", async () => {
     seedSend()
     const { router } = renderAppAt(`/bedrock/list-guardrails/${GUARDRAIL_ID}`)
@@ -162,5 +182,18 @@ describe("guardrail detail/edit route nesting", () => {
     await expect(
       screen.findByRole("button", { name: "Save Changes" }),
     ).resolves.toBeInTheDocument()
+    expect(screen.queryByRole("alert")).toBeNull()
+  })
+
+  it("passes a FAILED draft's status to the edit form", async () => {
+    seedSend({ ...GUARDRAIL, status: "FAILED" })
+    renderAppAt(`/bedrock/list-guardrails/${GUARDRAIL_ID}/edit`)
+
+    await expect(
+      screen.findByRole("button", { name: "Replace Draft Configuration" }),
+    ).resolves.toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /replace the full draft configuration/,
+    )
   })
 })

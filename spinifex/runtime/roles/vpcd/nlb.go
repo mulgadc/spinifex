@@ -52,7 +52,7 @@ type nlbRunner struct {
 	// listKeys lists the intent keys. It may answer from a lagging replica.
 	listKeys func(ctx context.Context, kv jetstream.KeyValue) ([]string, error)
 	// leaderGet reads one intent from the stream leader.
-	leaderGet kvstore.LeaderGet
+	leaderGet func(ctx context.Context, kv jetstream.KeyValue, key string) (jetstream.KeyValueEntry, error)
 	// ticks fires a timed pass.
 	ticks <-chan time.Time
 	wake  chan struct{}
@@ -70,7 +70,9 @@ func newNLBRunner(o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, ticks <
 		confirm:   confirmNLBLease(lease),
 		openWatch: func(ctx context.Context) (jetstream.KeyWatcher, error) { return intents.Watch(ctx, ">") },
 		listKeys:  func(ctx context.Context, kv jetstream.KeyValue) ([]string, error) { return kv.Keys(ctx) },
-		leaderGet: kvstore.LeaderGetOf(js, networkv1.NLBIntentBucket),
+		leaderGet: func(ctx context.Context, kv jetstream.KeyValue, key string) (jetstream.KeyValueEntry, error) {
+			return kvstore.LeaderKV(js, kv).Get(ctx, key)
+		},
 		ticks:     ticks,
 		wake:      make(chan struct{}, 1),
 	}
@@ -198,7 +200,7 @@ func (r *nlbRunner) pass(ctx context.Context) {
 	slices.Sort(keys)
 	for _, key := range keys {
 		listed[key] = true
-		in, err := r.readNLBIntent(ctx, key)
+		in, err := r.readNLBIntent(ctx, kv, key)
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue
 		}
@@ -220,7 +222,7 @@ func (r *nlbRunner) pass(ctx context.Context) {
 			if listed[id] {
 				continue
 			}
-			in, err := r.readNLBIntent(ctx, id)
+			in, err := r.readNLBIntent(ctx, kv, id)
 			switch {
 			case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrInvalidKey):
 			case err != nil:
@@ -255,8 +257,8 @@ func (r *nlbRunner) pass(ctx context.Context) {
 
 // readNLBIntent reads and decodes one intent from the stream leader. An intent
 // without a VPC cannot be placed, so it is an error as well.
-func (r *nlbRunner) readNLBIntent(ctx context.Context, key string) (networkv1.NLBIntent, error) {
-	entry, err := r.leaderGet(ctx, key)
+func (r *nlbRunner) readNLBIntent(ctx context.Context, kv jetstream.KeyValue, key string) (networkv1.NLBIntent, error) {
+	entry, err := r.leaderGet(ctx, kv, key)
 	if err != nil {
 		return networkv1.NLBIntent{}, err
 	}

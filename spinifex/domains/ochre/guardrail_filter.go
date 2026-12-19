@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/bedrock"
@@ -33,7 +34,26 @@ var builtinPIIPatterns = []piiPattern{
 	{bedrock.GuardrailPiiEntityTypeIpAddress, regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b|\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b`)},
 	{bedrock.GuardrailPiiEntityTypeUrl, regexp.MustCompile(`\bhttps?://[^\s<>"]+`)},
 	{bedrock.GuardrailPiiEntityTypeAwsAccessKey, regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
-	{bedrock.GuardrailPiiEntityTypeAwsSecretKey, regexp.MustCompile(`\b[A-Za-z0-9+/]{40}\b`)},
+	{bedrock.GuardrailPiiEntityTypeAwsSecretKey, regexp.MustCompile(`(?:^|[^A-Za-z0-9+/])([A-Za-z0-9+/]{40})(?:$|[^A-Za-z0-9+/])`)},
+}
+
+// findPII returns the byte ranges a builtin detector matches in text. A
+// detector with a capture group matches only the group; the next search
+// starts at the group's end, so a trailing edge can lead the next match.
+func findPII(re *regexp.Regexp, text string) [][]int {
+	if re.NumSubexp() == 0 {
+		return re.FindAllStringIndex(text, -1)
+	}
+	var locs [][]int
+	for pos := 0; pos < len(text); {
+		m := re.FindStringSubmatchIndex(text[pos:])
+		if m == nil {
+			break
+		}
+		locs = append(locs, []int{pos + m[2], pos + m[3]})
+		pos += m[3]
+	}
+	return locs
 }
 
 // builtinPIIPattern looks up the detector regex for an AWS PII entity type,
@@ -55,9 +75,17 @@ var managedProfanityWords = []string{
 }
 
 // wordBoundaryPattern compiles a case-insensitive, whole-word regex for word,
-// so a blocklist entry like "hell" never matches inside "hello".
+// so a blocklist entry like "hell" never matches inside "hello". Any run of
+// whitespace in word matches any run of whitespace in the text.
 func wordBoundaryPattern(word string) (*regexp.Regexp, error) {
-	return regexp.Compile(`(?i)\b` + regexp.QuoteMeta(word) + `\b`)
+	parts := strings.Fields(word)
+	if len(parts) == 0 {
+		parts = []string{word}
+	}
+	for i, p := range parts {
+		parts[i] = regexp.QuoteMeta(p)
+	}
+	return regexp.Compile(`(?i)\b` + strings.Join(parts, `\s+`) + `\b`)
 }
 
 // matchesWord reports whether word appears, whole-word and case-insensitive,
@@ -141,13 +169,13 @@ func assessSensitiveInformationPolicy(cfg *bedrock.GuardrailSensitiveInformation
 			respAction = bedrockruntime.GuardrailSensitiveInformationPolicyActionBlocked
 		}
 		for _, t := range texts {
-			for _, match := range pattern.FindAllString(t, -1) {
+			for _, loc := range findPII(pattern, t) {
 				if respAction == bedrockruntime.GuardrailSensitiveInformationPolicyActionBlocked {
 					blocked = true
 				}
 				piiEntities = append(piiEntities, &bedrockruntime.GuardrailPiiEntityFilter{
 					Action: aws.String(respAction),
-					Match:  aws.String(match),
+					Match:  aws.String(t[loc[0]:loc[1]]),
 					Type:   aws.String(entityType),
 				})
 			}
@@ -185,42 +213,92 @@ func assessSensitiveInformationPolicy(cfg *bedrock.GuardrailSensitiveInformation
 	return &bedrockruntime.GuardrailSensitiveInformationPolicyAssessment{PiiEntities: piiEntities, Regexes: regexes}, blocked
 }
 
-// redactSensitiveInformation replaces every ANONYMIZE-configured entity or
-// custom-regex match with a sentinel ({ENTITY_TYPE} for a PII entity, or
-// {NAME} for a custom regex). Only called once nothing in the guardrail's
-// policies blocked the request outright.
-func redactSensitiveInformation(cfg *bedrock.GuardrailSensitiveInformationPolicyConfig, texts []string) []string {
-	out := make([]string, len(texts))
-	copy(out, texts)
+// maskRule is one ANONYMIZE-configured detector and the placeholder that
+// replaces its matches.
+type maskRule struct {
+	find        func(text string) [][]int
+	placeholder string
+}
 
+// maskSpan is a byte range of the original text to mask. rule is the index of
+// the first configured rule that matched inside it.
+type maskSpan struct {
+	start, end, rule int
+}
+
+// anonymizeRules lists cfg's ANONYMIZE entities, then its ANONYMIZE regexes,
+// in configuration order: {ENTITY_TYPE} for an entity, {NAME} for a regex.
+func anonymizeRules(cfg *bedrock.GuardrailSensitiveInformationPolicyConfig) []maskRule {
+	var rules []maskRule
 	for _, e := range cfg.PiiEntitiesConfig {
 		if e == nil || aws.StringValue(e.Action) != bedrock.GuardrailSensitiveInformationActionAnonymize {
 			continue
 		}
-		pattern := builtinPIIPattern(aws.StringValue(e.Type))
-		if pattern == nil {
-			continue
-		}
-		sentinel := fmt.Sprintf("{%s}", aws.StringValue(e.Type))
-		for i, t := range out {
-			out[i] = pattern.ReplaceAllString(t, sentinel)
+		if pattern := builtinPIIPattern(aws.StringValue(e.Type)); pattern != nil {
+			find := func(text string) [][]int { return findPII(pattern, text) }
+			rules = append(rules, maskRule{find, fmt.Sprintf("{%s}", aws.StringValue(e.Type))})
 		}
 	}
-
 	for _, r := range cfg.RegexesConfig {
 		if r == nil || aws.StringValue(r.Action) != bedrock.GuardrailSensitiveInformationActionAnonymize {
 			continue
 		}
-		re, err := regexp.Compile(aws.StringValue(r.Pattern))
-		if err != nil {
-			continue
-		}
-		sentinel := fmt.Sprintf("{%s}", aws.StringValue(r.Name))
-		for i, t := range out {
-			out[i] = re.ReplaceAllString(t, sentinel)
+		if re, err := regexp.Compile(aws.StringValue(r.Pattern)); err == nil {
+			find := func(text string) [][]int { return re.FindAllStringIndex(text, -1) }
+			rules = append(rules, maskRule{find, fmt.Sprintf("{%s}", aws.StringValue(r.Name))})
 		}
 	}
+	return rules
+}
 
+// maskText finds every rule's matches in the original text, merges the ranges
+// that overlap, and writes one literal placeholder per merged range: the
+// placeholder of the earliest configured rule in it. Empty matches mask nothing.
+func maskText(rules []maskRule, text string) string {
+	var spans []maskSpan
+	for i, rule := range rules {
+		for _, loc := range rule.find(text) {
+			if loc[1] > loc[0] {
+				spans = append(spans, maskSpan{loc[0], loc[1], i})
+			}
+		}
+	}
+	if len(spans) == 0 {
+		return text
+	}
+	slices.SortFunc(spans, func(a, b maskSpan) int { return a.start - b.start })
+
+	merged := []maskSpan{spans[0]}
+	for _, s := range spans[1:] {
+		last := &merged[len(merged)-1]
+		if s.start >= last.end {
+			merged = append(merged, s)
+			continue
+		}
+		last.end = max(last.end, s.end)
+		last.rule = min(last.rule, s.rule)
+	}
+
+	var b strings.Builder
+	prev := 0
+	for _, s := range merged {
+		b.WriteString(text[prev:s.start])
+		b.WriteString(rules[s.rule].placeholder)
+		prev = s.end
+	}
+	b.WriteString(text[prev:])
+	return b.String()
+}
+
+// redactSensitiveInformation masks every ANONYMIZE-configured entity or
+// custom-regex match in texts. Only called once nothing in the guardrail's
+// policies blocked the request outright.
+func redactSensitiveInformation(cfg *bedrock.GuardrailSensitiveInformationPolicyConfig, texts []string) []string {
+	rules := anonymizeRules(cfg)
+	out := make([]string, len(texts))
+	for i, t := range texts {
+		out[i] = maskText(rules, t)
+	}
 	return out
 }
 
@@ -372,24 +450,14 @@ func guardrailUsage(view guardrailView, texts []string) *bedrockruntime.Guardrai
 	return usage
 }
 
-// applyGuardrailPolicies is the filter engine: it evaluates view's policies
-// over texts for source (INPUT or OUTPUT) and returns the aws-sdk-go
-// bedrockruntime shape's pieces. wordPolicy and sensitiveInformationPolicy
-// are enforced deterministically; topicPolicy adds embedding-similarity
-// scoring over the literal match (assessTopicPolicy, using embedder);
-// content/contextualGrounding evaluate to NONE (see the scaffold* helpers,
-// which need a classifier). A BLOCK anywhere makes the overall action
-// GUARDRAIL_INTERVENED and short-circuits redaction, since the caller
-// substitutes the guardrail's blocked messaging instead of the text. A
-// non-nil error means assessTopicPolicy could not semantically verify texts
-// and nothing else blocked outright: the caller must fail the request
-// rather than use the zero-value action/assessments returned alongside it.
-// source is accepted (not yet branched on) for parity with AWS's per-source
-// assessment shape; the deterministic policies apply identically to INPUT
-// and OUTPUT text until a content-policy classifier needs to tell them apart
-// via InputStrength/OutputStrength.
+// applyGuardrailPolicies refuses a view validateGuardrailView rejects, then
+// evaluates the word, PII and topic policies over texts. Any BLOCK makes the
+// action GUARDRAIL_INTERVENED; an error means the caller must fail the request.
 func applyGuardrailPolicies(ctx context.Context, embedder Embedder, view guardrailView, texts []string, source string) (string, []*bedrockruntime.GuardrailAssessment, []string, *bedrockruntime.GuardrailUsage, error) {
 	_ = source
+	if err := validateGuardrailView(view); err != nil {
+		return "", nil, nil, nil, err
+	}
 
 	wordAssessment, wordBlocked := assessWordPolicy(view.WordPolicy, texts)
 	piiAssessment, piiBlocked := assessSensitiveInformationPolicy(view.SensitiveInformationPolicy, texts)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 )
 
@@ -45,9 +46,10 @@ type CallerIdentity struct {
 	ARN     string
 }
 
-// IdentityReader calls sts:GetCallerIdentity with a session.
+// IdentityReader calls sts:GetCallerIdentity with a session. guard runs
+// before each attempt, retries included; its error ends the call unsent.
 type IdentityReader interface {
-	GetCallerIdentity(ctx context.Context, region string, s issuer.Session) (CallerIdentity, error)
+	GetCallerIdentity(ctx context.Context, region string, s issuer.Session, guard func(context.Context) error) (CallerIdentity, error)
 }
 
 // Service runs the connection actions for one cluster.
@@ -58,6 +60,20 @@ type Service struct {
 	Sessions issuer.SessionCreator
 	Identity IdentityReader
 	Now      func() time.Time
+
+	// Admissions admits each write for the account; nil admits nothing.
+	Admissions accounttermination.Admitter
+	// Seals reads the account seal; nil lets no connection reach AWS.
+	Seals accounttermination.SealReader
+}
+
+// admit takes the account's admission for one write. The caller releases it
+// after its last write.
+func (s *Service) admit(ctx context.Context, accountID, action string) (accounttermination.Release, error) {
+	if s.Admissions == nil {
+		return nil, fmt.Errorf("%w: no admission gate", accounttermination.ErrUnknown)
+	}
+	return s.Admissions.Admit(ctx, accountID, action)
 }
 
 func (s *Service) now() time.Time {
@@ -90,6 +106,11 @@ func (s *Service) Create(ctx context.Context, accountID, name, clientToken strin
 	if name == "" || len(name) > maxNameLen {
 		return Record{}, refused("Name must be 1 to %d characters", maxNameLen)
 	}
+	release, err := s.admit(ctx, accountID, "create-connection")
+	if err != nil {
+		return Record{}, err
+	}
+	defer release()
 	id, err := newConnectionID()
 	if err != nil {
 		return Record{}, err
@@ -144,8 +165,19 @@ func (s *Service) Get(ctx context.Context, accountID, connectionID string) (Reco
 	return r, err
 }
 
-// CheckActive refuses a connection that may no longer reach AWS.
+// CheckActive refuses a connection that may no longer reach AWS. A sealed
+// account's connections are not active; an unread seal refuses this use only.
 func (s *Service) CheckActive(ctx context.Context, accountID, connectionID string) error {
+	if s.Seals == nil {
+		return fmt.Errorf("%w: no seal reader", accounttermination.ErrUnknown)
+	}
+	sealed, err := s.Seals.Sealed(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if sealed {
+		return fmt.Errorf("%w: %w", issuer.ErrConnectionNotActive, accounttermination.ErrSealed)
+	}
 	r, err := s.Get(ctx, accountID, connectionID)
 	if err != nil {
 		return err
@@ -166,6 +198,11 @@ func (s *Service) Page(ctx context.Context, accountID, token string, limit int) 
 // Delete marks the connection deleted. Access in AWS ends when the customer
 // deletes the stack; Spinifex stops using the connection at once.
 func (s *Service) Delete(ctx context.Context, accountID, connectionID string) (Record, error) {
+	release, err := s.admit(ctx, accountID, "delete-connection")
+	if err != nil {
+		return Record{}, err
+	}
+	defer release()
 	for {
 		r, rev, err := s.Store.Get(ctx, accountID, connectionID)
 		if err != nil {
@@ -187,6 +224,11 @@ func (s *Service) Delete(ctx context.Context, accountID, connectionID string) (R
 // discovery role and the data role and checks sts:GetCallerIdentity for each.
 // The first success binds the AWS account and roles; later codes must match.
 func (s *Service) Verify(ctx context.Context, accountID, connectionID, pasted string) (Record, error) {
+	release, err := s.admit(ctx, accountID, "verify-connection")
+	if err != nil {
+		return Record{}, err
+	}
+	defer release()
 	r, _, err := s.Store.Get(ctx, accountID, connectionID)
 	if err != nil {
 		return Record{}, err
@@ -213,15 +255,19 @@ func (s *Service) Verify(ctx context.Context, accountID, connectionID, pasted st
 
 	ctx, cancel := context.WithTimeout(ctx, VerifyBudget)
 	defer cancel()
+	guard := func(ctx context.Context) error { return s.live(ctx, accountID, connectionID, code) }
+	if err := guard(ctx); err != nil {
+		return Record{}, err
+	}
 	cert, err := s.Issuer.Issue(accountID, connectionID)
 	if err != nil {
 		return Record{}, fmt.Errorf("issue migration certificate: %w", err)
 	}
-	ident, err := s.checkRole(ctx, cert, code, code.DiscoveryRoleARN, "discovery role")
+	ident, err := s.checkRole(ctx, cert, code, code.DiscoveryRoleARN, "discovery role", guard)
 	if err != nil {
 		return Record{}, err
 	}
-	if _, err := s.checkRole(ctx, cert, code, code.DataRoleARN, "data-copy role"); err != nil {
+	if _, err := s.checkRole(ctx, cert, code, code.DataRoleARN, "data-copy role", guard); err != nil {
 		return Record{}, err
 	}
 
@@ -256,9 +302,36 @@ func (s *Service) Verify(ctx context.Context, accountID, connectionID, pasted st
 	}
 }
 
+// live reads the seal and the connection record before an AWS call of a
+// verify: the account must not be sealed, and the record must still exist
+// and allow the code.
+func (s *Service) live(ctx context.Context, accountID, connectionID string, code Code) error {
+	if s.Seals == nil {
+		return fmt.Errorf("%w: no seal reader", accounttermination.ErrUnknown)
+	}
+	sealed, err := s.Seals.Sealed(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if sealed {
+		return accounttermination.ErrSealed
+	}
+	r, _, err := s.Store.Get(ctx, accountID, connectionID)
+	if err != nil {
+		return err
+	}
+	if r.Status == StatusDeleted {
+		return refused("connection %s is deleted", connectionID)
+	}
+	return checkBinding(r, code)
+}
+
 // checkRole opens a session for one role of the code and checks that AWS
-// reports that role in the code's account.
-func (s *Service) checkRole(ctx context.Context, cert *issuer.ClientCertificate, code Code, roleARN, label string) (CallerIdentity, error) {
+// reports that role in the code's account. guard runs before each AWS call.
+func (s *Service) checkRole(ctx context.Context, cert *issuer.ClientCertificate, code Code, roleARN, label string, guard func(context.Context) error) (CallerIdentity, error) {
+	if err := guard(ctx); err != nil {
+		return CallerIdentity{}, err
+	}
 	session, err := s.Sessions.CreateSession(ctx, cert, issuer.SessionRequest{
 		TrustAnchorARN: code.TrustAnchorARN, ProfileARN: code.ProfileARN, RoleARN: roleARN,
 	})
@@ -268,7 +341,7 @@ func (s *Service) checkRole(ctx context.Context, cert *issuer.ClientCertificate,
 		}
 		return CallerIdentity{}, fmt.Errorf("%w: IAM Roles Anywhere: %w", ErrUnreachable, err)
 	}
-	ident, err := s.Identity.GetCallerIdentity(ctx, code.Region, session)
+	ident, err := s.Identity.GetCallerIdentity(ctx, code.Region, session, guard)
 	if err != nil {
 		if awsErr, ok := errors.AsType[*AWSError](err); ok {
 			awsErr.Step += " for the " + label

@@ -219,10 +219,22 @@ func poolOf(certs ...*testCert) *x509.CertPool {
 	return p
 }
 
+// sharedRSAKey is generated once: a 2048-bit key takes hundreds of
+// milliseconds, and no test depends on two RSA keys being distinct.
+var sharedRSAKey = sync.OnceValues(func() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, 2048)
+})
+
+func testRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	key, err := sharedRSAKey()
+	require.NoError(t, err)
+	return key
+}
+
 func rsaJWK(t *testing.T, kid string) map[string]string {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
+	key := testRSAKey(t)
 	return map[string]string{
 		"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
 		"n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()),

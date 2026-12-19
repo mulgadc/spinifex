@@ -356,6 +356,13 @@ func TestNewRefusesCredentialsInEndpoint(t *testing.T) {
 	}
 }
 
+func TestNewRefusesUnsupportedScheme(t *testing.T) {
+	for _, endpoint := range []string{"ftp://s3.example.test", "s3://bucket.example.test"} {
+		_, err := s3compat.New(t.Context(), s3compat.Config{Endpoint: endpoint, Region: "r", AccessKey: "AKID", SecretKey: "s"})
+		require.ErrorIs(t, err, objectprovider.ErrInvalidArgument, endpoint)
+	}
+}
+
 func TestPutObjectIsNeverRetried(t *testing.T) {
 	rec, endpoint := newRecorder(t, func(w http.ResponseWriter, _ *http.Request) {
 		s3Error(w, http.StatusServiceUnavailable, "ServiceUnavailable")

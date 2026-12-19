@@ -27,6 +27,7 @@ const (
 var testReq = SessionRequest{TrustAnchorARN: testTrustAnchor, ProfileARN: testProfile, RoleARN: testRole}
 
 func TestClient_CreateSession(t *testing.T) {
+	t.Parallel()
 	cert := fixtureCert(t)
 	var gotBody, gotPath, gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,6 +63,7 @@ func TestClient_CreateSession(t *testing.T) {
 }
 
 func TestClient_CreateSession_ErrorAnswer(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Amzn-Errortype", "AccessDeniedException:http://internal.amazon.com/coral/")
 		w.WriteHeader(http.StatusForbidden)
@@ -81,6 +83,7 @@ func TestClient_CreateSession_ErrorAnswer(t *testing.T) {
 }
 
 func TestClient_CreateSession_MalformedResponses(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"empty set":      `{"credentialSet":[]}`,
 		"not json":       `nope`,
@@ -88,6 +91,7 @@ func TestClient_CreateSession_MalformedResponses(t *testing.T) {
 		"missing secret": `{"credentialSet":[{"credentials":{"accessKeyId":"a","sessionToken":"c","expiration":"2021-11-03T12:15:00Z"}}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(body))
@@ -101,6 +105,7 @@ func TestClient_CreateSession_MalformedResponses(t *testing.T) {
 }
 
 func TestClient_CreateSession_ErrorCodeForms(t *testing.T) {
+	t.Parallel()
 	for name, tt := range map[string]struct{ header, body, want string }{
 		"header with uri":     {"AccessDeniedException:http://x/", `{}`, "AccessDeniedException"},
 		"type with namespace": {"", `{"__type":"com.amazon#ValidationException","message":"m"}`, "ValidationException"},
@@ -109,6 +114,7 @@ func TestClient_CreateSession_ErrorCodeForms(t *testing.T) {
 		"namespace in header": {"aws.protocoltests#FooError", `{}`, "FooError"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			resp := &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}}
 			if tt.header != "" {
 				resp.Header.Set("X-Amzn-Errortype", tt.header)
@@ -119,6 +125,7 @@ func TestClient_CreateSession_ErrorCodeForms(t *testing.T) {
 }
 
 func TestClient_CreateSession_AcceptsPartitionsAndRolePaths(t *testing.T) {
+	t.Parallel()
 	var gotHost string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotHost = r.Header.Get("Authorization")
@@ -139,6 +146,7 @@ func TestClient_CreateSession_AcceptsPartitionsAndRolePaths(t *testing.T) {
 }
 
 func TestClient_CreateSession_RejectsBadARNs(t *testing.T) {
+	t.Parallel()
 	c := &Client{HTTP: &http.Client{Transport: failTransport{t}}}
 	for _, r := range []SessionRequest{
 		{TrustAnchorARN: "arn:aws-iso:rolesanywhere:us-iso-east-1:111122223333:trust-anchor/t", ProfileARN: testProfile, RoleARN: testRole},
@@ -159,6 +167,7 @@ func (f failTransport) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 func TestSession_NeverPrintsCredentials(t *testing.T) {
+	t.Parallel()
 	s := Session{AccessKeyID: "AKIATEST", SecretAccessKey: "SECRET", SessionToken: "TOKEN", Expiration: testNow}
 	for _, out := range []string{
 		fmt.Sprintf("%v", s), fmt.Sprintf("%+v", s), fmt.Sprintf("%#v", s), fmt.Sprint(&s),

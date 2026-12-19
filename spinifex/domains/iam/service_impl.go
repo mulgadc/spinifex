@@ -1763,11 +1763,10 @@ func (s *IAMServiceImpl) DeletePolicy(accountID string, input *iam.DeletePolicyI
 }
 
 // ListEntitiesForPolicy reports every user, role, and group that has the given
-// policy attached. The PolicyArn is used as-is against the attachment
-// traversal without first resolving it to a stored Policy record, so an
-// AWS-managed ARN (never provisioned locally, but attachable and stored
-// opaquely on the principal's AttachedPolicies) is found the same way a
-// customer-managed one is.
+// policy attached. A customer-managed PolicyArn must resolve to a stored Policy
+// record; an AWS-managed ARN (never provisioned locally, but attachable and
+// stored opaquely on the principal's AttachedPolicies) is used as-is against
+// the attachment traversal.
 func (s *IAMServiceImpl) ListEntitiesForPolicy(accountID string, input *iam.ListEntitiesForPolicyInput) (*iam.ListEntitiesForPolicyOutput, error) {
 	ctx := context.Background()
 	policyARN := *input.PolicyArn
@@ -1782,11 +1781,6 @@ func (s *IAMServiceImpl) ListEntitiesForPolicy(accountID string, input *iam.List
 	if err := checkEnum("policyUsageFilter", input.PolicyUsageFilter, policyUsageValues); err != nil {
 		return nil, err
 	}
-	// Permissions boundaries are rejected outright at policy-attachment time,
-	// so no entity ever uses a policy that way. The correct answer is empty.
-	if aws.StringValue(input.PolicyUsageFilter) == iam.PolicyUsageTypePermissionsBoundary {
-		return empty, nil
-	}
 
 	entityFilter := aws.StringValue(input.EntityFilter)
 	switch entityFilter {
@@ -1795,6 +1789,19 @@ func (s *IAMServiceImpl) ListEntitiesForPolicy(accountID string, input *iam.List
 		// valid
 	default:
 		return nil, enumViolation("entityFilter", iam.EntityType_Values())
+	}
+
+	// A customer-managed policy must exist before any filter can answer empty;
+	// AWS-managed ARNs are not provisioned locally and still resolve through
+	// the attachment traversal.
+	if err := s.attachablePolicy(ctx, accountID, policyARN); err != nil {
+		return nil, err
+	}
+
+	// Permissions boundaries are rejected outright at policy-attachment time,
+	// so no entity ever uses a policy that way. The correct answer is empty.
+	if aws.StringValue(input.PolicyUsageFilter) == iam.PolicyUsageTypePermissionsBoundary {
+		return empty, nil
 	}
 
 	// LocalManagedPolicy/AWSManagedPolicy describe the policy's own management

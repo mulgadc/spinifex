@@ -2,6 +2,7 @@ package viperblock
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -27,6 +28,22 @@ func mutedServerLeases(t *testing.T, c *natsgate.MutedCluster) (*volumeLeases, *
 	return leases, nc
 }
 
+// acquireWhenServing claims volume once the lease stream takes writes. Only the
+// stream leader subscribes to its subjects, so a new stream or a new leader can
+// leave the first write with no responder, and nothing is stored.
+func acquireWhenServing(t *testing.T, leases *volumeLeases, volume string) *volumeLease {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		lease, err := leases.acquire(t.Context(), volume)
+		if !errors.Is(err, nats.ErrNoResponders) || time.Now().After(deadline) {
+			require.NoError(t, err)
+			return lease
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // TestVolumeLease_AServerThatStopsAnsweringDoesNotCostTheLease: the holder's
 // own server stops answering while the other two keep a quorum, as a server
 // whose store drive stalls does. The lease is renewed through another server.
@@ -37,9 +54,8 @@ func TestVolumeLease_AServerThatStopsAnsweringDoesNotCostTheLease(t *testing.T) 
 	lost := make(chan leaseLossKind, 1)
 	leases.onLost = func(_ context.Context, _ string, kind leaseLossKind) { lost <- kind }
 
-	leases.renewTimeout = time.Second
-	lease, err := leases.acquire(t.Context(), "vol-mutedserver")
-	require.NoError(t, err)
+	leases.renewTimeout = 500 * time.Millisecond
+	lease := acquireWhenServing(t, leases, "vol-mutedserver")
 	stopRenewals(lease)
 
 	// A renewal is due, and there is room for one renewal that gets no answer
@@ -78,13 +94,12 @@ func TestVolumeLease_ANodeThatReachesNoQuorumStillGivesTheLeaseUp(t *testing.T) 
 	lost := make(chan leaseLossKind, 1)
 	leases.onLost = func(_ context.Context, _ string, kind leaseLossKind) { lost <- kind }
 
-	leases.renewTimeout = time.Second
-	lease, err := leases.acquire(t.Context(), "vol-noquorum")
-	require.NoError(t, err)
+	leases.renewTimeout = 500 * time.Millisecond
+	lease := acquireWhenServing(t, leases, "vol-noquorum")
 	stopRenewals(lease)
 
 	// Room for a renewal with no answer and a move, so the lapse comes after both.
-	left := leases.renewTimeout + volumeLeaseRetryFloor + 2*time.Second
+	left := leases.renewTimeout + volumeLeaseRetryFloor + time.Second
 	lease.mu.Lock()
 	lease.confirmed = time.Now().Add(-volumeLeaseValidity + left)
 	was := lease.confirmed

@@ -15,9 +15,11 @@ import (
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	admissionquota "github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
 	ekscluster "github.com/mulgadc/spinifex/spinifex/domains/eks/cluster"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
@@ -36,42 +38,122 @@ const (
 	migrationCopyAWSTimeout = 15 * time.Second
 	// migrationCopyCallTimeout bounds one call of a copy, which can move a block or an object.
 	migrationCopyCallTimeout = 5 * time.Minute
-	// migrationCopyStartAttempts is how often the start-up waits for the cluster services.
-	migrationCopyStartAttempts = 6
-	migrationCopyStartBackoff  = 10 * time.Second
-	migrationExportTimeout     = 30 * time.Second
+	// migrationCopyStartBackoff is how long the start-up waits before it builds the executor again.
+	migrationCopyStartBackoff = 10 * time.Second
+	migrationExportTimeout    = 30 * time.Second
+	// migrationCopyExitRecord bounds the write of the copy executor's exit.
+	migrationCopyExitRecord = 10 * time.Second
+	// migrationCopyExitWait bounds how long shutdown waits for the copy executor
+	// to close its last export, record the close and record its exit. The
+	// daemon unit's TimeoutStopSec must be longer.
+	migrationCopyExitWait = migrationExportTimeout + run.CloseRecordTimeout + migrationCopyExitRecord + 5*time.Second
 )
 
 // startMigrationCopy runs the migration copy executor in the background when
 // the node enables migration, and reports whether it started. A node that
-// cannot build the executor still runs: it logs why and copies nothing.
+// cannot build the executor still runs: it tries again until it stops.
 func (d *Daemon) startMigrationCopy() bool {
 	if d.config == nil || !d.config.Migration.Enabled {
 		return false
 	}
+	d.goMigrationCopy(d.buildMigrationExecutor, migrationCopyStartBackoff)
+	return true
+}
+
+// goMigrationCopy runs the copy in the background and marks when it ends.
+func (d *Daemon) goMigrationCopy(build func(context.Context) (*run.Executor, error), backoff time.Duration) {
+	done := make(chan struct{})
+	d.migrationCopyDone.Store(&done)
 	go func() {
-		var ex *run.Executor
-		var err error
-		for attempt := range migrationCopyStartAttempts {
-			if ex, err = d.buildMigrationExecutor(d.ctx); err == nil {
-				break
-			}
-			if errors.Is(err, errMigrationCopyUnavailable) || attempt == migrationCopyStartAttempts-1 {
-				break
-			}
-			select {
-			case <-d.ctx.Done():
-				return
-			case <-time.After(migrationCopyStartBackoff):
-			}
+		defer close(done)
+		d.runMigrationCopy(build, backoff)
+	}()
+}
+
+// closeNATS closes the NATS connection after the copy executor recorded its
+// exit, so a graceful stop leaves no presence that holds account deletions.
+func (d *Daemon) closeNATS() {
+	if done := d.migrationCopyDone.Load(); done != nil {
+		select {
+		case <-*done:
+		case <-time.After(migrationCopyExitWait):
+			slog.Warn("migration copy did not record its exit before shutdown")
 		}
-		if err != nil {
+	}
+	// natsConn is nil when NATS was unreachable at startup (DDIL Scenario B).
+	if d.natsConn != nil {
+		d.natsConn.Close()
+	}
+}
+
+// runMigrationCopy builds the executor until it succeeds, the daemon stops,
+// or an input is missing that a retry does not supply, and then runs it.
+func (d *Daemon) runMigrationCopy(build func(context.Context) (*run.Executor, error), backoff time.Duration) {
+	var ex *run.Executor
+	for {
+		var err error
+		if ex, err = build(d.ctx); err == nil {
+			break
+		}
+		if errors.Is(err, errMigrationCopyUnavailable) {
 			slog.WarnContext(d.ctx, "migration copy executor not started", "err", err)
 			return
 		}
-		ex.Run(d.ctx)
-	}()
-	return true
+		slog.WarnContext(d.ctx, "migration copy executor not started; trying again", "err", err)
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+	}
+	followCopySeals(d.ctx, ex)
+	d.migrationCopyAdmits.Store(ex.Admissions != nil)
+	defer d.migrationCopyAdmits.Store(false)
+	d.migrationCopyRunning.Store(true)
+	defer d.migrationCopyRunning.Store(false)
+	ex.Run(d.ctx)
+	exitCopy(ex)
+}
+
+// followCopySeals writes this daemon's migration presence and drops the
+// cached AWS sessions of each sealed account. A copy stops at its record's
+// delete request.
+func followCopySeals(ctx context.Context, ex *run.Executor) {
+	gate, ok := ex.Admissions.(*accounttermination.Gate)
+	if !ok {
+		return
+	}
+	cache := copyCache(ex)
+	gate.Follow(ctx, func(accountID string) {
+		if cache != nil {
+			cache.Seal(accountID)
+		}
+	})
+}
+
+// exitCopy records that the executor ended its migration work after its
+// last copy returned. A held admission keeps the drain blocked.
+func exitCopy(ex *run.Executor) {
+	gate, ok := ex.Admissions.(*accounttermination.Gate)
+	if !ok {
+		return
+	}
+	cache := copyCache(ex)
+	ctx, cancel := context.WithTimeout(context.Background(), migrationCopyExitRecord)
+	defer cancel()
+	if err := gate.Exit(ctx, func() {
+		if cache != nil {
+			cache.Close()
+		}
+	}); err != nil {
+		slog.Warn("migration copy exit not recorded", "err", err)
+	}
+}
+
+func copyCache(ex *run.Executor) *issuer.Cache {
+	clients, _ := ex.Clients.(run.Clients)
+	cache, _ := clients.Sessions.(*issuer.Cache)
+	return cache
 }
 
 // errMigrationCopyUnavailable marks a missing input that a retry does not supply.
@@ -93,18 +175,29 @@ func (e *migrationExports) Publish(ctx context.Context, accountID, volumeID stri
 	if err != nil {
 		return "", err
 	}
-	if pub == nil || pub.Export.Kind != ebsprovider.ExportKindNBD || pub.Export.NBD == nil {
-		return "", fmt.Errorf("volume %s is not served over NBD", volumeID)
+	if pub == nil {
+		return "", fmt.Errorf("publish volume %s: the provider returned no export", volumeID)
+	}
+	if pub.Export.Kind != ebsprovider.ExportKindNBD || pub.Export.NBD == nil {
+		return "", fmt.Errorf("%w: volume %s is not served over NBD", run.ErrPublishUnusable, volumeID)
 	}
 	return pub.Export.NBD.NBDURI, nil
 }
 
+// Unpublish succeeds only when the node says that it tore an export down.
+// A node with no export of the volume gives no proof of a close.
 func (e *migrationExports) Unpublish(ctx context.Context, accountID, volumeID, nodeID string) error {
 	ctx, cancel := context.WithTimeout(ctx, migrationExportTimeout)
 	defer cancel()
-	_, err := e.provider.UnpublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.UnpublishVolumeRequest{
-		Versioned: ebsprovider.NewVersioned(), VolumeID: volumeID, NodeID: nodeID})
-	return err
+	out, err := e.provider.UnpublishVolume(ebsprovider.WithAccountID(ctx, accountID), ebsprovider.UnpublishVolumeRequest{
+		Versioned: ebsprovider.NewLatestVersioned(), VolumeID: volumeID, NodeID: nodeID})
+	if err != nil {
+		return err
+	}
+	if out == nil || !out.TornDown {
+		return fmt.Errorf("node %s reported no export of volume %s to close", nodeID, volumeID)
+	}
+	return nil
 }
 
 // migrationQuota applies the CreateVolume quota of the EC2 action.
@@ -168,8 +261,11 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		return nil, fmt.Errorf("migration issuer: %w", err)
 	}
 	awsHTTP := &http.Client{Timeout: migrationCopyAWSTimeout}
+	gate := &accounttermination.Gate{NC: d.natsConn, JS: js, KV: kv, Bucket: connect.Bucket,
+		Node: d.node, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleDaemon}
 	conns := &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss,
-		Sessions: &issuer.Client{HTTP: awsHTTP}, Identity: &connect.STSReader{HTTP: awsHTTP}}
+		Sessions: &issuer.Client{HTTP: awsHTTP}, Identity: &connect.STSReader{HTTP: awsHTTP}, Seals: gate}
+	cache := issuer.NewCache(iss, conns.Sessions, conns, nil)
 
 	iamSvc, err := iamdomain.NewIAMServiceWithRetry(ctx, d.natsConn, masterKey)
 	if err != nil {
@@ -200,7 +296,7 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 			netaddr.DialTarget(d.config.Predastore.Host), d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey)},
 		Connections: conns,
 		Local:       sts,
-		Clients:     run.Clients{Config: cfg, Sessions: issuer.NewCache(iss, conns.Sessions, conns, nil)},
+		Clients:     run.Clients{Config: cfg, Sessions: cache},
 		Volumes:     migrationVolumes{d.volumeService},
 		Exports:     &migrationExports{provider: d.ebsProvider, nodeID: d.node},
 		Quota:       migrationQuota{svc: quota, d: d},
@@ -208,9 +304,10 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		Generate: func(a *run.Assessment, accountID, id string) (*generate.Project, error) {
 			return run.GenerateProject(cfg, a, accountID, id)
 		},
-		NodeID: d.node,
-		Region: d.config.Region,
-		Zone:   d.config.AZ,
+		Admissions: gate,
+		NodeID:     d.node,
+		Region:     d.config.Region,
+		Zone:       d.config.AZ,
 	}, nil
 }
 

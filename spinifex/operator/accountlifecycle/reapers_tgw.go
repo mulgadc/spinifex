@@ -2,12 +2,10 @@ package accountlifecycle
 
 import (
 	"context"
-	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	ec2tgw "github.com/mulgadc/spinifex/spinifex/domains/ec2/tgw"
-	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/nats-io/nats.go"
 )
 
@@ -27,12 +25,6 @@ type finalRereader interface {
 	rereadBeforeDelete()
 }
 
-// notOffered is a formation below the Transit Gateway level, which holds no
-// Transit Gateway: its rollback waits until none is left.
-func notOffered(err error) bool {
-	return err != nil && strings.Contains(err.Error(), awserrors.ErrorUnsupportedOperation)
-}
-
 type tgwAttachmentReaper struct {
 	svc ec2tgw.TransitGatewayService
 }
@@ -50,9 +42,6 @@ func (r *tgwAttachmentReaper) List(ctx context.Context, accountID string) ([]Res
 	input := &ec2.DescribeTransitGatewayVpcAttachmentsInput{}
 	for {
 		out, err := r.svc.DescribeTransitGatewayVpcAttachments(ctx, input, accountID)
-		if notOffered(err) {
-			return nil, nil
-		}
 		if err != nil {
 			return nil, err
 		}
@@ -95,9 +84,6 @@ func (r *transitGatewayReaper) List(ctx context.Context, accountID string) ([]Re
 	input := &ec2.DescribeTransitGatewaysInput{}
 	for {
 		out, err := r.svc.DescribeTransitGateways(ctx, input, accountID)
-		if notOffered(err) {
-			return nil, nil
-		}
 		if err != nil {
 			return nil, err
 		}

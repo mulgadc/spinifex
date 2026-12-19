@@ -99,10 +99,8 @@ var bedrockRoutes = []bedrockRoute{
 	{Method: "POST", Pattern: "/guardrails", Action: "CreateGuardrail",
 		Handler: func(ctx context.Context, acct string, p []string, b []byte, _ ochre.CredentialResolver, _ *ochre.LoggingConfigStore, _ ochre.AccessResolver, _ *ochre.ProvisionedStore, guardrails *ochre.GuardrailStore) (any, error) {
 			input := new(bedrock.CreateGuardrailInput)
-			if len(b) > 0 {
-				if err := json.Unmarshal(b, input); err != nil {
-					return nil, errors.New(awserrors.ErrorValidationException)
-				}
+			if err := decodeGuardrailConfig(b, input); err != nil {
+				return nil, err
 			}
 			return ochre.CreateGuardrail(ctx, acct, guardrails, input)
 		}},
@@ -132,10 +130,8 @@ var bedrockRoutes = []bedrockRoute{
 	{Method: "PUT", Pattern: "/guardrails/{guardrailIdentifier}", Action: "UpdateGuardrail",
 		Handler: func(ctx context.Context, acct string, p []string, b []byte, _ ochre.CredentialResolver, _ *ochre.LoggingConfigStore, _ ochre.AccessResolver, _ *ochre.ProvisionedStore, guardrails *ochre.GuardrailStore) (any, error) {
 			input := new(bedrock.UpdateGuardrailInput)
-			if len(b) > 0 {
-				if err := json.Unmarshal(b, input); err != nil {
-					return nil, errors.New(awserrors.ErrorValidationException)
-				}
+			if err := decodeGuardrailConfig(b, input); err != nil {
+				return nil, err
 			}
 			input.GuardrailIdentifier = aws.String(p[0])
 			return ochre.UpdateGuardrail(ctx, acct, guardrails, input)

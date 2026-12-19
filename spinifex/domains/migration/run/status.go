@@ -13,6 +13,8 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 )
 
 // MigrationStatus is the part of a migration record that a poll reads. Its
@@ -325,6 +327,7 @@ const resultsEvery = 10 * time.Second
 // gateway applies, at most once every interval for each migration.
 type resultsWriter struct {
 	store    *Store
+	admit    func(ctx context.Context, accountID, action string) (accounttermination.Release, error)
 	now      func() time.Time
 	interval time.Duration
 	ctx      context.Context
@@ -388,7 +391,15 @@ func (w *resultsWriter) kick(key string, j *resultsJob) {
 }
 
 func (w *resultsWriter) write(key string, j *resultsJob, m *Migration, rev uint64) {
-	err := w.store.PutResults(w.ctx, m, rev)
+	var release accounttermination.Release
+	err := fmt.Errorf("%w: no admission gate", accounttermination.ErrUnknown)
+	if w.admit != nil {
+		release, err = w.admit(w.ctx, m.AccountID, "write-results")
+	}
+	if err == nil {
+		err = w.store.PutResults(w.ctx, m, rev)
+		release()
+	}
 	if err != nil {
 		slog.WarnContext(w.ctx, "store migration results", "migrationId", m.MigrationID, "err", err)
 	}

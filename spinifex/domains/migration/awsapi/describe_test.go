@@ -55,7 +55,7 @@ func call(t *testing.T, j awsapi.Jobs, action, body string) (map[string]any, err
 	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
 	r.Header.Set("X-Amz-Target", "SpinifexMigration."+action)
 	w := httptest.NewRecorder()
-	err := awsapi.NewRegistration(awsapi.Deps{Connections: &fakeConnections{}, Jobs: j}).Dispatch(w, dispatch.Invocation{
+	err := awsapi.NewRegistration(awsapi.Deps{Connections: &fakeConnections{}, Jobs: j, Ready: readyNow}).Dispatch(w, dispatch.Invocation{
 		Request: r, AccountID: "000000000001", Service: awsapi.ServiceName, Region: "ap-southeast-2",
 		Authorize: func(string, string, []string, iampolicy.ConditionKeys) error { return nil },
 	})

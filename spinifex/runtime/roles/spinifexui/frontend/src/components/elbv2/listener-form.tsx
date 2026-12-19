@@ -32,6 +32,8 @@ interface ListenerFormProps {
   targetGroups: TargetGroup[]
   certificates?: CertificateSummary[]
   sslPolicies?: SslPolicy[]
+  // A gateway listener has no protocol, port or certificate.
+  gateway?: boolean
 }
 
 const HTTP_PORT = 80
@@ -82,6 +84,7 @@ export function ListenerForm({
   targetGroups,
   certificates = EMPTY_CERTIFICATES,
   sslPolicies = EMPTY_SSL_POLICIES,
+  gateway = false,
 }: ListenerFormProps) {
   const { control, register, getValues, setValue } = form
   const { errors } = useFormState({ control })
@@ -105,144 +108,154 @@ export function ListenerForm({
 
   return (
     <>
-      <Field>
-        <FieldTitle>
-          <label htmlFor="listener-protocol">Protocol</label>
-        </FieldTitle>
-        <Controller
-          control={control}
-          name="protocol"
-          render={({ field }) => (
-            <Select
-              onValueChange={(next: ListenerProtocolValue | null) => {
-                field.onChange(next)
-                applyProtocolDefaults(next)
-              }}
-              value={field.value}
-            >
-              <SelectTrigger className="w-full" id="listener-protocol">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {protocols.map((p) => (
-                  <SelectItem key={p} value={p}>
-                    {p}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-        />
-      </Field>
-
-      <Field>
-        <FieldTitle>
-          <label htmlFor="listener-port">Port</label>
-        </FieldTitle>
-        <Input
-          aria-invalid={!!errors.port}
-          id="listener-port"
-          inputMode="numeric"
-          placeholder={isSecure ? "443" : "80"}
-          type="number"
-          {...register("port", { valueAsNumber: true })}
-        />
-        <FieldError errors={[errors.port]} />
-      </Field>
-
-      {isSecure && (
+      {!gateway && (
         <>
           <Field>
             <FieldTitle>
-              <label htmlFor="listener-certificate">Certificate</label>
+              <label htmlFor="listener-protocol">Protocol</label>
             </FieldTitle>
             <Controller
               control={control}
-              name="certificateArn"
+              name="protocol"
               render={({ field }) => (
                 <Select
-                  onValueChange={field.onChange}
-                  value={field.value ?? ""}
+                  onValueChange={(next: ListenerProtocolValue | null) => {
+                    field.onChange(next)
+                    applyProtocolDefaults(next)
+                  }}
+                  value={field.value}
                 >
-                  <SelectTrigger
-                    aria-invalid={!!errors.certificateArn}
-                    className="w-full"
-                    id="listener-certificate"
-                  >
-                    <SelectValue placeholder="Select certificate" />
+                  <SelectTrigger className="w-full" id="listener-protocol">
+                    <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {certificates.map((cert) => (
-                      <SelectItem
-                        key={cert.CertificateArn}
-                        value={cert.CertificateArn ?? ""}
-                      >
-                        {certLabel(cert)}
+                    {protocols.map((p) => (
+                      <SelectItem key={p} value={p}>
+                        {p}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
               )}
             />
-            <FieldError errors={[errors.certificateArn]} />
-            <div className="mt-1 flex items-center justify-between">
-              {certificates.length === 0 && (
-                <p className="text-xs text-muted-foreground">
-                  No certificates imported yet.
-                </p>
-              )}
-              <Button
-                className="ml-auto"
-                onClick={() => {
-                  setImportOpen(true)
-                }}
-                size="sm"
-                type="button"
-                variant="ghost"
-              >
-                Import certificate…
-              </Button>
-            </div>
           </Field>
 
-          {isHttps && (
-            <Field>
-              <FieldTitle>
-                <label htmlFor="listener-ssl-policy">Security policy</label>
-              </FieldTitle>
-              <Controller
-                control={control}
-                name="sslPolicy"
-                render={({ field }) => (
-                  <Select
-                    onValueChange={field.onChange}
-                    value={field.value ?? DEFAULT_SSL_POLICY}
-                  >
-                    <SelectTrigger className="w-full" id="listener-ssl-policy">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {sslPolicies.map((policy) => (
-                        <SelectItem key={policy.Name} value={policy.Name ?? ""}>
-                          {policy.Name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-              />
-            </Field>
-          )}
-
-          {importOpen && (
-            <CertificateImportForm
-              onClose={() => {
-                setImportOpen(false)
-              }}
-              onImported={(arn) => {
-                setValue("certificateArn", arn, { shouldValidate: true })
-              }}
+          <Field>
+            <FieldTitle>
+              <label htmlFor="listener-port">Port</label>
+            </FieldTitle>
+            <Input
+              aria-invalid={!!errors.port}
+              id="listener-port"
+              inputMode="numeric"
+              placeholder={isSecure ? "443" : "80"}
+              type="number"
+              {...register("port", { valueAsNumber: true })}
             />
+            <FieldError errors={[errors.port]} />
+          </Field>
+
+          {isSecure && (
+            <>
+              <Field>
+                <FieldTitle>
+                  <label htmlFor="listener-certificate">Certificate</label>
+                </FieldTitle>
+                <Controller
+                  control={control}
+                  name="certificateArn"
+                  render={({ field }) => (
+                    <Select
+                      onValueChange={field.onChange}
+                      value={field.value ?? ""}
+                    >
+                      <SelectTrigger
+                        aria-invalid={!!errors.certificateArn}
+                        className="w-full"
+                        id="listener-certificate"
+                      >
+                        <SelectValue placeholder="Select certificate" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {certificates.map((cert) => (
+                          <SelectItem
+                            key={cert.CertificateArn}
+                            value={cert.CertificateArn ?? ""}
+                          >
+                            {certLabel(cert)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                />
+                <FieldError errors={[errors.certificateArn]} />
+                <div className="mt-1 flex items-center justify-between">
+                  {certificates.length === 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      No certificates imported yet.
+                    </p>
+                  )}
+                  <Button
+                    className="ml-auto"
+                    onClick={() => {
+                      setImportOpen(true)
+                    }}
+                    size="sm"
+                    type="button"
+                    variant="ghost"
+                  >
+                    Import certificate…
+                  </Button>
+                </div>
+              </Field>
+
+              {isHttps && (
+                <Field>
+                  <FieldTitle>
+                    <label htmlFor="listener-ssl-policy">Security policy</label>
+                  </FieldTitle>
+                  <Controller
+                    control={control}
+                    name="sslPolicy"
+                    render={({ field }) => (
+                      <Select
+                        onValueChange={field.onChange}
+                        value={field.value ?? DEFAULT_SSL_POLICY}
+                      >
+                        <SelectTrigger
+                          className="w-full"
+                          id="listener-ssl-policy"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {sslPolicies.map((policy) => (
+                            <SelectItem
+                              key={policy.Name}
+                              value={policy.Name ?? ""}
+                            >
+                              {policy.Name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+                  />
+                </Field>
+              )}
+
+              {importOpen && (
+                <CertificateImportForm
+                  onClose={() => {
+                    setImportOpen(false)
+                  }}
+                  onImported={(arn) => {
+                    setValue("certificateArn", arn, { shouldValidate: true })
+                  }}
+                />
+              )}
+            </>
           )}
         </>
       )}

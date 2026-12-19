@@ -42,6 +42,36 @@ func dialableIP(host string) bool {
 	return err == nil && !addr.IsUnspecified() && !addr.IsLoopback()
 }
 
+// ClusterDialIP returns the first candidate another node can dial on the
+// cluster plane: an IPv4 address that is neither unspecified, loopback nor
+// advertise. Empty when none qualifies.
+func ClusterDialIP(advertise string, candidates ...string) string {
+	adv, _ := netip.ParseAddr(advertise)
+	for _, c := range candidates {
+		addr, err := netip.ParseAddr(c)
+		addr = addr.Unmap()
+		if err == nil && addr.Is4() && !addr.IsUnspecified() && !addr.IsLoopback() && addr != adv.Unmap() {
+			return addr.String()
+		}
+	}
+	return ""
+}
+
+// GateRelayAddr returns the cluster-plane address of the node whose service
+// address is addr, or addr when that node records none.
+func GateRelayAddr(cc *ClusterConfig, localMgmtBridgeIP string, addr netip.Addr) netip.Addr {
+	for _, ep := range ServiceEndpoints(cc, localMgmtBridgeIP) {
+		if ep.Addr != addr {
+			continue
+		}
+		if ip := ClusterDialIP(ep.Addr.String(), cc.Nodes[ep.Node].BindIP); ip != "" {
+			return netip.MustParseAddr(ip)
+		}
+		break
+	}
+	return addr
+}
+
 // ServiceEndpoint is one node address that serves the AWS service endpoints,
 // and the node that owns it.
 type ServiceEndpoint struct {

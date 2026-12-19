@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs"
@@ -73,6 +72,8 @@ type publication struct {
 	socketPath string
 	pid        int
 	readOnly   bool
+	// stopping is set while UnpublishVolume waits for the process to exit.
+	stopping bool
 }
 
 // dead reports positive evidence that the export is no longer serving: its
@@ -798,6 +799,9 @@ func (p *Provider) PublishVolume(ctx context.Context, req ebsprovider.PublishVol
 		if pub.nodeID != req.NodeID {
 			return nil, fmt.Errorf("%w: volume %s is published to %s", ebsprovider.HeldElsewhereError(req.SchemaVersion), req.VolumeID, pub.nodeID)
 		}
+		if pub.stopping {
+			return nil, fmt.Errorf("%w: volume %s: its export is stopping", ebsprovider.ErrUnavailable, req.VolumeID)
+		}
 		// A dead export's entry is dropped and the volume exported again, so
 		// a republish after a crash never returns a socket nothing serves.
 		if pub.dead() {
@@ -850,14 +854,17 @@ func (p *Provider) stopOrphanedExport(pub *publication) error {
 	if !hostprocess.ProcessAlive(pub.pid) {
 		return nil
 	}
-	wait := p.stopWait
-	if wait == 0 {
-		wait = defaultStopWait
-	}
-	if !hostprocess.TerminateProcess(pub.pid, wait) {
+	if !hostprocess.TerminateProcess(pub.pid, p.stopWaitOrDefault()) {
 		return fmt.Errorf("qemu-nbd %d lost its socket and did not exit", pub.pid)
 	}
 	return nil
+}
+
+func (p *Provider) stopWaitOrDefault() time.Duration {
+	if p.stopWait == 0 {
+		return defaultStopWait
+	}
+	return p.stopWait
 }
 
 // readPID best-effort reads the PID qemu-nbd's --fork wrote to pidPath. A
@@ -876,7 +883,8 @@ func readPID(pidPath string) int {
 }
 
 // UnpublishVolume honours NoSeal trivially: qemu-nbd writes straight to the
-// volume's qcow2 file, so there is no separate copy to seal or to drop.
+// volume's qcow2 file, so there is no separate copy to seal or to drop. It
+// reports TornDown only after qemu-nbd exits, and keeps a survivor's entry.
 func (p *Provider) UnpublishVolume(_ context.Context, req ebsprovider.UnpublishVolumeRequest) (*ebsprovider.UnpublishedVolume, error) {
 	if err := ebsprovider.CheckUnpublishVersion(req); err != nil {
 		return nil, err
@@ -886,21 +894,33 @@ func (p *Provider) UnpublishVolume(_ context.Context, req ebsprovider.UnpublishV
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	result := &ebsprovider.UnpublishedVolume{}
 	pub, ok := p.published[req.VolumeID]
 	if !ok || pub.nodeID != req.NodeID {
+		p.mu.Unlock()
 		return result, nil
 	}
-	if pub.pid > 0 {
-		if proc, err := os.FindProcess(pub.pid); err == nil {
-			_ = proc.Signal(syscall.SIGTERM)
-		}
+	if pub.stopping {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("%w: volume %s: qemu-nbd %d is stopping", ebsprovider.ErrUnavailable, req.VolumeID, pub.pid)
 	}
-	_ = os.Remove(pub.socketPath)
-	_ = os.Remove(p.pidFilePath(req.VolumeID))
-	delete(p.published, req.VolumeID)
+	pub.stopping = true
+	p.mu.Unlock()
+
+	// The wait runs without the lock; the stopping mark holds off a republish.
+	stopped := pub.pid <= 0 || hostprocess.TerminateProcess(pub.pid, p.stopWaitOrDefault())
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pub.stopping = false
+	if !stopped {
+		return nil, fmt.Errorf("%w: volume %s: qemu-nbd %d did not exit", ebsprovider.ErrUnavailable, req.VolumeID, pub.pid)
+	}
+	if p.published[req.VolumeID] == pub {
+		_ = os.Remove(pub.socketPath)
+		_ = os.Remove(p.pidFilePath(req.VolumeID))
+		delete(p.published, req.VolumeID)
+	}
 	result.TornDown = req.SchemaVersion >= ebsprovider.NoSealSchemaVersion
 	return result, nil
 }

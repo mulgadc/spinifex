@@ -22,6 +22,7 @@ import {
 import {
   albAttributeSpecs,
   AttributesEditor,
+  gatewayAttributeSpecs,
 } from "@/components/elbv2/attributes-editor"
 import { ListenersTab } from "@/components/elbv2/listeners-tab"
 import { SecurityGroupsEditor } from "@/components/elbv2/security-groups-editor"
@@ -43,6 +44,7 @@ import {
   ec2SubnetsQueryOptions,
 } from "@/queries/ec2"
 import { elbv2LoadBalancerAttributesQueryOptions } from "@/queries/elbv2"
+import { lbTypeOf } from "@/types/elbv2"
 
 function definedIds(ids: readonly (string | undefined)[] | undefined) {
   return (ids ?? []).filter((id): id is string => id !== undefined)
@@ -85,6 +87,8 @@ function Zones({ lb }: { lb: LoadBalancer }) {
 function Overview({ lb }: { lb: LoadBalancer }) {
   const arn = lb.LoadBalancerArn ?? ""
   const securityGroups = definedIds(lb.SecurityGroups)
+  // A Gateway Load Balancer has no DNS name and no scheme.
+  const gateway = lb.Type === "gateway"
 
   return (
     <>
@@ -94,16 +98,18 @@ function Overview({ lb }: { lb: LoadBalancer }) {
           <PanelField copy={arn} label="ARN" mono>
             {arn}
           </PanelField>
-          <PanelField copy={lb.DNSName} label="DNS name" mono>
-            {lb.DNSName}
-          </PanelField>
+          {!gateway && (
+            <PanelField copy={lb.DNSName} label="DNS name" mono>
+              {lb.DNSName}
+            </PanelField>
+          )}
           <PanelField label="State">
             {lb.State?.Reason
               ? `${lb.State.Code} — ${lb.State.Reason}`
               : lb.State?.Code}
           </PanelField>
           <PanelField label="Type">{lb.Type}</PanelField>
-          <PanelField label="Scheme">{lb.Scheme}</PanelField>
+          {!gateway && <PanelField label="Scheme">{lb.Scheme}</PanelField>}
           <PanelField label="IP address type">{lb.IpAddressType}</PanelField>
           <PanelField label="VPC" mono>
             {lb.VpcId && (
@@ -152,7 +158,7 @@ function Listeners({ lb }: { lb: LoadBalancer }) {
     <PanelSection title="Listeners">
       <Suspense fallback={<PanelSpinner />}>
         <ListenersTab
-          lbType={lb.Type === "network" ? "network" : "application"}
+          lbType={lbTypeOf(lb.Type)}
           loadBalancerArn={lb.LoadBalancerArn ?? ""}
           vpcId={lb.VpcId}
         />
@@ -201,7 +207,13 @@ function SecurityGroupsSection({ lb }: { lb: LoadBalancer }) {
   )
 }
 
-function AttributesSection({ arn }: { arn: string }) {
+function AttributesSection({
+  arn,
+  type,
+}: {
+  arn: string
+  type: string | undefined
+}) {
   const { data } = useSuspenseQuery(
     elbv2LoadBalancerAttributesQueryOptions(arn),
   )
@@ -217,7 +229,7 @@ function AttributesSection({ arn }: { arn: string }) {
       onSubmit={(changed) => {
         modify.mutate({ loadBalancerArn: arn, attributes: changed })
       }}
-      specs={albAttributeSpecs}
+      specs={type === "gateway" ? gatewayAttributeSpecs : albAttributeSpecs}
     />
   )
 }
@@ -240,13 +252,16 @@ function Settings({
 
   return (
     <>
-      <PanelSection title="Subnets">
-        <Loading>
-          <SubnetsSection lb={lb} />
-        </Loading>
-      </PanelSection>
-      {/* NLBs carry no security groups. */}
-      {lb.Type !== "network" && (
+      {/* A Gateway Load Balancer keeps the one subnet it was made with. */}
+      {lb.Type !== "gateway" && (
+        <PanelSection title="Subnets">
+          <Loading>
+            <SubnetsSection lb={lb} />
+          </Loading>
+        </PanelSection>
+      )}
+      {/* NLBs and Gateway Load Balancers carry no security groups. */}
+      {lb.Type !== "network" && lb.Type !== "gateway" && (
         <PanelSection title="Security groups">
           <Loading>
             <SecurityGroupsSection lb={lb} />
@@ -350,7 +365,7 @@ export function LoadBalancerDetails({
           content: (
             <PanelSection title="Attributes">
               <Loading>
-                <AttributesSection arn={arn} />
+                <AttributesSection arn={arn} type={lb.Type} />
               </Loading>
             </PanelSection>
           ),

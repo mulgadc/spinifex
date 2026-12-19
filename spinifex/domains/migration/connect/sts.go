@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 )
@@ -24,8 +25,10 @@ type STSReader struct {
 
 var _ IdentityReader = (*STSReader)(nil)
 
-// GetCallerIdentity returns the account and ARN that AWS sees for s.
-func (r *STSReader) GetCallerIdentity(ctx context.Context, region string, s issuer.Session) (CallerIdentity, error) {
+// GetCallerIdentity returns the account and ARN that AWS sees for s. guard
+// runs before each attempt, after the retry decision, so a retry is checked
+// like the first attempt.
+func (r *STSReader) GetCallerIdentity(ctx context.Context, region string, s issuer.Session, guard func(context.Context) error) (CallerIdentity, error) {
 	cfg := aws.Config{
 		Region:      region,
 		Credentials: credentials.NewStaticCredentialsProvider(s.AccessKeyID, s.SecretAccessKey, s.SessionToken),
@@ -36,7 +39,23 @@ func (r *STSReader) GetCallerIdentity(ctx context.Context, region string, s issu
 	if r.Endpoint != "" {
 		cfg.BaseEndpoint = aws.String(r.Endpoint)
 	}
+	var guardErr error
+	if guard != nil {
+		cfg.APIOptions = append(cfg.APIOptions, func(st *middleware.Stack) error {
+			return st.Finalize.Insert(middleware.FinalizeMiddlewareFunc("MigrationGuard",
+				func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+					if err := guard(ctx); err != nil {
+						guardErr = err
+						return middleware.FinalizeOutput{}, middleware.Metadata{}, err
+					}
+					return next.HandleFinalize(ctx, in)
+				}), "Retry", middleware.After)
+		})
+	}
 	out, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if guardErr != nil {
+		return CallerIdentity{}, guardErr
+	}
 	if err != nil {
 		if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 			e := &AWSError{Step: "STS GetCallerIdentity", Code: apiErr.ErrorCode(), Message: apiErr.ErrorMessage()}

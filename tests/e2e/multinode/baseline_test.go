@@ -275,10 +275,10 @@ func runMultinodeSameSGCrossHostComms(t *testing.T, fix *Fixture) {
 	// A fresh tunnel's SA can take one kernel acquire lifetime to come up. Wait
 	// for it on its own budget so the ping budget below times the datapath only.
 	harness.Step(t, "wait for the IPsec SAs between %s and %s", src.node.Name, dst.node.Name)
-	if missing := waitCrossHostSAs(t, src.node, dst.node); len(missing) > 0 {
+	if missing := harness.WaitCrossHostSAs(t, src.node, dst.node); len(missing) > 0 {
 		dumpSameSGDiag(t, fix, "ipsec", keyPath, host, port, src.id, dst.id, dstPriv)
 		t.Fatalf("IPsec SA not established within %s for %s; the cross-host datapath was not tested",
-			ipsecSAReadyTimeout, strings.Join(missing, "; "))
+			harness.IPsecSAReadyTimeout, strings.Join(missing, "; "))
 	}
 
 	harness.Step(t, "ping %s (%s) from %s across hosts via default-SG self-ingress", dst.id, dstPriv, src.id)

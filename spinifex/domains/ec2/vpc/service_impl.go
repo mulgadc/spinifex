@@ -113,13 +113,9 @@ type VPCServiceImpl struct {
 	// addresses. Nil leaves them unnamed.
 	privateDNSName func(privateIP string) string
 
-	// Optional: admits a write adding a prefix-list peer at the feature level.
-	// Nil refuses every such write as an unknown list.
-	prefixListAdmit func(ctx context.Context) (done func(), ok bool, err error)
-
-	// Optional: admits a disabled source/destination check at the feature
-	// level. Nil refuses every such write as unsupported.
-	interfaceRouteAdmit func(ctx context.Context) (done func(), ok bool, err error)
+	// Optional: reports whether a write may add a prefix-list peer. Nil
+	// refuses every such write as an unknown list.
+	prefixListReady func(ctx context.Context) (bool, error)
 
 	// disableDefaultPublicIP seeds default subnets with MapPublicIpOnLaunch=false
 	// (non-pool external modes have no public IPs to assign). Zero value keeps
@@ -135,9 +131,6 @@ type VPCServiceImpl struct {
 
 	// The same, for DeleteSecurityGroup; the check receives the group ID.
 	sgDependencyChecks map[string]DependencyCheck
-
-	// Admits the deletion mark at the Transit Gateway level; nil marks always.
-	markAdmit func(ctx context.Context) (done func(), ok bool, err error)
 }
 
 // DependencyCheck reports whether a resource of one kind blocks deleting
@@ -171,38 +164,10 @@ func (s *VPCServiceImpl) SetSecurityGroupDependencyCheck(kind string, check Depe
 	s.sgDependencyChecks[kind] = check
 }
 
-// SetDeletionMarkAdmission installs the feature-level admission a VPC or
-// subnet delete holds while it runs. Below the level it writes no mark, so a
-// rollback that counted the marks cannot be overtaken by a new one.
-func (s *VPCServiceImpl) SetDeletionMarkAdmission(admit func(ctx context.Context) (done func(), ok bool, err error)) {
-	s.markAdmit = admit
-}
-
-// admitMark reports whether a parent delete writes the deletion mark. The
-// caller holds done until the delete ends.
-func (s *VPCServiceImpl) admitMark(ctx context.Context, op, id string) (func(), bool, error) {
-	if s.markAdmit == nil {
-		return func() {}, true, nil
-	}
-	done, ok, err := s.markAdmit(ctx)
-	if err != nil {
-		done()
-		slog.ErrorContext(ctx, op+": feature level unreadable", "id", id, "err", err)
-		return nil, false, errors.New(awserrors.ErrorServerInternal)
-	}
-	return done, ok, nil
-}
-
-// SetPrefixListAdmission installs the feature-level admission a write adding a
-// prefix-list peer holds until its record is written.
-func (s *VPCServiceImpl) SetPrefixListAdmission(admit func(ctx context.Context) (done func(), ok bool, err error)) {
-	s.prefixListAdmit = admit
-}
-
-// SetInterfaceRouteAdmission installs the feature-level admission a write
-// disabling an interface's source/destination check holds until it is written.
-func (s *VPCServiceImpl) SetInterfaceRouteAdmission(admit func(ctx context.Context) (done func(), ok bool, err error)) {
-	s.interfaceRouteAdmit = admit
+// SetPrefixListReady installs the check a write adding a prefix-list peer
+// makes. While ready reports false, the write answers as an unknown list.
+func (s *VPCServiceImpl) SetPrefixListReady(ready func(ctx context.Context) (bool, error)) {
+	s.prefixListReady = ready
 }
 
 // SetDefaultPublicIPMapping controls whether default subnets are seeded with
@@ -502,11 +467,6 @@ func (s *VPCServiceImpl) DeleteVpc(ctx context.Context, input *ec2.DeleteVpcInpu
 
 	// The marked write at the checked revision is the commit point: the
 	// cascade below cannot be undone, so admission must lose to the mark.
-	done, mark, err := s.admitMark(ctx, "DeleteVpc", vpcID)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	var markedRev uint64
 	var defaultSGId string
 	for attempt := 1; ; attempt++ {
@@ -521,10 +481,6 @@ func (s *VPCServiceImpl) DeleteVpc(ctx context.Context, input *ec2.DeleteVpcInpu
 		}
 		if defaultSGId, err = s.checkVpcDependencies(ctx, accountID, vpcID); err != nil {
 			return nil, err
-		}
-		if !mark {
-			markedRev = entry.Revision()
-			break
 		}
 		markedRev, err = markDeleting(ctx, s.vpcKV, key, entry)
 		if err == nil {
@@ -1031,11 +987,6 @@ func (s *VPCServiceImpl) DeleteSubnet(ctx context.Context, input *ec2.DeleteSubn
 
 	// The marked write at the checked revision is the commit point, before
 	// the association clear that cannot be undone.
-	done, mark, err := s.admitMark(ctx, "DeleteSubnet", subnetID)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	var subnetRecord SubnetRecord
 	var markedRev uint64
 	for attempt := 1; ; attempt++ {
@@ -1059,10 +1010,6 @@ func (s *VPCServiceImpl) DeleteSubnet(ctx context.Context, input *ec2.DeleteSubn
 		}
 		if err := rejectOwnedDependency(ctx, s.subnetDependencyChecks, "subnet", accountID, subnetID); err != nil {
 			return nil, err
-		}
-		if !mark {
-			markedRev = subnetEntry.Revision()
-			break
 		}
 		markedRev, err = markDeleting(ctx, s.subnetKV, key, subnetEntry)
 		if err == nil {

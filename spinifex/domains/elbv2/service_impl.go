@@ -149,8 +149,6 @@ type ELBv2ServiceImpl struct {
 
 	// clock is read by the gateway claim grace and target drain; nil is time.Now.
 	clock func() time.Time
-	// gatewayAdmit holds the feature level for gateway load balancer writes.
-	gatewayAdmit GatewayAdmission
 	// gatewayEndpoints lists the endpoints a gateway node serves; nil serves none.
 	gatewayEndpoints GatewayEndpoints
 
@@ -1303,6 +1301,7 @@ func healthTargetsToSDK(specs []HealthTargetSpec) []*HealthTarget {
 			Address:    aws.String(specs[i].Address),
 			Protocol:   aws.String(specs[i].Protocol),
 			Path:       aws.String(specs[i].Path),
+			Matcher:    aws.String(specs[i].Matcher),
 		})
 	}
 	return out
@@ -1452,11 +1451,6 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	}
 	gateway := lbType == LoadBalancerTypeGateway
 	if gateway {
-		done, err := s.admitGateway(ctx, "CreateLoadBalancer")
-		if err != nil {
-			return nil, err
-		}
-		defer done()
 		if err := s.validateGatewayCreate(ctx, input, flattenSubnetIDs(input.Subnets, input.SubnetMappings), accountID); err != nil {
 			return nil, err
 		}
@@ -2317,14 +2311,8 @@ func (s *ELBv2ServiceImpl) CreateTargetGroup(ctx context.Context, input *elbv2.C
 	// Validate protocol.
 	geneve := protocol == ProtocolGENEVE
 	switch protocol {
-	case ProtocolHTTP, ProtocolHTTPS, ProtocolTCP, ProtocolUDP, ProtocolTLS, ProtocolTCPUDP:
+	case ProtocolHTTP, ProtocolHTTPS, ProtocolTCP, ProtocolUDP, ProtocolTLS, ProtocolTCPUDP, ProtocolGENEVE:
 		// valid
-	case ProtocolGENEVE:
-		done, err := s.admitGateway(ctx, "CreateTargetGroup")
-		if err != nil {
-			return nil, err
-		}
-		defer done()
 	default:
 		return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
@@ -3244,11 +3232,6 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 	// Validate protocol is appropriate for the LB type.
 	switch lb.Type {
 	case LoadBalancerTypeGateway:
-		done, err := s.admitGateway(ctx, "CreateListener")
-		if err != nil {
-			return nil, err
-		}
-		defer done()
 		if input.Protocol != nil || input.Port != nil {
 			return nil, errGatewayListenerPort()
 		}

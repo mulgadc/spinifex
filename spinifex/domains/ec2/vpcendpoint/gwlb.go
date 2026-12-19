@@ -59,8 +59,8 @@ type EndpointRoutes interface {
 
 // SetGatewayLoadBalancerEndpoints installs what gateway load balancer
 // endpoints need. Without it the type is not offered.
-func (s *ServiceImpl) SetGatewayLoadBalancerEndpoints(admit Admission, services GatewayServices, enis EndpointInterfaces, routes EndpointRoutes) {
-	s.gwlbAdmit, s.gwlbServices, s.gwlbENIs, s.gwlbRoutes = admit, services, enis, routes
+func (s *ServiceImpl) SetGatewayLoadBalancerEndpoints(services GatewayServices, enis EndpointInterfaces, routes EndpointRoutes) {
+	s.gwlbServices, s.gwlbENIs, s.gwlbRoutes = services, enis, routes
 }
 
 // isGWLB reports a gateway load balancer endpoint record.
@@ -116,15 +116,7 @@ func gwlbFieldErrors(in *ec2.CreateVpcEndpointInput) error {
 func (s *ServiceImpl) createGWLB(ctx context.Context, in *ec2.CreateVpcEndpointInput, accountID string) (*ec2.CreateVpcEndpointOutput, error) {
 	const op = "CreateVpcEndpoint"
 	name := aws.StringValue(in.ServiceName)
-	if s.gwlbAdmit == nil {
-		return nil, unknownService(name)
-	}
-	done, ok, err := s.gwlbAdmit(ctx)
-	defer done()
-	if err != nil {
-		return nil, internalError(ctx, op, err)
-	}
-	if !ok {
+	if s.gwlbServices == nil {
 		return nil, unknownService(name)
 	}
 	vpcID := aws.StringValue(in.VpcId)

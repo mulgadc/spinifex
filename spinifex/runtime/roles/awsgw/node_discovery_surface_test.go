@@ -153,7 +153,7 @@ func TestQ367_DescribeInstanceStatusDoesNotRunDiscoveryInlineWhileRefreshPending
 
 	t.Run("pending", func(t *testing.T) {
 		awsgw.SetActiveNodesTTLForTest(t, time.Hour)
-		awsgw.SetDiscoverActiveNodesTimeoutForTest(t, 2*time.Second)
+		awsgw.SetDiscoverActiveNodesTimeoutForTest(t, 500*time.Millisecond)
 		nc, discoveries, nodes, r := setup(t)
 
 		runDiscovery(t, nodes)

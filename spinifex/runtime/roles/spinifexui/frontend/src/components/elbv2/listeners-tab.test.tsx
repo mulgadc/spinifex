@@ -17,6 +17,9 @@ import { ListenersTab } from "./listeners-tab"
 const LB_ARN = "arn:aws:elasticloadbalancing:lb/app/foo/abc"
 const TG_ARN_A = "arn:aws:elasticloadbalancing:tg/app/a/aaa"
 const TG_ARN_B = "arn:aws:elasticloadbalancing:tg/app/b/bbb"
+const GWY_ARN = "arn:aws:elasticloadbalancing:loadbalancer/gwy/insp/abc"
+const GWY_LISTENER_ARN =
+  "arn:aws:elasticloadbalancing:listener/gwy/insp/abc/7c1e9a4b"
 
 function createWrapper(queryClient: QueryClient) {
   return function Wrapper({ children }: { children: ReactNode }) {
@@ -338,6 +341,85 @@ describe("ListenersTab", () => {
       LoadBalancerArn: LB_ARN,
       Protocol: "HTTP",
       Port: 80,
+      DefaultActions: [{ Type: "forward", TargetGroupArn: TG_ARN_A }],
+    })
+  })
+
+  it("names a gateway listener by its ID and offers no rules", () => {
+    const queryClient = seedClient({
+      listeners: {
+        Listeners: [
+          {
+            ListenerArn: GWY_LISTENER_ARN,
+            LoadBalancerArn: GWY_ARN,
+            DefaultActions: [{ Type: "forward", TargetGroupArn: TG_ARN_A }],
+          },
+        ],
+      },
+    })
+
+    render(
+      <ListenersTab
+        lbType="gateway"
+        loadBalancerArn={LB_ARN}
+        vpcId="vpc-aaa"
+      />,
+      { wrapper: createWrapper(queryClient) },
+    )
+
+    expect(screen.getByText("7c1e9a4b")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /rules/i })).toBeNull()
+  })
+
+  it("adds a gateway listener with no protocol or port, to a GENEVE group only", async () => {
+    const queryClient = seedClient({
+      targetGroups: {
+        TargetGroups: [
+          {
+            TargetGroupArn: TG_ARN_A,
+            TargetGroupName: "appliances",
+            Protocol: "GENEVE",
+            Port: 6081,
+            VpcId: "vpc-aaa",
+          },
+          {
+            TargetGroupArn: TG_ARN_B,
+            TargetGroupName: "web",
+            Protocol: "TCP",
+            Port: 80,
+            VpcId: "vpc-aaa",
+          },
+        ],
+      },
+    })
+
+    mockSend.mockResolvedValue({})
+    const user = userEvent.setup()
+    render(
+      <ListenersTab
+        lbType="gateway"
+        loadBalancerArn={LB_ARN}
+        vpcId="vpc-aaa"
+      />,
+      { wrapper: createWrapper(queryClient) },
+    )
+    await user.click(screen.getByRole("button", { name: "Add listener" }))
+    const panel = await screen.findByRole("region", { name: "Add listener" })
+    expect(within(panel).queryByLabelText("Protocol")).toBeNull()
+    expect(within(panel).queryByLabelText(/^port$/i)).toBeNull()
+
+    await user.click(within(panel).getByLabelText("Default target group"))
+    await user.click(await screen.findByText(/appliances/))
+    expect(screen.queryByText(/web · TCP/)).toBeNull()
+    await user.click(
+      within(panel).getByRole("button", { name: /^add listener$/i }),
+    )
+
+    await waitFor(() => {
+      expect(mockSend).toHaveBeenCalled()
+    })
+    expect(mockSend.mock.calls[0]?.[0].input).toStrictEqual({
+      LoadBalancerArn: LB_ARN,
       DefaultActions: [{ Type: "forward", TargetGroupArn: TG_ARN_A }],
     })
   })

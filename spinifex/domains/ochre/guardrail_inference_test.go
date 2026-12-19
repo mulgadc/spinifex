@@ -3,8 +3,10 @@ package ochre
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -666,14 +668,14 @@ func TestInvokeStreamRouter_NoGuardrailHeader_Regression(t *testing.T) {
 	assert.Equal(t, "Hello", delta.Generation)
 }
 
-// TestExtractAnthropicPromptTexts_SystemAndUserOnly covers the pieces
+// TestExtractAnthropicPromptTexts_SystemAndMessages covers the pieces
 // extractInvokePromptTexts reads for the Anthropic family: the system prompt
-// plus every user message's text blocks, skipping assistant turns.
-func TestExtractAnthropicPromptTexts_SystemAndUserOnly(t *testing.T) {
-	body := []byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":100,"system":"be nice","messages":[{"role":"user","content":[{"type":"text","text":"hello there"}]},{"role":"assistant","content":[{"type":"text","text":"ignored"}]}]}`)
+// plus every message's text blocks, assistant turns included.
+func TestExtractAnthropicPromptTexts_SystemAndMessages(t *testing.T) {
+	body := []byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":100,"system":"be nice","messages":[{"role":"user","content":[{"type":"text","text":"hello there"}]},{"role":"assistant","content":[{"type":"text","text":"earlier reply"}]}]}`)
 	texts, ok := extractAnthropicPromptTexts(body)
 	require.True(t, ok)
-	assert.Equal(t, []string{"be nice", "hello there"}, texts)
+	assert.Equal(t, []string{"be nice", "hello there", "earlier reply"}, texts)
 }
 
 // TestAnthropicCompletionGuardrailHelpers_PreserveUnrelatedFields drives the
@@ -915,5 +917,183 @@ func TestGuardrailInvokeStreamSource_EmptyCompletion_PassesThroughUnblocked_Regr
 	require.Len(t, chunks, len(rawChunks))
 	for i, c := range chunks {
 		assert.JSONEq(t, string(rawChunks[i]), string(c))
+	}
+}
+
+// TestInvokeRouter_GuardrailInputKeyCaseVariant_SkipsBackend sends Anthropic
+// bodies with a checked key repeated or in another letter case, which the
+// guardrail and the provider can read differently. They are refused before the model.
+func TestInvokeRouter_GuardrailInputKeyCaseVariant_SkipsBackend(t *testing.T) {
+	store := newGuardrailTestStore(t)
+	ctx := context.Background()
+	createOut, err := CreateGuardrail(ctx, grCallerAccount, store, createGuardrailInput("invoke-key-case-variant"))
+	require.NoError(t, err)
+	guardrailID := aws.StringValue(createOut.GuardrailId)
+
+	var mu sync.Mutex
+	var received []string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received = append(received, string(raw))
+		mu.Unlock()
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`))
+	}))
+	defer upstream.Close()
+	dials := withLocalAnthropicTransport(t, upstream)
+
+	modelID := "anthropic.claude-3-5-sonnet-20240620-v1:0"
+	entry := withProviderCatalogEntry(t, modelID)
+	rt := NewRouter(stubCredentialResolver{key: "sk-test", ok: true}, nil, nil, grantAll{}, nil, store, nil)
+
+	body := func(top string) []byte {
+		return []byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":100,` + top + `}`)
+	}
+	variants := map[string][]byte{
+		"text":     body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com","Text":"clean"}]}]`),
+		"type":     body(`"messages":[{"role":"user","content":[{"type":"image","Type":"text","text":"mail alice@example.com"}]}]`),
+		"content":  body(`"messages":[{"role":"user","content":"clean","Content":[{"type":"text","text":"mail alice@example.com"}]}]`),
+		"role":     body(`"messages":[{"role":"user","Role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}]`),
+		"messages": body(`"Messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}]`),
+		"system":   body(`"system":"clean","SYSTEM":"mail alice@example.com","messages":[]`),
+
+		"duplicate text":     body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com","text":"clean"}]}]`),
+		"duplicate type":     body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com","type":"image"}]}]`),
+		"duplicate content":  body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com"}],"content":"clean"}]`),
+		"duplicate role":     body(`"messages":[{"role":"user","role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}]`),
+		"duplicate messages": body(`"messages":[{"role":"user","content":[{"type":"text","text":"mail alice@example.com"}]}],"messages":[]`),
+		"duplicate system":   body(`"system":"mail alice@example.com","system":"clean","messages":[]`),
+	}
+	for name, b := range variants {
+		_, ok := extractInvokePromptTexts(entry.Provider, b)
+		assert.False(t, ok, "%s: a repeated or case-variant checked key must not be read", name)
+	}
+
+	modes := map[string]func([]byte) error{
+		"invoke": func(b []byte) error {
+			_, _, err := rt.InvokeModel(ctx, grCallerAccount, modelID, b, guardrailID, guardrailDraftVersion)
+			return err
+		},
+		"stream": func(b []byte) error {
+			src, err := rt.InvokeModelWithResponseStream(ctx, grCallerAccount, modelID, b, guardrailID, guardrailDraftVersion)
+			if err == nil {
+				_ = src.Close()
+			}
+			return err
+		},
+	}
+	for name, call := range modes {
+		t.Run(name, func(t *testing.T) {
+			hits := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(received)
+			}
+			mu.Lock()
+			received = nil
+			mu.Unlock()
+			dials.Store(0)
+			for variant, b := range variants {
+				err := call(b)
+				if assert.Error(t, err, variant) {
+					assert.Equal(t, awserrors.ErrorValidationException, awserrors.ValidErrorCodeFromError(err), variant)
+				}
+			}
+			mu.Lock()
+			for _, got := range received {
+				assert.NotContains(t, got, "alice@example.com")
+			}
+			mu.Unlock()
+			assert.Zero(t, dials.Load(), "a refused body must not dial the model")
+			assert.Zero(t, hits(), "a refused body must not call the model")
+
+			require.NoError(t, call(body(`"messages":[{"role":"user","content":[{"type":"text","text":"hello there"}]}]`)))
+			assert.Equal(t, 1, hits(), "the same shape with exact keys must reach the model")
+		})
+	}
+}
+
+// TestInvokeRouter_GuardrailInputAnonymize_AnthropicMasksHistory sends a
+// guarded Anthropic body whose user and assistant turns both carry an email,
+// and checks the model receives neither address in either invocation mode.
+func TestInvokeRouter_GuardrailInputAnonymize_AnthropicMasksHistory(t *testing.T) {
+	store := newGuardrailTestStore(t)
+	ctx := context.Background()
+	createOut, err := CreateGuardrail(ctx, grCallerAccount, store, createGuardrailInput("invoke-mask-history"))
+	require.NoError(t, err)
+	guardrailID := aws.StringValue(createOut.GuardrailId)
+
+	var mu sync.Mutex
+	var received []byte
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received = raw
+		mu.Unlock()
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`))
+	}))
+	defer upstream.Close()
+	withLocalAnthropicTransport(t, upstream)
+
+	modelID := "anthropic.claude-3-5-sonnet-20240620-v1:0"
+	withProviderCatalogEntry(t, modelID)
+	rt := NewRouter(stubCredentialResolver{key: "sk-test", ok: true}, nil, nil, grantAll{}, nil, store, nil)
+
+	body := []byte(`{"anthropic_version":"bedrock-2023-05-31","max_tokens":100,"messages":[` +
+		`{"role":"user","content":[{"type":"text","text":"mail alice@example.com"}]},` +
+		`{"role":"assistant","content":[{"type":"text","text":"noted carol@example.com"}]},` +
+		`{"role":"user","content":[{"type":"text","text":"thanks"}]}]}`)
+
+	modes := map[string]func() error{
+		"invoke": func() error {
+			_, _, err := rt.InvokeModel(ctx, grCallerAccount, modelID, body, guardrailID, guardrailDraftVersion)
+			return err
+		},
+		"stream": func() error {
+			src, err := rt.InvokeModelWithResponseStream(ctx, grCallerAccount, modelID, body, guardrailID, guardrailDraftVersion)
+			if err == nil {
+				_ = src.Close()
+			}
+			return err
+		},
+	}
+	for name, call := range modes {
+		t.Run(name, func(t *testing.T) {
+			mu.Lock()
+			received = nil
+			mu.Unlock()
+			require.NoError(t, call())
+			mu.Lock()
+			got := string(received)
+			mu.Unlock()
+			require.NotEmpty(t, got, "the masked request must reach the model")
+			assert.NotContains(t, got, "alice@example.com")
+			assert.NotContains(t, got, "carol@example.com", "assistant history is masked")
+			assert.Contains(t, got, "noted {EMAIL}")
+		})
 	}
 }

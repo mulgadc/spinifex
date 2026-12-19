@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,7 +15,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 )
@@ -43,6 +46,7 @@ func newTestCA(t *testing.T) *connect.CA {
 }
 
 func TestLoadOrCreateCA(t *testing.T) {
+	t.Parallel()
 	kv := testBucket(t)
 	key := testMasterKey(t)
 	first, err := connect.LoadOrCreateCA(t.Context(), kv, key, time.Now())
@@ -65,6 +69,7 @@ func TestLoadOrCreateCA(t *testing.T) {
 }
 
 func TestLoadCAReadsButNeverCreates(t *testing.T) {
+	t.Parallel()
 	kv := testBucket(t)
 	key := testMasterKey(t)
 	_, err := connect.LoadCA(t.Context(), kv, key)
@@ -115,9 +120,16 @@ func (f *fakeSessions) roles() []string {
 type fakeIdentity struct {
 	account string
 	fail    map[string]error
+	calls   atomic.Int32
 }
 
-func (f *fakeIdentity) GetCallerIdentity(_ context.Context, _ string, s issuer.Session) (connect.CallerIdentity, error) {
+func (f *fakeIdentity) GetCallerIdentity(ctx context.Context, _ string, s issuer.Session, guard func(context.Context) error) (connect.CallerIdentity, error) {
+	if guard != nil {
+		if err := guard(ctx); err != nil {
+			return connect.CallerIdentity{}, err
+		}
+	}
+	f.calls.Add(1)
 	role := connect.RoleName(s.SessionToken)
 	if err := f.fail[role]; err != nil {
 		return connect.CallerIdentity{}, err
@@ -127,14 +139,19 @@ func (f *fakeIdentity) GetCallerIdentity(_ context.Context, _ string, s issuer.S
 
 func newTestService(t *testing.T) (*connect.Service, *fakeSessions, *fakeIdentity) {
 	t.Helper()
-	kv := testBucket(t)
+	_, nc, js := testutil.StartTestJetStream(t)
+	kv, err := connect.OpenBucket(t.Context(), js)
+	require.NoError(t, err)
 	ca, err := connect.LoadOrCreateCA(t.Context(), kv, testMasterKey(t), time.Now())
 	require.NoError(t, err)
 	iss, err := issuer.New(ca.Cert, ca.Key(), ca.ClusterID, nil)
 	require.NoError(t, err)
 	sessions := &fakeSessions{}
 	ident := &fakeIdentity{}
-	return &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss, Sessions: sessions, Identity: ident}, sessions, ident
+	gate := &accounttermination.Gate{NC: nc, JS: js, KV: kv, Bucket: connect.Bucket, Node: "gw-1", Instance: "inst-1",
+		Role: migrationv1.RoleGateway}
+	return &connect.Service{Store: &connect.KVStore{KV: kv}, CA: ca, Issuer: iss, Sessions: sessions, Identity: ident,
+		Admissions: gate, Seals: gate}, sessions, ident
 }
 
 func codeStruct(account, connectionID string) connect.Code {
@@ -152,6 +169,7 @@ func codeFor(account, connectionID string) string {
 }
 
 func TestServiceCreate(t *testing.T) {
+	t.Parallel()
 	svc, _, _ := newTestService(t)
 	ctx := t.Context()
 

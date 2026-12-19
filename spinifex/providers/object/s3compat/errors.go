@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/smithy-go"
@@ -50,11 +51,17 @@ func KnownErrorCode(code string) bool {
 	return ok
 }
 
-// mapError wraps err with the matching sentinel and keeps err for its text.
-// An error after the caller stopped ctx stays as it is. An error with no
-// response, such as a refused connection or a transport timeout, is ErrUnavailable.
+// mapError wraps err with the matching sentinel and keeps err for its text,
+// with the request URL cut to scheme and host. An error after the caller
+// stopped ctx gets no sentinel. A transport error with no response is ErrUnavailable.
 func mapError(ctx context.Context, err error) error {
-	if err == nil || ctx.Err() != nil {
+	if err == nil {
+		return nil
+	}
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		ue.URL = schemeAndHost(ue.URL)
+	}
+	if ctx.Err() != nil {
 		return err
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {

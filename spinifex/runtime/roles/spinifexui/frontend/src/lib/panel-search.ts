@@ -10,6 +10,8 @@ export const PANEL_TABS = [
   "speedtest",
   "disks",
   "topology",
+  "connections",
+  "principals",
 ] as const
 
 export type PanelTab = (typeof PANEL_TABS)[number]

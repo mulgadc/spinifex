@@ -156,25 +156,3 @@ func (s *Store) ListConnections(ctx context.Context, serviceID string) ([]*Conne
 	}
 	return list[ConnectionRecord](ctx, s.kv, prefix)
 }
-
-// CountRecords returns the number of services and connections, for the
-// rollback drain. It reads the bucket without creating it.
-func CountRecords(ctx context.Context, js jetstream.JetStream) (services, connections int, err error) {
-	kv, err := js.KeyValue(ctx, KVBucketEndpointServices)
-	if errors.Is(err, jetstream.ErrBucketNotFound) {
-		return 0, 0, nil
-	}
-	if err != nil {
-		return 0, 0, fmt.Errorf("open %s: %w", KVBucketEndpointServices, err)
-	}
-	s := &Store{kv: kv}
-	svcs, err := s.ListServices(ctx)
-	if err != nil {
-		return 0, 0, err
-	}
-	conns, err := s.ListConnections(ctx, "")
-	if err != nil {
-		return 0, 0, err
-	}
-	return len(svcs), len(conns), nil
-}

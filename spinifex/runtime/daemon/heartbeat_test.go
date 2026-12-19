@@ -10,7 +10,6 @@ import (
 
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats-server/v2/server"
@@ -39,7 +38,8 @@ func TestBuildHeartbeat(t *testing.T) {
 	}
 
 	h := d.buildHeartbeat()
-	assert.Equal(t, featurelevel.GatewayEndpoints-1, h.FeatureLevel, "without its vpcd's report, a node holds below the gateway-endpoint level")
+	assert.False(t, h.GatewayEndpointsReady, "without its vpcd's report, a node is not ready")
+	assert.Equal(t, buildVersion, h.Build)
 
 	assert.Equal(t, "test-node", h.Node)
 	assert.Equal(t, uint64(5), h.Epoch)
@@ -173,6 +173,14 @@ func TestHeartbeatIntervalMatchesLivenessCopy(t *testing.T) {
 	}
 }
 
+// shortHeartbeatTimings divides the heartbeat write timeout, retry and
+// isolation fence by ten for one test, which must not run in parallel.
+func shortHeartbeatTimings(t *testing.T) {
+	write, retry, fence := heartbeatWriteTimeout, heartbeatRetry, isolationFenceAfter
+	heartbeatWriteTimeout, heartbeatRetry, isolationFenceAfter = write/10, retry/10, fence/10
+	t.Cleanup(func() { heartbeatWriteTimeout, heartbeatRetry, isolationFenceAfter = write, retry, fence })
+}
+
 func heartbeatDaemon(t *testing.T, node string) *Daemon {
 	t.Helper()
 	rm, err := NewResourceManager(nil, nil, nil)
@@ -225,7 +233,10 @@ func TestPublishHeartbeat_WriteFailure(t *testing.T) {
 // connection that fails at start is tried again, so heartbeats leave the
 // shared connection once their server answers.
 func TestStartHeartbeat_RetriesItsOwnConnection(t *testing.T) {
-	t.Parallel()
+	// Not parallel: the heartbeat goroutines read the interval it shortens.
+	interval := heartbeatInterval
+	heartbeatInterval = 100 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = interval })
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port
@@ -256,5 +267,5 @@ func TestStartHeartbeat_RetriesItsOwnConnection(t *testing.T) {
 	require.Eventually(t, func() bool {
 		_, err := own.ReadHeartbeat("hb-redial-node")
 		return err == nil
-	}, 3*heartbeatInterval, 100*time.Millisecond, "the heartbeat connection was never dialled again")
+	}, 50*heartbeatInterval, 20*time.Millisecond, "the heartbeat connection was never dialled again")
 }

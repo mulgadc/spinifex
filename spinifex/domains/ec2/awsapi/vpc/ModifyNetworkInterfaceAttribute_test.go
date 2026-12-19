@@ -42,7 +42,7 @@ func TestModifyNetworkInterfaceAttribute_SourceDestCheckTrue_PassesValidation(t 
 	assert.NoError(t, err)
 }
 
-// The gateway passes false on: the daemon decides it at the feature level.
+// The gateway passes false on to the daemon, which stores it.
 func TestModifyNetworkInterfaceAttribute_SourceDestCheckFalse_PassesValidation(t *testing.T) {
 	err := ValidateModifyNetworkInterfaceAttributeInput(&ec2.ModifyNetworkInterfaceAttributeInput{
 		NetworkInterfaceId: aws.String("eni-abc123"),

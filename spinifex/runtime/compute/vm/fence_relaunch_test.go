@@ -289,6 +289,9 @@ func TestStartCharge_RefusesWhileAFencedRestartHoldsTheGuest(t *testing.T) {
 // The guard decides on one reading. A guest it keeps for reconnect is never
 // reaped and cold-booted when the store turns ready before restore looks again.
 func TestRestore_AFencedRestartKeptByTheGuardIsNotColdBooted(t *testing.T) {
+	orig := qmpSocketWaitTimeout
+	qmpSocketWaitTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { qmpSocketWaitTimeout = orig })
 	m, _, _ := classifyTestManager(t)
 	readings := 0
 	m.deps.BackingStoreReady = func() bool { readings++; return readings > 1 }
@@ -308,6 +311,7 @@ func TestRestore_AFencedRestartKeptByTheGuardIsNotColdBooted(t *testing.T) {
 // in the guest's runtime directory.
 func stubGuestInRuntimeDir(t *testing.T, id string) *exec.Cmd {
 	t.Helper()
+	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
 	cmd := exec.Command("sleep", "300")
 	require.NoError(t, cmd.Start())
 	exited := make(chan struct{})

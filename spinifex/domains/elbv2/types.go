@@ -189,6 +189,7 @@ type HealthTargetSpec struct {
 	Address    string `json:"address"`  // ip:port to probe
 	Protocol   string `json:"protocol"` // TCP | HTTP | HTTPS
 	Path       string `json:"path,omitempty"`
+	Matcher    string `json:"matcher,omitempty"`
 }
 
 // AvailZoneInfo tracks subnet-to-AZ mapping for a load balancer.

@@ -12,6 +12,7 @@ import (
 // such as a queue gate is a plain value, so every scalar field other than
 // GuestMTU must be the same with IPsec on and off.
 func TestBuildVMManagerDeps_IPsecChangesOnlyGuestMTU(t *testing.T) {
+	t.Parallel()
 	depsFor := func(ipsec bool) vm.Deps {
 		d := &Daemon{
 			config: &config.Config{},

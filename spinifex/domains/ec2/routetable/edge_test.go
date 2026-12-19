@@ -25,24 +25,11 @@ func describeTable(t *testing.T, svc *RouteTableServiceImpl, filters ...*ec2.Fil
 	return out.RouteTables
 }
 
-func TestAssociateRouteTable_GatewayBelowLevel(t *testing.T) {
-	t.Parallel()
-	plain := setupTestService(t)
-	_, err := associateGateway(plain, createTestRtb(t, plain), "igw-test1")
-	testutil.RequireAWSCode(t, err, awserrors.ErrorUnsupported)
-
-	svc, _, admit, rtbID := vpceService(t)
-	admit.ok = false
-	_, err = associateGateway(svc, rtbID, "igw-test1")
-	testutil.RequireAWSCode(t, err, awserrors.ErrorUnsupported)
-	assert.Equal(t, admit.calls.Load(), admit.dones.Load())
-}
-
 // An edge table is shown with its gateway, holds only subnet-CIDR routes that
 // do not lead back to the gateway, and is removed by its association ID.
 func TestAssociateRouteTable_Gateway(t *testing.T) {
 	t.Parallel()
-	svc, _, _, rtbID := vpceService(t)
+	svc, _, rtbID := vpceService(t)
 	out, err := associateGateway(svc, rtbID, "igw-test1")
 	require.NoError(t, err)
 	assert.Equal(t, "associating", aws.StringValue(out.AssociationState.State))
@@ -94,7 +81,7 @@ func TestAssociateRouteTable_Gateway(t *testing.T) {
 // A table whose routes break the edge rules cannot become an edge table.
 func TestAssociateRouteTable_GatewayChecksExistingRoutes(t *testing.T) {
 	t.Parallel()
-	svc, _, _, rtbID := vpceService(t)
+	svc, _, rtbID := vpceService(t)
 	require.NoError(t, createVPCERoute(svc, rtbID, "0.0.0.0/0", testVPCE))
 	_, err := associateGateway(svc, rtbID, "igw-test1")
 	testutil.RequireAWSCode(t, err, awserrors.ErrorRouteNotSupported)

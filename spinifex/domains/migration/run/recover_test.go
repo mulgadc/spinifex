@@ -1,18 +1,25 @@
 package run
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 )
 
@@ -72,6 +79,7 @@ func retryEnds(t *testing.T, h *harness, svc *Service) *Migration {
 }
 
 func TestADR0003S7_RetryImportsResourcesThatTheStateLost(t *testing.T) {
+	t.Parallel()
 	tf := &fnTofu{fn: func(_ context.Context, _ string, handle func(string), args []string) error {
 		switch args[0] {
 		case "state":
@@ -101,6 +109,7 @@ func TestADR0003S7_RetryImportsResourcesThatTheStateLost(t *testing.T) {
 }
 
 func TestADR0003S7_RetryRefusesWhenALostResourceHasNoID(t *testing.T) {
+	t.Parallel()
 	tf := &fnTofu{fn: func(_ context.Context, _ string, handle func(string), args []string) error {
 		if args[0] == "plan" {
 			handle(cleanPlan)
@@ -118,6 +127,7 @@ func TestADR0003S7_RetryRefusesWhenALostResourceHasNoID(t *testing.T) {
 }
 
 func TestADR0003S7_RetryRefusesAPlanThatCreatesAnAppliedResourceAgain(t *testing.T) {
+	t.Parallel()
 	tf := &fnTofu{fn: func(_ context.Context, _ string, handle func(string), args []string) error {
 		switch args[0] {
 		case "state":
@@ -138,6 +148,7 @@ func TestADR0003S7_RetryRefusesAPlanThatCreatesAnAppliedResourceAgain(t *testing
 }
 
 func TestApplyRemovesAStaleLockAndRefusesALiveOne(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	lock := filepath.Join(dir, lockInfoFile)
 	require.NoError(t, os.WriteFile(lock, []byte("{}"), 0o600))
@@ -154,6 +165,7 @@ func TestApplyRemovesAStaleLockAndRefusesALiveOne(t *testing.T) {
 }
 
 func TestDrainStopsARunningApplyAndSaysSo(t *testing.T) {
+	t.Parallel()
 	applying := make(chan struct{})
 	tf := &fnTofu{fn: func(ctx context.Context, _ string, handle func(string), args []string) error {
 		switch args[0] {
@@ -184,6 +196,7 @@ func TestDrainStopsARunningApplyAndSaysSo(t *testing.T) {
 }
 
 func TestExecRunnerStopsOpenTofuWithSIGTERMAndWaitsForTheState(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "tofu")
 	body := "#!/bin/sh\ntrap 'sleep 0.3; echo saved > state.out; exit 0' TERM\necho ready\nwhile true; do sleep 0.05; done\n"
@@ -209,6 +222,7 @@ func TestExecRunnerStopsOpenTofuWithSIGTERMAndWaitsForTheState(t *testing.T) {
 }
 
 func TestExecRunnerKillsARunThatIgnoresSIGTERMAfterTheStopWait(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "tofu")
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ntrap '' TERM\necho ready\nwhile true; do sleep 0.05; done\n"), 0o700))
@@ -223,6 +237,7 @@ func TestExecRunnerKillsARunThatIgnoresSIGTERMAfterTheStopWait(t *testing.T) {
 }
 
 func TestADR0003S7_RetryRefusesACreateWhoseOutcomeIsUnknown(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		state      []string
 		wantFailed bool
@@ -231,6 +246,7 @@ func TestADR0003S7_RetryRefusesACreateWhoseOutcomeIsUnknown(t *testing.T) {
 		"state holds the started resource": {[]string{"aws_instance.web"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			tf := &fnTofu{fn: func(_ context.Context, _ string, handle func(string), args []string) error {
 				switch args[0] {
 				case "state":
@@ -259,6 +275,7 @@ func TestADR0003S7_RetryRefusesACreateWhoseOutcomeIsUnknown(t *testing.T) {
 }
 
 func TestOnEventTracksResourcesThatOpenTofuStartedToMake(t *testing.T) {
+	t.Parallel()
 	s := &Service{}
 	m := &Migration{}
 	kinds, actions := map[string]generate.Planned{}, map[string]string{}
@@ -277,6 +294,7 @@ func TestOnEventTracksResourcesThatOpenTofuStartedToMake(t *testing.T) {
 }
 
 func TestExecRunnerStopIsBoundedWhenADescendantHoldsTheOutput(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "tofu")
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n(sleep 30) &\necho ready\nexec sleep 30\n"), 0o700))
@@ -288,4 +306,92 @@ func TestExecRunnerStopIsBoundedWhenADescendantHoldsTheOutput(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 10*time.Second, "a descendant that holds stdout does not stall the stop")
+}
+
+// A provider that outlives OpenTofu fails the run, and the run returns only
+// after that provider has gone.
+func TestExecRunnerJoinsAChildThatOutlivesOpenTofu(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "tofu")
+	body := "#!/bin/sh\nsh -c 'trap \"\" TERM; while true; do sleep 0.05; done' >/dev/null 2>&1 &\necho $! > child.pid\nexit 0\n"
+	require.NoError(t, os.WriteFile(script, []byte(body), 0o700))
+
+	err := (&ExecRunner{Path: script, StopWait: 300 * time.Millisecond}).Run(t.Context(), dir, os.Environ(), func(string) {}, "apply")
+
+	require.Error(t, err, "a run whose provider outlived it is not a success")
+	assert.Contains(t, err.Error(), "outlived")
+	raw, rerr := os.ReadFile(filepath.Join(dir, "child.pid"))
+	require.NoError(t, rerr)
+	pid, perr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	require.NoError(t, perr)
+	stat, serr := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if serr == nil {
+		// Only its reaper can still hold it, and only as a zombie.
+		fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
+		assert.Equal(t, "Z", fields[0], "the child is not running when the run returns")
+	}
+	require.Eventually(t, func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) }, 5*time.Second, 20*time.Millisecond)
+}
+
+// endLog sees the record that an apply logs when it keeps its admission.
+type endLog struct {
+	slog.Handler
+
+	kept chan struct{}
+}
+
+// Enabled lets every record through, since the inner handler discards them.
+func (endLog) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l endLog) Handle(ctx context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, "admission stays held") {
+		close(l.kept)
+	}
+	return l.Handler.Handle(ctx, r)
+}
+
+// An apply whose OpenTofu processes did not all end keeps its admission, so a
+// drain does not see the account as free while one may still act.
+func TestAnApplyWithARemainingProcessKeepsItsAdmission(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		kept bool
+	}{
+		"a process remains": {ErrWorkersRemain, true},
+		"the run failed":    {errors.New("provider error"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kept := make(chan struct{})
+			prev := slog.Default()
+			slog.SetDefault(slog.New(endLog{Handler: slog.DiscardHandler, kept: kept}))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+			tf := &fnTofu{fn: func(_ context.Context, _ string, handle func(string), args []string) error {
+				switch args[0] {
+				case "plan":
+					handle(cleanPlan)
+				case "apply":
+					return fmt.Errorf("tofu apply: %w", tc.err)
+				}
+				return nil
+			}}
+			h, svc, _ := partialApplyFixture(t, nil, true, tf)
+
+			m := retryEnds(t, h, svc)
+
+			assert.Equal(t, StatusFailed, m.Status)
+			require.Contains(t, tf.ran(), "apply")
+			held := func() int { return len(h.keys(accounttermination.AdmissionFilter(testAccount))) }
+			if !tc.kept {
+				require.Eventually(t, func() bool { return held() == 0 }, 10*time.Second, 10*time.Millisecond)
+				return
+			}
+			select {
+			case <-kept:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the apply did not end")
+			}
+			assert.Equal(t, 1, held(), "the admission stays after the apply ends")
+		})
+	}
 }

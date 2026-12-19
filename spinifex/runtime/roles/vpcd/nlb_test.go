@@ -97,7 +97,9 @@ func newNLBEnv(t *testing.T) *nlbEnv {
 		ovn: e.count, js: js, confirm: func(context.Context) error { return e.lease },
 		wake:      make(chan struct{}, 1),
 		listKeys:  func(ctx context.Context, kv jetstream.KeyValue) ([]string, error) { return kv.Keys(ctx) },
-		leaderGet: kvstore.LeaderGetOf(js, networkv1.NLBIntentBucket),
+		leaderGet: func(ctx context.Context, kv jetstream.KeyValue, key string) (jetstream.KeyValueEntry, error) {
+			return kvstore.LeaderKV(js, kv).Get(ctx, key)
+		},
 	}
 	return e
 }
@@ -366,7 +368,7 @@ func TestADR0020S10_LaggingReplicaMissingKeyDoesNotPrune(t *testing.T) {
 	assert.Equal(t, map[string][]string{"vpc-a": {"nlb-a1"}}, e.owners(t), "the leader still has the intent")
 
 	leader := e.runner.leaderGet
-	e.runner.leaderGet = func(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	e.runner.leaderGet = func(context.Context, jetstream.KeyValue, string) (jetstream.KeyValueEntry, error) {
 		return nil, errors.New("no leader")
 	}
 	before := e.count.count("vpc-a")

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -17,6 +18,7 @@ type HealthTarget struct {
 	Address    string `xml:"Address"`  // ip:port to probe
 	Protocol   string `xml:"Protocol"` // TCP | HTTP | HTTPS
 	Path       string `xml:"Path"`     // HTTP(S) path
+	Matcher    string `xml:"Matcher"`  // HTTP codes, e.g. "200,202" or "200-299"
 }
 
 // probeTimeout bounds each individual target probe.
@@ -61,6 +63,10 @@ func probeOne(t HealthTarget) bool {
 func probeHTTP(t HealthTarget) bool {
 	scheme := "http"
 	client := &http.Client{Timeout: probeTimeout}
+	// A matcher judges the target's own answer, so a redirect is not followed.
+	if t.Matcher != "" {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	if strings.EqualFold(t.Protocol, "HTTPS") {
 		scheme = "https"
 		client.Transport = &http.Transport{
@@ -82,5 +88,25 @@ func probeHTTP(t HealthTarget) bool {
 		return false
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode < 400
+	return statusMatches(t.Matcher, resp.StatusCode)
+}
+
+// statusMatches reports whether code is in the matcher's list of codes and
+// ranges. An empty matcher, as stored for NLB and GENEVE groups, passes below 400.
+func statusMatches(matcher string, code int) bool {
+	if matcher == "" {
+		return code < 400
+	}
+	for part := range strings.SplitSeq(matcher, ",") {
+		lo, hi, isRange := strings.Cut(part, "-")
+		if !isRange {
+			hi = lo
+		}
+		l, errL := strconv.Atoi(lo)
+		h, errH := strconv.Atoi(hi)
+		if errL == nil && errH == nil && code >= l && code <= h {
+			return true
+		}
+	}
+	return false
 }

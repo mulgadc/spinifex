@@ -3,7 +3,6 @@ package kvstore
 import (
 	"context"
 	"errors"
-	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -21,50 +20,52 @@ func ValidLiteralKVKey(key string) bool {
 	return literalKVKey.MatchString(key) && key[0] != '.' && key[len(key)-1] != '.' && !strings.Contains(key, "..")
 }
 
-// LeaderGet point-reads key as the stream leader holds it. An absent,
-// deleted or purged key is jetstream.ErrKeyNotFound, a key that is not one
-// literal subject is jetstream.ErrInvalidKey, and any other failure is an error.
-type LeaderGet func(ctx context.Context, key string) (jetstream.KeyValueEntry, error)
+// leaderKV reads through the stream leader so a lagging replica never returns
+// a value from before a write it has not applied yet.
+type leaderKV struct {
+	jetstream.KeyValue
 
-// LeaderGetOf reads bucket's keys by one stream message get, which only the
-// stream leader answers, so a lagging replica's older value is never seen.
-func LeaderGetOf(js jetstream.JetStream, bucket string) LeaderGet {
-	return func(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
-		if !ValidLiteralKVKey(key) {
-			return nil, jetstream.ErrInvalidKey
-		}
-		subject := "$KV." + bucket + "." + key
-		msg, err := LeaderMsgGet(ctx, js, "KV_"+bucket, MsgGetRequest{LastFor: subject})
-		if errors.Is(err, jetstream.ErrMsgNotFound) {
-			return nil, jetstream.ErrKeyNotFound
-		}
-		if err != nil {
-			return nil, err
-		}
-		if msg.Subject != subject {
-			return nil, fmt.Errorf("leader get %s: reply is for subject %q", key, msg.Subject)
-		}
-		if op := msg.Header.Get(kvOperationHeader); op == "DEL" || op == "PURGE" {
-			return nil, jetstream.ErrKeyNotFound
-		}
-		return &leaderEntry{bucket: bucket, key: key, value: msg.Data, revision: msg.Sequence, created: msg.Time}, nil
-	}
+	js jetstream.JetStream
 }
 
-// leaderEntry is a live KV value read from the stream leader.
+var _ jetstream.KeyValue = (*leaderKV)(nil)
+
+// LeaderKV returns kv with Get answered by the stream leader. Writes are
+// unchanged: the leader already serialises them.
+func LeaderKV(js jetstream.JetStream, kv jetstream.KeyValue) jetstream.KeyValue {
+	return &leaderKV{KeyValue: kv, js: js}
+}
+
+// Get refuses a key that is not one literal subject, as the wrapped Get does:
+// a wildcard in LastFor would return the last value of some other key.
+func (k *leaderKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	if !ValidLiteralKVKey(key) {
+		return nil, jetstream.ErrInvalidKey
+	}
+	bucket := k.Bucket()
+	msg, err := LeaderMsgGet(ctx, k.js, "KV_"+bucket, MsgGetRequest{LastFor: "$KV." + bucket + "." + key})
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		return nil, jetstream.ErrKeyNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if op := msg.Header.Get("KV-Operation"); op == "DEL" || op == "PURGE" {
+		return nil, jetstream.ErrKeyNotFound
+	}
+	return &leaderEntry{bucket: bucket, key: key, msg: msg}, nil
+}
+
+// leaderEntry is the value and revision of one leader read.
 type leaderEntry struct {
 	bucket, key string
-	value       []byte
-	revision    uint64
-	created     time.Time
+	msg         *jetstream.RawStreamMsg
 }
-
-var _ jetstream.KeyValueEntry = (*leaderEntry)(nil)
 
 func (e *leaderEntry) Bucket() string                  { return e.bucket }
 func (e *leaderEntry) Key() string                     { return e.key }
-func (e *leaderEntry) Value() []byte                   { return e.value }
-func (e *leaderEntry) Revision() uint64                { return e.revision }
-func (e *leaderEntry) Created() time.Time              { return e.created }
+func (e *leaderEntry) Value() []byte                   { return e.msg.Data }
+func (e *leaderEntry) Revision() uint64                { return e.msg.Sequence }
+func (e *leaderEntry) Created() time.Time              { return e.msg.Time }
 func (e *leaderEntry) Delta() uint64                   { return 0 }
 func (e *leaderEntry) Operation() jetstream.KeyValueOp { return jetstream.KeyValuePut }

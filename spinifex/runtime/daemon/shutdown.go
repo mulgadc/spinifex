@@ -283,7 +283,7 @@ func (d *Daemon) handleShutdownInfra(msg *nats.Msg) string {
 	}
 
 	// Close NATS connection
-	d.natsConn.Close()
+	d.closeNATS()
 
 	// Stop NATS server if this node runs it
 	if d.config.HasService("nats") {

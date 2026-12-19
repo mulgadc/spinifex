@@ -72,14 +72,14 @@ func nbdCopy(t *testing.T, args ...string) {
 // stalled lease or an unsealed rollback, the marker still names this node and
 // the new export serves the data written and flushed before the fence.
 func TestVolumeFence_SameNodeRepublishServesTheDataWrittenBeforeTheFence(t *testing.T) {
-	var skew atomic.Int64
-	cases := map[string]func(t *testing.T, cfg *Config, provider ebsprovider.EBSProvider, volumeID string){
-		"stalled lease": func(t *testing.T, cfg *Config, _ ebsprovider.EBSProvider, _ string) {
+	t.Parallel()
+	cases := map[string]func(t *testing.T, skew *atomic.Int64, provider ebsprovider.EBSProvider, volumeID string){
+		"stalled lease": func(t *testing.T, skew *atomic.Int64, _ ebsprovider.EBSProvider, _ string) {
 			// No renewal is confirmed for the whole validity: the holder's clock
 			// passes the deadline while the entry still names this node.
 			skew.Store(int64(volumeLeaseValidity + time.Second))
 		},
-		"unsealed rollback": func(t *testing.T, _ *Config, provider ebsprovider.EBSProvider, volumeID string) {
+		"unsealed rollback": func(t *testing.T, _ *atomic.Int64, provider ebsprovider.EBSProvider, volumeID string) {
 			_, err := provider.UnpublishVolume(t.Context(), ebsprovider.UnpublishVolumeRequest{
 				Versioned: ebsprovider.NewLatestVersioned(), VolumeID: volumeID, NodeID: "node-1", NoSeal: true,
 			})
@@ -88,8 +88,9 @@ func TestVolumeFence_SameNodeRepublishServesTheDataWrittenBeforeTheFence(t *test
 	}
 	for name, fence := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			cfg, provider := restartNode(t)
-			skew.Store(0)
+			var skew atomic.Int64
 			cfg.leases.checkEvery = 20 * time.Millisecond
 			cfg.leases.now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
 			volumeID := "vol-" + runPrefix() + "restart"
@@ -109,7 +110,7 @@ func TestVolumeFence_SameNodeRepublishServesTheDataWrittenBeforeTheFence(t *test
 			require.NoError(t, os.WriteFile(in, want, 0o600))
 			nbdCopy(t, "--flush", in, nbdURIOf(t, published))
 
-			fence(t, cfg, provider, volumeID)
+			fence(t, &skew, provider, volumeID)
 			require.Eventually(t, func() bool {
 				_, mounted := findMountedVolume(cfg, volumeID)
 				return !mounted

@@ -7,6 +7,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
+	awsiam "github.com/aws/aws-sdk-go/service/iam"
 	iammock "github.com/mulgadc/spinifex/spinifex/domains/iam/mock"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
@@ -131,6 +132,41 @@ func TestProvisionCapacity_BuildsRunInstancesInput(t *testing.T) {
 	require.NotNil(t, captured.UserData)
 	assert.Contains(t, aws.StringValue(captured.UserData), "ECS_CLUSTER=web")
 	assert.NotContains(t, aws.StringValue(captured.UserData), "ECS_ACCESS_KEY")
+}
+
+// TestProvisionCapacity_LeavesCustomerRoleUnchanged: capacity launches with the
+// customer's own ecsInstanceRole as it is, as the AWS console does.
+func TestProvisionCapacity_LeavesCustomerRoleUnchanged(t *testing.T) {
+	t.Parallel()
+	iam := newStubIAM()
+	iam.Roles[ecsInstanceRoleName] = &awsiam.Role{RoleName: aws.String(ecsInstanceRoleName)}
+	var captured *ec2.RunInstancesInput
+	svc := NewService(nil, testRegion, "internal").WithDeps(Deps{
+		GatewayBaseURL: "https://10.0.0.1:9999",
+		GatewayCACert:  "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----",
+		IAM:            iam,
+		Images:         &stubImages{images: ecsNodeImage()},
+		RunInstances: func(_ context.Context, in *ec2.RunInstancesInput, _ string) (*ec2.Reservation, error) {
+			captured = in
+			return &ec2.Reservation{Instances: []*ec2.Instance{{InstanceId: aws.String("i-123")}}}, nil
+		},
+	})
+
+	out, err := svc.ProvisionCapacity(context.Background(), &ProvisionCapacityInput{
+		Cluster: "web", InstanceType: "t3.medium", SubnetID: "subnet-1", SecurityGroupID: "sg-1",
+	}, testAccountID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"i-123"}, out.InstanceIDs)
+	assert.Empty(t, iam.PolicyCalls)
+	assert.NotContains(t, iam.RolePolicies, ecsInstanceRoleName)
+	require.NotNil(t, captured)
+	require.NotNil(t, captured.IamInstanceProfile)
+	assert.Equal(t, "arn:aws:iam::"+testAccountID+":instance-profile/"+ecsInstanceRoleName,
+		aws.StringValue(captured.IamInstanceProfile.Arn))
+	profile := iam.Profiles[ecsInstanceRoleName]
+	require.NotNil(t, profile)
+	require.Len(t, profile.Roles, 1)
+	assert.Equal(t, ecsInstanceRoleName, aws.StringValue(profile.Roles[0].RoleName))
 }
 
 func TestProvisionCapacity_DefaultsAndCount(t *testing.T) {

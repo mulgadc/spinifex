@@ -115,6 +115,7 @@ func (*nopPlumber) CleanupTap(string) error { return nil }
 // An unmount holds EBSRequests.Mu across its seals, so a Mount that commits its
 // exports meanwhile must wait for that lock without holding the manager lock.
 func TestVolumeMounterAdapter_CommitExportsWaitsOutsideTheManagerLock(t *testing.T) {
+	t.Parallel()
 	mgr := vm.NewManager()
 	adapter := newVolumeMounterAdapter(&stubMounterProvider{}, "node-commit", mgr)
 	instance := &vm.VM{ID: "i-0000000000000003a"}

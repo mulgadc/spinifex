@@ -15,6 +15,7 @@ import { FormActions } from "@/components/form-actions"
 import { FormLock } from "@/components/form-lock"
 import { FormPanel } from "@/components/form-panel"
 import { FieldDescription } from "@/components/ui/field"
+import { arnResourceId } from "@/lib/utils"
 import {
   type CreateListenerFormData,
   createListenerSchema,
@@ -55,6 +56,26 @@ function listenerFormValues(
   }
 }
 
+// A listener's name: its protocol and port, or its ID for a gateway listener,
+// which has neither.
+export function listenerLabel(listener: Listener): string {
+  if (listener.Protocol) {
+    return `${listener.Protocol}:${listener.Port}`
+  }
+
+  return arnResourceId(listener.ListenerArn)
+}
+
+function listenerFormDescription(gateway: boolean, editing: boolean): string {
+  if (gateway) {
+    return "A gateway listener sends all traffic to one GENEVE target group."
+  }
+
+  return editing
+    ? "Update port, protocol, or default target group. Changes apply without dropping the listener."
+    : "Listeners forward incoming traffic to a default target group."
+}
+
 interface ListenerEditFormProps {
   loadBalancerArn: string
   lbType: LbType
@@ -92,6 +113,11 @@ export function ListenerEditForm({
 
   const values = useWatch({ control: form.control })
   const editing = listener !== undefined
+  const gateway = lbType === "gateway"
+  // The form keeps a protocol and port for a gateway listener, but sends neither.
+  const sent = gateway
+    ? { defaultTargetGroupArn: values.defaultTargetGroupArn }
+    : values
 
   function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.stopPropagation()
@@ -101,26 +127,25 @@ export function ListenerEditForm({
   return (
     <FormPanel
       onClose={onClose}
-      subtitle={listener ? `${listener.Protocol}:${listener.Port}` : undefined}
+      subtitle={listener ? listenerLabel(listener) : undefined}
       title={editing ? "Edit listener" : "Add listener"}
     >
       <form onSubmit={handleSubmit}>
         <FormLock className="space-y-4" locked={isPending}>
           <FieldDescription>
-            {editing
-              ? "Update port, protocol, or default target group. Changes apply without dropping the listener."
-              : "Listeners forward incoming traffic to a default target group."}
+            {listenerFormDescription(gateway, editing)}
           </FieldDescription>
           <ListenerForm
             certificates={certificates}
             form={form}
+            gateway={gateway}
             protocols={protocols}
             sslPolicies={sslPolicies}
             targetGroups={targetGroups}
           />
           <CliCommandPanel
             commands={buildListenerCommands(
-              values,
+              sent,
               listener?.ListenerArn ?? loadBalancerArn,
               editing,
             )}

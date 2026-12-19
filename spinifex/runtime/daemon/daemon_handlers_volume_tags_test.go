@@ -72,6 +72,7 @@ func describeVolumeTags(t *testing.T, caller *nats.Conn, volumeID string) map[st
 }
 
 func TestDescribeTags_ReturnsCreateVolumeCreationTags(t *testing.T) {
+	t.Parallel()
 	caller, _ := volumeTagsCluster(t)
 
 	created, err := ec2volumeapi.CreateVolume(t.Context(), &ec2.CreateVolumeInput{
@@ -96,6 +97,7 @@ func TestDescribeTags_ReturnsCreateVolumeCreationTags(t *testing.T) {
 // The RunInstances root volume and every volume created before a fix reach
 // DescribeTags only through their metadata record, so seed one directly.
 func TestDescribeTags_ReturnsTagsOfAVolumeRecord(t *testing.T) {
+	t.Parallel()
 	caller, metadata := volumeTagsCluster(t)
 	const volumeID = "vol-0root0000000000a"
 	require.NoError(t, metadata.CreateVolume(t.Context(), ebsmetadata.Volume{
@@ -107,6 +109,7 @@ func TestDescribeTags_ReturnsTagsOfAVolumeRecord(t *testing.T) {
 }
 
 func TestDescribeTags_CreateTagsKeepsVolumeCreationTags(t *testing.T) {
+	t.Parallel()
 	caller, _ := volumeTagsCluster(t)
 
 	created, err := ec2volumeapi.CreateVolume(t.Context(), &ec2.CreateVolumeInput{

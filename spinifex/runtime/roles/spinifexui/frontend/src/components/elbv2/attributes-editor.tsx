@@ -12,35 +12,33 @@ import {
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 
+interface AttributeSpecBase {
+  key: string
+  label: string
+  description?: string
+  // Keys that must always hold the same value as this one; a change sends all.
+  alsoSets?: readonly string[]
+}
+
 export type AttributeSpec =
-  | {
-      key: string
-      label: string
-      description?: string
+  | (AttributeSpecBase & {
       type: "bool"
-    }
-  | {
-      key: string
-      label: string
-      description?: string
+      // Shown but not editable, for a value the server refuses to change.
+      readOnly?: boolean
+    })
+  | (AttributeSpecBase & {
       type: "int"
       min?: number
       max?: number
-    }
-  | {
-      key: string
-      label: string
-      description?: string
+    })
+  | (AttributeSpecBase & {
       type: "text"
       placeholder?: string
-    }
-  | {
-      key: string
-      label: string
-      description?: string
+    })
+  | (AttributeSpecBase & {
       type: "select"
       options: readonly string[]
-    }
+    })
 
 export interface AttributesEditorAttribute {
   Key?: string
@@ -125,9 +123,14 @@ export function AttributesEditor({
 
   const hasError = Object.values(errors).some(Boolean)
 
-  const changed = specs
-    .filter((s) => (values[s.key] ?? "") !== (initial[s.key] ?? ""))
-    .map((s) => ({ key: s.key, value: values[s.key] ?? "" }))
+  const changedSpecs = specs.filter(
+    (s) => (values[s.key] ?? "") !== (initial[s.key] ?? ""),
+  )
+  const changed = changedSpecs.flatMap((s) => {
+    const value = values[s.key] ?? ""
+
+    return [s.key, ...(s.alsoSets ?? [])].map((key) => ({ key, value }))
+  })
 
   const handleReset = () => {
     setValues(initial)
@@ -135,8 +138,8 @@ export function AttributesEditor({
 
   return (
     <EditorShell
-      dirty={changed.length > 0}
-      dirtyLabel={`${changed.length} change${changed.length === 1 ? "" : "s"} pending`}
+      dirty={changedSpecs.length > 0}
+      dirtyLabel={`${changedSpecs.length} change${changedSpecs.length === 1 ? "" : "s"} pending`}
       error={error}
       errorMsg="Failed to save attributes"
       invalid={hasError}
@@ -164,6 +167,7 @@ export function AttributesEditor({
                   <Switch
                     aria-label={spec.label}
                     checked={value === "true"}
+                    disabled={spec.readOnly}
                     id={id}
                     onCheckedChange={(checked) => {
                       setValue(spec.key, checked ? "true" : "false")
@@ -351,6 +355,64 @@ export const albAttributeSpecs: AttributeSpec[] = [
     key: "health_check_logs.s3.prefix",
     label: "Health check logs: S3 prefix",
     type: "text",
+  },
+]
+
+// A Gateway Load Balancer reports only these two keys.
+export const gatewayAttributeSpecs: AttributeSpec[] = [
+  {
+    key: "deletion_protection.enabled",
+    label: "Deletion protection",
+    type: "bool",
+  },
+  {
+    key: "load_balancing.cross_zone.enabled",
+    label: "Cross-zone load balancing",
+    type: "bool",
+  },
+]
+
+// A GENEVE target group's keys. The two failover keys must be equal, so one
+// control sets both; the server refuses to turn on a TCP reset.
+export const geneveTargetGroupAttributeSpecs: AttributeSpec[] = [
+  {
+    key: "deregistration_delay.timeout_seconds",
+    label: "Deregistration delay (s)",
+    type: "int",
+    min: 0,
+    max: 3600,
+  },
+  { key: "stickiness.enabled", label: "Stickiness", type: "bool" },
+  {
+    key: "stickiness.type",
+    label: "Stickiness type",
+    description:
+      "source_ip_dest_ip_proto keeps a flow on one target by its 3-tuple, source_ip_dest_ip by its 2-tuple.",
+    type: "select",
+    options: ["source_ip_dest_ip_proto", "source_ip_dest_ip"] as const,
+  },
+  {
+    key: "target_failover.on_unhealthy",
+    alsoSets: ["target_failover.on_deregistration"],
+    label: "Target failover",
+    description:
+      "For a target that is unhealthy or deregistered: no_rebalance keeps its existing flows on it, rebalance moves them.",
+    type: "select",
+    options: ["no_rebalance", "rebalance"] as const,
+  },
+  {
+    key: "send_tcp_reset.on_unhealthy.enabled",
+    label: "TCP reset on unhealthy target",
+    description: "This release cannot send a TCP reset.",
+    type: "bool",
+    readOnly: true,
+  },
+  {
+    key: "send_tcp_reset.on_deregistration.enabled",
+    label: "TCP reset on deregistration",
+    description: "This release cannot send a TCP reset.",
+    type: "bool",
+    readOnly: true,
   },
 ]
 

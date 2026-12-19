@@ -45,6 +45,9 @@ const (
 	lbNameClaimTTL = 5 * time.Minute
 )
 
+// leaderGet point-reads one key from the stream leader.
+type leaderGet func(ctx context.Context, key string) (jetstream.KeyValueEntry, error)
+
 // Store provides CRUD operations for ELBv2 resources backed by JetStream KV.
 // Every method takes the caller's context as its leading parameter, so a read or
 // write honors the caller's deadline and cancellation instead of the fixed
@@ -57,17 +60,17 @@ type Store struct {
 
 	// pointGet reads one load balancer, target group or listener record. It asks
 	// the stream leader, so a replica that is behind is never its source.
-	pointGet kvstore.LeaderGet
+	pointGet leaderGet
 
 	// intentKV holds the network load balancer intents. intentGet reads one from
 	// the stream leader.
 	intentKV  jetstream.KeyValue
-	intentGet kvstore.LeaderGet
+	intentGet leaderGet
 
 	// appliedKV holds the applied records of vpcd. appliedGet reads one from the
 	// stream leader.
 	appliedKV  jetstream.KeyValue
-	appliedGet kvstore.LeaderGet
+	appliedGet leaderGet
 
 	// now and claimTTL back ClaimLBName's pending-vs-orphan check. Both are
 	// overridden in tests (same package) so the crash-orphan reclaim path never
@@ -125,9 +128,9 @@ func NewStore(ctx context.Context, nc *nats.Conn) (*Store, error) {
 
 	slog.Info("ELBv2 store initialized", "bucket", KVBucketELBv2)
 	return &Store{
-		kv: kv, js: js, pointGet: kvstore.LeaderGetOf(js, KVBucketELBv2),
-		intentKV: intentKV, intentGet: kvstore.LeaderGetOf(js, networkv1.NLBIntentBucket),
-		appliedKV: appliedKV, appliedGet: kvstore.LeaderGetOf(js, networkv1.NLBAppliedBucket), now: time.Now, claimTTL: lbNameClaimTTL,
+		kv: kv, js: js, pointGet: kvstore.LeaderKV(js, kv).Get,
+		intentKV: intentKV, intentGet: kvstore.LeaderKV(js, intentKV).Get,
+		appliedKV: appliedKV, appliedGet: kvstore.LeaderKV(js, appliedKV).Get, now: time.Now, claimTTL: lbNameClaimTTL,
 	}, nil
 }
 

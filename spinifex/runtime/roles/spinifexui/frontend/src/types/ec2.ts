@@ -334,16 +334,35 @@ export type CreateTransitGatewayVpcAttachmentFormData = z.infer<
   typeof createTransitGatewayVpcAttachmentSchema
 >
 
+export const VPC_ENDPOINT_TYPES = ["Gateway", "GatewayLoadBalancer"] as const
+
+export type VpcEndpointTypeValue = (typeof VPC_ENDPOINT_TYPES)[number]
+
 export const createVpcEndpointSchema = z
   .object({
     name: z.string().optional(),
+    endpointType: z.enum(VPC_ENDPOINT_TYPES),
     serviceName: z.string().min(1, "Service is required"),
     vpcId: z.string().min(1, "VPC is required"),
     routeTableIds: z.array(z.string()),
+    // A gateway load balancer endpoint takes exactly one subnet.
+    subnetId: z.string(),
     policy: z.enum(["full", "custom"]),
     policyDocument: z.string(),
   })
   .superRefine((data, ctx) => {
+    if (data.endpointType === "GatewayLoadBalancer") {
+      if (!data.subnetId) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["subnetId"],
+          message: "Subnet is required",
+        })
+      }
+
+      return
+    }
+
     if (data.policy === "custom" && !isValidJson(data.policyDocument)) {
       ctx.addIssue({
         code: "custom",
@@ -354,6 +373,32 @@ export const createVpcEndpointSchema = z
   })
 
 export type CreateVpcEndpointFormData = z.infer<typeof createVpcEndpointSchema>
+
+export const createVpcEndpointServiceSchema = z.object({
+  name: z.string().optional(),
+  gatewayLoadBalancerArns: z
+    .array(z.string())
+    .min(1, "Choose at least one load balancer"),
+  acceptanceRequired: z.boolean(),
+  tags: z.array(tagSchema),
+})
+
+export type CreateVpcEndpointServiceFormData = z.infer<
+  typeof createVpcEndpointServiceSchema
+>
+
+// EC2 takes "*" or an ARN, such as an account's root or one IAM role.
+export const allowPrincipalSchema = z.object({
+  principal: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value === "*" || value.startsWith("arn:"),
+      "Enter an ARN, such as arn:aws:iam::123456789012:root, or *",
+    ),
+})
+
+export type AllowPrincipalFormData = z.infer<typeof allowPrincipalSchema>
 
 export const createInternetGatewaySchema = z.object({
   name: z.string().optional(),
@@ -377,7 +422,7 @@ export const createRouteSchema = z.object({
     0,
     32,
   ),
-  targetType: z.enum(["igw", "nat", "pcx", "tgw"]),
+  targetType: z.enum(["igw", "nat", "pcx", "tgw", "vpce"]),
   targetId: z.string().min(1, "Target is required"),
 })
 
@@ -389,6 +434,14 @@ export const associateRouteTableSchema = z.object({
 
 export type AssociateRouteTableFormData = z.infer<
   typeof associateRouteTableSchema
+>
+
+export const associateEdgeGatewaySchema = z.object({
+  gatewayId: z.string().min(1, "Internet gateway is required"),
+})
+
+export type AssociateEdgeGatewayFormData = z.infer<
+  typeof associateEdgeGatewaySchema
 >
 
 export interface CreateVpcFormData {

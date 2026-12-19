@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -527,6 +529,45 @@ func TestSetSecurityGroups_OVNGroupOfAnotherVPCIsInvalidSecurityGroup(t *testing
 	code, _ := awsErrCode(t, err)
 	assert.Equal(t, awserrors.ErrorELBv2InvalidSecurityGroup, code)
 	assert.Equal(t, []string{sgA}, e.record(t, lb).SecurityGroups)
+}
+
+// The group check reads each named group by key; it never lists the groups of
+// the account.
+func TestSetSecurityGroups_OVNReadsOnlyTheNamedGroups(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	sgA := e.securityGroup(t, "ovn-sg-scan-a")
+	for _, name := range []string{"ovn-sg-scan-b", "ovn-sg-scan-c", "ovn-sg-scan-d"} {
+		e.securityGroup(t, name)
+	}
+	in := ovnInput("ovn-sg-scan", e.subnetA)
+	in.SecurityGroups = aws.StringSlice([]string{sgA})
+	lb := e.create(t, in)
+	sgB := e.securityGroup(t, "ovn-sg-scan-new")
+
+	nc := e.svc.store.js.Conn()
+	sub, err := nc.SubscribeSync("$JS.API.>")
+	require.NoError(t, err)
+	require.NoError(t, e.setGroups(lb, sgB))
+	require.NoError(t, nc.Flush())
+	n, _, err := sub.Pending()
+	require.NoError(t, err)
+	stream := "KV_" + ec2vpc.KVBucketSecurityGroups
+	var scans, gets int
+	for range n {
+		msg, err := sub.NextMsg(time.Second)
+		require.NoError(t, err)
+		switch {
+		case strings.HasPrefix(msg.Subject, "$JS.API.CONSUMER.CREATE."+stream):
+			scans++
+		case strings.HasPrefix(msg.Subject, "$JS.API.DIRECT.GET."+stream), msg.Subject == "$JS.API.STREAM.MSG.GET."+stream:
+			gets++
+		}
+	}
+	require.NoError(t, sub.Unsubscribe())
+	assert.Zero(t, scans, "no listing of the security groups of the account")
+	assert.Equal(t, 1, gets, "one keyed read for the one named group")
+	assert.Equal(t, []string{sgB}, e.record(t, lb).SecurityGroups)
 }
 
 func TestCreateLoadBalancer_OVNMissingGroupIsInvalidSecurityGroupAndStoresNothing(t *testing.T) {

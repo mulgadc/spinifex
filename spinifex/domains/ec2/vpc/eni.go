@@ -1527,11 +1527,16 @@ func (s *VPCServiceImpl) validateSGAttachment(ctx context.Context, accountID str
 		return errors.New(awserrors.ErrorSecurityGroupsPerInterfaceLimitExceeded)
 	}
 
+	return s.ValidateSecurityGroupsInVPC(ctx, accountID, sgIds, vpcId)
+}
+
+// ValidateSecurityGroupsInVPC checks that vpcId exists and that each group is
+// in accountID and vpcId. It reads each group by key: InvalidGroup.NotFound for
+// a missing group, InvalidParameterValue for a group of another VPC.
+func (s *VPCServiceImpl) ValidateSecurityGroupsInVPC(ctx context.Context, accountID string, sgIds []string, vpcId string) error {
 	if err := s.requireVPCExists(ctx, accountID, vpcId); err != nil {
 		return err
 	}
-
-	// Each SG must exist in the caller's account and belong to the same VPC.
 	for _, sgId := range sgIds {
 		sgEntry, err := s.sgKV.Get(ctx, kvstore.AccountKey(accountID, sgId))
 		if err != nil {

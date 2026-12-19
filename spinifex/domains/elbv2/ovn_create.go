@@ -6,8 +6,6 @@ import (
 	"log/slog"
 	"slices"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -116,28 +114,18 @@ func (s *ELBv2ServiceImpl) checkOVNSecurityGroups(ctx context.Context, vpcID str
 	if s.VPCService == nil {
 		return errors.New(awserrors.ErrorServerInternal)
 	}
-	out, err := s.VPCService.DescribeSecurityGroups(ctx, &ec2.DescribeSecurityGroupsInput{GroupIds: aws.StringSlice(groups)}, accountID)
-	if err != nil {
-		switch awserrors.ValidErrorCodeFromError(err) {
-		case awserrors.ErrorInvalidGroupNotFound, awserrors.ErrorInvalidGroupIdMalformed:
-			slog.InfoContext(ctx, "load balancer security group lookup refused", "err", err)
-			return awserrors.Errorf(awserrors.ErrorELBv2InvalidSecurityGroup, "One or more security groups do not exist in VPC %s", vpcID)
-		}
+	err := s.VPCService.ValidateSecurityGroupsInVPC(ctx, accountID, groups, vpcID)
+	if err == nil {
+		return nil
+	}
+	switch awserrors.ValidErrorCodeFromError(err) {
+	case awserrors.ErrorInvalidGroupNotFound, awserrors.ErrorInvalidParameterValue, awserrors.ErrorInvalidVpcIDNotFound:
+		slog.InfoContext(ctx, "load balancer security group lookup refused", "err", err)
+		return awserrors.Errorf(awserrors.ErrorELBv2InvalidSecurityGroup, "One or more security groups do not exist in VPC %s", vpcID)
+	default:
 		slog.ErrorContext(ctx, "failed to read the security groups of a load balancer", "err", err)
 		return errors.New(awserrors.ErrorServerInternal)
 	}
-	found := map[string]bool{}
-	for _, g := range out.SecurityGroups {
-		if aws.StringValue(g.VpcId) == vpcID {
-			found[aws.StringValue(g.GroupId)] = true
-		}
-	}
-	for _, id := range groups {
-		if !found[id] {
-			return awserrors.Errorf(awserrors.ErrorELBv2InvalidSecurityGroup, "The security group '%s' does not exist in VPC %s", id, vpcID)
-		}
-	}
-	return nil
 }
 
 // createOVNLoadBalancer stores the record of an OVN network load balancer, then

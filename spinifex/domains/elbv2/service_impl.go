@@ -3243,6 +3243,9 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 		default:
 			return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 		}
+		if err := checkOVNListenerProtocol(lb, protocol); err != nil {
+			return nil, err
+		}
 	default: // application
 		switch protocol {
 		case ProtocolHTTP, ProtocolHTTPS:
@@ -3514,6 +3517,9 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 			case ProtocolTCP, ProtocolUDP, ProtocolTLS, ProtocolTCPUDP:
 			default:
 				return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+			}
+			if err := checkOVNListenerProtocol(lb, proto); err != nil {
+				return nil, err
 			}
 		default:
 			switch proto {

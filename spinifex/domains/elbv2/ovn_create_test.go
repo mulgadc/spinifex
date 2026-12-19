@@ -636,6 +636,55 @@ func TestADR0020S7_PreservationOffStaysOnLegacy(t *testing.T) {
 	require.NoError(t, e.setPreservation(off, "true"))
 }
 
+// An OVN network load balancer refuses a TLS listener, which it cannot serve
+// yet; a network load balancer on the VM realization keeps TLS.
+func TestOVNNetworkLoadBalancerRefusesTLSListener(t *testing.T) {
+	t.Parallel()
+	e := newOVNCreateEnv(t)
+	ctx := context.Background()
+	lb := e.create(t, ovnInput("ovn-tls", e.subnetA))
+	tg := e.targetGroup(t, "ovn-tls-tg", "TCP", "instance")
+	tls := func(lbArn *string) *elbv2.CreateListenerInput {
+		return &elbv2.CreateListenerInput{
+			LoadBalancerArn: lbArn, Protocol: aws.String("TLS"), Port: aws.Int64(443),
+			Certificates: []*elbv2.Certificate{{CertificateArn: aws.String(testCertArn)}}, DefaultActions: forwardToGroup(tg),
+		}
+	}
+
+	_, err := e.svc.CreateListener(ctx, tls(lb.LoadBalancerArn), testAccountID)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	assert.Equal(t, 400, status)
+	listeners, err := e.svc.store.ListListeners(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, listeners, "the refused listener is not stored")
+
+	tcp, err := e.svc.CreateListener(ctx, &elbv2.CreateListenerInput{
+		LoadBalancerArn: lb.LoadBalancerArn, Protocol: aws.String("TCP"), Port: aws.Int64(443), DefaultActions: forwardToGroup(tg),
+	}, testAccountID)
+	require.NoError(t, err)
+	_, err = e.svc.ModifyListener(ctx, &elbv2.ModifyListenerInput{
+		ListenerArn: tcp.Listeners[0].ListenerArn, Protocol: aws.String("TLS"),
+		Certificates: []*elbv2.Certificate{{CertificateArn: aws.String(testCertArn)}},
+	}, testAccountID)
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	got, err := e.svc.store.GetListenerByArn(ctx, aws.StringValue(tcp.Listeners[0].ListenerArn))
+	require.NoError(t, err)
+	assert.Equal(t, ProtocolTCP, got.Protocol)
+
+	svc := setupTestService(t)
+	vm, err := svc.CreateLoadBalancer(ctx, &elbv2.CreateLoadBalancerInput{Name: aws.String("vm-tls"), Type: aws.String("network")}, testAccountID)
+	require.NoError(t, err)
+	vmTG, err := svc.CreateTargetGroup(ctx, &elbv2.CreateTargetGroupInput{Name: aws.String("vm-tls-tg"), Protocol: aws.String("TCP"), Port: aws.Int64(443)}, testAccountID)
+	require.NoError(t, err)
+	in := tls(vm.LoadBalancers[0].LoadBalancerArn)
+	in.DefaultActions = forwardToGroup(vmTG.TargetGroups[0])
+	out, err := svc.CreateListener(ctx, in, testAccountID)
+	require.NoError(t, err, "the VM realization keeps TLS")
+	assert.Equal(t, "TLS", aws.StringValue(out.Listeners[0].Protocol))
+}
+
 // CreateListener checks a group named only in ForwardConfig as it checks the
 // flat TargetGroupArn: another account's group is not found, and a group
 // without preservation is refused.

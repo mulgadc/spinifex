@@ -247,6 +247,16 @@ func checkOVNListenerGroup(lb *LoadBalancerRecord, tg *TargetGroupRecord) error 
 	return preservationOffError(tg.TargetGroupArn)
 }
 
+// checkOVNListenerProtocol refuses a TLS listener for an OVN load balancer.
+// The OVN realization has no TLS tier yet, so it would drop the port.
+func checkOVNListenerProtocol(lb *LoadBalancerRecord, protocol string) error {
+	if lb == nil || lb.Realization != RealizationOVN || protocol != ProtocolTLS {
+		return nil
+	}
+	return awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
+		"Listener protocol '%s' is not supported by load balancer '%s'", protocol, lb.LoadBalancerArn)
+}
+
 // checkOVNGroupInUse refuses to turn preservation off on a group that a
 // listener of an OVN load balancer forwards to. It reads only the keys of the
 // group and the listeners they name.

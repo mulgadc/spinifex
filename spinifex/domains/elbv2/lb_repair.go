@@ -89,17 +89,23 @@ func NewDataPathLease(store kvsync.KVStore, holder string) *kvsync.Lease {
 }
 
 // StartDataPathReconciler contends for lease and, while holding it, runs the
-// repair pass every lbRepairPassInterval until ctx or the service is cancelled.
+// repair pass and the OVN intent pass every 30 seconds until ctx or the service
+// is cancelled. The repair pass needs an InstanceLauncher; the intent pass does
+// not. Both share the one election.
 func (s *ELBv2ServiceImpl) StartDataPathReconciler(ctx context.Context, lease *kvsync.Lease) {
-	if s.InstanceLauncher == nil || s.store == nil || lease == nil {
+	if s.store == nil || lease == nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	if s.ctx != nil {
 		context.AfterFunc(s.ctx, cancel)
 	}
-	rec := newLBRepairReconciler(s, s.InstanceLauncher, lease.Held)
 	go kvsync.RunElection(ctx, lease, nil, nil)
+	s.startNLBIntentLoop(ctx, lease)
+	var rec *lbRepairReconciler
+	if s.InstanceLauncher != nil {
+		rec = newLBRepairReconciler(s, s.InstanceLauncher, lease.Held)
+	}
 	go func() {
 		defer cancel()
 		ticker := time.NewTicker(lbRepairPassInterval)
@@ -109,7 +115,9 @@ func (s *ELBv2ServiceImpl) StartDataPathReconciler(ctx context.Context, lease *k
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				rec.pass(ctx)
+				if rec != nil {
+					rec.pass(ctx)
+				}
 			}
 		}
 	}()

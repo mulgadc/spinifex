@@ -821,6 +821,9 @@ var errorLookupByService = withNeutralValidationMessages(map[string]map[string]E
 	"bedrock-agent-runtime": {
 		ErrorResourceNotFoundException: {HTTPCode: 404, Message: bedrockAgentResourceNotFoundMessage},
 	},
+	"elasticloadbalancing": {
+		ErrorInvalidSubnet: {HTTPCode: 400, Message: "The specified subnet is out of available addresses."},
+	},
 	"rds": {
 		ErrorOperationNotSupported: {HTTPCode: 400, Message: "The specified RDS action is not supported in the RDS v1 API."},
 	},

@@ -283,6 +283,7 @@ type Config struct {
 	Bedrock     BedrockConfig     `json:"Bedrock" mapstructure:"bedrock"`
 	OchreVector OchreVectorConfig `json:"OchreVector" mapstructure:"ochre_vector"`
 	SQS         SQSConfig         `json:"SQS" mapstructure:"sqs"`
+	ELBv2       ELBv2Config       `json:"ELBv2" mapstructure:"elbv2"`
 	Migration   MigrationConfig   `json:"Migration" mapstructure:"migration"`
 
 	BaseDir string `json:"BaseDir" mapstructure:"base_dir"`
@@ -561,6 +562,14 @@ type MigrationConfig struct {
 	// ConnectTemplateURL is the https URL of the hosted connection template.
 	// Empty hides the quick-create link in the console.
 	ConnectTemplateURL string `json:"ConnectTemplateURL" mapstructure:"connect_template_url"`
+}
+
+// ELBv2Config is a node's [elbv2] section.
+type ELBv2Config struct {
+	// NLBRealization selects how new network load balancers are built. "ovn"
+	// builds them from OVN load balancer rows with no system VM. Empty keeps
+	// the system VM realization.
+	NLBRealization string `json:"NLBRealization" mapstructure:"nlb_realization"`
 }
 
 // SQSConfig is a node's [sqs] section. The SQS worker and store VMs share one

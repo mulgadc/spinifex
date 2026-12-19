@@ -299,6 +299,17 @@ func (l *Lease) Held() bool {
 	return l.cur != nil
 }
 
+// Current returns the token of the acquisition this Lease holds, and false when
+// it holds none. A caller that did not take the lease itself uses it to confirm.
+func (l *Lease) Current() (Token, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.cur == nil {
+		return Token{}, false
+	}
+	return Token{Holder: l.holder, Generation: l.cur.gen}, true
+}
+
 // LeaseGroup hands out per-resource leases under one registered prefix, one
 // Lease per name for as long as the owner keeps it.
 type LeaseGroup struct {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/migrate"
 	"github.com/nats-io/nats.go"
@@ -44,6 +45,9 @@ const (
 	lbNameClaimTTL = 5 * time.Minute
 )
 
+// leaderGet point-reads one key from the stream leader.
+type leaderGet func(ctx context.Context, key string) (jetstream.KeyValueEntry, error)
+
 // Store provides CRUD operations for ELBv2 resources backed by JetStream KV.
 // Every method takes the caller's context as its leading parameter, so a read or
 // write honors the caller's deadline and cancellation instead of the fixed
@@ -57,6 +61,16 @@ type Store struct {
 	// pointGet reads one load balancer, target group or listener record. It asks
 	// the stream leader, so a replica that is behind is never its source.
 	pointGet leaderGet
+
+	// intentKV holds the network load balancer intents. intentGet reads one from
+	// the stream leader.
+	intentKV  jetstream.KeyValue
+	intentGet leaderGet
+
+	// appliedKV holds the applied records of vpcd. appliedGet reads one from the
+	// stream leader.
+	appliedKV  jetstream.KeyValue
+	appliedGet leaderGet
 
 	// now and claimTTL back ClaimLBName's pending-vs-orphan check. Both are
 	// overridden in tests (same package) so the crash-orphan reclaim path never
@@ -102,8 +116,22 @@ func NewStore(ctx context.Context, nc *nats.Conn) (*Store, error) {
 		return nil, fmt.Errorf("migrate %s: %w", KVBucketELBv2, err)
 	}
 
+	intentKV, err := kvstore.GetOrCreateBucket(ctx, js, networkv1.NLBIntentBucket, nlbIntentHistory)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create KV bucket %s: %w", networkv1.NLBIntentBucket, err)
+	}
+
+	appliedKV, err := kvstore.GetOrCreateBucket(ctx, js, networkv1.NLBAppliedBucket, 1)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create KV bucket %s: %w", networkv1.NLBAppliedBucket, err)
+	}
+
 	slog.Info("ELBv2 store initialized", "bucket", KVBucketELBv2)
-	return &Store{kv: kv, js: js, pointGet: leaderGetOf(js, KVBucketELBv2), now: time.Now, claimTTL: lbNameClaimTTL}, nil
+	return &Store{
+		kv: kv, js: js, pointGet: kvstore.LeaderKV(js, kv).Get,
+		intentKV: intentKV, intentGet: kvstore.LeaderKV(js, intentKV).Get,
+		appliedKV: appliedKV, appliedGet: kvstore.LeaderKV(js, appliedKV).Get, now: time.Now, claimTTL: lbNameClaimTTL,
+	}, nil
 }
 
 // replicaReads returns the store with point reads that any replica answers. It
@@ -304,14 +332,15 @@ func (s *Store) GetLoadBalancerByArn(ctx context.Context, arn string) (*LoadBala
 	return lb, nil
 }
 
-// GetLoadBalancerByName finds a load balancer by name within an account.
+// GetLoadBalancerByName finds a load balancer by name within an account. A
+// load balancer that is being deleted does not hold its name.
 func (s *Store) GetLoadBalancerByName(ctx context.Context, name, accountID string) (*LoadBalancerRecord, error) {
 	lbs, err := s.ListLoadBalancers(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, lb := range lbs {
-		if lb.Name == name && lb.AccountID == accountID {
+		if lb.Name == name && lb.AccountID == accountID && lb.State != StateDeleting {
 			return lb, nil
 		}
 	}

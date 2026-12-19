@@ -460,6 +460,7 @@ func launchService(cfg *Config) error {
 	}
 
 	liveClient := ovn.NewLiveClient(cfg.OVNNBAddr)
+	liveClient.SetNLBSetNames(policy.NLBSetNames())
 	ctx := context.Background()
 	if err := liveClient.Connect(ctx); err != nil {
 		slog.Error("Failed to connect to OVN NB DB", "endpoint", cfg.OVNNBAddr, "err", err)
@@ -860,6 +861,9 @@ func launchService(cfg *Config) error {
 		reconcile.DriftLoop(loopCtx, rec, nc, leader, cfg.AZ, startupErr, nil)
 		close(loopDone)
 	}()
+
+	// One vpcd, under its own lease, keeps the NLB rows equal to the intents in KV.
+	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder))
 
 	// Per-host ovn-controller wedge watchdog. Not leader-gated: a stale-SB wedge is
 	// local to this chassis and usually strikes a non-leader placement host, so the

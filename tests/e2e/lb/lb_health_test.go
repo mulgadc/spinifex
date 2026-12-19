@@ -28,10 +28,11 @@ const (
 
 // runNLBUnhealthyTargetsSuite checks that an NLB stops sending traffic to a
 // target whose health check fails while it still accepts TCP, sends traffic
-// again once it recovers, and fails open when every target is unhealthy.
+// again once it recovers, and fails open when every target is unhealthy. On
+// the OVN realization the NLB has a group that admits only the probe client,
+// and a wrong health check path first marks every target unhealthy.
 func runNLBUnhealthyTargetsSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture) {
 	t.Helper()
-	skipOnOVN(t, "the case uses an HTTP health check, which only the step 13 prober serves, and lbENI, which an OVN NLB has no ENI for")
 	const label = "NLB unhealthy targets"
 
 	tgArn := createHealthCheckedTCPTargetGroup(t, c, f, "lb-e2e-nlb-health-tg")
@@ -39,11 +40,31 @@ func runNLBUnhealthyTargetsSuite(t *testing.T, c *harness.AWSClient, f *sharedFi
 	registerTargets(t, c, tgArn, f.AppInstanceIDs)
 	t.Cleanup(func() { deregisterTargets(t, c, tgArn, f.AppInstanceIDs) })
 
-	lb, _ := createActiveLB(t, c, f, "lb-e2e-nlb-health", "network", "internal", "TCP", tcpPort, tgArn, label, nil)
+	var sgIDs []string
+	if nlbOnOVN() {
+		clientIP := privateIP(harness.InstanceENI(t, c, f.ClientID))
+		require.NotEmpty(t, clientIP, "probe client needs a private IP")
+		sgIDs = []string{nlbGroup(t, c, &ovnVPC{f: f}, "lb-e2e-nlb-health-sg", clientIP+"/32", tcpPort)}
+	}
+	lb, _ := createActiveLB(t, c, f, "lb-e2e-nlb-health", "network", "internal", "TCP", tcpPort, tgArn, label, sgIDs)
 	captureLBConsoleOnFailure(t, c, "net", lb)
 	harness.WaitForTargetsHealthy(t, c, tgArn, 2, label, 2*time.Minute)
 
-	lbIP := privateIP(lbENI(t, c, "net", lb))
+	var lbIP string
+	if nlbOnOVN() {
+		lbIP = activeVIP(t, c, lb, label)
+
+		harness.Phase(t, "%s: a wrong health check path marks every target unhealthy", label)
+		setHealthCheck(t, c, tgArn, httpPort, "/health-check-missing")
+		for _, id := range f.AppInstanceIDs {
+			waitTargetState(t, c, tgArn, id, "unhealthy", healthRoutingBound)
+		}
+		harness.Phase(t, "%s: the right path marks every target healthy", label)
+		setHealthCheck(t, c, tgArn, httpPort, "/hc.html")
+		harness.WaitForTargetsHealthy(t, c, tgArn, 2, label, healthRoutingBound)
+	} else {
+		lbIP = privateIP(lbENI(t, c, "net", lb))
+	}
 	require.NotEmpty(t, lbIP, label+" needs private IP")
 
 	appIPs := make([]string, len(f.AppInstanceIDs))
@@ -196,6 +217,17 @@ func setHealthPath(t *testing.T, c *harness.AWSClient, tgArn, path string) {
 		HealthCheckPath: aws.String(path),
 	})
 	require.NoErrorf(t, err, "modify-target-group health path %s", path)
+}
+
+// setHealthCheck changes a target group's health-check port and path.
+func setHealthCheck(t *testing.T, c *harness.AWSClient, tgArn string, port int64, path string) {
+	t.Helper()
+	_, err := c.ELBv2.ModifyTargetGroup(&elbv2.ModifyTargetGroupInput{
+		TargetGroupArn:  aws.String(tgArn),
+		HealthCheckPort: aws.String(fmt.Sprint(port)),
+		HealthCheckPath: aws.String(path),
+	})
+	require.NoErrorf(t, err, "modify-target-group health check %d%s", port, path)
 }
 
 // waitTargetState polls DescribeTargetHealth until one target reports want.

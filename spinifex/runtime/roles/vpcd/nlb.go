@@ -36,6 +36,7 @@ type nlbOVN interface {
 	NLBOwnersByVPC(ctx context.Context) (map[string][]string, error)
 	ReadNLBApplied(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]uint64, error)
 	ReadNLBAbsent(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]bool, error)
+	NLBMonitorPorts(ctx context.Context, vpcID, lbID string) (map[string]string, error)
 }
 
 var _ nlbOVN = (*ovn.LiveClient)(nil)
@@ -56,13 +57,20 @@ type nlbRunner struct {
 	// ticks fires a timed pass.
 	ticks <-chan time.Time
 	wake  chan struct{}
+	// sb reads the Southbound monitor rows. It is nil when no Southbound
+	// address is set; then no health is recorded.
+	sb nlbSB
+	// now is the clock of the health records. Nil means time.Now.
+	now func() time.Time
+	// sbDown is true after a pass found sb down, so the outage logs once.
+	sbDown bool
 
 	mu            sync.Mutex
 	watch         jetstream.KeyWatcher
 	missingLogged bool
 }
 
-func newNLBRunner(o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, ticks <-chan time.Time) *nlbRunner {
+func newNLBRunner(o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, ticks <-chan time.Time, sb nlbSB) *nlbRunner {
 	intents := kvstore.NewBucket(js, kvstore.Config{Name: networkv1.NLBIntentBucket, AttachOnly: true})
 	return &nlbRunner{
 		ovn:       o,
@@ -73,6 +81,7 @@ func newNLBRunner(o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, ticks <
 		leaderGet: leaderIntentGet(js),
 		ticks:     ticks,
 		wake:      make(chan struct{}, 1),
+		sb:        sb,
 	}
 }
 
@@ -95,11 +104,25 @@ func confirmNLBLease(lease *kvsync.Lease) func(ctx context.Context) error {
 }
 
 // runNLBRealizer contends for the lease and runs the realizer until ctx ends.
-func runNLBRealizer(ctx context.Context, o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease) {
+// A nil sb records no health.
+func runNLBRealizer(ctx context.Context, o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, sb *ovn.SBClient) {
 	go kvsync.RunElection(ctx, lease, nil, nil)
 	ticker := time.NewTicker(nlbPassInterval)
 	defer ticker.Stop()
-	newNLBRunner(o, js, lease, ticker.C).run(ctx)
+	var health nlbSB
+	if sb != nil {
+		health = sb
+	}
+	r := newNLBRunner(o, js, lease, ticker.C, health)
+	if sb != nil {
+		sb.SetOnChange(func() {
+			select {
+			case r.wake <- struct{}{}:
+			default:
+			}
+		})
+	}
+	r.run(ctx)
 }
 
 // run passes once, then at each watch update and each tick, until ctx ends.
@@ -173,6 +196,7 @@ func (r *nlbRunner) stopWatch() {
 // not all known is left alone, so the prune never acts on a partial list.
 func (r *nlbRunner) pass(ctx context.Context) {
 	r.ensureWatch(ctx)
+	r.checkSB(ctx)
 
 	kv, err := r.js.KeyValue(ctx, networkv1.NLBIntentBucket)
 	if err != nil {
@@ -304,8 +328,11 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 		return nil
 	}
 	var entries []appliedEntry
+	var applied map[string]uint64
+	var gone []networkv1.NLBIntent
 	if len(live) > 0 {
-		applied, err := r.ovn.ReadNLBApplied(ctx, vpcID, live)
+		var err error
+		applied, err = r.ovn.ReadNLBApplied(ctx, vpcID, live)
 		if err != nil {
 			return fmt.Errorf("read back: %w", err)
 		}
@@ -323,10 +350,15 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 		for _, in := range deleting {
 			if absent[in.LoadBalancerID] {
 				entries = append(entries, appliedEntry{id: in.LoadBalancerID, generation: in.Generation, absent: true})
+				gone = append(gone, in)
 			}
 		}
 	}
-	return r.record(ctx, vpcID, entries)
+	recErr := r.record(ctx, vpcID, entries)
+	if err := r.recordHealth(ctx, vpcID, live, applied, gone); err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: record target health failed", "vpc", vpcID, "err", err)
+	}
+	return recErr
 }
 
 // appliedEntry is one applied record to store.

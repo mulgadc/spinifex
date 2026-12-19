@@ -863,7 +863,14 @@ func launchService(cfg *Config) error {
 	}()
 
 	// One vpcd, under its own lease, keeps the NLB rows equal to the intents in KV.
-	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder))
+	// The Southbound client feeds target health only; it never gates the realizer.
+	var nlbSBClient *ovn.SBClient
+	if cfg.OVNSBAddr != "" {
+		nlbSBClient = ovn.NewSBClient(cfg.OVNSBAddr)
+		defer nlbSBClient.Close()
+		go connectSBWithRetry(loopCtx, nlbSBClient, sbRetryInterval)
+	}
+	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder), nlbSBClient)
 
 	// Per-host ovn-controller wedge watchdog. Not leader-gated: a stale-SB wedge is
 	// local to this chassis and usually strikes a non-leader placement host, so the

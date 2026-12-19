@@ -262,3 +262,27 @@ func TestReadNLBApplied_NeedsTheMonitorRows(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, absent["nlb-1"])
 }
+
+// The monitor ports are the logical ports of the native targets of one
+// load balancer, and no other load balancer or VPC adds to them.
+func TestNLBMonitorPortsReadsTheMonitorRowsOfOneLoadBalancer(t *testing.T) {
+	cli := nlbHealthSetup(t)
+	ctx := t.Context()
+	in := healthIntent(3, []networkv1.NLBHealthTarget{
+		nativeTarget("tg-1", "10.0.1.5", 8080), nativeTarget("tg-1", "10.0.1.6", 8080),
+		{TargetGroupID: "tg-1", IP: "192.0.2.9", Port: 8080, Prober: true},
+	}, healthListener("tcp", 80, "tg-1", "10.0.1.5", "10.0.1.6", "192.0.2.9"))
+	_, err := cli.ApplyNLBIntents(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.NoError(t, err)
+
+	got, err := cli.NLBMonitorPorts(ctx, nlbVPC, "nlb-1")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"10.0.1.5": "port-5", "10.0.1.6": "port-6"}, got)
+
+	other, err := cli.NLBMonitorPorts(ctx, "vpc-other", "nlb-1")
+	require.NoError(t, err)
+	assert.Empty(t, other)
+	none, err := cli.NLBMonitorPorts(ctx, nlbVPC, "nlb-2")
+	require.NoError(t, err)
+	assert.Empty(t, none)
+}

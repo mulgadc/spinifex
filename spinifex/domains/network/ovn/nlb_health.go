@@ -219,3 +219,26 @@ func (c *LiveClient) healthInserts(w *nlbRow) (refs []string, ops []ovsdb.Operat
 	}
 	return refs, ops, nil
 }
+
+// NLBMonitorPorts returns, for one load balancer, the logical port that each
+// natively checked target address uses. It reads the monitor rows of the cache.
+// OVN matches its Service_Monitor rows on the same address and port.
+func (c *LiveClient) NLBMonitorPorts(ctx context.Context, vpcID, lbID string) (map[string]string, error) {
+	var rows []nbdb.LoadBalancer
+	if err := c.client.List(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("list load balancers: %w", err)
+	}
+	out := make(map[string]string)
+	for i := range rows {
+		r := &rows[i]
+		if !strings.HasSuffix(r.Name, "-mon") || r.ExternalIDs[ExternalIDNLBID] != lbID || r.ExternalIDs[ExternalIDVPCID] != vpcID {
+			continue
+		}
+		for ip, mapping := range r.IPPortMappings {
+			if port, _, ok := strings.Cut(mapping, ":"); ok && port != "" {
+				out[ip] = port
+			}
+		}
+	}
+	return out, nil
+}

@@ -132,6 +132,8 @@ type LiveClient struct {
 	setUUIDs sync.Map
 	// nlbNames names the sets that VIP filters refer to. It is set once, before use.
 	nlbNames NLBSetNames
+	// nlbProbeChassis is the chassis that probe ports bind to. It is set once, before use.
+	nlbProbeChassis string
 }
 
 var _ Client = (*LiveClient)(nil)

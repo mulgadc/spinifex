@@ -618,3 +618,29 @@ func TestNLBSecurityGroupCheckFailureRefusesTheDelete(t *testing.T) {
 	code, _ := awsErrCode(t, e.deleteGroup(g))
 	assert.Equal(t, awserrors.ErrorServerInternal, code)
 }
+
+func TestDescribeListenersReadsOnlyTheParentOfTheNamedListener(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	tg := e.targetGroup(t, "describe-one-tg", "TCP", "instance")
+	var arns []string
+	var lbs []*elbv2.LoadBalancer
+	for _, name := range []string{"describe-one-a", "describe-one-b", "describe-one-c"} {
+		lb := e.create(t, ovnInput(name, e.subnetA))
+		lbs = append(lbs, lb)
+		arns = append(arns, e.listener(t, lb, 80, tg))
+	}
+	reads := countRecordReads(e)
+
+	out, err := e.svc.DescribeListeners(t.Context(), &elbv2.DescribeListenersInput{ListenerArns: []*string{aws.String(arns[1])}}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, out.Listeners, 1)
+	assert.Equal(t, arns[1], aws.StringValue(out.Listeners[0].ListenerArn))
+	assert.Equal(t, int64(1), reads.Load(), "one ARN reads one load balancer record")
+
+	reads.Store(0)
+	out, err = e.svc.DescribeListeners(t.Context(), &elbv2.DescribeListenersInput{LoadBalancerArn: lbs[2].LoadBalancerArn}, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, out.Listeners, 1)
+	assert.Equal(t, int64(1), reads.Load(), "the named load balancer is read once")
+}

@@ -3654,10 +3654,14 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 	var listeners []*ListenerRecord
 	var err error
 
+	// The listeners of a deleting load balancer stay until the intent pass
+	// removes them; they are gone to the owner at once. One read per parent.
+	deleting := make(map[string]bool)
 	if lbArn := aws.StringValue(input.LoadBalancerArn); lbArn != "" {
 		if err := s.requireLoadBalancer(ctx, lbArn, accountID); err != nil {
 			return nil, err
 		}
+		deleting[lbArn] = false
 		listeners, err = s.store.ListListenersByLB(ctx, lbArn)
 	} else {
 		listeners, err = s.store.ListListeners(ctx)
@@ -3677,12 +3681,12 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 		}
 	}
 
-	// The listeners of a deleting load balancer stay until the intent pass
-	// removes them; they are gone to the owner at once.
-	deleting := make(map[string]bool)
 	result := make([]*elbv2.Listener, 0)
 	for _, l := range listeners {
 		if l.AccountID != accountID {
+			continue
+		}
+		if len(arnFilter) > 0 && !arnFilter[l.ListenerArn] {
 			continue
 		}
 		gone, seen := deleting[l.LoadBalancerArn]
@@ -3696,9 +3700,6 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 			deleting[l.LoadBalancerArn] = gone
 		}
 		if gone {
-			continue
-		}
-		if len(arnFilter) > 0 && !arnFilter[l.ListenerArn] {
 			continue
 		}
 		result = append(result, s.listenerRecordToSDK(l))

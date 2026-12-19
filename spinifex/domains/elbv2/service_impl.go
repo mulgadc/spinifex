@@ -2918,13 +2918,24 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 		removeSet[targetKey(*td.Id, port)] = true
 	}
 
+	// A target of an OVN load balancer always drains; the data-path leader
+	// removes it once the delay has passed, also when the delay is zero.
+	ovnDrain := false
+	if networkTargetProtocol(tg.Protocol) {
+		ovnDrain, err = s.dependencyBlocks(ctx, dependencyTargetGroup, tg.TargetGroupID, "")
+		if err != nil {
+			slog.ErrorContext(ctx, "DeregisterTargets: failed to read the listeners of a target group", "arn", tgArn, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
+
 	// removed is rebuilt on every attempt, so a lost CAS race cannot leave a
 	// target from an abandoned attempt in the health-checker eviction list.
 	var removed []Target
 	now := s.clockNow().UTC()
 	updated, err := s.updateTargetGroupCAS(ctx, tgArn, accountID, "DeregisterTargets", func(rec *TargetGroupRecord) (bool, error) {
 		removed = nil
-		drains := rec.Protocol == ProtocolGENEVE && deregistrationDelay(rec) > 0
+		drains := ovnDrain || (rec.Protocol == ProtocolGENEVE && deregistrationDelay(rec) > 0)
 		remaining := make([]Target, 0, len(rec.Targets))
 		for _, t := range rec.Targets {
 			if removeSet[targetKey(t.Id, t.Port)] {

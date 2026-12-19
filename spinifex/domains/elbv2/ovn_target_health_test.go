@@ -252,7 +252,7 @@ func TestNLBTargetHealth_ProberTargetKeepsItsStateAndStaysServed(t *testing.T) {
 
 func TestNLBTargetHealth_DrainingTargetIsNeverChanged(t *testing.T) {
 	draining := initialTarget("10.0.1.6")
-	draining.HealthState = TargetHealthDraining
+	draining.HealthState, draining.DeregisteredAt = TargetHealthDraining, time.Now().UTC()
 	e := newStatusEnv(t, initialTarget("10.0.1.5"), draining)
 	e.putStatus(t, statusEpoch, map[string]string{"10.0.1.5": networkv1.NLBTargetOnline, "10.0.1.6": networkv1.NLBTargetOnline})
 	e.rec.pass(context.Background())

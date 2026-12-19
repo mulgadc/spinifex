@@ -296,6 +296,7 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 		slog.DebugContext(ctx, "ELBv2 NLB intent pass skipped: leadership not confirmed", "err", err)
 		return
 	}
+	r.expireDrained(ctx)
 	lbs, err := st.ListLoadBalancersStrict(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list load balancers", "err", err)

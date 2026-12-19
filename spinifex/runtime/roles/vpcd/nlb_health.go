@@ -40,7 +40,7 @@ func (r *nlbRunner) checkSB(ctx context.Context) {
 	switch up := r.sb.Connected(); {
 	case !up && !r.sbDown:
 		r.sbDown = true
-		slog.WarnContext(ctx, "vpcd NLB: Southbound DB not connected, no target health is recorded")
+		slog.WarnContext(ctx, "vpcd NLB: Southbound DB not connected, OVN-checked targets keep their recorded health")
 	case up && r.sbDown:
 		r.sbDown = false
 		slog.InfoContext(ctx, "vpcd NLB: Southbound DB connected, target health is recorded again")
@@ -76,10 +76,14 @@ type monitorKey struct {
 
 // buildHealth builds the health record of one applied intent. prev carries the
 // time of each status that has not changed since the target was registered.
+// Nil monitors means the Southbound is down: OVN-checked targets keep prev.
 func (r *nlbRunner) buildHealth(ctx context.Context, vpcID string, in networkv1.NLBIntent, monitors map[monitorKey]*sbdb.ServiceMonitor, prev *networkv1.NLBHealth) (networkv1.NLBHealth, error) {
-	ports, err := r.ovn.NLBMonitorPorts(ctx, vpcID, in.LoadBalancerID)
-	if err != nil {
-		return networkv1.NLBHealth{}, fmt.Errorf("read monitor ports: %w", err)
+	var ports map[string]string
+	if monitors != nil {
+		var err error
+		if ports, err = r.ovn.NLBMonitorPorts(ctx, vpcID, in.LoadBalancerID); err != nil {
+			return networkv1.NLBHealth{}, fmt.Errorf("read monitor ports: %w", err)
+		}
 	}
 	type targetKey struct {
 		tg, ip string
@@ -97,10 +101,16 @@ func (r *nlbRunner) buildHealth(ctx context.Context, vpcID string, in networkv1.
 		Generation: in.Generation, Targets: []networkv1.NLBTargetStatus{},
 	}
 	for _, t := range in.HealthTargets {
+		old, hasOld := before[targetKey{t.TargetGroupID, t.IP, t.Port}]
+		hasOld = hasOld && !old.ObservedAt.Before(t.RegisteredAt)
 		status := networkv1.NLBTargetUnknown
 		switch {
 		case t.Prober:
 			status = r.prober.status(proberKey{in.LoadBalancerID, t.TargetGroupID, t.IP, t.Port})
+		case monitors == nil:
+			if hasOld {
+				status = old.Status
+			}
 		case ports[t.IP] != "":
 			status = monitorStatus(monitors[monitorKey{t.IP, ports[t.IP], t.Port}])
 		}
@@ -109,7 +119,7 @@ func (r *nlbRunner) buildHealth(ctx context.Context, vpcID string, in networkv1.
 		if observed.Before(t.RegisteredAt) {
 			observed = t.RegisteredAt
 		}
-		if old, ok := before[targetKey{t.TargetGroupID, t.IP, t.Port}]; ok && old.Status == status && !old.ObservedAt.Before(t.RegisteredAt) {
+		if hasOld && old.Status == status {
 			observed = old.ObservedAt
 		}
 		h.Targets = append(h.Targets, networkv1.NLBTargetStatus{
@@ -145,13 +155,13 @@ func indexMonitors(rows []sbdb.ServiceMonitor) map[monitorKey]*sbdb.ServiceMonit
 // recordHealth writes the health record of each applied live intent that
 // differs from the stored one, and removes the record of each deleting intent
 // whose absence is recorded. A failure here never touches the applied records.
+// With the Southbound down, only intents with prober targets are written.
 func (r *nlbRunner) recordHealth(ctx context.Context, vpcID string, live []networkv1.NLBIntent, applied map[string]uint64, gone []networkv1.NLBIntent) error {
+	sbUp := r.sb != nil && r.sb.Connected()
 	var wantWrite []networkv1.NLBIntent
-	if r.sb != nil && r.sb.Connected() {
-		for _, in := range live {
-			if gen, ok := applied[in.LoadBalancerID]; ok && gen == in.Generation {
-				wantWrite = append(wantWrite, in)
-			}
+	for _, in := range live {
+		if gen, ok := applied[in.LoadBalancerID]; ok && gen == in.Generation && (sbUp || hasProberTarget(in)) {
+			wantWrite = append(wantWrite, in)
 		}
 	}
 	if len(wantWrite) == 0 && len(gone) == 0 {
@@ -164,12 +174,15 @@ func (r *nlbRunner) recordHealth(ctx context.Context, vpcID string, live []netwo
 	leader := kvstore.LeaderKV(r.js, kv)
 	var errs []error
 	if len(wantWrite) > 0 {
-		rows, err := r.sb.ServiceMonitors(ctx)
-		if err != nil {
-			errs = append(errs, err)
-			wantWrite = nil
+		var monitors map[monitorKey]*sbdb.ServiceMonitor
+		if sbUp {
+			rows, err := r.sb.ServiceMonitors(ctx)
+			if err != nil {
+				errs = append(errs, err)
+				wantWrite = nil
+			}
+			monitors = indexMonitors(rows)
 		}
-		monitors := indexMonitors(rows)
 		for _, in := range wantWrite {
 			if err := r.writeHealth(ctx, kv, leader, vpcID, in, monitors); err != nil {
 				if errors.Is(err, errLeaseLost) {
@@ -191,6 +204,10 @@ func (r *nlbRunner) recordHealth(ctx context.Context, vpcID string, live []netwo
 }
 
 var errLeaseLost = errors.New("lease not confirmed")
+
+func hasProberTarget(in networkv1.NLBIntent) bool {
+	return slices.ContainsFunc(in.HealthTargets, func(t networkv1.NLBHealthTarget) bool { return t.Prober })
+}
 
 func (r *nlbRunner) writeHealth(ctx context.Context, kv, leader jetstream.KeyValue, vpcID string, in networkv1.NLBIntent, monitors map[monitorKey]*sbdb.ServiceMonitor) error {
 	id := in.LoadBalancerID

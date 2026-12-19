@@ -369,6 +369,31 @@ func TestNLBHealth_SBNotConnectedWritesNothing(t *testing.T) {
 	assert.False(t, h.runner.sbDown)
 }
 
+func TestNLBHealth_SBNotConnectedWritesProberResultsAndKeepsNative(t *testing.T) {
+	h := newHealthEnv(t)
+	in := healthIntent("nlb-h1", 1)
+	in.HealthTargets[1].Prober = true
+	putIntent(t, h.createIntentBucket(t), in)
+	h.addMonitor(t, "10.0.0.5", "port-5", 80, "online", "tcp")
+
+	p, now, _ := scriptedProber(t, false, false, true)
+	tgt := tcpTarget("10.0.0.6", 1, 2)
+	tgt.key.lb = "nlb-h1"
+	p.set([]proberTarget{tgt})
+	step(t, p, now)
+	step(t, p, now)
+	h.runner.prober = p
+	before := h.passUntilHealth(t, "nlb-h1", map[string]string{"tg-1/10.0.0.5": "online", "tg-1/10.0.0.6": "offline"})
+
+	h.runner.sb = ovn.NewSBClient(h.sbEndpoint)
+	h.setClock(healthT0.Add(time.Minute))
+	step(t, p, now)
+	after := h.passUntilHealth(t, "nlb-h1", map[string]string{"tg-1/10.0.0.5": "online", "tg-1/10.0.0.6": "online"})
+	assert.True(t, h.runner.sbDown)
+	assert.Equal(t, before.Targets[0], after.Targets[0], "an OVN-checked target keeps its stored status and time")
+	assert.Equal(t, healthT0.Add(time.Minute), after.Targets[1].ObservedAt)
+}
+
 func TestNLBHealth_NoSBClientWritesNothing(t *testing.T) {
 	h := newHealthEnv(t)
 	putIntent(t, h.createIntentBucket(t), healthIntent("nlb-h1", 1))

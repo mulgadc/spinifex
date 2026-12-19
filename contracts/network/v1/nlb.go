@@ -41,6 +41,9 @@ type NLBIntent struct {
 	// IP and port. Both stay absent when no target needs a health check.
 	HealthSources []NLBHealthSource `json:"health_sources,omitempty"`
 	HealthTargets []NLBHealthTarget `json:"health_targets,omitempty"`
+	// ProbeSources are the addresses of the probe ports, one in each subnet
+	// with a prober target, sorted by SubnetID. Absent when no target needs one.
+	ProbeSources []NLBHealthSource `json:"probe_sources,omitempty"`
 }
 
 // NLBHealthSource is the address the NLB owns in one subnet as the source of
@@ -124,6 +127,8 @@ type NLBHealthCheck struct {
 	Protocol           string `json:"protocol"`
 	Port               string `json:"port"`
 	Path               string `json:"path,omitempty"`
+	// Matcher is the HTTP success code list of an HTTP or HTTPS check.
+	Matcher            string `json:"matcher,omitempty"`
 	IntervalSeconds    int    `json:"interval_seconds"`
 	TimeoutSeconds     int    `json:"timeout_seconds"`
 	HealthyThreshold   int    `json:"healthy_threshold"`

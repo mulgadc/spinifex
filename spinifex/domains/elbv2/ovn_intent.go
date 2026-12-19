@@ -121,6 +121,19 @@ func listenerTargetGroupArn(l *ListenerRecord) string {
 	return ""
 }
 
+// defaultNLBHealthMatcher is the success code list of an NLB HTTP or HTTPS
+// check when the target group names none.
+const defaultNLBHealthMatcher = "200-399"
+
+// nlbHealthMatcher returns the success code list of an HTTP or HTTPS check, and
+// "" for any other check.
+func nlbHealthMatcher(hc HealthCheckConfig) string {
+	if hc.Protocol != ProtocolHTTP && hc.Protocol != ProtocolHTTPS {
+		return ""
+	}
+	return cmp.Or(hc.Matcher, defaultNLBHealthMatcher)
+}
+
 // compileNLBIntent builds the intent of one network load balancer. It is pure:
 // equal input gives equal output. Generation is left at zero. tgs holds the
 // target groups by ARN; a group that is absent contributes nothing. health
@@ -225,7 +238,7 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 					Stickiness:    sticky,
 					Backends:      slices.Clone(backends),
 					HealthCheck: networkv1.NLBHealthCheck{
-						Enabled: hc.Enabled, Protocol: hc.Protocol, Port: hc.Port, Path: hc.Path,
+						Enabled: hc.Enabled, Protocol: hc.Protocol, Port: hc.Port, Path: hc.Path, Matcher: nlbHealthMatcher(hc),
 						IntervalSeconds: int(hc.IntervalSeconds), TimeoutSeconds: int(hc.TimeoutSeconds),
 						HealthyThreshold: int(hc.HealthyThreshold), UnhealthyThreshold: int(hc.UnhealthyThreshold),
 					},
@@ -443,6 +456,9 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 		return err
 	}
 	if err := r.reserveHealthSources(ctx, &intent, subnets); err != nil {
+		return err
+	}
+	if err := r.reserveProbeSources(ctx, &intent, subnets); err != nil {
 		return err
 	}
 	if intent.InboundRules, err = r.inboundRules(ctx, lb.AccountID, intent.SecurityGroupIDs); err != nil {

@@ -123,7 +123,7 @@ func (r *nlbIntentReconciler) deletingIntent(ctx context.Context, lb *LoadBalanc
 	intent.Deleting = true
 	intent.SecurityGroupIDs = []string{}
 	intent.InboundRules = []networkv1.NLBRule{}
-	intent.HealthSources, intent.HealthTargets = nil, nil
+	intent.HealthSources, intent.HealthTargets, intent.ProbeSources = nil, nil, nil
 	byID := map[string]*networkv1.NLBMapping{}
 	for i := range intent.Mappings {
 		intent.Mappings[i].Listeners = []networkv1.NLBListener{}

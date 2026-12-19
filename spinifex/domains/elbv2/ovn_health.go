@@ -22,6 +22,12 @@ func nlbHealthToken(lbID, subnetID string) string {
 	return lbID + "/" + subnetID + "/health"
 }
 
+// nlbProbeToken names the probe port address reservation of one load balancer
+// in one subnet.
+func nlbProbeToken(lbID, subnetID string) string {
+	return lbID + "/" + subnetID + "/probe"
+}
+
 // healthEndpoint is one address and port that a health check probes in a VPC.
 type healthEndpoint struct {
 	vpcID string
@@ -280,31 +286,84 @@ func (r *nlbIntentReconciler) reserveHealthSources(ctx context.Context, intent *
 	return nil
 }
 
-// releaseHealthSources frees the health source of the load balancer in every
-// subnet of its VPC, then looks again. It returns true when one is still held.
-// A reservation that never reached a stored intent is freed too.
-func (r *nlbIntentReconciler) releaseHealthSources(ctx context.Context, lb *LoadBalancerRecord, subnets []nlbSubnet) (bool, error) {
-	for _, sn := range subnets {
-		token := nlbHealthToken(lb.LoadBalancerID, sn.ID)
-		ip, err := r.vips.LookupHealthSource(ctx, sn.ID, sn.CIDR, token)
-		if err != nil {
-			return false, fmt.Errorf("look up health source in %s: %w", sn.ID, err)
-		}
-		if ip == "" {
+// reserveProbeSources gives the load balancer one probe port address in each
+// subnet that holds a prober target. A prober target outside the VPC is probed
+// from the first mapping subnet. A subnet that later holds none keeps its
+// address until delete.
+func (r *nlbIntentReconciler) reserveProbeSources(ctx context.Context, intent *networkv1.NLBIntent, subnets []nlbSubnet) error {
+	if r.vips == nil {
+		return nil
+	}
+	var wanted []string
+	for _, t := range intent.HealthTargets {
+		if !t.Prober {
 			continue
 		}
-		if err := r.vips.ReleaseHealthSource(ctx, sn.ID, ip, token); err != nil {
-			return false, fmt.Errorf("release health source in %s: %w", sn.ID, err)
+		id := t.SubnetID
+		if id == "" && len(intent.Mappings) > 0 {
+			id = intent.Mappings[0].SubnetID
 		}
-		slog.InfoContext(ctx, "ELBv2 NLB health source released", "lbId", lb.LoadBalancerID, "subnet", sn.ID)
+		if id != "" && !slices.Contains(wanted, id) {
+			wanted = append(wanted, id)
+		}
 	}
-	for _, sn := range subnets {
-		ip, err := r.vips.LookupHealthSource(ctx, sn.ID, sn.CIDR, nlbHealthToken(lb.LoadBalancerID, sn.ID))
-		if err != nil {
-			return false, fmt.Errorf("look up health source in %s: %w", sn.ID, err)
+	slices.Sort(wanted)
+	for _, id := range wanted {
+		cidr, ok := subnetCIDR(subnets, id)
+		if !ok {
+			return fmt.Errorf("subnet %s of a prober target is not in VPC %s", id, intent.VpcID)
 		}
-		if ip != "" {
-			return true, nil
+		ip, err := r.vips.ReserveProbeSource(ctx, id, cidr, nlbProbeToken(intent.LoadBalancerID, id))
+		if err != nil {
+			return fmt.Errorf("reserve probe source in %s: %w", id, err)
+		}
+		intent.ProbeSources = append(intent.ProbeSources, networkv1.NLBHealthSource{SubnetID: id, IP: ip})
+	}
+	return nil
+}
+
+// ownedSource is one kind of address the load balancer owns in each subnet.
+type ownedSource struct {
+	name    string
+	token   func(lbID, subnetID string) string
+	lookup  func(ctx context.Context, subnetID, cidrBlock, token string) (string, error)
+	release func(ctx context.Context, subnetID, ip, token string) error
+}
+
+// releaseHealthSources frees the health source and the probe source of the
+// load balancer in every subnet of its VPC, then looks again. It returns true
+// when one is still held. A reservation that never reached a stored intent is
+// freed too.
+func (r *nlbIntentReconciler) releaseHealthSources(ctx context.Context, lb *LoadBalancerRecord, subnets []nlbSubnet) (bool, error) {
+	kinds := []ownedSource{
+		{"health source", nlbHealthToken, r.vips.LookupHealthSource, r.vips.ReleaseHealthSource},
+		{"probe source", nlbProbeToken, r.vips.LookupProbeSource, r.vips.ReleaseProbeSource},
+	}
+	for _, k := range kinds {
+		for _, sn := range subnets {
+			token := k.token(lb.LoadBalancerID, sn.ID)
+			ip, err := k.lookup(ctx, sn.ID, sn.CIDR, token)
+			if err != nil {
+				return false, fmt.Errorf("look up %s in %s: %w", k.name, sn.ID, err)
+			}
+			if ip == "" {
+				continue
+			}
+			if err := k.release(ctx, sn.ID, ip, token); err != nil {
+				return false, fmt.Errorf("release %s in %s: %w", k.name, sn.ID, err)
+			}
+			slog.InfoContext(ctx, "ELBv2 NLB "+k.name+" released", "lbId", lb.LoadBalancerID, "subnet", sn.ID)
+		}
+	}
+	for _, k := range kinds {
+		for _, sn := range subnets {
+			ip, err := k.lookup(ctx, sn.ID, sn.CIDR, k.token(lb.LoadBalancerID, sn.ID))
+			if err != nil {
+				return false, fmt.Errorf("look up %s in %s: %w", k.name, sn.ID, err)
+			}
+			if ip != "" {
+				return true, nil
+			}
 		}
 	}
 	return false, nil

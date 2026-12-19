@@ -343,3 +343,84 @@ func TestNLBHealthDelete_ReleasesTheSourceAfterAbsence(t *testing.T) {
 	assert.Empty(t, held)
 	assert.True(t, e.recordGone(t, id))
 }
+
+// Verifies: ADR-0020:S9
+// An HTTP check goes to the prober, which gets an owned probe address in the
+// target subnet, and the intent carries the NLB default success codes.
+func TestADR0020S9_HTTPCheckReservesAProbeSourceInTheTargetSubnet(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	ctx := t.Context()
+	rec := e.record(t, e.create(t, ovnInput("probe-src", e.subnetA)))
+	cidr := e.cidr(t, e.subnetA)
+	ip := strings.TrimSuffix(cidr, "0/24") + "50"
+	tg := intentTG(intentTGArn, nil, intentTarget(ip, 80))
+	tg.VpcId = e.vpcID
+	tg.HealthCheck.Protocol, tg.HealthCheck.Path, tg.HealthCheck.Matcher = ProtocolHTTP, "/healthz", ""
+	require.NoError(t, e.svc.store.PutTargetGroup(ctx, tg))
+	l := intentListener("l1", ProtocolTCP, 443, intentTGArn)
+	l.LoadBalancerArn = rec.LoadBalancerArn
+	require.NoError(t, e.svc.store.PutListener(ctx, l))
+	e.pass(t)
+
+	got, ok := e.intent(t, rec.LoadBalancerID)
+	require.True(t, ok)
+	require.Len(t, got.HealthTargets, 1)
+	assert.True(t, got.HealthTargets[0].Prober)
+	assert.Empty(t, got.HealthSources, "a prober target needs no native source")
+	require.Len(t, got.ProbeSources, 1)
+	probe := got.ProbeSources[0]
+	assert.Equal(t, e.subnetA, probe.SubnetID)
+	assert.NotEqual(t, got.Mappings[0].PrivateVIP, probe.IP)
+	held, err := e.vpcSvc.LookupProbeSource(ctx, e.subnetA, cidr, nlbProbeToken(rec.LoadBalancerID, e.subnetA))
+	require.NoError(t, err)
+	assert.Equal(t, held, probe.IP)
+	hc := got.Mappings[0].Listeners[0].HealthCheck
+	assert.Equal(t, "/healthz", hc.Path)
+	assert.Equal(t, "200-399", hc.Matcher)
+
+	e.pass(t)
+	again, _ := e.intent(t, rec.LoadBalancerID)
+	assert.Equal(t, got.Generation, again.Generation, "a second pass keeps the same probe source")
+}
+
+func TestNLBHealthDelete_ReleasesTheProbeSourceAfterAbsence(t *testing.T) {
+	t.Parallel()
+	e := newDeleteEnv(t)
+	ctx := t.Context()
+	rec, _ := e.createdWithVIP(t, "probe-del")
+	id := rec.LoadBalancerID
+	cidr := e.cidr(t, e.subnetA)
+	token := nlbProbeToken(id, e.subnetA)
+	_, err := e.vpcSvc.ReserveProbeSource(ctx, e.subnetA, cidr, token)
+	require.NoError(t, err, "a reservation that no stored intent names")
+
+	e.remove(t, &elbv2.LoadBalancer{LoadBalancerArn: aws.String(rec.LoadBalancerArn)})
+	e.pass(t)
+	del, ok := e.intent(t, id)
+	require.True(t, ok)
+	assert.Empty(t, del.ProbeSources)
+	held, err := e.vpcSvc.LookupProbeSource(ctx, e.subnetA, cidr, token)
+	require.NoError(t, err)
+	assert.NotEmpty(t, held, "the probe source stays until absence is recorded")
+
+	e.putApplied(t, id, del.Generation, true)
+	e.pass(t)
+	held, err = e.vpcSvc.LookupProbeSource(ctx, e.subnetA, cidr, token)
+	require.NoError(t, err)
+	assert.Empty(t, held)
+	assert.True(t, e.recordGone(t, id))
+}
+
+func TestNLBHealthMatcher(t *testing.T) {
+	for _, tc := range []struct {
+		hc   HealthCheckConfig
+		want string
+	}{
+		{HealthCheckConfig{Protocol: ProtocolHTTP}, "200-399"},
+		{HealthCheckConfig{Protocol: ProtocolHTTPS, Matcher: "200,204"}, "200,204"},
+		{HealthCheckConfig{Protocol: ProtocolTCP, Matcher: "200"}, ""},
+	} {
+		assert.Equal(t, tc.want, nlbHealthMatcher(tc.hc), tc.hc.Protocol)
+	}
+}

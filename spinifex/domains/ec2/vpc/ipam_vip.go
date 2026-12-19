@@ -283,6 +283,24 @@ func (m *IPAM) ReleaseHealthSource(ctx context.Context, subnetId, ip, token stri
 	return m.releaseOwned(ctx, PurposeNLBHealth, subnetId, ip, token)
 }
 
+// ReserveProbeSource returns the probe port address held by token in the
+// subnet, reserving the next free one if it holds none.
+func (m *IPAM) ReserveProbeSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return m.reserveVIP(ctx, PurposeNLBProbe, subnetId, cidrBlock, token, "")
+}
+
+// LookupProbeSource returns the probe port address token holds in the subnet,
+// or "" when it holds none. It never writes.
+func (m *IPAM) LookupProbeSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return m.lookupOwned(ctx, PurposeNLBProbe, subnetId, cidrBlock, token)
+}
+
+// ReleaseProbeSource frees the probe port address ip only while token holds it
+// in the subnet.
+func (m *IPAM) ReleaseProbeSource(ctx context.Context, subnetId, ip, token string) error {
+	return m.releaseOwned(ctx, PurposeNLBProbe, subnetId, ip, token)
+}
+
 // ReserveVIP reserves, or recovers, the private load balancer address of token
 // in the subnet.
 func (s *VPCServiceImpl) ReserveVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
@@ -323,4 +341,22 @@ func (s *VPCServiceImpl) LookupHealthSource(ctx context.Context, subnetId, cidrB
 // only while token holds it.
 func (s *VPCServiceImpl) ReleaseHealthSource(ctx context.Context, subnetId, ip, token string) error {
 	return s.ipam.ReleaseHealthSource(ctx, subnetId, ip, token)
+}
+
+// ReserveProbeSource reserves, or recovers, the probe port address of token in
+// the subnet.
+func (s *VPCServiceImpl) ReserveProbeSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.ReserveProbeSource(ctx, subnetId, cidrBlock, token)
+}
+
+// LookupProbeSource returns the probe port address token holds in the subnet,
+// or "" when it holds none. It never writes.
+func (s *VPCServiceImpl) LookupProbeSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.LookupProbeSource(ctx, subnetId, cidrBlock, token)
+}
+
+// ReleaseProbeSource frees the probe port address ip in the subnet only while
+// token holds it.
+func (s *VPCServiceImpl) ReleaseProbeSource(ctx context.Context, subnetId, ip, token string) error {
+	return s.ipam.ReleaseProbeSource(ctx, subnetId, ip, token)
 }

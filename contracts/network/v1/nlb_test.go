@@ -129,7 +129,8 @@ func TestNLBIntent_HealthJSON(t *testing.T) {
 		`"security_group_ids":null,"inbound_rules":null,"mappings":null,` +
 		`"health_sources":[{"subnet_id":"subnet-a","ip":"10.0.1.11"}],` +
 		`"health_targets":[{"target_group_id":"tg1","ip":"10.0.1.5","port":8443,"subnet_id":"subnet-a"},` +
-		`{"target_group_id":"tg1","ip":"192.0.2.9","port":80,"prober":true}]}`
+		`{"target_group_id":"tg1","ip":"192.0.2.9","port":80,"prober":true}],` +
+		`"probe_sources":[{"subnet_id":"subnet-a","ip":"10.0.1.12"}]}`
 	in := networkv1.NLBIntent{
 		FormatVersion: networkv1.NLBIntentFormatVersion, AccountID: "1", VpcID: "vpc-1", LoadBalancerID: "abc", Generation: 1,
 		HealthSources: []networkv1.NLBHealthSource{{SubnetID: "subnet-a", IP: "10.0.1.11"}},
@@ -137,6 +138,7 @@ func TestNLBIntent_HealthJSON(t *testing.T) {
 			{TargetGroupID: "tg1", IP: "10.0.1.5", Port: 8443, SubnetID: "subnet-a"},
 			{TargetGroupID: "tg1", IP: "192.0.2.9", Port: 80, Prober: true},
 		},
+		ProbeSources: []networkv1.NLBHealthSource{{SubnetID: "subnet-a", IP: "10.0.1.12"}},
 	}
 	marshaled, err := json.Marshal(in)
 	require.NoError(t, err)
@@ -149,4 +151,5 @@ func TestNLBIntent_HealthJSON(t *testing.T) {
 	plain, err := json.Marshal(networkv1.NLBIntent{FormatVersion: 1})
 	require.NoError(t, err)
 	assert.NotContains(t, string(plain), "health_")
+	assert.NotContains(t, string(plain), "probe_")
 }

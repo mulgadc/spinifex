@@ -531,6 +531,35 @@ func (f *fakeVIPs) ReleaseHealthSource(_ context.Context, subnetID, ip, token st
 	return f.err
 }
 
+func (f *fakeVIPs) ReserveProbeSource(_ context.Context, subnetID, cidr, token string) (string, error) {
+	f.calls = append(f.calls, "probe "+token+"@"+subnetID+" "+cidr)
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.byToken == nil {
+		f.byToken = map[string]string{}
+	}
+	if ip, ok := f.byToken[token]; ok {
+		return ip, nil
+	}
+	f.next++
+	f.byToken[token] = cidr[:len(cidr)-len("0/24")] + strconv.Itoa(200+f.next)
+	return f.byToken[token], nil
+}
+
+func (f *fakeVIPs) LookupProbeSource(_ context.Context, subnetID, _, token string) (string, error) {
+	f.others = append(f.others, "LookupProbeSource "+token+"@"+subnetID)
+	return f.byToken[token], f.err
+}
+
+func (f *fakeVIPs) ReleaseProbeSource(_ context.Context, subnetID, ip, token string) error {
+	f.others = append(f.others, "ReleaseProbeSource "+token+"@"+subnetID+" "+ip)
+	if f.err == nil && f.byToken[token] == ip {
+		delete(f.byToken, token)
+	}
+	return f.err
+}
+
 // Verifies: ADR-0020:S7
 // The intent pass gives each mapping one private address, and a second pass keeps it.
 func TestADR0020S7_IntentPassReservesOneVIPPerMapping(t *testing.T) {
@@ -544,7 +573,8 @@ func TestADR0020S7_IntentPassReservesOneVIPPerMapping(t *testing.T) {
 	require.Len(t, first.Mappings, 2)
 	assert.Equal(t, "10.0.1.4", first.Mappings[0].PrivateVIP)
 	assert.Equal(t, "10.0.2.5", first.Mappings[1].PrivateVIP)
-	assert.Equal(t, []string{"lb1/subnet-a@subnet-a 10.0.1.0/24", "lb1/subnet-b@subnet-b 10.0.2.0/24"}, vips.calls)
+	// The fixture gives no health inputs, so its targets go to the prober.
+	assert.Equal(t, []string{"lb1/subnet-a@subnet-a 10.0.1.0/24", "lb1/subnet-b@subnet-b 10.0.2.0/24", "probe lb1/subnet-a/probe@subnet-a 10.0.1.0/24"}, vips.calls)
 
 	e.rec.pass(ctx)
 	second, rev2, _ := e.stored(t)

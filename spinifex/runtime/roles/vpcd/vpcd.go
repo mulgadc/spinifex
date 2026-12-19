@@ -276,6 +276,28 @@ var checkOVNController = func() error {
 	return fmt.Errorf("ovn-controller is not running: run ./scripts/setup-ovn.sh --management")
 }
 
+// startNLBProbes binds probe ports to this chassis, installs the probe guard
+// and removes the probe ports that an earlier run of this node left. It
+// returns nil when the chassis is unknown; then this node plugs no probe port.
+func startNLBProbes(ctx context.Context, nb *ovn.LiveClient) *nlbProbes {
+	chassis, err := localSystemID()
+	if err != nil || chassis == "" {
+		slog.WarnContext(ctx, "vpcd NLB: local chassis unknown, no probe ports on this node", "err", err)
+		return nil
+	}
+	nb.SetNLBProbeChassis(chassis)
+	run := host.NewExecRunner()
+	if err := host.EnsureNLBProbeGuard(ctx, run); err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: probe guard not installed, no probe ports on this node", "err", err)
+		return nil
+	}
+	probes := newNLBProbes(execProbeHost{run: run})
+	if err := probes.clear(ctx); err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: remove probe ports left by an earlier run failed", "err", err)
+	}
+	return probes
+}
+
 // localSystemID returns the OVS external-ids:system-id (the chassis name in the Southbound DB).
 // Uses Output() not CombinedOutput(): AmbientCapabilities causes sudo's PAM to emit stderr noise
 // that would corrupt the system-id and cause discoverChassis to misidentify the local chassis.
@@ -871,7 +893,7 @@ func launchService(cfg *Config) error {
 		defer nlbSBClient.Close()
 		go connectSBWithRetry(loopCtx, nlbSBClient, sbRetryInterval)
 	}
-	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder), nlbSBClient)
+	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder), nlbSBClient, startNLBProbes(ctx, liveClient))
 
 	// Every node flushes its own conntrack entries of NLB targets no longer served.
 	flushSub, err := newNLBFlusher(host.NewExecRunner(), liveClient).subscribe(loopCtx, nc)

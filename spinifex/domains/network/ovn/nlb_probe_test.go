@@ -1,6 +1,7 @@
 package ovn_test
 
 import (
+	"net/netip"
 	"slices"
 	"testing"
 
@@ -193,4 +194,32 @@ func TestADR0020S10_ProbePortsOfAnotherVPCStay(t *testing.T) {
 	_, err = cli.GetLogicalSwitchPort(ctx, theirs.Name)
 	require.NoError(t, err)
 	assert.True(t, switchHolds(t, cli, "subnet-other", theirs.UUID))
+}
+
+// The node plugs in only the probe ports bound to its own chassis, with the
+// gateway of their subnet.
+func TestNLBProbePorts_ReturnsThePortsBoundToThisChassis(t *testing.T) {
+	cli := probeSetup(t, true)
+	ctx := t.Context()
+	require.NoError(t, cli.CreateLogicalRouterPort(ctx, "vpc-"+nlbVPC, &nbdb.LogicalRouterPort{
+		Name: "rtr-subnet-1", MAC: "02:00:00:00:01:01", Networks: []string{"10.0.1.1/24"},
+	}))
+	in := probedIntent("nlb-1", 3)
+	applyFilter(t, cli, in)
+
+	got, err := cli.NLBProbePorts(ctx, nlbVPC)
+	require.NoError(t, err)
+	assert.Equal(t, []ovn.NLBProbePort{{
+		Name: ovn.NLBProbePortName("nlb-1", "subnet-1"), LoadBalancerID: "nlb-1", SubnetID: "subnet-1",
+		MAC: ovn.NLBProbeMAC("nlb-1", "subnet-1"), Addr: netip.MustParsePrefix(probeIP + "/24"), Gateway: netip.MustParseAddr("10.0.1.1"),
+	}}, got)
+
+	cli.SetNLBProbeChassis("chassis-b")
+	got, err = cli.NLBProbePorts(ctx, nlbVPC)
+	require.NoError(t, err)
+	assert.Empty(t, got, "a port bound to another chassis is not this node's")
+
+	got, err = cli.NLBProbePorts(ctx, "vpc-bbbb")
+	require.NoError(t, err)
+	assert.Empty(t, got)
 }

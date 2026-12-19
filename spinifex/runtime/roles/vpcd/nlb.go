@@ -37,6 +37,7 @@ type nlbOVN interface {
 	ReadNLBApplied(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]uint64, error)
 	ReadNLBAbsent(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]bool, error)
 	NLBMonitorPorts(ctx context.Context, vpcID, lbID string) (map[string]string, error)
+	NLBProbePorts(ctx context.Context, vpcID string) ([]ovn.NLBProbePort, error)
 	IncrementNBCfg(ctx context.Context) (int64, error)
 }
 
@@ -65,6 +66,8 @@ type nlbRunner struct {
 	now func() time.Time
 	// sbDown is true after a pass found sb down, so the outage logs once.
 	sbDown bool
+	// probes plugs the probe ports of this node. Nil plugs none.
+	probes *nlbProbes
 
 	mu            sync.Mutex
 	watch         jetstream.KeyWatcher
@@ -106,7 +109,7 @@ func confirmNLBLease(lease *kvsync.Lease) func(ctx context.Context) error {
 
 // runNLBRealizer contends for the lease and runs the realizer until ctx ends.
 // A nil sb records no health.
-func runNLBRealizer(ctx context.Context, o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, sb *ovn.SBClient) {
+func runNLBRealizer(ctx context.Context, o nlbOVN, js jetstream.JetStream, lease *kvsync.Lease, sb *ovn.SBClient, probes *nlbProbes) {
 	go kvsync.RunElection(ctx, lease, nil, nil)
 	ticker := time.NewTicker(nlbPassInterval)
 	defer ticker.Stop()
@@ -115,6 +118,7 @@ func runNLBRealizer(ctx context.Context, o nlbOVN, js jetstream.JetStream, lease
 		health = sb
 	}
 	r := newNLBRunner(o, js, lease, ticker.C, health)
+	r.probes = probes
 	if sb != nil {
 		sb.SetOnChange(func() {
 			select {
@@ -265,6 +269,8 @@ func (r *nlbRunner) pass(ctx context.Context) {
 	}
 
 	var entries []appliedEntry
+	var probes []ovn.NLBProbePort
+	hold := make(map[string]bool)
 	vpcs := make(map[string]bool)
 	for vpc := range byVPC {
 		vpcs[vpc] = true
@@ -274,17 +280,29 @@ func (r *nlbRunner) pass(ctx context.Context) {
 	}
 	for _, vpc := range slices.Sorted(maps.Keys(vpcs)) {
 		if skip[vpc] {
+			holdVPC(hold, owners[vpc], byVPC[vpc])
 			continue
 		}
 		if err := r.confirm(ctx); err != nil {
 			slog.DebugContext(ctx, "vpcd NLB: lease not confirmed, pass stopped", "err", err)
+			r.dropProbes(ctx)
 			return
 		}
-		got, err := r.realize(ctx, vpc, byVPC[vpc])
+		got, ports, err := r.realize(ctx, vpc, byVPC[vpc])
 		if err != nil {
 			slog.WarnContext(ctx, "vpcd NLB: realize VPC failed", "vpc", vpc, "err", err)
+			holdVPC(hold, owners[vpc], byVPC[vpc])
 		}
 		entries = append(entries, got...)
+		probes = append(probes, ports...)
+	}
+	if len(probes) > 0 || r.probes.active() {
+		if err := r.confirm(ctx); err != nil {
+			slog.DebugContext(ctx, "vpcd NLB: lease not confirmed, probe ports removed", "err", err)
+			r.dropProbes(ctx)
+		} else {
+			r.probes.sync(ctx, probes, hold)
+		}
 	}
 	if err := r.record(ctx, entries); err != nil {
 		slog.WarnContext(ctx, "vpcd NLB: record applied generations failed", "err", err)
@@ -312,7 +330,7 @@ func (r *nlbRunner) readNLBIntent(ctx context.Context, kv jetstream.KeyValue, ke
 // generation of each load balancer whose rows match. A deleting intent gets no
 // rows, so the same write removes what it left. Its absence is returned only
 // after a read-back finds nothing of it.
-func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) ([]appliedEntry, error) {
+func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) ([]appliedEntry, []ovn.NLBProbePort, error) {
 	start := time.Now()
 	var live, deleting []networkv1.NLBIntent
 	for _, in := range intents {
@@ -324,7 +342,7 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 	}
 	res, err := r.ovn.ApplyNLBIntents(ctx, vpcID, live)
 	if err != nil {
-		return nil, fmt.Errorf("apply: %w", err)
+		return nil, nil, fmt.Errorf("apply: %w", err)
 	}
 	if res.Created+res.Updated+res.Pruned > 0 {
 		slog.InfoContext(ctx, "vpcd NLB: rows written", "vpc", vpcID,
@@ -332,7 +350,7 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 			"took_ms", otelsetup.Millis(time.Since(start)))
 	}
 	if len(intents) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var entries []appliedEntry
 	var applied map[string]uint64
@@ -341,7 +359,7 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 		var err error
 		applied, err = r.ovn.ReadNLBApplied(ctx, vpcID, live)
 		if err != nil {
-			return nil, fmt.Errorf("read back: %w", err)
+			return nil, nil, fmt.Errorf("read back: %w", err)
 		}
 		for _, in := range live {
 			if gen, ok := applied[in.LoadBalancerID]; ok {
@@ -352,9 +370,14 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 	if len(deleting) > 0 {
 		absent, err := r.ovn.ReadNLBAbsent(ctx, vpcID, deleting)
 		if err != nil {
-			return nil, fmt.Errorf("read back absence: %w", err)
+			return nil, nil, fmt.Errorf("read back absence: %w", err)
 		}
 		for _, in := range deleting {
+			// The probe ports of this node go before the absence is recorded.
+			if err := r.probes.removeLB(ctx, in.LoadBalancerID); err != nil {
+				slog.WarnContext(ctx, "vpcd NLB: remove probe ports of a deleted NLB failed", "lbId", in.LoadBalancerID, "err", err)
+				continue
+			}
 			if absent[in.LoadBalancerID] {
 				entries = append(entries, appliedEntry{vpc: vpcID, id: in.LoadBalancerID, generation: in.Generation, absent: true})
 				gone = append(gone, in)
@@ -364,7 +387,31 @@ func (r *nlbRunner) realize(ctx context.Context, vpcID string, intents []network
 	if err := r.recordHealth(ctx, vpcID, live, applied, gone); err != nil {
 		slog.WarnContext(ctx, "vpcd NLB: record target health failed", "vpc", vpcID, "err", err)
 	}
-	return entries, nil
+	var ports []ovn.NLBProbePort
+	if r.probes != nil && len(live) > 0 {
+		if ports, err = r.ovn.NLBProbePorts(ctx, vpcID); err != nil {
+			return entries, nil, fmt.Errorf("read probe ports: %w", err)
+		}
+	}
+	return entries, ports, nil
+}
+
+// holdVPC adds the load balancers of a VPC that this pass did not realize, so
+// their probe ports stay as they are.
+func holdVPC(hold map[string]bool, owners []string, intents []networkv1.NLBIntent) {
+	for _, id := range owners {
+		hold[id] = true
+	}
+	for _, in := range intents {
+		hold[in.LoadBalancerID] = true
+	}
+}
+
+// dropProbes removes every probe port of this node after it lost the lease.
+func (r *nlbRunner) dropProbes(ctx context.Context) {
+	if err := r.probes.clear(ctx); err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: remove probe ports after lease loss failed", "err", err)
+	}
 }
 
 // appliedEntry is one applied record to store.

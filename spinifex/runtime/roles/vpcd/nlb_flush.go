@@ -120,12 +120,7 @@ func (f *nlbFlusher) waitNBCfg(ctx context.Context, want int64, start time.Time)
 // localNBCfg reads the nb_cfg that ovn-controller last applied, from the
 // integration bridge named by Open_vSwitch external_ids:ovn-bridge.
 func (f *nlbFlusher) localNBCfg(ctx context.Context) (int64, error) {
-	bridge := defaultIntegrationBridge
-	if out, err := f.run.Run(ctx, "ovs-vsctl", "--if-exists", "get", "Open_vSwitch", ".", "external_ids:ovn-bridge"); err == nil {
-		if b := unquoteOVS(out); b != "" {
-			bridge = b
-		}
-	}
+	bridge := integrationBridge(ctx, f.run)
 	out, err := f.run.Run(ctx, "ovs-vsctl", "--if-exists", "get", "Bridge", bridge, "external_ids:ovn-nb-cfg")
 	if err != nil {
 		return 0, fmt.Errorf("read %s nb_cfg: %w", bridge, err)
@@ -135,6 +130,17 @@ func (f *nlbFlusher) localNBCfg(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("%s has no ovn-nb-cfg", bridge)
 	}
 	return strconv.ParseInt(v, 10, 64)
+}
+
+// integrationBridge returns the bridge named by Open_vSwitch
+// external_ids:ovn-bridge, or br-int.
+func integrationBridge(ctx context.Context, run host.Runner) string {
+	if out, err := run.Run(ctx, "ovs-vsctl", "--if-exists", "get", "Open_vSwitch", ".", "external_ids:ovn-bridge"); err == nil {
+		if b := unquoteOVS(out); b != "" {
+			return b
+		}
+	}
+	return defaultIntegrationBridge
 }
 
 func unquoteOVS(out []byte) string {

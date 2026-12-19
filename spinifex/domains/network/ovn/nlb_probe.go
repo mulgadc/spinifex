@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -299,4 +301,80 @@ func probesAbsent(lbID string, s probeState) bool {
 	return !slices.ContainsFunc(s.ports, func(p nbdb.LogicalSwitchPort) bool {
 		return p.ExternalIDs[ExternalIDRole] == NLBProbeRole && p.ExternalIDs[ExternalIDNLBID] == lbID
 	})
+}
+
+// NLBProbePort is a probe port that the Northbound binds to this writer's chassis.
+type NLBProbePort struct {
+	Name           string
+	LoadBalancerID string
+	SubnetID       string
+	MAC            string
+	Addr           netip.Prefix // the probe address with the subnet prefix length
+	Gateway        netip.Addr
+}
+
+// NLBProbePorts returns the probe ports of the VPC that are bound to the
+// chassis set by SetNLBProbeChassis, with the gateway of their subnet. A port
+// whose subnet has no single router port is left out.
+func (c *LiveClient) NLBProbePorts(ctx context.Context, vpcID string) ([]NLBProbePort, error) {
+	if c.nlbProbeChassis == "" {
+		return nil, nil
+	}
+	var switches []nbdb.LogicalSwitch
+	if err := c.client.List(ctx, &switches); err != nil {
+		return nil, fmt.Errorf("list logical switches: %w", err)
+	}
+	s, err := c.readProbeState(ctx, switches)
+	if err != nil {
+		return nil, err
+	}
+	routerPorts, err := c.subnetRouterPorts(ctx, vpcID, switches)
+	if err != nil {
+		return nil, err
+	}
+	var lrps []nbdb.LogicalRouterPort
+	if err := c.client.List(ctx, &lrps); err != nil {
+		return nil, fmt.Errorf("list logical router ports: %w", err)
+	}
+	var out []NLBProbePort
+	for i := range s.ports {
+		p := &s.ports[i]
+		if !ownedProbe(p, vpcID) || p.Options[requestedChassisKey] != c.nlbProbeChassis || len(p.Addresses) != 1 {
+			continue
+		}
+		subnet := p.ExternalIDs[ExternalIDSubnetID]
+		gw, ok := subnetGateway(routerPorts[subnet], lrps)
+		mac, ip, found := strings.Cut(p.Addresses[0], " ")
+		addr, err := netip.ParseAddr(ip)
+		if !ok || !found || err != nil {
+			slog.WarnContext(ctx, "NLB probe port skipped: no subnet gateway or address", "port", p.Name, "subnet", subnet)
+			continue
+		}
+		out = append(out, NLBProbePort{
+			Name: p.Name, LoadBalancerID: p.ExternalIDs[ExternalIDNLBID], SubnetID: subnet, MAC: mac,
+			Addr: netip.PrefixFrom(addr, gw.Bits()), Gateway: gw.Addr(),
+		})
+	}
+	slices.SortFunc(out, func(a, b NLBProbePort) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
+}
+
+// subnetGateway returns the IPv4 network of the router port that the subnet
+// router port peers with.
+func subnetGateway(lsp *nbdb.LogicalSwitchPort, lrps []nbdb.LogicalRouterPort) (netip.Prefix, bool) {
+	if lsp == nil {
+		return netip.Prefix{}, false
+	}
+	name := lsp.Options["router-port"]
+	for i := range lrps {
+		if lrps[i].Name != name {
+			continue
+		}
+		for _, n := range lrps[i].Networks {
+			if pfx, err := netip.ParsePrefix(n); err == nil && pfx.Addr().Is4() {
+				return pfx, true
+			}
+		}
+	}
+	return netip.Prefix{}, false
 }

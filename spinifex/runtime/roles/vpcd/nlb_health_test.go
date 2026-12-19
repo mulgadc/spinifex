@@ -338,7 +338,7 @@ func TestNLBHealth_LeaseLossStopsTheWrite(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 	// The pass gate fails now, so call the realizer step directly.
 	for range 3 {
-		_, _ = h.runner.realize(t.Context(), "vpc-a", []networkv1.NLBIntent{healthIntent("nlb-h1", 1)})
+		_, _, _ = h.runner.realize(t.Context(), "vpc-a", []networkv1.NLBIntent{healthIntent("nlb-h1", 1)})
 	}
 	_, _, ok := h.readHealth(t, "nlb-h1")
 	assert.False(t, ok, "no health record without a confirmed lease")

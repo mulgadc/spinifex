@@ -315,6 +315,31 @@ func TestADR0020S9_PendingFlushIsDroppedAtTheBound(t *testing.T) {
 	assert.Equal(t, []slog.Level{slog.LevelWarn}, levels())
 }
 
+// Verifies: ADR-0020:S9
+// An applied generation recorded without nb_cfg never releases the flush; it
+// stays pending and is dropped at the bound with a warning.
+func TestADR0020S9_AppliedGenerationWithoutNBCfgHoldsTheFlushToTheBound(t *testing.T) {
+	e, w := newFlushDrain(t, "0", true)
+	ctx := context.Background()
+	e.rec.pass(ctx)
+	e.deregister(t, "10.0.1.5")
+	e.rec.pass(ctx)
+	pend := e.pendingFlushes(t)
+	require.Len(t, pend, 1)
+	e.putAppliedFor(t, "lb1", "vpc-1", pend[0].Generation, 0)
+	levels := captureBoundLogs(t)
+
+	e.now = drainEpoch.Add(nlbFlushBound - time.Second)
+	e.rec.pass(ctx)
+	assert.Empty(t, w.take(t))
+	assert.Len(t, e.pendingFlushes(t), 1)
+	e.now = drainEpoch.Add(nlbFlushBound)
+	e.rec.pass(ctx)
+	assert.Empty(t, w.take(t))
+	assert.Empty(t, e.pendingFlushes(t))
+	assert.Equal(t, []slog.Level{slog.LevelWarn}, levels())
+}
+
 // --- unhealthy targets ---
 
 func statusFlushEnv(t *testing.T, targets ...Target) (*intentEnv, *flushWatch) {

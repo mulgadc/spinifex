@@ -447,6 +447,7 @@ type appliedEntry struct {
 
 // record stores the applied records that differ from the stored ones. One
 // increment of nb_cfg, made after the rows are committed, serves all of them.
+// A failed increment records nb_cfg 0, which activates but never flushes.
 func (r *nlbRunner) record(ctx context.Context, entries []appliedEntry) error {
 	if len(entries) == 0 {
 		return nil
@@ -478,7 +479,10 @@ func (r *nlbRunner) record(ctx context.Context, entries []appliedEntry) error {
 	}
 	nbCfg, err := r.ovn.IncrementNBCfg(ctx)
 	if err != nil {
-		return errors.Join(append(errs, fmt.Errorf("increment nb_cfg: %w", err))...)
+		nbCfg = 0
+		for _, e := range pending {
+			slog.WarnContext(ctx, "vpcd NLB: nb_cfg increment failed, applied generation recorded without nb_cfg", "lbId", e.id, "generation", e.generation, "err", err)
+		}
 	}
 	for _, e := range pending {
 		if err := r.confirm(ctx); err != nil {

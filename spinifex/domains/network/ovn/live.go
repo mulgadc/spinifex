@@ -1974,24 +1974,12 @@ func uuidSet(uuids []string) map[string]struct{} {
 // IncrementNBCfg adds one to NB_Global nb_cfg and returns the new value. The
 // add and the read share one transaction, so the value is the one this call set.
 func (c *LiveClient) IncrementNBCfg(ctx context.Context) (int64, error) {
-	all := []ovsdb.Condition{}
-	ops := []ovsdb.Operation{
-		{
-			Op:        ovsdb.OperationMutate,
-			Table:     "NB_Global",
-			Where:     all,
-			Mutations: []ovsdb.Mutation{{Column: "nb_cfg", Mutator: ovsdb.MutateOperationAdd, Value: 1}},
-		},
-		{
-			Op:      ovsdb.OperationSelect,
-			Table:   "NB_Global",
-			Where:   all,
-			Columns: []string{"nb_cfg"},
-		},
-	}
+	ops := nbCfgOps(c.nbGlobalWhere(ctx))
 	results, err := c.client.Transact(ctx, ops...)
 	if err == nil {
-		_, err = ovsdb.CheckOperationResults(results, ops)
+		var opErrs []ovsdb.OperationError
+		opErrs, err = ovsdb.CheckOperationResults(results, ops)
+		err = withOperationErrors(err, opErrs)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("increment nb_cfg: %w", err)
@@ -2015,4 +2003,51 @@ func (c *LiveClient) IncrementNBCfg(ctx context.Context) (int64, error) {
 	default:
 		return 0, fmt.Errorf("increment nb_cfg: unexpected value type %T", v)
 	}
+}
+
+// nbGlobalWhere selects the one NB_Global row by its cached UUID, or every row
+// when the cache has none yet. A mutate needs a where clause on the wire.
+func (c *LiveClient) nbGlobalWhere(ctx context.Context) []ovsdb.Condition {
+	var rows []nbdb.NBGlobal
+	if err := c.client.List(ctx, &rows); err == nil && len(rows) == 1 {
+		return []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: ovsdb.UUID{GoUUID: rows[0].UUID}}}
+	}
+	return allNBGlobalRows
+}
+
+// allNBGlobalRows matches every row: no row has the all-zero UUID.
+var allNBGlobalRows = []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionNotEqual, Value: ovsdb.UUID{GoUUID: "00000000-0000-0000-0000-000000000000"}}}
+
+// nbCfgOps adds one to nb_cfg of the rows that where selects, then reads it.
+func nbCfgOps(where []ovsdb.Condition) []ovsdb.Operation {
+	return []ovsdb.Operation{
+		{
+			Op:        ovsdb.OperationMutate,
+			Table:     nbdb.NBGlobalTable,
+			Where:     where,
+			Mutations: []ovsdb.Mutation{{Column: "nb_cfg", Mutator: ovsdb.MutateOperationAdd, Value: 1}},
+		},
+		{
+			Op:      ovsdb.OperationSelect,
+			Table:   nbdb.NBGlobalTable,
+			Where:   where,
+			Columns: []string{"nb_cfg"},
+		},
+	}
+}
+
+// withOperationErrors adds the reason of each failed operation to err.
+func withOperationErrors(err error, opErrs []ovsdb.OperationError) error {
+	if err == nil || len(opErrs) == 0 {
+		return err
+	}
+	errs := []error{err}
+	for _, oe := range opErrs {
+		if op := oe.Operation(); op != nil {
+			errs = append(errs, fmt.Errorf("%s on %s: %w", op.Op, op.Table, oe))
+			continue
+		}
+		errs = append(errs, oe)
+	}
+	return errors.Join(errs...)
 }

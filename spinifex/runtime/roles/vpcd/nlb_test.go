@@ -29,6 +29,18 @@ type countingOVN struct {
 	lag     int
 	// stale makes the absence read-back answer "still present".
 	stale bool
+	// nbCfgErr makes the nb_cfg increment fail.
+	nbCfgErr error
+}
+
+func (c *countingOVN) IncrementNBCfg(ctx context.Context) (int64, error) {
+	c.mu.Lock()
+	err := c.nbCfgErr
+	c.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return c.nlbOVN.IncrementNBCfg(ctx)
 }
 
 func (c *countingOVN) ApplyNLBIntents(ctx context.Context, vpcID string, in []networkv1.NLBIntent) (ovn.NLBApplyResult, error) {
@@ -542,6 +554,25 @@ func TestNLBPass_LostLeaseDoesNotIncrementNBCfg(t *testing.T) {
 	assert.Equal(t, 1, ovntest.NBCfg(t, e.nb))
 	a, _ := e.appliedRecord(t, "nlb-a1")
 	assert.Equal(t, int64(1), a.NbCfg)
+}
+
+// A failed nb_cfg increment still records the applied generation, with nb_cfg
+// 0, so the load balancer can become active; the failure is logged per load balancer.
+func TestNLBPass_FailedNBCfgIncrementRecordsTheGenerationWithoutNBCfg(t *testing.T) {
+	e := newNLBEnv(t)
+	logs := captureLogs(t)
+	e.count.nbCfgErr = errors.New("1 ovsdb operations failed")
+	kv := e.createIntentBucket(t)
+	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
+	e.passUntilApplied(t, "nlb-a1", 1)
+
+	a, _ := e.appliedRecord(t, "nlb-a1")
+	assert.Zero(t, a.NbCfg)
+	assert.Zero(t, ovntest.NBCfg(t, e.nb))
+	out := logs()
+	assert.Contains(t, out, "nb_cfg increment failed")
+	assert.Contains(t, out, "lbId=nlb-a1")
+	assert.Contains(t, out, "1 ovsdb operations failed")
 }
 
 // The absence record of a deleting intent carries the nb_cfg value as well.

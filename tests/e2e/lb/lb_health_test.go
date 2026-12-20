@@ -47,7 +47,9 @@ func runNLBUnhealthyTargetsSuite(t *testing.T, c *harness.AWSClient, f *sharedFi
 		sgIDs = []string{nlbGroup(t, c, &ovnVPC{f: f}, "lb-e2e-nlb-health-sg", clientIP+"/32", tcpPort)}
 	}
 	lb, _ := createActiveLB(t, c, f, "lb-e2e-nlb-health", "network", "internal", "TCP", tcpPort, tgArn, label, sgIDs)
-	captureLBConsoleOnFailure(t, c, "net", lb)
+	if !nlbOnOVN() {
+		captureLBConsoleOnFailure(t, c, "net", lb)
+	}
 	harness.WaitForTargetsHealthy(t, c, tgArn, 2, label, 2*time.Minute)
 
 	var lbIP string

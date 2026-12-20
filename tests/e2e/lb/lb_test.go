@@ -41,6 +41,9 @@ const (
 	triggerPort  = 9090
 	healthPort   = 8081
 	probesPerRun = 20
+
+	// sgDependencyBound covers the asynchronous delete of a load balancer.
+	sgDependencyBound = 2 * time.Minute
 )
 
 // LB kind: ALB or NLB. Used to parameterise the per-suite path.
@@ -753,12 +756,23 @@ func createScenarioSG(t *testing.T, c *harness.AWSClient, f *sharedFixture, name
 // deleteSecurityGroup best-effort deletes a scenario SG created by
 // createScenarioSG. Registered via t.Cleanup after the LB's own teardown
 // (LIFO order means the LB, and the ENI referencing this SG, is gone first).
+// deleteSecurityGroup retries while a load balancer that is still being
+// deleted holds the group, as AWS answers DependencyViolation until then.
 func deleteSecurityGroup(t *testing.T, c *harness.AWSClient, sgID string) {
 	if sgID == "" {
 		return
 	}
-	if _, err := c.EC2.DeleteSecurityGroup(&ec2.DeleteSecurityGroupInput{GroupId: aws.String(sgID)}); err != nil {
-		t.Logf("delete security group %s: %v", sgID, err)
+	deadline := time.Now().Add(sgDependencyBound)
+	for {
+		_, err := c.EC2.DeleteSecurityGroup(&ec2.DeleteSecurityGroupInput{GroupId: aws.String(sgID)})
+		var aerr awserr.Error
+		if err == nil || !errors.As(err, &aerr) || aerr.Code() != "DependencyViolation" || time.Now().After(deadline) {
+			if err != nil {
+				t.Logf("delete security group %s: %v", sgID, err)
+			}
+			return
+		}
+		time.Sleep(5 * time.Second)
 	}
 }
 

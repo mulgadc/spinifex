@@ -235,15 +235,19 @@ func casConflict(err error) bool {
 	return errors.Is(err, jetstream.ErrKeyExists) || errors.Is(err, jetstream.ErrKeyRevisionMismatch)
 }
 
-// resolveTarget checks that v names a published version of rec and returns
-// it in decimal. A version below the head must have a readable archive.
+// resolveTarget checks that v is $LATEST or names a published version of
+// rec, and returns it with a version in decimal. A version below the head
+// must have a readable archive.
 func resolveTarget(ctx context.Context, hkv jetstream.KeyValue, rec Record, accountID, v string) (string, error) {
 	if !ValidAliasVersion(v) {
 		return "", incompleteAlias()
 	}
+	if v == LatestVersion {
+		return LatestVersion, nil
+	}
 	if strings.HasPrefix(v, LatestVersion) {
 		return "", awserrors.Errorf(awserrors.ErrorInvalidParameterValueException,
-			"An alias must name a published version; %s is not supported", v)
+			"An alias must name $LATEST or a published version; %s is not supported", v)
 	}
 	missing := awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "Function not found: %s:%s",
 		functionARN(accountID, rec.Region, rec.FunctionName), v)
@@ -342,8 +346,8 @@ func validAliasTarget(region, functionName, name, accountID string) error {
 	return nil
 }
 
-// CreateAlias adds an alias to a published version of the function that
-// FunctionName binds.
+// CreateAlias adds an alias to $LATEST or a published version of the
+// function that FunctionName binds.
 func (s *MetaService) CreateAlias(ctx context.Context, req *CreateAliasRequest, accountID string) (*Alias, error) {
 	if err := validAliasTarget(req.Region, req.FunctionName, req.Name, accountID); err != nil {
 		return nil, err

@@ -166,10 +166,8 @@ func TestAlias_TargetMustBeAPublishedVersionOfTheFunctionID(t *testing.T) {
 		testutil.RequireAWSCode(t, err, awserrors.ErrorResourceNotFoundException)
 		assert.Equal(t, "Function not found: "+helloFunctionARN+":"+v, messageOf(err))
 	}
-	for _, v := range []string{LatestVersion, "$LATEST.PUBLISHED"} {
-		_, err := createAlias(svc, t, "live", v, "")
-		testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
-	}
+	_, err = createAlias(svc, t, "live", "$LATEST.PUBLISHED", "")
+	testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
 	_, _, ok := storedAliases(t, svc, "f2")
 	assert.False(t, ok, "a refused target writes nothing")
 
@@ -177,8 +175,57 @@ func TestAlias_TargetMustBeAPublishedVersionOfTheFunctionID(t *testing.T) {
 	assert.Equal(t, "3", mustAlias(t, svc, "head", "3").Target)
 	_, err = updateAlias(svc, t, "head", ptr("1"), nil, "")
 	testutil.RequireAWSCode(t, err, awserrors.ErrorResourceNotFoundException)
-	_, err = updateAlias(svc, t, "head", ptr(LatestVersion), nil, "")
+	_, err = updateAlias(svc, t, "head", ptr("$LATEST.PUBLISHED"), nil, "")
 	testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
+}
+
+// An alias can target $LATEST with or without published versions, and a
+// function with no published version keeps it. $LATEST.PUBLISHED stays
+// refused.
+func TestAlias_LatestTargetNeedsNoPublishedVersion(t *testing.T) {
+	t.Parallel()
+	svc, _ := newVersionService(t)
+	got := mustServe(t, svc)
+	require.Nil(t, got.Record.Published)
+	edge := mustAlias(t, svc, "edge", LatestVersion)
+	assert.Equal(t, LatestVersion, edge.Target)
+	reconfigure(t, svc, got, func(c *Configuration) { c.Timeout = 30 })
+	kept, err := getAlias(svc, t, "edge")
+	require.NoError(t, err)
+	assert.Equal(t, *edge, *kept, "a $LATEST change keeps the alias")
+	set, _, _ := storedAliases(t, svc, "f1")
+	assert.Equal(t, []Alias{*edge}, set.Aliases)
+
+	_, err = updateAlias(svc, t, "edge", ptr("1"), nil, "")
+	testutil.RequireAWSCode(t, err, awserrors.ErrorResourceNotFoundException)
+	moved, err := updateAlias(svc, t, "edge", ptr(LatestVersion), ptr("still latest"), "")
+	require.NoError(t, err)
+	assert.Equal(t, LatestVersion, moved.Target)
+
+	mustPublish(t, svc, publishReq(mustGet(t, svc, "hello")))
+	live := mustAlias(t, svc, "live", "1")
+	toLatest, err := updateAlias(svc, t, "live", ptr(LatestVersion), nil, "")
+	require.NoError(t, err)
+	assert.Equal(t, LatestVersion, toLatest.Target)
+	back, err := updateAlias(svc, t, "live", ptr("1"), nil, "")
+	require.NoError(t, err)
+	assert.Equal(t, "1", back.Target)
+	assert.NotEqual(t, live.RevisionID, back.RevisionID)
+	second := mustAlias(t, svc, "second", LatestVersion)
+	assert.Equal(t, LatestVersion, second.Target, "a function with published versions also accepts $LATEST")
+
+	page, err := listAliases(svc, t, ListAliasesRequest{FunctionVersion: LatestVersion})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"edge", "second"}, aliasNames(page.Aliases))
+
+	before, _, _ := storedAliases(t, svc, "f1")
+	_, err = createAlias(svc, t, "next", "$LATEST.PUBLISHED", "")
+	testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
+	assert.Equal(t, "An alias must name $LATEST or a published version; $LATEST.PUBLISHED is not supported", messageOf(err))
+	_, err = updateAlias(svc, t, "edge", ptr("$LATEST.PUBLISHED"), nil, "")
+	testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
+	after, _, _ := storedAliases(t, svc, "f1")
+	assert.Equal(t, before, after, "a refused target writes nothing")
 }
 
 func TestAlias_InRangeTargetNeedsItsArchive(t *testing.T) {

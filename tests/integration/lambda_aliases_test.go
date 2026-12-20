@@ -37,8 +37,8 @@ func sendRaw(req *request.Request) (int, error) {
 	return req.HTTPResponse.StatusCode, err
 }
 
-// A signed CreateAlias to a published version answers 201 with the alias,
-// as AWS does.
+// A signed CreateAlias to a published version or to $LATEST answers 201
+// with the alias, as AWS does.
 func TestLambdaAliases_SignedCreate(t *testing.T) {
 	h := startVersionsHarness(t)
 	created := h.create(t, "alias-fn")
@@ -63,6 +63,16 @@ func TestLambdaAliases_SignedCreate(t *testing.T) {
 	assert.Equal(t, "live", aws.StringValue(out.Name))
 	assert.Equal(t, "1", aws.StringValue(out.FunctionVersion))
 	assert.NotEmpty(t, aws.StringValue(out.RevisionId))
+
+	// CreateAlias.toLatest
+	edge, status, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("edge"),
+		FunctionVersion: aws.String("$LATEST")})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusCreated, status)
+	requireAlias(t, edge, aws.StringValue(created.FunctionArn), "edge", "$LATEST", "")
+	kept, _, err := h.getAlias("alias-fn", "edge")
+	require.NoError(t, err)
+	assert.Equal(t, edge, kept)
 }
 
 // aliasFixture is a function with versions 1 and 2 published.
@@ -113,7 +123,7 @@ func requireAlias(t *testing.T, out *lambda.AliasConfiguration, fnARN, name, ver
 }
 
 // Each captured create, get, update and delete case of scen_i, except the
-// weighted ones, through the signed gateway.
+// weighted ones and toLatest, through the signed gateway.
 func TestLambdaAliases_SignedCapturedCases(t *testing.T) {
 	h := startVersionsHarness(t)
 	fnARN := aliasFixture(t, h, "alias-fn")
@@ -196,6 +206,8 @@ func TestLambdaAliases_SignedCapturedCases(t *testing.T) {
 	update(&lambda.UpdateAliasInput{Description: aws.String("desc only")}, "2", "desc only")
 	update(&lambda.UpdateAliasInput{RoutingConfig: &lambda.AliasRoutingConfiguration{AdditionalVersionWeights: map[string]*float64{}}}, "2", "desc only")
 	back := update(&lambda.UpdateAliasInput{FunctionVersion: aws.String("1")}, "1", "desc only")
+	update(&lambda.UpdateAliasInput{FunctionVersion: aws.String("$LATEST")}, "$LATEST", "desc only")
+	back = update(&lambda.UpdateAliasInput{FunctionVersion: aws.String("1")}, "1", "desc only")
 
 	// UpdateAlias.revisionMismatch, .notFound and .versionMissing
 	_, status, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"),
@@ -227,7 +239,7 @@ func TestLambdaAliases_SignedCapturedCases(t *testing.T) {
 }
 
 // Requests this build refuses on purpose: weighted routing, a qualified
-// FunctionName and a $LATEST target.
+// FunctionName and a $LATEST.PUBLISHED target.
 func TestLambdaAliases_SignedRefusals(t *testing.T) {
 	h := startVersionsHarness(t)
 	fnARN := aliasFixture(t, h, "alias-fn")
@@ -245,13 +257,11 @@ func TestLambdaAliases_SignedRefusals(t *testing.T) {
 	_, _, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), RoutingConfig: weights})
 	requireLambdaError(t, err, "InvalidParameterValueException", weighted)
 
-	for _, v := range []string{"$LATEST", "$LATEST.PUBLISHED"} {
-		_, status, err = h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("edge"), FunctionVersion: aws.String(v)})
-		requireLambdaError(t, err, "InvalidParameterValueException", "An alias must name a published version; "+v+" is not supported")
-		assert.Equal(t, http.StatusBadRequest, status)
-		_, _, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), FunctionVersion: aws.String(v)})
-		requireLambdaError(t, err, "InvalidParameterValueException", "")
-	}
+	_, status, err = h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("edge"), FunctionVersion: aws.String("$LATEST.PUBLISHED")})
+	requireLambdaError(t, err, "InvalidParameterValueException", "An alias must name $LATEST or a published version; $LATEST.PUBLISHED is not supported")
+	assert.Equal(t, http.StatusBadRequest, status)
+	_, _, err = h.updateAlias(&lambda.UpdateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"), FunctionVersion: aws.String("$LATEST.PUBLISHED")})
+	requireLambdaError(t, err, "InvalidParameterValueException", "")
 
 	for _, qualified := range []string{"alias-fn:1", "alias-fn:live", fnARN + ":live"} {
 		_, _, err = h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String(qualified), Name: aws.String("edge"), FunctionVersion: aws.String("1")})
@@ -381,12 +391,14 @@ func aliasNames(out *lambda.ListAliasesOutput) []string {
 }
 
 // The captured ListAliases cases on an unweighted fixture: the weighted
-// canary and the $LATEST edge of the capture are left out.
+// canary of the capture is left out.
 func TestLambdaAliases_SignedListCapturedCases(t *testing.T) {
 	h := startVersionsHarness(t)
 	fnARN := aliasFixture(t, h, "alias-fn")
 	absentARN := strings.TrimSuffix(fnARN, "alias-fn") + "absent-fn"
 	beta, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("beta"), FunctionVersion: aws.String("2")})
+	require.NoError(t, err)
+	edge, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("edge"), FunctionVersion: aws.String("$LATEST")})
 	require.NoError(t, err)
 	live, _, err := h.createAlias(&lambda.CreateAliasInput{FunctionName: aws.String("alias-fn"), Name: aws.String("live"),
 		FunctionVersion: aws.String("1"), Description: aws.String("desc only")})
@@ -396,7 +408,7 @@ func TestLambdaAliases_SignedListCapturedCases(t *testing.T) {
 	out, raw, status, err := h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn")})
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, status)
-	assert.Equal(t, []*lambda.AliasConfiguration{beta, live}, out.Aliases)
+	assert.Equal(t, []*lambda.AliasConfiguration{beta, edge, live}, out.Aliases)
 	assert.Nil(t, out.NextMarker)
 	assert.NotContains(t, raw, "NextMarker")
 
@@ -410,6 +422,9 @@ func TestLambdaAliases_SignedListCapturedCases(t *testing.T) {
 	out, _, _, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), FunctionVersion: aws.String("1")})
 	require.NoError(t, err)
 	assert.Equal(t, []*lambda.AliasConfiguration{live}, out.Aliases)
+	out, _, _, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), FunctionVersion: aws.String("$LATEST")})
+	require.NoError(t, err)
+	assert.Equal(t, []*lambda.AliasConfiguration{edge}, out.Aliases, "the filter matches the $LATEST target")
 	out, raw, _, err = h.listAliases(&lambda.ListAliasesInput{FunctionName: aws.String("alias-fn"), FunctionVersion: aws.String("99")})
 	require.NoError(t, err)
 	assert.Empty(t, out.Aliases)

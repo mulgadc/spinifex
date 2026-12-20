@@ -2,6 +2,7 @@ package vpcd
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -76,6 +77,15 @@ func TestCheckTarget_HTTPPassesOnlyOnAMatchedCodeAtThePath(t *testing.T) {
 
 func TestCheckTarget_HTTPSDoesNotVerifyTheCertificate(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer srv.Close()
+	d := &plainDial{}
+	require.NoError(t, checkTarget(t.Context(), d.dial, serverTarget(t, srv, "HTTPS", "/", "200")))
+}
+
+func TestCheckTarget_HTTPSAcceptsATLS12OnlyTarget(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+	srv.StartTLS()
 	defer srv.Close()
 	d := &plainDial{}
 	require.NoError(t, checkTarget(t.Context(), d.dial, serverTarget(t, srv, "HTTPS", "/", "200")))

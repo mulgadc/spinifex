@@ -16,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/spinifex/domains/elbv2/healthrule"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/host"
@@ -309,9 +308,9 @@ func checkTarget(ctx context.Context, dial proberDialer, t proberTarget) error {
 	}
 	if strings.EqualFold(t.check.Protocol, "HTTPS") {
 		scheme = "https"
+		// A target is customer code: accept TLS 1.2, as AWS health checks do.
 		tr.TLSClientConfig = &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			CurvePreferences:   tlsconfig.Curves,
+			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: true, //nolint:gosec // AWS health checks do not verify target certificates.
 		}
 	}

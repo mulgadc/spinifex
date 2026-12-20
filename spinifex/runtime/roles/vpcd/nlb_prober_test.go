@@ -173,6 +173,24 @@ func TestNLBProber_FollowsTheELBv2ThresholdRule(t *testing.T) {
 	assert.Equal(t, 3, *changes)
 }
 
+// A probe that gets no answer within the timeout, as when the NLB group
+// blocks the egress, is a failed check: the target becomes unhealthy, never unknown.
+func TestNLBProber_UnansweredProbeIsAFailedCheck(t *testing.T) {
+	p, now, _ := scriptedProber(t)
+	p.dial = func(ctx context.Context, _ string, _ netip.Addr, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	tgt := tcpTarget("10.0.1.5", 3, 2)
+	tgt.check.TimeoutSeconds = 1
+	p.set([]proberTarget{tgt})
+
+	step(t, p, now)
+	assert.Equal(t, networkv1.NLBTargetUnknown, p.status(tgt.key), "one failure is below the threshold")
+	step(t, p, now)
+	assert.Equal(t, networkv1.NLBTargetOffline, p.status(tgt.key))
+}
+
 func TestNLBProber_ChecksOnlyWhenDue(t *testing.T) {
 	p, now, _ := scriptedProber(t, true)
 	p.set([]proberTarget{tcpTarget("10.0.1.5", 3, 2)})

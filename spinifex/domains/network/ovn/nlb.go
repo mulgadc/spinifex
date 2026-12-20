@@ -489,10 +489,10 @@ func buildNLBRows(vpcID string, intents []networkv1.NLBIntent, ports nlbPortInde
 				row := want[name]
 				if row == nil {
 					row = &nlbRow{
-						name:     name,
-						lbID:     in.LoadBalancerID,
-						protocol: l.Protocol,
-						vips:     make(map[string]string),
+						name:       name,
+						lbID:       in.LoadBalancerID,
+						protocol:   l.Protocol,
+						vips:       make(map[string]string),
 						externalID: nlbExternalIDs(in, vpcID),
 					}
 					if sticky {

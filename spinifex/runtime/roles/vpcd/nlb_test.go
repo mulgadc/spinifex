@@ -66,7 +66,7 @@ func (c *countingOVN) count(vpcID string) int {
 }
 
 type nlbEnv struct {
-	nb  *ovntest.NB
+	nb     *ovntest.NB
 	cli    *ovn.LiveClient
 	count  *countingOVN
 	js     jetstream.JetStream

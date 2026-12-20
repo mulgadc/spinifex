@@ -61,7 +61,7 @@ func (c *LiveClient) nlbPortIndex(ctx context.Context, vpcID string, switches []
 				continue
 			}
 			for _, addr := range p.Addresses {
-				for _, f := range strings.Fields(addr) {
+				for f := range strings.FieldsSeq(addr) {
 					ip, err := netip.ParseAddr(f)
 					if err != nil || !ip.Is4() {
 						continue

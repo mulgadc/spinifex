@@ -22,6 +22,7 @@ import (
 
 type healthEnv struct {
 	*nlbEnv
+
 	sbEndpoint string
 	sbc        *ovn.SBClient
 	raw        client.Client

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -116,7 +117,7 @@ func TestEnsureNLBProbePort_PlugsThePortIntoItsOwnVRF(t *testing.T) {
 	want, err := pickNLBProbeTable(p.Port, nil)
 	require.NoError(t, err)
 	assert.Equal(t, NLBProbeDevice{Port: p.Port, LoadBalancerID: "lb1", Iface: iface, VRF: vrf, Table: want}, dev)
-	tbl := fmt.Sprint(want)
+	tbl := strconv.FormatUint(uint64(want), 10)
 	assert.Equal(t, []string{
 		"ip link add " + vrf + " type vrf table " + tbl,
 		"ip link set dev " + vrf + " up",
@@ -140,8 +141,8 @@ func TestEnsureNLBProbePort_StepsPastTablesInUse(t *testing.T) {
 	p := testProbePort()
 	first, err := pickNLBProbeTable(p.Port, nil)
 	require.NoError(t, err)
-	h.routes = append(h.routes, fmt.Sprint(first))
-	h.rules = append(h.rules, fmt.Sprint(first+1))
+	h.routes = append(h.routes, strconv.FormatUint(uint64(first), 10))
+	h.rules = append(h.rules, strconv.FormatUint(uint64(first+1), 10))
 	h.vrfs["vrf-other"] = first + 2
 
 	dev, err := EnsureNLBProbePort(t.Context(), h, "br-int", p)

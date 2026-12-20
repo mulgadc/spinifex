@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"

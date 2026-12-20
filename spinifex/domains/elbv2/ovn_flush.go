@@ -128,8 +128,9 @@ func (r *nlbIntentReconciler) deleteFlushPending(ctx context.Context, key string
 }
 
 type storedFlushPending struct {
-	key string
 	nlbFlushPending
+
+	key string
 }
 
 // listFlushPendings reads the pending flushes whose key starts with prefix,

@@ -123,10 +123,10 @@ type NLBBackend struct {
 // NLBHealthCheck holds the health check settings of the target group. Port is
 // a port number or "traffic-port".
 type NLBHealthCheck struct {
-	Enabled            bool   `json:"enabled"`
-	Protocol           string `json:"protocol"`
-	Port               string `json:"port"`
-	Path               string `json:"path,omitempty"`
+	Enabled  bool   `json:"enabled"`
+	Protocol string `json:"protocol"`
+	Port     string `json:"port"`
+	Path     string `json:"path,omitempty"`
 	// Matcher is the HTTP success code list of an HTTP or HTTPS check.
 	Matcher            string `json:"matcher,omitempty"`
 	IntervalSeconds    int    `json:"interval_seconds"`

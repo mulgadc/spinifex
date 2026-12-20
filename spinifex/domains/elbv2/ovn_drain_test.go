@@ -15,6 +15,7 @@ var drainEpoch = time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
 
 type drainEnv struct {
 	*intentEnv
+
 	now time.Time
 }
 

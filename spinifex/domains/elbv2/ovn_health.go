@@ -387,7 +387,7 @@ func targetHealthKey(tg *TargetGroupRecord, t Target, ip netip.Addr) nlbHealthKe
 	return nlbHealthKey{tg: tg.TargetGroupID, ip: ip.String(), port: port}
 }
 
-// readNLBHealth returns the status of each natively checked target of the load
+// readNLBHealth returns the status of each checked target of the load
 // balancer, with the time it was first seen. A missing, undecodable or foreign
 // record gives an empty map: no status is known.
 func (r *nlbIntentReconciler) readNLBHealth(ctx context.Context, lb *LoadBalancerRecord) map[nlbHealthKey]networkv1.NLBTargetStatus {
@@ -421,11 +421,11 @@ func (r *nlbIntentReconciler) readNLBHealth(ctx context.Context, lb *LoadBalance
 	return out
 }
 
-// applyNLBStatus returns the change that sets the state of each natively
-// checked target from its status. An unknown status, a status seen before the
-// target was registered, and a missing status keep the stored state. A
-// draining target is never changed.
-func applyNLBStatus(native map[nlbHealthKey]bool, status map[nlbHealthKey]networkv1.NLBTargetStatus) func(*TargetGroupRecord) (bool, error) {
+// applyNLBStatus returns the change that sets the state of each checked
+// target from its status. An unknown status, a status seen before the target
+// was registered, and a missing status keep the stored state. A draining
+// target is never changed.
+func applyNLBStatus(checked map[nlbHealthKey]bool, status map[nlbHealthKey]networkv1.NLBTargetStatus) func(*TargetGroupRecord) (bool, error) {
 	return func(rec *TargetGroupRecord) (bool, error) {
 		changed := false
 		for i := range rec.Targets {
@@ -435,7 +435,7 @@ func applyNLBStatus(native map[nlbHealthKey]bool, status map[nlbHealthKey]networ
 				continue
 			}
 			key := targetHealthKey(rec, *t, ip)
-			if !native[key] {
+			if !checked[key] {
 				continue
 			}
 			s, ok := status[key]
@@ -461,30 +461,28 @@ func applyNLBStatus(native map[nlbHealthKey]bool, status map[nlbHealthKey]networ
 	}
 }
 
-// applyTargetHealth writes the OVN status of the natively checked targets onto
-// the target groups of the load balancer, and replaces the records in tgs with
-// the stored result. It returns true when a state changed.
+// applyTargetHealth writes the recorded status of the targets, from the OVN
+// monitor or the vpcd prober, onto the target groups of the load balancer, and
+// replaces the records in tgs with the stored result. It returns true when a
+// state changed.
 func (r *nlbIntentReconciler) applyTargetHealth(ctx context.Context, lb *LoadBalancerRecord, targets []networkv1.NLBHealthTarget, tgs map[string]*TargetGroupRecord) (bool, error) {
 	status := r.readNLBHealth(ctx, lb)
 	if len(status) == 0 {
 		return false, nil
 	}
-	native := map[string]map[nlbHealthKey]bool{}
+	checked := map[string]map[nlbHealthKey]bool{}
 	for _, ht := range targets {
-		if ht.Prober {
-			continue
+		if checked[ht.TargetGroupID] == nil {
+			checked[ht.TargetGroupID] = map[nlbHealthKey]bool{}
 		}
-		if native[ht.TargetGroupID] == nil {
-			native[ht.TargetGroupID] = map[nlbHealthKey]bool{}
-		}
-		native[ht.TargetGroupID][nlbHealthKey{tg: ht.TargetGroupID, ip: ht.IP, port: ht.Port}] = true
+		checked[ht.TargetGroupID][nlbHealthKey{tg: ht.TargetGroupID, ip: ht.IP, port: ht.Port}] = true
 	}
 	wrote := false
 	for arn, tg := range tgs {
-		if tg == nil || len(native[tg.TargetGroupID]) == 0 {
+		if tg == nil || len(checked[tg.TargetGroupID]) == 0 {
 			continue
 		}
-		mutate := applyNLBStatus(native[tg.TargetGroupID], status)
+		mutate := applyNLBStatus(checked[tg.TargetGroupID], status)
 		probe := *tg
 		probe.Targets = slices.Clone(tg.Targets)
 		if changed, _ := mutate(&probe); !changed {

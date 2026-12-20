@@ -176,12 +176,6 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 	}
 
 	out.HealthTargets = compileHealthTargets(lb, healthCandidates(listeners, tgs, subnets), health)
-	proberTargets := map[nlbHealthKey]bool{}
-	for _, ht := range out.HealthTargets {
-		if ht.Prober {
-			proberTargets[nlbHealthKey{tg: ht.TargetGroupID, ip: ht.IP, port: ht.Port}] = true
-		}
-	}
 	azs := slices.Clone(lb.AvailZones)
 	slices.SortFunc(azs, func(a, b AvailZoneInfo) int { return cmp.Compare(a.SubnetId, b.SubnetId) })
 	for _, az := range azs {
@@ -212,10 +206,9 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 				if port == 0 {
 					port = tg.Port
 				}
-				prober := proberTargets[targetHealthKey(tg, t, ip)]
-				healthy := t.HealthState == TargetHealthHealthy && !prober
+				healthy := t.HealthState == TargetHealthHealthy
 				failOpen = failOpen && !healthy
-				cands = append(cands, candidate{ip: ip, port: port, eligible: healthy || prober})
+				cands = append(cands, candidate{ip: ip, port: port, eligible: healthy})
 			}
 			// The targets this zone serves fail open when none is healthy.
 			backends := []networkv1.NLBBackend{}

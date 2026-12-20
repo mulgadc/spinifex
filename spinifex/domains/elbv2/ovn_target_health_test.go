@@ -230,24 +230,29 @@ func TestNLBTargetHealth_GenerationFollowsTheEligibleSetOnly(t *testing.T) {
 	assert.Equal(t, []string{"10.0.1.5", "10.0.1.7"}, e.backends(t, 443))
 }
 
-func TestNLBTargetHealth_ProberTargetKeepsItsStateAndStaysServed(t *testing.T) {
-	e := newStatusEnv(t, initialTarget("10.0.1.5"), initialTarget("10.0.1.6"))
+// Verifies: ADR-0020:S9
+// The prober status of an HTTP-checked target sets what DescribeTargetHealth
+// reports, and an unhealthy target leaves the serving rows.
+func TestADR0020S9_ProberStatusDrivesDescribeTargetHealth(t *testing.T) {
+	e := newStatusEnv(t, initialTarget("10.0.1.5"), initialTarget("10.0.1.6"), initialTarget("10.0.1.7"))
 	ctx := context.Background()
 	_, err := e.svc.store.UpdateTargetGroup(ctx, "tg1", func(tg *TargetGroupRecord) (bool, error) {
 		tg.HealthCheck.Protocol = ProtocolHTTP
 		return true, nil
 	})
 	require.NoError(t, err)
-	e.putStatus(t, statusEpoch, map[string]string{"10.0.1.5": networkv1.NLBTargetOffline, "10.0.1.6": networkv1.NLBTargetOnline})
+	e.putStatus(t, statusEpoch, map[string]string{
+		"10.0.1.5": networkv1.NLBTargetOffline, "10.0.1.6": networkv1.NLBTargetOnline, "10.0.1.7": networkv1.NLBTargetUnknown,
+	})
 	e.rec.pass(ctx)
 
 	in, _, _ := e.stored(t)
-	require.Len(t, in.HealthTargets, 2)
+	require.Len(t, in.HealthTargets, 3)
 	for _, ht := range in.HealthTargets {
 		require.True(t, ht.Prober)
 	}
-	assert.Equal(t, map[string]string{"10.0.1.5": TargetHealthInitial, "10.0.1.6": TargetHealthInitial}, e.states(t))
-	assert.Equal(t, []string{"10.0.1.5", "10.0.1.6"}, e.backends(t, 443))
+	assert.Equal(t, map[string]string{"10.0.1.5": TargetHealthUnhealthy, "10.0.1.6": TargetHealthHealthy, "10.0.1.7": TargetHealthInitial}, e.states(t))
+	assert.Equal(t, []string{"10.0.1.6"}, e.backends(t, 443))
 }
 
 func TestNLBTargetHealth_DrainingTargetIsNeverChanged(t *testing.T) {

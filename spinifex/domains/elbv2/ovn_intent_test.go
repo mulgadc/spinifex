@@ -166,7 +166,7 @@ func TestCompileNLBIntent_FiltersTargetsListenersAndGroups(t *testing.T) {
 		intentListener("l2", ProtocolTLS, 8443, intentTGArn),
 	}, tg, orphan)
 
-	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}, {IP: "10.0.1.7", Port: 80}}, backendsOf(t, in, "subnet-a", "tcp", 443))
+	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}}, backendsOf(t, in, "subnet-a", "tcp", 443), "an unhealthy target is not served while a healthy one is")
 	for _, m := range in.Mappings {
 		assert.Len(t, m.Listeners, 1, "TLS listener and the unattached group add nothing")
 	}

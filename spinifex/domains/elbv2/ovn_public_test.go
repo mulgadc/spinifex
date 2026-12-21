@@ -239,6 +239,27 @@ func TestCreateLoadBalancer_UnknownAllocationIsNotFound(t *testing.T) {
 	assert.Equal(t, 0, e.lbCount(t))
 }
 
+// Verifies: ADR-0020:S8
+// Each mapping takes its own Elastic IP: one allocation named on two mappings
+// is refused before any hold, and nothing is stored.
+func TestCreateLoadBalancer_RepeatedAllocationIsRefusedBeforeAnyHold(t *testing.T) {
+	t.Parallel()
+	e := newPublicEnv(t)
+	e.attachIGW(t)
+	allocID, _ := e.allocate(t)
+	subnetB := e.subnet(t, "10.0.9.0/24", "us-east-1b")
+
+	_, err := e.svc.CreateLoadBalancer(t.Context(), publicInput("repeat-eip",
+		&elbv2.SubnetMapping{SubnetId: aws.String(e.subnetA), AllocationId: aws.String(allocID)},
+		&elbv2.SubnetMapping{SubnetId: aws.String(subnetB), AllocationId: aws.String(allocID)},
+	), testAccountID)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorELBv2InvalidConfigurationRequest, code)
+	assert.Equal(t, 400, status)
+	assert.Equal(t, 0, e.lbCount(t))
+	assert.Empty(t, aws.StringValue(e.address(t, allocID).AssociationId), "no hold is taken")
+}
+
 // An internet-facing mapping with no Elastic IP owns a pool address by token.
 // The create and every later pass take the same one, and the pass puts it in
 // the intent and in the described address.

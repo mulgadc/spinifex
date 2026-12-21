@@ -97,10 +97,19 @@ func (s *ELBv2ServiceImpl) ovnServesPublic(subnets []string, allocations map[str
 // planOVNPublic checks an internet-facing request against its VPC and records
 // the pool of each subnet that takes a pool address. It changes nothing.
 func (s *ELBv2ServiceImpl) planOVNPublic(ctx context.Context, plan *ovnCreatePlan, allocations map[string]string, accountID string) error {
-	for id := range allocations {
+	seen := map[string]bool{}
+	for id, alloc := range allocations {
 		if _, ok := plan.cidrs[id]; !ok {
 			return errors.New(awserrors.ErrorELBv2SubnetNotFound)
 		}
+		if alloc == "" {
+			continue
+		}
+		if seen[alloc] {
+			return awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
+				"The allocation ID '%s' is used by more than one subnet mapping", alloc)
+		}
+		seen[alloc] = true
 	}
 	attached, err := s.igws.AttachedToVPC(ctx, accountID, plan.vpcID)
 	if err != nil {

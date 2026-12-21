@@ -132,3 +132,37 @@ func TestVectorRegistry_RemoveSourceRepliesWithTheResultAsJSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(reply.Message), &got))
 	assert.Equal(t, rdsv1.KnowledgeBaseRemoveResult{Removed: 12, More: true}, got)
 }
+
+// Removing a source must not reach rows outside it, so a foreign key onto the
+// table that cascades, sets null or sets default stops the delete. The lookup
+// and the delete share one transaction, and the delete runs only when none exists.
+func TestPostgresKBRemoveScript_RefusesBeforeTheDeleteWhenAnotherTableCascadesFromTheChunkTable(t *testing.T) {
+	t.Parallel()
+	script := postgresKBRemoveSourceScript
+	lookup := strings.Index(script, "pg_constraint")
+	require.GreaterOrEqual(t, lookup, 0)
+	assert.Contains(t, script, "confdeltype IN ('c', 'n', 'd')")
+	assert.Contains(t, script, "c.confrelid = to_regclass(")
+	assert.Less(t, strings.Index(script, "BEGIN;"), lookup, "the lookup runs inside the transaction")
+	assert.Less(t, lookup, strings.Index(script, "DELETE FROM"), "the lookup comes before the delete")
+	assert.Less(t, strings.Index(script, "DELETE FROM"), strings.Index(script, "COMMIT;"))
+
+	guard := strings.Index(script, `\if :cascading`)
+	otherwise := strings.Index(script, `\else`)
+	require.True(t, guard >= 0 && otherwise > guard)
+	assert.NotContains(t, script[guard:otherwise], "DELETE", "nothing is deleted on the refusal branch")
+	assert.Contains(t, script[guard:otherwise], "cascade-refused")
+}
+
+func TestPostgresEngine_RemoveKnowledgeBaseSource_ACascadeRefusalIsAReasonThatKeepsTheDetail(t *testing.T) {
+	t.Parallel()
+	engine := newScriptedTestEngine(t, func(context.Context, command) (string, error) {
+		return "cascade-refused: another table has a foreign key onto the knowledge base table that cascades, sets null or sets default on delete\n", nil
+	})
+
+	_, err := engine.RemoveKnowledgeBaseSource(context.Background(), kbRemoveRequest(10))
+
+	reason := reasonOf(t, err)
+	assert.Equal(t, "cascade-refused", reason.Code)
+	assert.Contains(t, reason.Detail, "foreign key")
+}

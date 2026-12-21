@@ -257,3 +257,7 @@ The embedding model is not served on the cluster. Ask your Spinifex operator to 
 ### The knowledge base stays in DELETING
 
 The execution role was deleted before the delete of the knowledge base was complete. Create the role again with the same name, the `bedrock.amazonaws.com` trust policy from Step 2 and the same policy. The delete then completes. Delete the role only after the knowledge base no longer appears in `list-knowledge-bases`.
+
+### The data source stays in DELETING because of a foreign key
+
+Another table has a foreign key onto the knowledge base table. The key cascades, sets null or sets default when a row is deleted. Spinifex refuses to remove the rows of the data source while such a key exists, because the delete would change the other table. No row is deleted, and the data source stays in `DELETING`. Drop the foreign key, or change it to `NO ACTION` or `RESTRICT`. Spinifex then tries again and the delete completes.

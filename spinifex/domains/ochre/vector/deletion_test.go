@@ -117,6 +117,25 @@ func TestDeletionReaper_AFailedRemovalStaysPendingAndRetries(t *testing.T) {
 	assert.Nil(t, f.sourceRecord(t, "ds-1"))
 }
 
+// The agent refuses the removal while another table cascades from the chunk
+// table. The record stays DELETING, the rows stay, and the reason reaches the log.
+func TestDeletionReaper_ACascadeRefusalKeepsTheSourceDeletingWithItsReason(t *testing.T) {
+	t.Parallel()
+	f := newDeletionFixture(t, map[string]string{"ds-1": DataDeletionPolicyDelete})
+	ctx := context.Background()
+	require.NoError(t, f.sources.MarkDeleting(ctx, deleteAccount, "ds-1"))
+	f.backend.failRemove = errors.New("cascade-refused: another table has a foreign key onto the knowledge base table that cascades, sets null or sets default on delete")
+
+	err := f.reaper.Run(ctx)
+	require.ErrorContains(t, err, "cascade-refused")
+	require.ErrorContains(t, f.reaper.Run(ctx), "cascade-refused", "the reaper tries again on its next pass")
+
+	rec := f.sourceRecord(t, "ds-1")
+	require.NotNil(t, rec)
+	assert.Equal(t, StateDeleting, rec.Status)
+	assert.Equal(t, 1, f.rows("ds-1"))
+}
+
 func TestDeletionReaper_APendingJobHoldsTheDeleteUntilTheJobStopsWithoutWriting(t *testing.T) {
 	t.Parallel()
 	f := newDeletionFixture(t, map[string]string{"ds-1": DataDeletionPolicyDelete})

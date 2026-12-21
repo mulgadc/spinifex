@@ -358,10 +358,22 @@ func (e *postgresEngine) stageFile(document []byte) (string, error) {
 // One bounded DELETE as the switched role. The batch is chosen by primary key
 // inside the data source, and the outer delete repeats the data source test, so
 // no other source's row can match. The script has no DROP or TRUNCATE path.
+//
+// A foreign key onto the chunk table whose delete action is CASCADE, SET NULL or
+// SET DEFAULT would change rows outside the source, so the script looks for one
+// in the same transaction and deletes nothing when it finds one.
 const postgresKBRemoveSourceScript = postgresKBRolePrelude + `\getenv dsid KB_DATA_SOURCE_ID
 \getenv lim KB_BATCH_LIMIT
 \if :pass
 SET ROLE :"role";
+BEGIN;
+SELECT EXISTS (
+  SELECT 1 FROM pg_constraint AS c
+  WHERE c.contype = 'f' AND c.confdeltype IN ('c', 'n', 'd')
+    AND c.confrelid = to_regclass(format('%I.%I', :'schema', :'tbl'))) AS cascading \gset
+\if :cascading
+\set verdict 'cascade-refused: another table has a foreign key onto the knowledge base table that cascades, sets null or sets default on delete'
+\else
 WITH gone AS (
   DELETE FROM :"schema".:"tbl"
   WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'
@@ -375,6 +387,8 @@ SELECT count(*) AS removed FROM gone \gset
 SELECT 'ok: ' || :'removed' || ' ' || CAST(EXISTS (
   SELECT 1 FROM :"schema".:"tbl"
   WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid') AS text) AS verdict \gset
+\endif
+COMMIT;
 \endif
 \echo :verdict
 `

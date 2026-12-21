@@ -627,6 +627,19 @@ func TestRemoveKnowledgeBaseSource_SendsOnTheVectorLaneAndParsesTheResult(t *tes
 	assert.False(t, more)
 }
 
+func TestRemoveKnowledgeBaseSource_ACascadeRefusalReachesTheCaller(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, rdsv1.KnowledgeBaseContractVersion)
+	h.agent.refuseWith("cascade-refused: another table has a foreign key onto the knowledge base table")
+
+	removed, more, err := h.svc.RemoveKnowledgeBaseSource(t.Context(), testAccountID, testDBID, kbRemoveRequestOf(10))
+
+	require.ErrorContains(t, err, "cascade-refused")
+	assert.Zero(t, removed)
+	assert.False(t, more)
+}
+
 func TestRemoveKnowledgeBaseSource_RejectsAnUnreadableReplyAndMapsReasons(t *testing.T) {
 	t.Parallel()
 	h := newLifecycleHarness(t, false)

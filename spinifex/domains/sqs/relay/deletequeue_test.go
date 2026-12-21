@@ -186,12 +186,16 @@ type lossyJS struct {
 	jetstream.JetStream
 
 	lose *atomic.Bool
+	// onLose, when set, runs after the update applied and before its reply
+	// is reported lost.
+	onLose func()
 }
 
 type lossyKV struct {
 	jetstream.KeyValue
 
-	lose *atomic.Bool
+	lose   *atomic.Bool
+	onLose func()
 }
 
 var errLostReply = errors.New("reply lost")
@@ -201,7 +205,7 @@ func (j lossyJS) KeyValue(ctx context.Context, bucket string) (jetstream.KeyValu
 	if err != nil {
 		return nil, err
 	}
-	return lossyKV{KeyValue: kv, lose: j.lose}, nil
+	return lossyKV{KeyValue: kv, lose: j.lose, onLose: j.onLose}, nil
 }
 
 func (j lossyJS) CreateKeyValue(ctx context.Context, cfg jetstream.KeyValueConfig) (jetstream.KeyValue, error) {
@@ -209,12 +213,15 @@ func (j lossyJS) CreateKeyValue(ctx context.Context, cfg jetstream.KeyValueConfi
 	if err != nil {
 		return nil, err
 	}
-	return lossyKV{KeyValue: kv, lose: j.lose}, nil
+	return lossyKV{KeyValue: kv, lose: j.lose, onLose: j.onLose}, nil
 }
 
 func (k lossyKV) Update(ctx context.Context, key string, value []byte, rev uint64) (uint64, error) {
 	got, err := k.KeyValue.Update(ctx, key, value, rev)
 	if err == nil && k.lose.CompareAndSwap(true, false) {
+		if k.onLose != nil {
+			k.onLose()
+		}
 		return 0, errLostReply
 	}
 	return got, err
@@ -237,6 +244,38 @@ func TestDeleteQueue_SettledLostStoreReplySucceeds(t *testing.T) {
 	assert.Equal(t, queue.StateDeleting, storedRecord(t, js, rec.QueueID).State)
 	_, err = r.Resolve(ctx, acct, region, "orders")
 	assert.ErrorIs(t, err, queue.ErrQueueDoesNotExist)
+}
+
+// The intent's reply is lost and a cleaner pass reserves the name before the
+// owner settles: settling reads the pinned record, not the name, so the
+// caller still gets 200 and the record stays deleting.
+func TestDeleteQueue_SettledAfterCleanupReservedTheName(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	ctx := callCtx(t)
+	lose := &atomic.Bool{}
+	var reserved atomic.Bool
+	hook := func() {
+		qs, err := queue.Open(ctx, js, 1, 1)
+		require.NoError(t, err)
+		msgs, err := sqsjs.New(ctx, js, sqsjs.DefaultConfig(1))
+		require.NoError(t, err)
+		_, err = (&queue.Cleaner{Queues: qs, Messages: msgs}).Pass(ctx)
+		require.NoError(t, err)
+		reserved.Store(true)
+	}
+	r := &relay.Relay{}
+	runWorker(t, r, execute(ownersOn(t, lossyJS{JetStream: js, lose: lose, onLose: hook})))
+	rec, err := r.Create(ctx, queue.CreateRequest{Account: acct, Region: region, Name: "orders"})
+	require.NoError(t, err)
+
+	lose.Store(true)
+	w, err := dispatchDelete(ctx, t, r, "orders")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.True(t, reserved.Load(), "the cleaner pass ran inside the lost reply")
+	assert.Equal(t, queue.StateDeleting, storedRecord(t, js, rec.QueueID).State)
+	_, err = r.Create(ctx, queue.CreateRequest{Account: acct, Region: region, Name: "orders"})
+	assert.ErrorIs(t, err, queue.ErrQueueDeletedRecently, "the name is reserved")
 }
 
 // A worker that commits the intent but whose completion misses the caller

@@ -217,10 +217,8 @@ func TestCleanerNeverRemovesANewerRecord(t *testing.T) {
 	assert.Equal(t, rev, after)
 }
 
-// No owner write path changes a deleting queue: attribute and tag writes and
-// a repeat deletion leave the record as the intent wrote it, and a create of
-// the name is refused during the reservation, then takes a new queue ID.
-// Verifies: ADR-0003:S7.
+// Verifies: ADR-0003:S7. No owner write path changes a deleting record, and a
+// create of its name is refused during the reservation, then gets a new ID.
 func TestS7_OwnerWritesLeaveADeletingRecordAlone(t *testing.T) {
 	ctx := context.Background()
 	f := newCleanupFixture(t)
@@ -240,31 +238,31 @@ func TestS7_OwnerWritesLeaveADeletingRecordAlone(t *testing.T) {
 		assert.Equal(t, rev, got, "the record was not rewritten")
 	}
 	f.now = t0.Add(time.Second)
-	for name, write := range map[string]func() error{
-		"SetQueueAttributes": func() error {
+	for name, write := range map[string]func(*testing.T) error{
+		"SetQueueAttributes": func(*testing.T) error {
 			_, err := f.store.SetAttributes(ctx, acct, region, "orders", map[string]string{AttrDelaySeconds: "7"})
 			return err
 		},
-		"TagQueue": func() error {
+		"TagQueue": func(*testing.T) error {
 			_, err := f.store.Tag(ctx, acct, region, "orders", map[string]string{"env": "prod"})
 			return err
 		},
-		"UntagQueue": func() error {
+		"UntagQueue": func(*testing.T) error {
 			_, err := f.store.Untag(ctx, acct, region, "orders", []string{"env"})
 			return err
 		},
-		"DeleteQueue again": func() error {
+		"DeleteQueue again": func(*testing.T) error {
 			_, err := markDeleting(f.fixture, "orders")
 			return err
 		},
-		"CreateQueue during the reservation": func() error {
+		"CreateQueue during the reservation": func(t *testing.T) error {
 			_, err := create(f.fixture, "orders", nil)
 			require.ErrorIs(t, err, ErrQueueDeletedRecently)
 			return err
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_ = write()
+			_ = write(t)
 			unchanged(t)
 		})
 	}

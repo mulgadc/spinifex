@@ -108,7 +108,22 @@ Do not add `credentialsSecretArn`. Spinifex refuses it. Only `VECTOR` knowledge 
 
 ## Step 4. Create the knowledge base
 
-The AWS CLI and the SDKs that check required members, such as boto3 and the Go SDK, reject this request before they send it, because they require `credentialsSecretArn`. Turn off parameter validation in the SDK:
+The AWS CLI and the SDKs that check required members, such as boto3 and the Go SDK, reject this request before they send it, because they require `credentialsSecretArn`. Turn off parameter validation in the AWS CLI or in the SDK.
+
+In the AWS CLI, add `parameter_validation = false` to the profile in `~/.aws/config`:
+
+```ini
+[profile spinifex]
+parameter_validation = false
+```
+
+Then send the request with the `kb.json` file from step 3:
+
+```bash
+AWS_PROFILE=spinifex aws bedrock-agent create-knowledge-base --cli-input-json file://kb.json
+```
+
+In boto3, set `parameter_validation=False` in the client configuration:
 
 ```python
 import json, boto3

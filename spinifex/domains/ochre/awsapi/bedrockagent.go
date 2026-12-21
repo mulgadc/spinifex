@@ -65,7 +65,7 @@ var bedrockAgentRoutes = []bedrockAgentRoute{
 		}},
 	{Method: "DELETE", Pattern: "/knowledgebases/{knowledgeBaseId}", Action: "DeleteKnowledgeBase",
 		Handler: func(ctx context.Context, acct, region string, p []string, b []byte, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, vector ochrevector.VectorService) (any, error) {
-			return DeleteKnowledgeBase(ctx, acct, kb, ds, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String(p[0])})
+			return DeleteKnowledgeBase(ctx, acct, kb, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String(p[0])})
 		}},
 	{Method: "PUT", Pattern: "/knowledgebases/{knowledgeBaseId}/datasources/", Action: "CreateDataSource",
 		Handler: func(ctx context.Context, acct, region string, p []string, b []byte, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, _ ochrevector.VectorService) (any, error) {
@@ -496,14 +496,10 @@ func ListKnowledgeBases(ctx context.Context, accountID string, kb *ochrevector.K
 	return &bedrockagent.ListKnowledgeBasesOutput{KnowledgeBaseSummaries: summaries, NextToken: nonEmptyStringPtr(next)}, nil
 }
 
-// DeleteKnowledgeBase drops id's bound index, cascades to every data source
-// under it (D-arch: the gateway owns bedrock-agent resource metadata, so the
-// cascade lives here rather than in a daemon-side operator), then removes the
-// KB record itself. Not idempotent on a foreign/unknown id (reports
-// ResourceNotFoundException), unlike ochre.DeleteGuardrail's
-// idempotent-delete contract, because AWS's own DeleteKnowledgeBase does the
-// same.
-func DeleteKnowledgeBase(ctx context.Context, accountID string, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, input *bedrockagent.DeleteKnowledgeBaseInput) (*bedrockagent.DeleteKnowledgeBaseOutput, error) {
+// DeleteKnowledgeBase records the intent to delete id and returns. The reaper
+// removes its data sources' rows, its index and its record. Not idempotent on a
+// foreign or unknown id (ResourceNotFoundException), as AWS's own call is not.
+func DeleteKnowledgeBase(ctx context.Context, accountID string, kb *ochrevector.KBStore, input *bedrockagent.DeleteKnowledgeBaseInput) (*bedrockagent.DeleteKnowledgeBaseOutput, error) {
 	if input == nil || aws.StringValue(input.KnowledgeBaseId) == "" {
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
@@ -516,18 +512,10 @@ func DeleteKnowledgeBase(ctx context.Context, accountID string, kb *ochrevector.
 		return nil, errKBNotFound(id)
 	}
 
-	// Only the intent is recorded here. The reaper removes each source's rows by
-	// its own deletion policy, then the index and this record, so the request
-	// does not wait for work that grows with the rows.
-	sources, err := ds.ListByKnowledgeBase(ctx, accountID, id)
-	if err != nil {
-		return nil, err
-	}
-	for _, src := range sources {
-		if err := ds.MarkDeleting(ctx, accountID, src.ID); err != nil {
-			return nil, fmt.Errorf("bedrock-agent: delete cascaded data source %s: %w", src.ID, err)
-		}
-	}
+	// Only the parent's intent is recorded here. The reaper treats each of its
+	// data sources as deleting, removes their rows by their own deletion policy,
+	// then the index and this record, so the request does not wait for work that
+	// grows with the rows or the account's data sources.
 	if err := kb.MarkDeleting(ctx, accountID, id); err != nil {
 		return nil, err
 	}

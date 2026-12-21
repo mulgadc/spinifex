@@ -17,7 +17,7 @@ var _ IndexDeleter = (*Service)(nil)
 // DeletionReaper finishes the deletes that DeleteDataSource and
 // DeleteKnowledgeBase only record, so a request never waits for work that grows
 // with the number of rows. A record whose status is DELETING is a pending
-// delete. It stays until its data source has no pending or running job and its
+// delete, and so is every data source of a DELETING knowledge base. It stays until its data source has no pending or running job and its
 // rows are removed (none for a RETAIN source); a failed removal stays pending
 // and runs again on the next call.
 type DeletionReaper struct {
@@ -50,17 +50,30 @@ func (r *DeletionReaper) Run(ctx context.Context) error {
 		}
 	}
 	indexOf := map[string]string{}
+	deletingKB := map[string]bool{}
 	for _, kb := range kbs {
 		indexOf[kb.AccountID+"/"+kb.ID] = kb.IndexID
+		if kb.Status == StateDeleting {
+			deletingKB[kb.AccountID+"/"+kb.ID] = true
+		}
 	}
 
 	var errs []error
 	remaining := map[string]int{}
 	for _, source := range sources {
 		key := source.AccountID + "/" + source.ID
-		if source.Status != StateDeleting {
+		if source.Status != StateDeleting && !deletingKB[source.AccountID+"/"+source.KnowledgeBaseID] {
 			remaining[source.AccountID+"/"+source.KnowledgeBaseID]++
 			continue
+		}
+		if source.Status != StateDeleting {
+			// The request marks only the knowledge base; marking the source here
+			// stops new ingest jobs for it.
+			if err := r.DataSources.MarkDeleting(ctx, source.AccountID, source.ID); err != nil {
+				errs = append(errs, fmt.Errorf("data source %s: %w", source.ID, err))
+				remaining[source.AccountID+"/"+source.KnowledgeBaseID]++
+				continue
+			}
 		}
 		if busy[key] {
 			remaining[source.AccountID+"/"+source.KnowledgeBaseID]++

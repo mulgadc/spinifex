@@ -311,14 +311,14 @@ func TestCreateKnowledgeBase_RollbackFailureIsLoggedNotSwallowed(t *testing.T) {
 	assert.Contains(t, logOutput, "rollback backend unavailable")
 }
 
-func TestDeleteKnowledgeBase_MarksTheKnowledgeBaseAndItsSourcesDeleting(t *testing.T) {
+func TestDeleteKnowledgeBase_MarksOnlyTheKnowledgeBaseDeleting(t *testing.T) {
 	kb, ds := newBedrockAgentTestStores(t)
 	ctx := context.Background()
 	require.NoError(t, kb.Create(ctx, bedrockAgentTestAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: "idx-1", Status: ochrevector.StateReady}))
 	require.NoError(t, ds.Create(ctx, bedrockAgentTestAccount, ochrevector.DataSourceRecord{ID: "ds-1", KnowledgeBaseID: "kb-1"}))
 	require.NoError(t, ds.Create(ctx, bedrockAgentTestAccount, ochrevector.DataSourceRecord{ID: "ds-2", KnowledgeBaseID: "kb-1"}))
 
-	out, err := DeleteKnowledgeBase(ctx, bedrockAgentTestAccount, kb, ds, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("kb-1")})
+	out, err := DeleteKnowledgeBase(ctx, bedrockAgentTestAccount, kb, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("kb-1")})
 	require.NoError(t, err)
 	assert.Equal(t, bedrockagent.KnowledgeBaseStatusDeleting, aws.StringValue(out.Status))
 
@@ -331,13 +331,13 @@ func TestDeleteKnowledgeBase_MarksTheKnowledgeBaseAndItsSourcesDeleting(t *testi
 	require.NoError(t, err)
 	require.Len(t, sources, 2)
 	for _, src := range sources {
-		assert.Equal(t, ochrevector.StateDeleting, src.Status)
+		assert.NotEqual(t, ochrevector.StateDeleting, src.Status, "the reaper, not the request, handles each source")
 	}
 }
 
 func TestDeleteKnowledgeBase_UnknownIDReturnsNotFound(t *testing.T) {
-	kb, ds := newBedrockAgentTestStores(t)
-	_, err := DeleteKnowledgeBase(context.Background(), bedrockAgentTestAccount, kb, ds, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("does-not-exist")})
+	kb, _ := newBedrockAgentTestStores(t)
+	_, err := DeleteKnowledgeBase(context.Background(), bedrockAgentTestAccount, kb, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("does-not-exist")})
 	require.Error(t, err)
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorResourceNotFoundException))
 }

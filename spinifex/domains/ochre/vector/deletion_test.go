@@ -248,3 +248,38 @@ func TestIngest_AJobWhoseDataSourceRecordIsGoneStopsWithoutWriting(t *testing.T)
 	assert.Zero(t, f.embedder.callCount())
 	assert.Zero(t, f.backend.replaceDocumentCallCount(deleteAccount, deleteIndexID, ingestPrefix+"a.txt"))
 }
+
+func TestDeletionReaper_ADeletingKnowledgeBaseConvergesWithItsUnmarkedSourcesByTheirOwnPolicy(t *testing.T) {
+	t.Parallel()
+	f := newDeletionFixture(t, map[string]string{"ds-del": DataDeletionPolicyDelete, "ds-keep": DataDeletionPolicyRetain})
+	ctx := context.Background()
+	require.NoError(t, f.kbs.MarkDeleting(ctx, deleteAccount, deleteKBID))
+	require.Equal(t, StateReady, f.sourceRecord(t, "ds-del").Status, "only the parent is marked")
+
+	require.NoError(t, f.reaper.Run(ctx))
+
+	assert.Zero(t, f.rows("ds-del"), "a DELETE source loses its rows")
+	assert.Equal(t, 1, f.rows("ds-keep"), "a RETAIN source keeps its rows")
+	assert.Nil(t, f.sourceRecord(t, "ds-del"))
+	assert.Nil(t, f.sourceRecord(t, "ds-keep"))
+	got, err := f.kbs.Get(ctx, deleteAccount, deleteKBID)
+	require.NoError(t, err)
+	assert.Nil(t, got, "the knowledge base record goes once its sources are gone")
+}
+
+func TestDeletionReaper_ASourceOfAnotherKnowledgeBaseIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	f := newDeletionFixture(t, map[string]string{"ds-1": DataDeletionPolicyDelete})
+	ctx := context.Background()
+	require.NoError(t, f.kbs.Create(ctx, deleteAccount, KBRecord{ID: "kb-other", Name: "other", Status: StateReady, IndexID: deleteIndexID}))
+	require.NoError(t, f.sources.Create(ctx, deleteAccount, DataSourceRecord{
+		ID: "ds-other", KnowledgeBaseID: "kb-other", Name: "other", Status: StateReady, Source: testSource(), DataDeletionPolicy: DataDeletionPolicyDelete,
+	}))
+	require.NoError(t, f.kbs.MarkDeleting(ctx, deleteAccount, deleteKBID))
+
+	require.NoError(t, f.reaper.Run(ctx))
+
+	assert.Nil(t, f.sourceRecord(t, "ds-1"))
+	require.NotNil(t, f.sourceRecord(t, "ds-other"))
+	assert.Equal(t, StateReady, f.sourceRecord(t, "ds-other").Status)
+}

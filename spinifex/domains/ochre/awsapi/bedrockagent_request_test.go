@@ -370,3 +370,55 @@ func TestBedrockAgentRequest_NilDependenciesReturnServerInternal(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, awserrors.ErrorServerInternal, err.Error())
 }
+
+func createKnowledgeBaseBodyWithStorage(storage string) string {
+	return `{
+	"name": "docs",
+	"roleArn": "arn:aws:iam::111111111111:role/kb-role",
+	"storageConfiguration": ` + storage + `,
+	"knowledgeBaseConfiguration": {
+		"type": "VECTOR",
+		"vectorKnowledgeBaseConfiguration": {
+			"embeddingModelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0",
+			"embeddingModelConfiguration": {
+				"bedrockEmbeddingModelConfiguration": {"dimensions": 1024}
+			}
+		}
+	}
+}`
+}
+
+// A knowledge base keeps its vectors only in an RDS instance of the caller's
+// account, so every other store, a secret ARN and a foreign ARN are refused.
+func TestBedrockAgentRequest_CreateKnowledgeBase_RefusesNonCustomerStores(t *testing.T) {
+	cases := []struct {
+		name    string
+		storage string
+	}{
+		{"S3_VECTORS", `{"type": "S3_VECTORS"}`},
+		{"OPENSEARCH_SERVERLESS", `{"type": "OPENSEARCH_SERVERLESS"}`},
+		{"RDS with credentialsSecretArn", `{"type": "RDS", "rdsConfiguration": {
+			"resourceArn": "arn:aws:rds:us-east-1:111111111111:db:kb-db",
+			"credentialsSecretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:kb-creds",
+			"databaseName": "kb", "tableName": "chunks",
+			"fieldMapping": {"primaryKeyField": "id", "vectorField": "embedding", "textField": "chunks", "metadataField": "metadata"}}}`},
+		{"RDS instance in another account", `{"type": "RDS", "rdsConfiguration": {
+			"resourceArn": "arn:aws:rds:us-east-1:222222222222:db:other-db",
+			"databaseName": "kb", "tableName": "chunks",
+			"fieldMapping": {"primaryKeyField": "id", "vectorField": "embedding", "textField": "chunks", "metadataField": "metadata"}}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vector := &fakeBedrockAgentVectorService{}
+			gw := newBedrockAgentRequestGateway(t, vector)
+
+			req := bedrockAgentRequestWithAccount(http.MethodPut, "/knowledgebases/", createKnowledgeBaseBodyWithStorage(tc.storage))
+			w := httptest.NewRecorder()
+			err := gw.BedrockAgent_Request(w, req)
+
+			require.Error(t, err, "create must be refused, got HTTP %d", w.Code)
+			assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationException), "got %v", err)
+			assert.Nil(t, vector.createIndexReq, "a refused create must not create an index")
+		})
+	}
+}

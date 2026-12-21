@@ -41,6 +41,7 @@ func newBedrockAgentRequestGateway(t *testing.T, vector ochrevector.VectorServic
 		Vector:      vector,
 
 		CustomerStore: &fakeCustomerStore{},
+		StoreAuthorizer: allowEveryStoreAction,
 	}, region: bedrockAgentTestRegion}
 }
 

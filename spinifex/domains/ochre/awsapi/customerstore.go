@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 )
 
@@ -16,17 +17,26 @@ type KnowledgeBaseStore interface {
 
 var _ KnowledgeBaseStore = (*rdsinstance.Service)(nil)
 
-type storeContextKey struct{}
+type (
+	storeContextKey      struct{}
+	authorizerContextKey struct{}
+)
 
-// The route table's handlers share one signature, so the store travels with the
-// request context to the one handler that needs it.
-func withKnowledgeBaseStore(ctx context.Context, store KnowledgeBaseStore) context.Context {
-	return context.WithValue(ctx, storeContextKey{}, store)
+// The route table's handlers share one signature, so the store and the role
+// policy check travel with the request context to the one handler that needs them.
+func withKnowledgeBaseStore(ctx context.Context, store KnowledgeBaseStore, authorize ochrevector.Authorizer) context.Context {
+	ctx = context.WithValue(ctx, storeContextKey{}, store)
+	return context.WithValue(ctx, authorizerContextKey{}, authorize)
 }
 
 func knowledgeBaseStoreFrom(ctx context.Context) KnowledgeBaseStore {
 	store, _ := ctx.Value(storeContextKey{}).(KnowledgeBaseStore)
 	return store
+}
+
+func storeAuthorizerFrom(ctx context.Context) ochrevector.Authorizer {
+	authorize, _ := ctx.Value(authorizerContextKey{}).(ochrevector.Authorizer)
+	return authorize
 }
 
 // The reasons the agent gives for a table the customer can fix.
@@ -36,10 +46,11 @@ var customerStoreReasons = []error{
 	rdsinstance.ErrKBTypeMismatch,
 }
 
-// checkCustomerStore has the instance's agent check the table as the database
-// role named after the execution role. A refusal the customer can fix is a
+// checkCustomerStore first checks the execution role's policy for the instance,
+// then has the instance's agent check the table as the database role named
+// after the execution role. A refusal the customer can fix is a
 // ValidationException; any other failure, such as a timeout, passes unchanged.
-func checkCustomerStore(ctx context.Context, accountID string, store KnowledgeBaseStore, roleArn string, target *customerStore, dimension int) error {
+func checkCustomerStore(ctx context.Context, accountID, region string, store KnowledgeBaseStore, authorize ochrevector.Authorizer, roleArn string, target *customerStore, dimension int) error {
 	if store == nil {
 		return errors.New(awserrors.ErrorServerInternal)
 	}
@@ -50,6 +61,10 @@ func checkCustomerStore(ctx context.Context, accountID string, store KnowledgeBa
 	}
 	if err := request.Validate(); err != nil {
 		return awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: %v", err)
+	}
+
+	if err := ochrevector.AuthorizeStoreAccess(ctx, authorize, accountID, roleArn, region, target.instance, ochrevector.ActionExecuteStatement); err != nil {
+		return err
 	}
 
 	err := store.CheckKnowledgeBaseSchema(ctx, accountID, target.instance, request)

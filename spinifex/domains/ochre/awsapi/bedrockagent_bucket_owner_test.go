@@ -139,6 +139,7 @@ func TestBedrockAgentRequest_IngestionRefusesBucketOfAnotherAccount(t *testing.T
 		Vector:      ochrevector.NewVectorService(ochrevector.NewService(registry, backend), ingest, jobs, registry, backend, embedder, nil),
 
 		CustomerStore: &fakeCustomerStore{},
+		StoreAuthorizer: allowEveryStoreAction,
 	}, region: bedrockAgentTestRegion}
 
 	kbID := createTestKnowledgeBase(t, gw)

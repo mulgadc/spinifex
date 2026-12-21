@@ -24,32 +24,48 @@ var _ KnowledgeBaseAgent = (*rdsinstance.Service)(nil)
 // record names the table and the execution role; the customer prepares the
 // table, so the backend never creates or drops one.
 type agentBackend struct {
-	agent    KnowledgeBaseAgent
-	registry *Registry
+	agent     KnowledgeBaseAgent
+	registry  *Registry
+	region    string
+	authorize Authorizer
 }
 
 var _ VectorBackend = (*agentBackend)(nil)
 
 // NewAgentBackend returns the backend that runs on the customer's RDS instance.
-func NewAgentBackend(agent KnowledgeBaseAgent, registry *Registry) VectorBackend {
-	return &agentBackend{agent: agent, registry: registry}
+// Every operation first checks the execution role's policy through authorize;
+// a nil authorize denies them all.
+func NewAgentBackend(agent KnowledgeBaseAgent, registry *Registry, region string, authorize Authorizer) VectorBackend {
+	return &agentBackend{agent: agent, registry: registry, region: region, authorize: authorize}
+}
+
+// storeTarget is what one operation needs to reach the customer's table.
+type storeTarget struct {
+	instance string
+	roleArn  string
+	request  rdsinstance.KnowledgeBaseSchemaRequest
+}
+
+// authorizeData checks the role's policy for one data action on the instance.
+func (b *agentBackend) authorizeData(ctx context.Context, accountID string, t storeTarget, action string) error {
+	return AuthorizeStoreAccess(ctx, b.authorize, accountID, t.roleArn, b.region, t.instance, action)
 }
 
 // target resolves the schema request every operation starts from. An index with
 // no store or no role is refused before anything is sent.
-func (b *agentBackend) target(ctx context.Context, accountID, indexID string) (string, rdsinstance.KnowledgeBaseSchemaRequest, error) {
+func (b *agentBackend) target(ctx context.Context, accountID, indexID string) (storeTarget, error) {
 	if b.agent == nil || b.registry == nil {
-		return "", rdsinstance.KnowledgeBaseSchemaRequest{}, errors.New("ochrevector: the customer store backend is not configured")
+		return storeTarget{}, errors.New("ochrevector: the customer store backend is not configured")
 	}
 	rec, err := b.registry.Get(ctx, accountID, indexID)
 	if err != nil {
-		return "", rdsinstance.KnowledgeBaseSchemaRequest{}, fmt.Errorf("ochrevector: read index %s: %w", indexID, err)
+		return storeTarget{}, fmt.Errorf("ochrevector: read index %s: %w", indexID, err)
 	}
 	if rec == nil {
-		return "", rdsinstance.KnowledgeBaseSchemaRequest{}, ErrIndexNotFound
+		return storeTarget{}, ErrIndexNotFound
 	}
 	if rec.Store == nil || rec.RoleArn == "" {
-		return "", rdsinstance.KnowledgeBaseSchemaRequest{}, fmt.Errorf("ochrevector: index %s has no customer store", indexID)
+		return storeTarget{}, fmt.Errorf("ochrevector: index %s has no customer store", indexID)
 	}
 	store := rec.Store
 	request := rdsinstance.KnowledgeBaseSchemaRequest{
@@ -58,9 +74,9 @@ func (b *agentBackend) target(ctx context.Context, accountID, indexID string) (s
 		Dimension: rec.Dimension,
 	}
 	if err := request.Validate(); err != nil {
-		return "", rdsinstance.KnowledgeBaseSchemaRequest{}, awserrors.Errorf(awserrors.ErrorValidationException, "ochrevector: index %s: %v", indexID, err)
+		return storeTarget{}, awserrors.Errorf(awserrors.ErrorValidationException, "ochrevector: index %s: %v", indexID, err)
 	}
-	return store.Instance, request, nil
+	return storeTarget{instance: store.Instance, roleArn: rec.RoleArn, request: request}, nil
 }
 
 // Init and EnsureAccount have nothing to set up: the customer owns the database.
@@ -71,7 +87,7 @@ func (b *agentBackend) EnsureAccount(context.Context, string) error { return nil
 // CreateIndex checks only that the index names a store; the table was checked
 // when the knowledge base was created.
 func (b *agentBackend) CreateIndex(ctx context.Context, accountID string, spec IndexSpec) error {
-	_, _, err := b.target(ctx, accountID, spec.ID)
+	_, err := b.target(ctx, accountID, spec.ID)
 	return err
 }
 
@@ -91,12 +107,15 @@ func (b *agentBackend) DropIndex(context.Context, string, string) error { return
 // request. The first batch removes the object's earlier rows; a failed batch
 // returns its error, so the caller retries the whole object.
 func (b *agentBackend) ReplaceDocument(ctx context.Context, accountID, indexID, dataSourceID, sourceKey string, rows []VectorRow) error {
-	instance, request, err := b.target(ctx, accountID, indexID)
+	t, err := b.target(ctx, accountID, indexID)
 	if err != nil {
 		return err
 	}
+	if err := b.authorizeData(ctx, accountID, t, ActionBatchExecuteStatement); err != nil {
+		return err
+	}
 	write := rdsinstance.KnowledgeBaseWriteRequest{
-		KnowledgeBaseSchemaRequest: request, DataSourceID: dataSourceID, ObjectKey: sourceKey, Replace: true,
+		KnowledgeBaseSchemaRequest: t.request, DataSourceID: dataSourceID, ObjectKey: sourceKey, Replace: true,
 		Rows: make([]rdsinstance.KnowledgeBaseRow, len(rows)),
 	}
 	for i, row := range rows {
@@ -107,7 +126,7 @@ func (b *agentBackend) ReplaceDocument(ctx context.Context, accountID, indexID, 
 		return awserrors.Errorf(awserrors.ErrorValidationException, "ochrevector: %v", err)
 	}
 	for _, batch := range batches {
-		if _, err := b.agent.WriteKnowledgeBaseChunks(ctx, accountID, instance, batch); err != nil {
+		if _, err := b.agent.WriteKnowledgeBaseChunks(ctx, accountID, t.instance, batch); err != nil {
 			return mapAgentError(err)
 		}
 	}
@@ -117,12 +136,15 @@ func (b *agentBackend) ReplaceDocument(ctx context.Context, accountID, indexID, 
 // RemoveDataSource removes up to batch rows of one data source and reports what
 // the agent reported.
 func (b *agentBackend) RemoveDataSource(ctx context.Context, accountID, indexID, dataSourceID string, batch int) (int, bool, error) {
-	instance, request, err := b.target(ctx, accountID, indexID)
+	t, err := b.target(ctx, accountID, indexID)
 	if err != nil {
 		return 0, false, err
 	}
-	removed, more, err := b.agent.RemoveKnowledgeBaseSource(ctx, accountID, instance, rdsinstance.KnowledgeBaseRemoveRequest{
-		KnowledgeBaseSchemaRequest: request, DataSourceID: dataSourceID, BatchLimit: batch,
+	if err := b.authorizeData(ctx, accountID, t, ActionExecuteStatement); err != nil {
+		return 0, false, err
+	}
+	removed, more, err := b.agent.RemoveKnowledgeBaseSource(ctx, accountID, t.instance, rdsinstance.KnowledgeBaseRemoveRequest{
+		KnowledgeBaseSchemaRequest: t.request, DataSourceID: dataSourceID, BatchLimit: batch,
 	})
 	if err != nil {
 		return 0, false, mapAgentError(err)
@@ -132,8 +154,11 @@ func (b *agentBackend) RemoveDataSource(ctx context.Context, accountID, indexID,
 
 // Query runs the similarity search as the execution role's database role.
 func (b *agentBackend) Query(ctx context.Context, accountID, indexID string, queryVector []float32, k int, filter *Filter) ([]QueryResult, error) {
-	instance, request, err := b.target(ctx, accountID, indexID)
+	t, err := b.target(ctx, accountID, indexID)
 	if err != nil {
+		return nil, err
+	}
+	if err := b.authorizeData(ctx, accountID, t, ActionExecuteStatement); err != nil {
 		return nil, err
 	}
 	if k <= 0 {
@@ -145,8 +170,8 @@ func (b *agentBackend) Query(ctx context.Context, accountID, indexID string, que
 	if err := mapped.Validate(); err != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationException, "ochrevector: invalid metadata filter: %v", err)
 	}
-	found, err := b.agent.QueryKnowledgeBase(ctx, accountID, instance, rdsinstance.KnowledgeBaseQueryRequest{
-		KnowledgeBaseSchemaRequest: request, Vector: queryVector, NumberOfResults: k, Filter: mapped,
+	found, err := b.agent.QueryKnowledgeBase(ctx, accountID, t.instance, rdsinstance.KnowledgeBaseQueryRequest{
+		KnowledgeBaseSchemaRequest: t.request, Vector: queryVector, NumberOfResults: k, Filter: mapped,
 	})
 	if err != nil {
 		return nil, mapAgentError(err)

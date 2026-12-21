@@ -49,7 +49,7 @@ var bedrockAgentRoutes = []bedrockAgentRoute{
 					return nil, errors.New(awserrors.ErrorValidationException)
 				}
 			}
-			return CreateKnowledgeBase(ctx, acct, region, kb, vector, knowledgeBaseStoreFrom(ctx), input)
+			return CreateKnowledgeBase(ctx, acct, region, kb, vector, knowledgeBaseStoreFrom(ctx), storeAuthorizerFrom(ctx), input)
 		}},
 	{Method: "POST", Pattern: "/knowledgebases/", Action: "ListKnowledgeBases",
 		Handler: func(ctx context.Context, acct, region string, p []string, b []byte, kb *ochrevector.KBStore, _ *ochrevector.DataSourceStore, _ ochrevector.VectorService) (any, error) {
@@ -172,7 +172,7 @@ func (d Deps) bedrockAgent(w http.ResponseWriter, inv dispatch.Invocation) error
 		}
 	}
 
-	output, err := handler(withKnowledgeBaseStore(r.Context(), d.CustomerStore), accountID, inv.Region, params, body, d.KB, d.DataSources, d.Vector)
+	output, err := handler(withKnowledgeBaseStore(r.Context(), d.CustomerStore, d.StoreAuthorizer), accountID, inv.Region, params, body, d.KB, d.DataSources, d.Vector)
 	if err != nil {
 		return err
 	}
@@ -353,7 +353,7 @@ func kbRecordToOutput(region, accountID string, rec ochrevector.KBRecord) (*bedr
 // storageConfiguration must name an RDS instance of the caller's account. A KBStore.Create collision (id
 // reuse) rolls the just-created index back, so no orphan index survives a
 // failed claim.
-func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochrevector.KBStore, vector ochrevector.VectorService, store KnowledgeBaseStore, input *bedrockagent.CreateKnowledgeBaseInput) (*bedrockagent.CreateKnowledgeBaseOutput, error) {
+func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochrevector.KBStore, vector ochrevector.VectorService, store KnowledgeBaseStore, authorize ochrevector.Authorizer, input *bedrockagent.CreateKnowledgeBaseInput) (*bedrockagent.CreateKnowledgeBaseOutput, error) {
 	if input == nil || aws.StringValue(input.Name) == "" || aws.StringValue(input.RoleArn) == "" ||
 		input.StorageConfiguration == nil || input.KnowledgeBaseConfiguration == nil {
 		return nil, errors.New(awserrors.ErrorValidationException)
@@ -382,7 +382,7 @@ func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochr
 			"bedrock-agent: embeddingModelConfiguration.bedrockEmbeddingModelConfiguration.dimensions is required")
 	}
 
-	if err := checkCustomerStore(ctx, accountID, store, aws.StringValue(input.RoleArn), target, dimension); err != nil {
+	if err := checkCustomerStore(ctx, accountID, region, store, authorize, aws.StringValue(input.RoleArn), target, dimension); err != nil {
 		return nil, err
 	}
 

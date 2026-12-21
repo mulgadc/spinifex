@@ -4,7 +4,9 @@
 package policyauth
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -215,4 +217,38 @@ func (e *Evaluator) RequestConditionKeys(r *http.Request, principal credential.P
 // condition keys the request carries. It returns what Evaluate returns.
 func (e *Evaluator) Authorize(r *http.Request, principal credential.Principal, iamAction string, resources []string) error {
 	return e.Evaluate(principal, iamAction, resources, RequestConditionKeys(r, principal))
+}
+
+// knowledgeBaseSessionName is the fixed session name in the assumed-role ARN of a
+// knowledge base store check; no caller chooses it.
+const knowledgeBaseSessionName = "bedrock-kb"
+
+// RoleAuthorizer returns a check of a role's attached policies for one action on
+// one resource, as the assumed-role principal the role's own session would be.
+// It carries no request, so the condition keys that come from one (aws:SourceIp,
+// aws:SecureTransport, aws:CurrentTime, aws:userid and aws:PrincipalType) are
+// absent. A denial is an AccessDeniedException.
+func (e *Evaluator) RoleAuthorizer() func(ctx context.Context, accountID, roleArn, action, resourceArn string) error {
+	return func(_ context.Context, accountID, roleArn, action, resourceArn string) error {
+		_, roleName, err := auth.ParseRoleARN(roleArn)
+		if err != nil {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException, "the knowledge base execution role ARN is not valid")
+		}
+		principal := credential.Principal{
+			Identity:          knowledgeBaseSessionName,
+			AccountID:         accountID,
+			PrincipalType:     stsdomain.PrincipalTypeAssumedRole,
+			UnderlyingRoleARN: roleArn,
+			AssumedRoleARN:    fmt.Sprintf("arn:aws:sts::%s:assumed-role/%s/%s", accountID, roleName, knowledgeBaseSessionName),
+		}
+		err = e.Evaluate(principal, action, []string{resourceArn}, iampolicy.ConditionKeys{
+			iampolicy.KeyPrincipalAccount: accountID,
+		})
+		var denial *DenialError
+		if errors.As(err, &denial) {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException,
+				"the knowledge base execution role is not authorized to perform %s on %s", action, resourceArn)
+		}
+		return err
+	}
 }

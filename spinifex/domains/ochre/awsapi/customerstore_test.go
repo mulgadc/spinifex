@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
@@ -37,6 +38,54 @@ func createKBWith(t *testing.T, store KnowledgeBaseStore, body string) (*fakeBed
 	gw.CustomerStore = store
 	req := bedrockAgentRequestWithAccount(http.MethodPut, "/knowledgebases/", body)
 	return vector, gw.BedrockAgent_Request(httptest.NewRecorder(), req)
+}
+
+func allowEveryStoreAction(context.Context, string, string, string, string) error { return nil }
+
+func TestCreateKnowledgeBase_ChecksTheRolePolicyBeforeTheTable(t *testing.T) {
+	denyExecute := func(_ context.Context, _, _, action, _ string) error {
+		if action == ochrevector.ActionExecuteStatement {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException, "denied")
+		}
+		return nil
+	}
+	for name, authorize := range map[string]ochrevector.Authorizer{"no rds-data:ExecuteStatement": denyExecute, "no authorizer": nil} {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeCustomerStore{}
+			vector := &fakeBedrockAgentVectorService{}
+			gw := newBedrockAgentRequestGateway(t, vector)
+			gw.CustomerStore = store
+			gw.StoreAuthorizer = authorize
+			req := bedrockAgentRequestWithAccount(http.MethodPut, "/knowledgebases/", createKnowledgeBaseBodyWithStorage(validRDSStorage()))
+
+			err := gw.BedrockAgent_Request(httptest.NewRecorder(), req)
+
+			require.Error(t, err)
+			assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorAccessDeniedException), "got %v", err)
+			assert.Empty(t, store.calls, "the instance's agent is never asked")
+			assert.Nil(t, vector.createIndexReq, "nothing is created")
+		})
+	}
+}
+
+func TestCreateKnowledgeBase_AuthorizesTheExecutionRoleOnTheInstance(t *testing.T) {
+	var asked []string
+	gw := newBedrockAgentRequestGateway(t, &fakeBedrockAgentVectorService{})
+	gw.CustomerStore = &fakeCustomerStore{}
+	gw.StoreAuthorizer = func(_ context.Context, accountID, roleArn, action, resource string) error {
+		asked = append(asked, accountID+" "+roleArn+" "+action+" "+resource)
+		return nil
+	}
+	req := bedrockAgentRequestWithAccount(http.MethodPut, "/knowledgebases/", createKnowledgeBaseBodyWithStorage(validRDSStorage()))
+
+	require.NoError(t, gw.BedrockAgent_Request(httptest.NewRecorder(), req))
+
+	instance := "arn:aws:rds:us-east-1:" + bedrockAgentTestAccount + ":db:kb-db"
+	role := "arn:aws:iam::" + bedrockAgentTestAccount + ":role/kb-role"
+	assert.Equal(t, []string{
+		bedrockAgentTestAccount + " " + role + " rds:DescribeDBInstances " + instance,
+		bedrockAgentTestAccount + " " + role + " rds-data:ExecuteStatement " + instance,
+	}, asked)
 }
 
 func TestCreateKnowledgeBase_ChecksTheTableAsTheRoleNamedAfterTheExecutionRole(t *testing.T) {

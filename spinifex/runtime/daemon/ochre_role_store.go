@@ -15,6 +15,7 @@ import (
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
+	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/policyauth"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -53,23 +54,25 @@ func failClosedStoreFactory(cause error) ochrevector.StoreFactory {
 	}
 }
 
-// ochreRoleStoreFactory builds the in-process IAM and STS services the way the
-// migration copy does, and returns the factory over them. A build failure
-// returns a factory that refuses every job.
-func (d *Daemon) ochreRoleStoreFactory(ctx context.Context, js jetstream.JetStream, masterKey []byte) ochrevector.StoreFactory {
+// ochreRoleGates builds the in-process IAM and STS services once, as the
+// migration copy does, and returns what runs on them: the store factory for
+// ingest and the policy check for each store operation. A build failure returns
+// a factory that refuses every job and a nil authorizer, which denies.
+func (d *Daemon) ochreRoleGates(ctx context.Context, js jetstream.JetStream, masterKey []byte) (ochrevector.StoreFactory, ochrevector.Authorizer) {
 	iamSvc, err := iamdomain.NewIAMServiceWithRetry(ctx, d.natsConn, masterKey)
 	if err != nil {
-		slog.Warn("Ochre ingest cannot read as the execution role: IAM service unavailable", "err", err)
-		return failClosedStoreFactory(err)
+		slog.Warn("Ochre cannot act as the execution role: IAM service unavailable", "err", err)
+		return failClosedStoreFactory(err), nil
 	}
 	stsSvc, err := stsdomain.NewSTSServiceImpl(ctx, d.natsConn, iamSvc, masterKey, ekscluster.NewOIDCJWKSReader(js))
 	if err != nil {
-		slog.Warn("Ochre ingest cannot read as the execution role: STS service unavailable", "err", err)
-		return failClosedStoreFactory(err)
+		slog.Warn("Ochre cannot act as the execution role: STS service unavailable", "err", err)
+		return failClosedStoreFactory(err), nil
 	}
 	host := netaddr.DialTarget(d.config.Predastore.Host)
 	region := d.config.Predastore.Region
-	return roleStoreFactory(stsSvc, func(accessKey, secretKey, sessionToken string) objectstore.ObjectStore {
+	factory := roleStoreFactory(stsSvc, func(accessKey, secretKey, sessionToken string) objectstore.ObjectStore {
 		return objectstore.NewS3ObjectStoreWithSession(host, region, accessKey, secretKey, sessionToken)
 	})
+	return factory, policyauth.New(iamSvc).RoleAuthorizer()
 }

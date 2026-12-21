@@ -66,6 +66,9 @@ type Deps struct {
 	// CustomerStore checks a knowledge base's RDS table through the instance's
 	// guest agent; nil refuses CreateKnowledgeBase.
 	CustomerStore KnowledgeBaseStore
+	// StoreAuthorizer checks the execution role's policy before the table check;
+	// nil refuses CreateKnowledgeBase.
+	StoreAuthorizer ochrevector.Authorizer
 }
 
 // NewRegistration returns the Bedrock registration: AWS JSON 1.1 errors, with

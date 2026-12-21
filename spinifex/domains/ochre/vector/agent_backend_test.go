@@ -66,7 +66,15 @@ func (f *fakeKBAgent) QueryKnowledgeBase(_ context.Context, _, instance string, 
 
 func (f *fakeKBAgent) calls() int { return len(f.writes) + len(f.removes) + len(f.queries) }
 
+// allowEveryAction is the authorizer of a role whose policy allows everything.
+func allowEveryAction(context.Context, string, string, string, string) error { return nil }
+
 func newAgentBackendFixture(t *testing.T, record Record) (VectorBackend, *fakeKBAgent) {
+	t.Helper()
+	return newAgentBackendWithAuthorizer(t, record, allowEveryAction)
+}
+
+func newAgentBackendWithAuthorizer(t *testing.T, record Record, authorize Authorizer) (VectorBackend, *fakeKBAgent) {
 	t.Helper()
 	_, _, js := testutil.StartTestJetStream(t)
 	registry := NewRegistry(js)
@@ -74,7 +82,7 @@ func newAgentBackendFixture(t *testing.T, record Record) (VectorBackend, *fakeKB
 	record.CreatedAt, record.UpdatedAt = now, now
 	require.NoError(t, registry.Reserve(context.Background(), agentAccount, record))
 	agent := &fakeKBAgent{}
-	return NewAgentBackend(agent, registry), agent
+	return NewAgentBackend(agent, registry, "us-east-1", authorize), agent
 }
 
 func customerRecord() Record {

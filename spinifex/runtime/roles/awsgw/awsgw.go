@@ -766,6 +766,8 @@ func launchService(config *config.ClusterConfig) error {
 		// In process: the checks reach the instance's agent over the same bus
 		// the RDS control plane uses.
 		CustomerStore: rdsinstance.NewService(natsConn, nodeConfig.Region),
+		// The create-time check runs under the execution role's own policy.
+		StoreAuthorizer: policyauth.New(iamService).RoleAuthorizer(),
 	})
 	migrationEnvironment := migrationEnv{
 		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,

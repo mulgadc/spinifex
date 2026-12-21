@@ -212,9 +212,9 @@ export function useStartMigration() {
       serviceRoleArn,
     }: {
       assessmentId: string
-      serviceRoleArn?: string
+      serviceRoleArn: string
     }) => {
-      const arn = serviceRoleArn?.trim() ?? ""
+      const arn = serviceRoleArn.trim()
       const key = `${assessmentId}\n${arn}`
 
       if (sent.current?.key !== key) {
@@ -224,7 +224,7 @@ export function useStartMigration() {
       return await client.StartMigration({
         AssessmentId: assessmentId,
         ClientToken: sent.current.token,
-        ...(arn !== "" && { ServiceRoleArn: arn }),
+        ServiceRoleArn: arn,
       })
     },
     onSuccess: invalidate,

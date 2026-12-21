@@ -237,7 +237,11 @@ describe("migration pages", () => {
     it("copies, attaches the data volume and lists what it created", async () => {
       const id = await assessed()
 
-      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
+      })
       clock += WHOLE_RUN_MS
       renderPage(<RunPage />)
 
@@ -270,7 +274,11 @@ describe("migration pages", () => {
     it("reads a results page again only for a new snapshot", async () => {
       const id = await assessed()
 
-      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
+      })
       clock += WHOLE_RUN_MS
 
       const results = vi.spyOn(client, "GetMigrationResults")
@@ -303,7 +311,11 @@ describe("migration pages", () => {
 
       const id = await assessed()
 
-      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
+      })
       clock += WHOLE_RUN_MS
 
       const results = vi.spyOn(client, "GetMigrationResults")
@@ -324,7 +336,7 @@ describe("migration pages", () => {
   describe("RunPage start form", () => {
     const ROLE = "arn:aws:iam::123456789012:role/migration"
 
-    it("omits the role ARN when the field is blank", async () => {
+    it("blocks the start and sends nothing when the ARN is blank", async () => {
       const user = userEvent.setup()
 
       await assessed()
@@ -332,12 +344,12 @@ describe("migration pages", () => {
       const start = vi.spyOn(client, "StartMigration")
 
       renderPage(<RunPage />)
-      await user.type(await screen.findByLabelText("Service role ARN"), "   ")
+      await user.type(await screen.findByLabelText(/Service role ARN/u), "   ")
       await user.click(screen.getByTestId("start-migration"))
-      await vi.waitFor(() => {
-        expect(start).toHaveBeenCalledOnce()
-      })
-      expect(start.mock.calls[0]?.[0]).not.toHaveProperty("ServiceRoleArn")
+      expect(
+        await screen.findByText("Enter the service role ARN."),
+      ).toBeInTheDocument()
+      expect(start).not.toHaveBeenCalled()
     })
 
     it("sends the trimmed role ARN and shows the started job", async () => {
@@ -349,7 +361,7 @@ describe("migration pages", () => {
 
       renderPage(<RunPage />)
       await user.type(
-        await screen.findByLabelText("Service role ARN"),
+        await screen.findByLabelText(/Service role ARN/u),
         `  ${ROLE}  `,
       )
       await user.click(screen.getByTestId("start-migration"))
@@ -373,7 +385,8 @@ describe("migration pages", () => {
         )
 
       renderPage(<RunPage />)
-      await user.click(await screen.findByTestId("start-migration"))
+      await user.type(await screen.findByLabelText(/Service role ARN/u), ROLE)
+      await user.click(screen.getByTestId("start-migration"))
       expect(
         await screen.findByText(
           "ValidationException: ServiceRoleArn is required.",
@@ -387,12 +400,12 @@ describe("migration pages", () => {
       expect(start.mock.calls[1]?.[0]).toEqual(start.mock.calls[0]?.[0])
 
       // A new role is a new request, so it gets a new token.
-      await user.type(screen.getByLabelText("Service role ARN"), ROLE)
+      await user.type(screen.getByLabelText(/Service role ARN/u), "-b")
       await user.click(screen.getByTestId("start-migration"))
       await vi.waitFor(() => {
         expect(start).toHaveBeenCalledTimes(3)
       })
-      expect(start.mock.calls[2]?.[0].ServiceRoleArn).toBe(ROLE)
+      expect(start.mock.calls[2]?.[0].ServiceRoleArn).toBe(`${ROLE}-b`)
       expect(start.mock.calls[2]?.[0].ClientToken).not.toBe(
         start.mock.calls[0]?.[0].ClientToken,
       )
@@ -447,7 +460,11 @@ describe("migration pages", () => {
     it("shows the endpoint and that the cutover is not available yet", async () => {
       const id = await assessed()
 
-      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
+      })
       clock += WHOLE_RUN_MS
       renderPage(<ResultPage />)
 

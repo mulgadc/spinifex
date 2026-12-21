@@ -363,7 +363,7 @@ export interface MigrationResults {
 export interface StartMigrationInput {
   AssessmentId: string
   ClientToken: string
-  ServiceRoleArn?: string
+  ServiceRoleArn: string
 }
 
 export interface RetryMigrationInput {

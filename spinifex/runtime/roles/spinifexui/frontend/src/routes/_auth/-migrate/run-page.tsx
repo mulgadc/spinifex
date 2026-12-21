@@ -21,7 +21,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
-import { Field, FieldDescription } from "@/components/ui/field"
+import { Field, FieldDescription, FieldError } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
 import type { MigrationFlow } from "@/lib/migration/flow"
@@ -369,12 +369,45 @@ function Downloads({ run }: { run: MigrationRun }) {
   )
 }
 
+// The migration creates its resources through this IAM role.
+function RoleArnField({
+  value,
+  missing,
+  onChange,
+}: {
+  value: string
+  missing: boolean
+  onChange: (value: string) => void
+}) {
+  return (
+    <Field data-invalid={missing || undefined}>
+      <FieldLabel id="service-role-arn" label="Service role ARN" />
+      <Input
+        aria-invalid={missing || undefined}
+        id="service-role-arn"
+        onChange={(e) => {
+          onChange(e.target.value)
+        }}
+        placeholder="arn:aws:iam::123456789012:role/migration"
+        required
+        value={value}
+      />
+      <FieldDescription>
+        The IAM role that the migration uses to create resources.
+      </FieldDescription>
+      {missing && <FieldError>Enter the service role ARN.</FieldError>}
+    </Field>
+  )
+}
+
 // A run that failed after its copy keeps its data and retries from the plan.
 function Failed({ run }: { run: MigrationRun }) {
   const start = useStartMigration()
   const retry = useRetryMigration()
   const copied = run.Phase === "plan" || run.Phase === "apply"
   const action = copied ? retry : start
+  const [roleArn, setRoleArn] = useState("")
+  const [missing, setMissing] = useState(false)
 
   return (
     <div className="flex flex-col gap-2" data-testid="migration-failed">
@@ -385,14 +418,23 @@ function Failed({ run }: { run: MigrationRun }) {
       {action.error && (
         <ErrorBanner error={action.error} msg="Could not start the migration" />
       )}
+      {!copied && (
+        <RoleArnField missing={missing} onChange={setRoleArn} value={roleArn} />
+      )}
       <div>
         <Button
           disabled={action.isPending}
           onClick={() => {
             if (copied) {
               retry.mutate(run.MigrationId)
+            } else if (roleArn.trim() === "") {
+              setMissing(true)
             } else {
-              start.mutate({ assessmentId: run.AssessmentId })
+              setMissing(false)
+              start.mutate({
+                assessmentId: run.AssessmentId,
+                serviceRoleArn: roleArn,
+              })
             }
           }}
           variant="outline"
@@ -509,6 +551,7 @@ function StartCard({ assessment }: { assessment: Assessment }) {
   const results = useAssessmentResults(assessment)
   const start = useStartMigration()
   const [roleArn, setRoleArn] = useState("")
+  const [missing, setMissing] = useState(false)
   const resources = results.data?.resources ?? []
 
   const count = (kind: string) =>
@@ -535,25 +578,23 @@ function StartCard({ assessment }: { assessment: Assessment }) {
               msg="Could not start the migration"
             />
           )}
-          <Field>
-            <FieldLabel id="service-role-arn" label="Service role ARN" />
-            <Input
-              id="service-role-arn"
-              onChange={(e) => {
-                setRoleArn(e.target.value)
-              }}
-              placeholder="arn:aws:iam::123456789012:role/migration"
-              value={roleArn}
-            />
-            <FieldDescription>
-              The IAM role that the migration uses to create resources.
-            </FieldDescription>
-          </Field>
+          <RoleArnField
+            missing={missing}
+            onChange={setRoleArn}
+            value={roleArn}
+          />
           <div>
             <Button
               data-testid="start-migration"
               disabled={start.isPending}
               onClick={() => {
+                if (roleArn.trim() === "") {
+                  setMissing(true)
+
+                  return
+                }
+
+                setMissing(false)
                 start.mutate({
                   assessmentId: assessment.AssessmentId,
                   serviceRoleArn: roleArn,

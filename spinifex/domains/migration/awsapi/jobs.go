@@ -394,6 +394,10 @@ func retryMigration(ctx context.Context, d Deps, accountID string, body []byte) 
 		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
 			"The role of migration %s was replaced; start a new migration with the role.", in.MigrationId)
 	}
+	if errors.Is(err, run.ErrRetryNeedsRole) {
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
+			"Migration %s was started without a ServiceRoleArn and cannot be retried; start a new migration with a ServiceRoleArn.", in.MigrationId)
+	}
 	if err != nil {
 		return nil, err
 	}

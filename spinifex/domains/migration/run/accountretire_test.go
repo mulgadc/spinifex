@@ -1208,3 +1208,21 @@ func TestTheFullInventoryStillListsTheObjects(t *testing.T) {
 	assert.Equal(t, 8, classes(f.inventory())[migrationv1.ClassArtifact].Remaining)
 	assert.Positive(t, store.lists.Load())
 }
+
+// A job that an earlier gateway started with no role retires with the
+// account, and the data of the other account stays.
+func TestAJobWithNoRoleRetiresWithTheAccount(t *testing.T) {
+	f := newRetireFixture(t)
+	acct := testAccount
+	legacyJob(t, f.h, acct, "mig-4")
+	require.Contains(t, f.kvState(), migrationKey(acct, "mig-4"))
+	otherKV := without(f.kvState(), acct)
+	f.h.drain()
+
+	r := f.run()
+	require.True(t, r.Clean, "%+v", r.Blocked)
+	after := f.kvState()
+	assert.ElementsMatch(t, []string{accounttermination.SealKey(acct), accounttermination.ObligationKey(acct)}, keysOf(mentions(after, acct)))
+	assert.Equal(t, otherKV, without(after, acct))
+	assert.Empty(t, f.objectKeys("migration/"+acct+"/"))
+}

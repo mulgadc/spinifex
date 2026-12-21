@@ -183,6 +183,18 @@ func (f *roleFixture) deps() awsapi.Deps {
 // call runs one signed request through the real handler as the user u.
 func (f *roleFixture) call(deps awsapi.Deps, action, body string) (map[string]string, error) {
 	f.t.Helper()
+	raw, err := f.callRaw(deps, action, body)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]string
+	require.NoError(f.t, json.Unmarshal(raw, &out))
+	return out, nil
+}
+
+// callRaw is call with the response body as it is.
+func (f *roleFixture) callRaw(deps awsapi.Deps, action, body string) ([]byte, error) {
+	f.t.Helper()
 	var doc iampolicy.PolicyDocument
 	require.NoError(f.t, json.Unmarshal([]byte(f.policy), &doc))
 	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
@@ -207,9 +219,7 @@ func (f *roleFixture) call(deps awsapi.Deps, action, body string) (map[string]st
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]string
-	require.NoError(f.t, json.Unmarshal(w.Body.Bytes(), &out))
-	return out, nil
+	return w.Body.Bytes(), nil
 }
 
 func (f *roleFixture) start(body string) (string, error) {
@@ -547,4 +557,42 @@ func TestAStartNeedsARoleAndARoleJobRetries(t *testing.T) {
 	_, err = f.call(f.deps(), "RetryMigration", `{"MigrationId":"`+id+`"}`)
 	require.NoError(t, err)
 	assert.Equal(t, run.PermitRequested, f.permitState(id))
+}
+
+// A retry of a job that an earlier gateway started with no role is refused
+// with a message that names ServiceRoleArn, and writes nothing. The job
+// stays readable.
+func TestRetryOfAJobWithNoRoleIsRefusedAndTheJobStaysReadable(t *testing.T) {
+	f := newRoleFixture(t)
+	const id = "mig-0123456789abcdef"
+	require.NoError(t, f.jobs.Store.CreateMigration(t.Context(), &run.Migration{MigrationID: id, AccountID: roleAccount,
+		AssessmentID: "asmt-1", ConnectionID: "conn-1", Status: run.StatusFailed, Phase: run.PhaseApply, FinishedAt: 1000,
+		CopyState: run.CopyCopied, PlanStored: true, Progress: 60, ApplyNode: "gw-1", ApplyToken: "apply-token", ApplyStarted: true,
+		Principal: &run.Principal{AccountID: roleAccount, PrincipalType: "user", UserName: "u"},
+		Applied:   []run.AppliedResource{{Address: "aws_vpc.main", Kind: "aws_vpc", Name: "main", Action: "create", State: "applied"}}}))
+	m, err := f.jobs.Store.GetMigration(t.Context(), roleAccount, id)
+	require.NoError(t, err)
+	require.NoError(t, f.jobs.Store.PutResults(t.Context(), m, 5))
+	before := f.jobKeys()
+
+	_, err = f.call(f.deps(), "RetryMigration", `{"MigrationId":"`+id+`"}`)
+	requireCode(t, err, awserrors.ErrorValidationException,
+		"Migration "+id+" was started without a ServiceRoleArn and cannot be retried; start a new migration with a ServiceRoleArn.")
+	assert.Zero(t, f.roles.count(), "the refusal reads no role")
+	assert.Equal(t, before, f.jobKeys(), "the refused retry writes nothing")
+
+	raw, err := f.callRaw(f.deps(), "DescribeMigrations", `{"MigrationIds":["`+id+`"]}`)
+	require.NoError(t, err)
+	var described struct{ Migrations []map[string]any }
+	require.NoError(t, json.Unmarshal(raw, &described))
+	require.Len(t, described.Migrations, 1)
+	assert.Equal(t, id, described.Migrations[0]["MigrationId"])
+	assert.Equal(t, run.StatusFailed, described.Migrations[0]["Status"])
+
+	raw, err = f.callRaw(f.deps(), "GetMigrationResults", `{"MigrationId":"`+id+`"}`)
+	require.NoError(t, err)
+	var results struct{ Applied []map[string]any }
+	require.NoError(t, json.Unmarshal(raw, &results))
+	require.Len(t, results.Applied, 1)
+	assert.Equal(t, "aws_vpc.main", results.Applied[0]["Address"])
 }

@@ -498,3 +498,51 @@ func TestARetryOfAPlanThatCreatesARestoredAddressIsRefusedAgain(t *testing.T) {
 	assert.Equal(t, 1, dest.createCount(resWeb.addr()))
 }
 
+
+// legacyJob records a job that an earlier gateway started with no role and
+// failed in its apply, with its results snapshot.
+func legacyJob(t *testing.T, h *harness, acct, id string) {
+	t.Helper()
+	h.migration(acct, id, func(m *Migration) {
+		m.Status, m.Phase, m.FinishedAt, m.StatusMessage = StatusFailed, PhaseApply, 1000, "apply failed"
+		m.CopyState, m.PlanStored, m.Progress = CopyCopied, true, 60
+		m.Principal = &Principal{AccountID: acct, PrincipalType: "user", UserName: "u"}
+		m.ApplyNode, m.ApplyToken, m.ApplyStarted = "gw-1", "apply-token", true
+		m.Applied = []AppliedResource{{Address: "aws_vpc.main", Kind: "aws_vpc", Name: "main", Action: "create", State: "applied"}}
+	})
+	m, err := h.store.GetMigration(t.Context(), acct, id)
+	require.NoError(t, err)
+	require.NoError(t, h.store.PutResults(t.Context(), m, 5))
+}
+
+// A retry of a job with no role is refused and writes nothing. The job stays
+// readable, and no executor claims it.
+func TestARetryOfAJobWithNoRoleIsRefusedAndTheJobStaysReadable(t *testing.T) {
+	h := newHarness(t)
+	completeAssessment(t, h)
+	legacyJob(t, h, testAccount, testMigID)
+	svc := newService(t, h, "gw-1")
+	before := h.jobKeys()
+
+	err := svc.RetryMigration(t.Context(), principal, testMigID, sameRole)
+	require.ErrorIs(t, err, ErrRetryNeedsRole)
+	require.ErrorIs(t, err, ErrRefused)
+	assert.Contains(t, err.Error(), "ServiceRoleArn")
+	assert.Equal(t, before, h.jobKeys(), "the refused retry writes nothing")
+
+	e, w := applyExecutor(t, h, "node-a")
+	scanAndJoin(t.Context(), e)
+	assert.Equal(t, before, h.jobKeys(), "no executor claims the job")
+	assert.Zero(t, w.opened())
+
+	m := h.record()
+	assert.Equal(t, StatusFailed, m.Status)
+	assert.Nil(t, m.Role)
+	st, err := h.store.GetMigrationStatus(t.Context(), testAccount, testMigID)
+	require.NoError(t, err)
+	assert.Equal(t, StatusFailed, st.Status)
+	page, err := h.store.GetResultsPage(t.Context(), testAccount, testMigID, "")
+	require.NoError(t, err)
+	require.Len(t, page.Applied, 1)
+	assert.Equal(t, "aws_vpc.main", page.Applied[0].Address)
+}

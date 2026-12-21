@@ -52,7 +52,7 @@ func TestAttachGroupPolicy_Quota(t *testing.T) {
 		GroupName: aws.String("quotagroup"), PolicyArn: extra.Arn,
 	})
 	requireIAMError(t, err, awserrors.ErrorIAMLimitExceeded,
-		"Cannot exceed quota for AttachedPoliciesPerGroup: 10")
+		"Cannot exceed quota for PoliciesPerGroup: 10")
 }
 
 func TestCreateGroup(t *testing.T) {

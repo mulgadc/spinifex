@@ -325,7 +325,7 @@ func (s *IAMServiceImpl) AttachRolePolicy(accountID string, input *iam.AttachRol
 	}
 
 	err := s.updateRoleCAS(ctx, accountID, roleName, func(role *Role) (bool, error) {
-		return attachPolicyARNWithinQuota(&role.AttachedPolicies, policyARN, maxAttachedPoliciesPerRole, "AttachedPoliciesPerRole")
+		return attachPolicyARNWithinQuota(&role.AttachedPolicies, policyARN, maxAttachedPoliciesPerRole, "PoliciesPerRole")
 	})
 	if err != nil {
 		return nil, err

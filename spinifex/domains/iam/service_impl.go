@@ -1861,7 +1861,7 @@ func (s *IAMServiceImpl) AttachUserPolicy(accountID string, input *iam.AttachUse
 	}
 
 	err := s.updateUserCAS(ctx, accountID, userName, func(u *User) (bool, error) {
-		return attachPolicyARNWithinQuota(&u.AttachedPolicies, policyARN, maxAttachedPoliciesPerUser, "AttachedPoliciesPerUser")
+		return attachPolicyARNWithinQuota(&u.AttachedPolicies, policyARN, maxAttachedPoliciesPerUser, "PoliciesPerUser")
 	})
 	if err != nil {
 		return nil, err

@@ -3092,7 +3092,7 @@ func TestAttachUserPolicy_Quota(t *testing.T) {
 		UserName: aws.String("quotauser"), PolicyArn: extra.Arn,
 	})
 	requireIAMError(t, err, awserrors.ErrorIAMLimitExceeded,
-		"Cannot exceed quota for AttachedPoliciesPerUser: 10")
+		"Cannot exceed quota for PoliciesPerUser: 10")
 
 	// Detaching one frees a slot.
 	_, err = svc.DetachUserPolicy(testAccountID, &iam.DetachUserPolicyInput{

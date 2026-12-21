@@ -304,7 +304,7 @@ func (s *IAMServiceImpl) AttachGroupPolicy(accountID string, input *iam.AttachGr
 	}
 
 	err := s.updateGroupCAS(ctx, accountID, groupName, func(g *Group) (bool, error) {
-		return attachPolicyARNWithinQuota(&g.AttachedPolicies, policyARN, maxAttachedPoliciesPerGroup, "AttachedPoliciesPerGroup")
+		return attachPolicyARNWithinQuota(&g.AttachedPolicies, policyARN, maxAttachedPoliciesPerGroup, "PoliciesPerGroup")
 	})
 	if err != nil {
 		return nil, err

@@ -55,7 +55,7 @@ func TestAttachRolePolicy_Quota(t *testing.T) {
 		RoleName: aws.String("quotarole"), PolicyArn: extra.Arn,
 	})
 	requireIAMError(t, err, awserrors.ErrorIAMLimitExceeded,
-		"Cannot exceed quota for AttachedPoliciesPerRole: 20")
+		"Cannot exceed quota for PoliciesPerRole: 20")
 }
 
 func TestCreateRole(t *testing.T) {

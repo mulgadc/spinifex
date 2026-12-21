@@ -13,7 +13,14 @@ import (
 
 // ErrAddressHeld is returned when another association, NAT gateway or load
 // balancer already holds the address.
-var ErrAddressHeld = errors.New("elastic IP address is held")
+var ErrAddressHeld error = heldError{}
+
+type heldError struct{}
+
+func (heldError) Error() string { return "elastic IP address is held" }
+
+// AddressHeld lets a consumer find the refusal without this package.
+func (heldError) AddressHeld() bool { return true }
 
 // claimAttempts bounds the read and compare-and-swap retries of one claim.
 const claimAttempts = 5

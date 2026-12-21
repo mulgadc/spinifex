@@ -9,8 +9,6 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
-	ec2eip "github.com/mulgadc/spinifex/spinifex/domains/ec2/eip"
-	ec2igw "github.com/mulgadc/spinifex/spinifex/domains/ec2/igw"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/nats-io/nats.go/jetstream"
@@ -22,7 +20,8 @@ type IGWAttachment interface {
 }
 
 // EIPHolder makes a load balancer the holder of an Elastic IP and gives the
-// address back. The allocation always stays with the customer.
+// address back. The allocation always stays with the customer. A claim that
+// another holder blocks returns an error with AddressHeld() true.
 type EIPHolder interface {
 	ClaimForLoadBalancer(ctx context.Context, accountID, allocID, lbArn, vpcID string) (string, error)
 	ReleaseLoadBalancerHold(ctx context.Context, accountID, allocID, lbArn string) error
@@ -37,11 +36,13 @@ type PublicPool interface {
 	ReleaseIP(ctx context.Context, poolName, ip, ownerENIID string) error
 }
 
-var (
-	_ IGWAttachment = (*ec2igw.IGWServiceImpl)(nil)
-	_ EIPHolder     = (*ec2eip.EIPServiceImpl)(nil)
-	_ PublicPool    = (*ec2vpc.ExternalIPAM)(nil)
-)
+var _ PublicPool = (*ec2vpc.ExternalIPAM)(nil)
+
+// addressHeld reports whether err is a claim that another holder blocks.
+func addressHeld(err error) bool {
+	var h interface{ AddressHeld() bool }
+	return errors.As(err, &h) && h.AddressHeld()
+}
 
 // SetPublicAddressSources wires what an internet-facing OVN network load
 // balancer needs. Without all three, such load balancers stay on the system
@@ -168,7 +169,7 @@ func (s *ELBv2ServiceImpl) releasePublicAllocations(ctx context.Context, account
 // claimError maps a refused Elastic IP claim to the AWS error.
 func claimError(ctx context.Context, err error, allocID string) error {
 	switch {
-	case errors.Is(err, ec2eip.ErrAddressHeld):
+	case addressHeld(err):
 		return awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
 			"The allocation ID '%s' is already in use", allocID)
 	case errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey):

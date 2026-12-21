@@ -48,7 +48,6 @@ func TestRoleStoreFactory_BuildsAStoreFromTheSessionCredentials(t *testing.T) {
 }
 
 func TestRoleStoreFactory_AnAssumeFailureOrIncompleteCredentialsBuildsNoStore(t *testing.T) {
-	t.Parallel()
 	built := func(string, string, string) objectstore.ObjectStore {
 		t.Fatal("no store may be built without credentials")
 		return nil

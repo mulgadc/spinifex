@@ -45,7 +45,6 @@ func TestRoleAuthorizer_AllowsOnlyWhatTheRolePolicyAllows(t *testing.T) {
 }
 
 func TestRoleAuthorizer_RefusesARoleOfAnotherAccountAndAnInvalidARN(t *testing.T) {
-	t.Parallel()
 	var resolved string
 	authorize := policyauth.New(roleAllowing(&resolved, "*"), policyauth.WithRetryBase(time.Millisecond)).RoleAuthorizer()
 

@@ -12,6 +12,7 @@ import (
 // scriptedRemover answers RemoveDataSource from a list and records each call.
 type scriptedRemover struct {
 	VectorBackend
+
 	answers []struct {
 		removed int
 		more    bool
@@ -138,6 +139,7 @@ func TestRemoveDataSourceRows_RemovesOnlyThatSourcesRowsAcrossBatches(t *testing
 // batchLimiter caps each remove at two rows so a small fixture spans batches.
 type batchLimiter struct {
 	VectorBackend
+
 	calls int
 }
 

@@ -23,6 +23,7 @@ const (
 // countingStore records each call and can deny listing or reads.
 type countingStore struct {
 	objectstore.ObjectStore
+
 	mu       sync.Mutex
 	lists    int
 	gets     int
@@ -171,6 +172,7 @@ func TestRunJob_OneDeniedDocumentFailsOnlyThatDocument(t *testing.T) {
 // denyKeyStore denies reads of one key.
 type denyKeyStore struct {
 	objectstore.ObjectStore
+
 	key string
 }
 

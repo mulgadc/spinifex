@@ -176,6 +176,7 @@ func TestAgentBackend_RefusesAnIndexWithNoStoreOrNoRoleAndSendsNothing(t *testin
 	noRole.RoleArn = ""
 	for name, record := range map[string]Record{"no store": noStore, "no role": noRole} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			backend, agent := newAgentBackendFixture(t, record)
 			ctx := context.Background()
 
@@ -274,6 +275,7 @@ func TestAgentBackend_QueryMapsEveryFilterOperator(t *testing.T) {
 	}
 	for op, filter := range cases {
 		t.Run(op, func(t *testing.T) {
+			t.Parallel()
 			backend, agent := newAgentBackendFixture(t, customerRecord())
 
 			_, err := backend.Query(context.Background(), agentAccount, agentIndex, []float32{1, 2, 3}, 5, filter)
@@ -282,7 +284,7 @@ func TestAgentBackend_QueryMapsEveryFilterOperator(t *testing.T) {
 			require.Len(t, agent.queries, 1)
 			require.NotNil(t, agent.queries[0].Filter)
 			assert.Equal(t, op, agent.queries[0].Filter.Op)
-			assert.Equal(t, len(filter.Children), len(agent.queries[0].Filter.Children))
+			assert.Len(t, agent.queries[0].Filter.Children, len(filter.Children))
 			if op == "in" {
 				assert.Equal(t, []any{"a", "b"}, agent.queries[0].Filter.Value, "a string list becomes a list of values")
 			}
@@ -326,6 +328,7 @@ func TestAgentBackend_MapsWhatTheCustomerCanFixAndPassesTheRest(t *testing.T) {
 		{"outage", outage, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			backend, agent := newAgentBackendFixture(t, customerRecord())
 			agent.queryErr = tc.err
 			agent.writeOneErr = tc.err

@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 
-	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 // KnowledgeBaseStore checks a customer's RDS table for a knowledge base. The

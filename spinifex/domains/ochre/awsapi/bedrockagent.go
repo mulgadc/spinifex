@@ -557,10 +557,10 @@ func dataSourceRecordToOutput(rec ochrevector.DataSourceRecord) *bedrockagent.Da
 		DataDeletionPolicy: aws.String(rec.EffectiveDataDeletionPolicy()),
 		DataSourceId:       aws.String(rec.ID),
 		Description:        nonEmptyStringPtr(rec.Description),
-		KnowledgeBaseId: aws.String(rec.KnowledgeBaseID),
-		Name:            aws.String(rec.Name),
-		Status:          aws.String(dataSourceStatusToAWS(rec.Status)),
-		UpdatedAt:       aws.Time(rec.UpdatedAt),
+		KnowledgeBaseId:    aws.String(rec.KnowledgeBaseID),
+		Name:               aws.String(rec.Name),
+		Status:             aws.String(dataSourceStatusToAWS(rec.Status)),
+		UpdatedAt:          aws.Time(rec.UpdatedAt),
 	}
 }
 
@@ -628,11 +628,11 @@ func CreateDataSource(ctx context.Context, accountID, region string, kb *ochreve
 	id := uuid.NewV4().String()
 	now := time.Now().UTC()
 	rec := ochrevector.DataSourceRecord{
-		ID:              id,
-		KnowledgeBaseID: kbID,
-		Name:            aws.StringValue(input.Name),
-		Description:     aws.StringValue(input.Description),
-		Status:          ochrevector.StateReady,
+		ID:                 id,
+		KnowledgeBaseID:    kbID,
+		Name:               aws.StringValue(input.Name),
+		Description:        aws.StringValue(input.Description),
+		Status:             ochrevector.StateReady,
 		DataDeletionPolicy: policy,
 		Source: ochrevector.SourceSpec{
 			Bucket:         bucketNameFromS3ARN(bucketArn),

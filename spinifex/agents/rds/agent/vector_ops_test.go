@@ -19,9 +19,9 @@ func kbRequest() rdsinstance.KnowledgeBaseSchemaRequest {
 	}
 }
 
-func reasonOf(t *testing.T, err error) *rdsinstance.KnowledgeBaseReason {
+func reasonOf(t *testing.T, err error) *rdsinstance.KnowledgeBaseReasonError {
 	t.Helper()
-	var reason *rdsinstance.KnowledgeBaseReason
+	var reason *rdsinstance.KnowledgeBaseReasonError
 	require.ErrorAs(t, err, &reason)
 	return reason
 }
@@ -48,14 +48,14 @@ func TestPostgresEngine_CheckKnowledgeBaseSchema_MapsEachVerdict(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		verdict string
-		want    rdsinstance.KnowledgeBaseReason
+		want    rdsinstance.KnowledgeBaseReasonError
 	}{
-		{"role-missing", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonRoleMissing}},
-		{"role-refused: has CREATEROLE", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonRoleRefused, Detail: "has CREATEROLE"}},
-		{"table-missing", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonTableMissing}},
-		{"column-missing: embedding", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonColumnMissing, Detail: "embedding"}},
-		{"dimension-mismatch: vector(512)", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonDimensionMismatch, Detail: "vector(512)"}},
-		{"type-mismatch: metadata", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonTypeMismatch, Detail: "metadata"}},
+		{"role-missing", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonRoleMissing}},
+		{"role-refused: has CREATEROLE", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonRoleRefused, Detail: "has CREATEROLE"}},
+		{"table-missing", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonTableMissing}},
+		{"column-missing: embedding", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonColumnMissing, Detail: "embedding"}},
+		{"dimension-mismatch: vector(512)", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDimensionMismatch, Detail: "vector(512)"}},
+		{"type-mismatch: metadata", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonTypeMismatch, Detail: "metadata"}},
 	} {
 		verdict, want := tc.verdict, tc.want
 		runner := &recordingRunner{out: verdict + "\n"}
@@ -79,8 +79,8 @@ func TestPostgresEngine_CheckKnowledgeBaseSchema_OtherFailuresAreNotReasons(t *t
 	runner := &recordingRunner{err: errors.New("psql: connection refused")}
 	err := newScriptedTestEngine(t, runner.run).CheckKnowledgeBaseSchema(context.Background(), kbRequest())
 	require.Error(t, err)
-	var reason *rdsinstance.KnowledgeBaseReason
-	assert.False(t, errors.As(err, &reason))
+	var reason *rdsinstance.KnowledgeBaseReasonError
+	assert.NotErrorAs(t, err, &reason)
 }
 
 // No part of the request is SQL: every value rides the environment, the script
@@ -181,14 +181,14 @@ func TestVectorRegistry_RepliesWithTheReasonCode(t *testing.T) {
 // script to row-level statements: no statement removes a table, schema,
 // database or index, and no script alters one.
 //
-// Verifies: ADR-0003:S7
+// Verifies: ADR-0003:S7.
 func TestS7_NoKnowledgeBaseScriptDropsOrDeletesCustomerData(t *testing.T) {
 	t.Parallel()
 	const clause = `ADR-0003:S7 "Automatic failure handling never destroys an instance that has run or its data"`
 	destructive := regexp.MustCompile(`(?i)\b(drop|truncate|alter)\s+(table|schema|database|index|role|user)\b|\btruncate\b`)
 	scripts := map[string]string{
-		"postgresKBCheckSchemaScript": postgresKBCheckSchemaScript,
-		"postgresKBWriteChunksScript": postgresKBWriteChunksScript,
+		"postgresKBCheckSchemaScript":  postgresKBCheckSchemaScript,
+		"postgresKBWriteChunksScript":  postgresKBWriteChunksScript,
 		"postgresKBRemoveSourceScript": postgresKBRemoveSourceScript,
 		"postgresKBQueryScript":        postgresKBQueryScript,
 	}

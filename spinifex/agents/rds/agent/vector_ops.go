@@ -1,11 +1,12 @@
 package agent
 
 import (
-	"encoding/json"
-	"os"
-	"fmt"
-	"strconv"
 	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"strconv"
 	"strings"
 
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
@@ -70,10 +71,10 @@ func newVectorRegistry(e any) commandRegistry {
 // IAM role the whole engine.
 func (e *postgresEngine) refuseReservedRole(role string) error {
 	if strings.EqualFold(role, e.osUser) {
-		return &rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonRoleRefused, Detail: "the role is the engine's bootstrap role"}
+		return &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonRoleRefused, Detail: "the role is the engine's bootstrap role"}
 	}
 	if err := e.meta.ValidateUsernameNotReserved(role); err != nil {
-		return &rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonRoleRefused, Detail: "the role name is reserved by the engine"}
+		return &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonRoleRefused, Detail: "the role name is reserved by the engine"}
 	}
 	return nil
 }
@@ -157,7 +158,7 @@ func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsin
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
-			return &rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonDatabaseMissing}
+			return &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDatabaseMissing}
 		}
 		return fmt.Errorf("check the knowledge base table: %w", err)
 	}
@@ -166,7 +167,7 @@ func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsin
 		return nil
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
-	return &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
+	return &rdsinstance.KnowledgeBaseReasonError{Code: code, Detail: detail}
 }
 
 // The rows arrive as one JSON document in a file only the engine's OS user can
@@ -243,7 +244,7 @@ func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsin
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
-			return 0, &rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonDatabaseMissing}
+			return 0, &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDatabaseMissing}
 		}
 		return 0, fmt.Errorf("write the knowledge base chunks: %w", err)
 	}
@@ -256,7 +257,7 @@ func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsin
 		return written, nil
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
-	return 0, &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
+	return 0, &rdsinstance.KnowledgeBaseReasonError{Code: code, Detail: detail}
 }
 
 // pgvector's text form of a vector.
@@ -276,9 +277,7 @@ func knowledgeBaseRowsDocument(req rdsinstance.KnowledgeBaseWriteRequest) ([]byt
 	rows := make([]map[string]any, 0, len(req.Rows))
 	for _, row := range req.Rows {
 		metadata := make(map[string]any, len(row.Metadata)+2)
-		for k, v := range row.Metadata {
-			metadata[k] = v
-		}
+		maps.Copy(metadata, row.Metadata)
 		metadata[rdsinstance.KBMetadataDataSourceID] = req.DataSourceID
 		metadata[rdsinstance.KBMetadataSourceKey] = req.ObjectKey
 
@@ -379,7 +378,7 @@ func (e *postgresEngine) RemoveKnowledgeBaseSource(ctx context.Context, req rdsi
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
-			return rdsinstance.KnowledgeBaseRemoveResult{}, &rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonDatabaseMissing}
+			return rdsinstance.KnowledgeBaseRemoveResult{}, &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDatabaseMissing}
 		}
 		return rdsinstance.KnowledgeBaseRemoveResult{}, fmt.Errorf("remove the knowledge base source: %w", err)
 	}
@@ -393,7 +392,7 @@ func (e *postgresEngine) RemoveKnowledgeBaseSource(ctx context.Context, req rdsi
 		return rdsinstance.KnowledgeBaseRemoveResult{Removed: removed, More: more == "true"}, nil
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
-	return rdsinstance.KnowledgeBaseRemoveResult{}, &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
+	return rdsinstance.KnowledgeBaseRemoveResult{}, &rdsinstance.KnowledgeBaseReasonError{Code: code, Detail: detail}
 }
 
 // A read-only search as the switched role, nearest first. The query vector is
@@ -466,14 +465,14 @@ func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsinstance
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
-			return "", &rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonDatabaseMissing}
+			return "", &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDatabaseMissing}
 		}
 		return "", fmt.Errorf("query the knowledge base: %w", err)
 	}
 	verdict := strings.TrimSpace(out)
 	if body, ok := strings.CutPrefix(verdict, "ok: "); ok {
 		if len(body) > rdsinstance.MaxVectorRequestBytes {
-			return "", &rdsinstance.KnowledgeBaseReason{
+			return "", &rdsinstance.KnowledgeBaseReasonError{
 				Code:   rdsinstance.KBReasonReplyTooLarge,
 				Detail: fmt.Sprintf("%d bytes, limit %d", len(body), rdsinstance.MaxVectorRequestBytes),
 			}
@@ -481,5 +480,5 @@ func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsinstance
 		return body, nil
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
-	return "", &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
+	return "", &rdsinstance.KnowledgeBaseReasonError{Code: code, Detail: detail}
 }

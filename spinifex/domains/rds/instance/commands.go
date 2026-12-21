@@ -33,9 +33,9 @@ const (
 	CommandUnquiesce = "unquiesce"
 )
 
-// The agent's lanes. The engine lane is the default and runs one command at a
-// time; the vector lane has its own queue and budget, so work on the customer's
-// vector store never waits behind an engine command.
+// CommandLaneVector is the agent's second lane. The engine lane is the default
+// and runs one command at a time; the vector lane has its own queue and budget,
+// so work on the customer's vector store never waits behind an engine command.
 const CommandLaneVector = "vector"
 
 const (

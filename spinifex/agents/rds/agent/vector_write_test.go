@@ -150,8 +150,8 @@ func TestPostgresEngine_WriteKnowledgeBaseChunks_MapsTheVerdict(t *testing.T) {
 	runner = &recordingRunner{err: errors.New(`psql: ERROR:  expected 3 dimensions, not 5`)}
 	_, err = newScriptedTestEngine(t, runner.run).WriteKnowledgeBaseChunks(context.Background(), kbWriteRequest(false))
 	require.Error(t, err)
-	var reason2 *rdsinstance.KnowledgeBaseReason
-	assert.False(t, errors.As(err, &reason2), "an engine error is not a reason code")
+	var reason2 *rdsinstance.KnowledgeBaseReasonError
+	assert.NotErrorAs(t, err, &reason2, "an engine error is not a reason code")
 }
 
 func TestVectorRegistry_WriteChunksRepliesWithTheRowCount(t *testing.T) {

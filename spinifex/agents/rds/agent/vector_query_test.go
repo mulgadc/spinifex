@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -99,7 +98,7 @@ func TestPostgresKBQueryScript_IsReadOnlyBoundedAndCosineRanked(t *testing.T) {
 	assert.Contains(t, script, `1 - (:"vec" <=> CAST(:'qvec' AS vector))`)
 	assert.Contains(t, script, `ORDER BY :"vec" <=> CAST(:'qvec' AS vector)`)
 	assert.Less(t, strings.Index(script, "SET ROLE"), strings.Index(script, "BEGIN READ ONLY;"))
-	assert.NotRegexp(t, regexp.MustCompile(`(?i)\b(insert|update|delete)\b`), script)
+	assert.NotRegexp(t, `(?i)\b(insert|update|delete)\b`, script)
 }
 
 func TestVectorRegistry_QueryRepliesWithTheRowsAsJSON(t *testing.T) {

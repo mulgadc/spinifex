@@ -19,7 +19,9 @@ func (d Deps) checkKnowledgeBaseRole(inv dispatch.Invocation, body []byte) error
 	var req struct {
 		RoleArn string `json:"roleArn"`
 	}
-	if json.Unmarshal(body, &req) != nil || req.RoleArn == "" {
+	// A body that is not valid JSON leaves roleArn empty.
+	_ = json.Unmarshal(body, &req)
+	if req.RoleArn == "" {
 		return nil
 	}
 	if d.Roles == nil || d.Trusts == nil {

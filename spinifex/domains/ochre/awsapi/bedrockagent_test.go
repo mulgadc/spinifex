@@ -222,8 +222,8 @@ func TestTranslateVectorErr_UnmappedErrorPassesThrough(t *testing.T) {
 
 func validCreateKBInput() *bedrockagent.CreateKnowledgeBaseInput {
 	return &bedrockagent.CreateKnowledgeBaseInput{
-		Name:                 aws.String("docs"),
-		RoleArn:              aws.String("arn:aws:iam::111111111111:role/kb-role"),
+		Name:    aws.String("docs"),
+		RoleArn: aws.String("arn:aws:iam::111111111111:role/kb-role"),
 		StorageConfiguration: &bedrockagent.StorageConfiguration{
 			Type: aws.String(bedrockagent.KnowledgeBaseStorageTypeRds),
 			RdsConfiguration: &bedrockagent.RdsConfiguration{

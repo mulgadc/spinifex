@@ -98,7 +98,7 @@ func TestPostgresEngine_RemoveKnowledgeBaseSource_MapsVerdictsAndRejectsGarbage(
 		engine := newScriptedTestEngine(t, func(context.Context, command) (string, error) { return out, nil })
 		_, err := engine.RemoveKnowledgeBaseSource(context.Background(), kbRemoveRequest(10))
 		require.Error(t, err, out)
-		var reason *rdsinstance.KnowledgeBaseReason
+		var reason *rdsinstance.KnowledgeBaseReasonError
 		assert.NotErrorAs(t, err, &reason, out)
 	}
 }

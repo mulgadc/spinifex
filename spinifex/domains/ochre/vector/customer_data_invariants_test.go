@@ -40,7 +40,7 @@ var destructiveSQL = regexp.MustCompile(`(?im)(^|;)\s*(drop|truncate)\s+(table|s
 // customer-store path for any call, name or SQL text that deletes an instance
 // or drops customer data.
 //
-// Verifies: ADR-0003:S7
+// Verifies: ADR-0003:S7.
 func TestS7_NoKnowledgeBasePathDeletesACustomerInstanceOrDropsATable(t *testing.T) {
 	t.Parallel()
 	fset := token.NewFileSet()
@@ -71,7 +71,7 @@ func TestS7_NoKnowledgeBasePathDeletesACustomerInstanceOrDropsATable(t *testing.
 // TestS7_DroppingAnIndexNeverReachesTheCustomersAgent proves a knowledge
 // base's index teardown sends nothing to the customer's instance.
 //
-// Verifies: ADR-0003:S7
+// Verifies: ADR-0003:S7.
 func TestS7_DroppingAnIndexNeverReachesTheCustomersAgent(t *testing.T) {
 	t.Parallel()
 	backend, agent := newAgentBackendFixture(t, customerRecord())

@@ -106,7 +106,6 @@ func TestAssumeRoleForBedrockKnowledgeBase_RefusesForeignOrMissingRole(t *testin
 }
 
 func TestAssumeRoleForBedrockKnowledgeBase_ValidatesRequest(t *testing.T) {
-	t.Parallel()
 
 	svc, nc := newTestSetup(t)
 	role := createRoleInAccount(t, svc, testCallerAccountID, testKBRoleName, bedrockTrustPolicyDoc)

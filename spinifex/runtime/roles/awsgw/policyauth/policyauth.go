@@ -242,8 +242,7 @@ func (e *Evaluator) RoleAuthorizer() func(ctx context.Context, accountID, roleAr
 		err = e.Evaluate(principal, action, []string{resourceArn}, iampolicy.ConditionKeys{
 			iampolicy.KeyPrincipalAccount: accountID,
 		})
-		var denial *DenialError
-		if errors.As(err, &denial) {
+		if _, ok := errors.AsType[*DenialError](err); ok {
 			return awserrors.Errorf(awserrors.ErrorAccessDeniedException,
 				"the knowledge base execution role is not authorized to perform %s on %s", action, resourceArn)
 		}

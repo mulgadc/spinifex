@@ -92,14 +92,14 @@ var kbReasonErrors = map[string]error{
 	KBReasonReplyTooLarge:     ErrKBReplyTooLarge,
 }
 
-// KnowledgeBaseReason is the error an agent handler returns to refuse with a
+// KnowledgeBaseReasonError is the error an agent handler returns to refuse with a
 // stable code.
-type KnowledgeBaseReason struct {
+type KnowledgeBaseReasonError struct {
 	Code   string
 	Detail string
 }
 
-func (r *KnowledgeBaseReason) Error() string {
+func (r *KnowledgeBaseReasonError) Error() string {
 	if r.Detail == "" {
 		return r.Code
 	}
@@ -256,6 +256,7 @@ type KnowledgeBaseRow struct {
 // in the same transaction.
 type KnowledgeBaseWriteRequest struct {
 	KnowledgeBaseSchemaRequest
+
 	DataSourceID string
 	ObjectKey    string
 	Replace      bool
@@ -456,6 +457,7 @@ const (
 // Zero BatchLimit means DefaultKBRemoveBatch.
 type KnowledgeBaseRemoveRequest struct {
 	KnowledgeBaseSchemaRequest
+
 	DataSourceID string
 	BatchLimit   int
 }
@@ -539,6 +541,7 @@ const MaxKBQueryResults = 100
 // distance.
 type KnowledgeBaseQueryRequest struct {
 	KnowledgeBaseSchemaRequest
+
 	Vector          []float32
 	NumberOfResults int
 	Filter          *KnowledgeBaseFilter

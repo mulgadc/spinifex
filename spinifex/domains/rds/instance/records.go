@@ -422,14 +422,14 @@ func ValidEngineHealth(h EngineHealth) bool {
 type AgentState struct {
 	// A report from an instance other than the record's current one is a
 	// superseded VM still running after a replace.
-	InstanceID    string       `json:"instanceId,omitempty"`
-	AgentVersion  string       `json:"agentVersion,omitempty"`
-	EngineVersion string       `json:"engineVersion,omitempty"`
+	InstanceID    string `json:"instanceId,omitempty"`
+	AgentVersion  string `json:"agentVersion,omitempty"`
+	EngineVersion string `json:"engineVersion,omitempty"`
 	// What the agent said it serves at its last registration; zero is none.
-	KnowledgeBaseContractVersion int `json:"knowledgeBaseContractVersion,omitempty"`
-	EngineHealth  EngineHealth `json:"engineHealth,omitempty"`
-	Message       string       `json:"message,omitempty"`
-	RegisteredAt  *time.Time   `json:"registeredAt,omitempty"`
+	KnowledgeBaseContractVersion int          `json:"knowledgeBaseContractVersion,omitempty"`
+	EngineHealth                 EngineHealth `json:"engineHealth,omitempty"`
+	Message                      string       `json:"message,omitempty"`
+	RegisteredAt                 *time.Time   `json:"registeredAt,omitempty"`
 	// When the agent process now reporting registered. Unlike RegisteredAt it
 	// moves on every agent start, so it is what proves a restart happened
 	// rather than that the VM was already up.

@@ -71,20 +71,40 @@ func compileKBFilterNode(f *rdsinstance.KnowledgeBaseFilter) (string, error) {
 			}
 			parts[i] = key + " == " + value
 		}
-		any := "(" + strings.Join(parts, " || ") + ")"
+		anyOf := "(" + strings.Join(parts, " || ") + ")"
 		if f.Op == rdsinstance.KBFilterIn {
-			return any, nil
+			return anyOf, nil
 		}
 		// A row without the key is not "not in" the list, as with the SQL form.
-		return "(exists(" + key + ") && !" + any + ")", nil
+		return "(exists(" + key + ") && !" + anyOf + ")", nil
 	case rdsinstance.KBFilterStartsWith:
-		return key + " starts with " + jsonpathString(f.Value.(string)), nil
+		text, err := filterText(f)
+		if err != nil {
+			return "", err
+		}
+		return key + " starts with " + jsonpathString(text), nil
 	case rdsinstance.KBFilterStringContains:
-		return key + " like_regex " + jsonpathString(regexpEscape(f.Value.(string))), nil
+		text, err := filterText(f)
+		if err != nil {
+			return "", err
+		}
+		return key + " like_regex " + jsonpathString(regexpEscape(text)), nil
 	case rdsinstance.KBFilterListContains:
-		return "exists(" + key + "[*] ? (@ == " + jsonpathString(f.Value.(string)) + "))", nil
+		text, err := filterText(f)
+		if err != nil {
+			return "", err
+		}
+		return "exists(" + key + "[*] ? (@ == " + jsonpathString(text) + "))", nil
 	}
 	return "", fmt.Errorf("unknown knowledge base filter operator %q", f.Op)
+}
+
+func filterText(f *rdsinstance.KnowledgeBaseFilter) (string, error) {
+	text, ok := f.Value.(string)
+	if !ok {
+		return "", fmt.Errorf("knowledge base filter operator %q needs a string value", f.Op)
+	}
+	return text, nil
 }
 
 func jsonpathKey(key string) string { return "." + jsonpathString(key) }

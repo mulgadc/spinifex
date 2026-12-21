@@ -395,12 +395,12 @@ func kbQueryRequestOf(results int) KnowledgeBaseQueryRequest {
 func TestKnowledgeBaseQueryRequest_RefusesWhatCannotBeSearched(t *testing.T) {
 	t.Parallel()
 	for name, mutate := range map[string]func(*KnowledgeBaseQueryRequest){
-		"no results":        func(r *KnowledgeBaseQueryRequest) { r.NumberOfResults = 0 },
-		"too many results":  func(r *KnowledgeBaseQueryRequest) { r.NumberOfResults = MaxKBQueryResults + 1 },
-		"wrong dimension":   func(r *KnowledgeBaseQueryRequest) { r.Vector = r.Vector[:2] },
-		"not a number":      func(r *KnowledgeBaseQueryRequest) { r.Vector[0] = float32(math.NaN()) },
-		"infinite":          func(r *KnowledgeBaseQueryRequest) { r.Vector[1] = float32(math.Inf(1)) },
-		"no role":           func(r *KnowledgeBaseQueryRequest) { r.RoleName = "" },
+		"no results":       func(r *KnowledgeBaseQueryRequest) { r.NumberOfResults = 0 },
+		"too many results": func(r *KnowledgeBaseQueryRequest) { r.NumberOfResults = MaxKBQueryResults + 1 },
+		"wrong dimension":  func(r *KnowledgeBaseQueryRequest) { r.Vector = r.Vector[:2] },
+		"not a number":     func(r *KnowledgeBaseQueryRequest) { r.Vector[0] = float32(math.NaN()) },
+		"infinite":         func(r *KnowledgeBaseQueryRequest) { r.Vector[1] = float32(math.Inf(1)) },
+		"no role":          func(r *KnowledgeBaseQueryRequest) { r.RoleName = "" },
 	} {
 		req := kbQueryRequestOf(5)
 		mutate(&req)

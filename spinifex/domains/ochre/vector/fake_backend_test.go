@@ -7,6 +7,7 @@ package vector
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 )
 
@@ -20,6 +21,7 @@ type fakeBackend struct {
 
 	docs                 map[string]map[string][]VectorRow // key: accountID+"/"+indexID -> sourceKey -> rows
 	replaceDocumentCalls map[string]int                    // key: accountID+"/"+indexID+"/"+sourceKey -> call count
+	replaceDataSources   map[string][]string               // same key -> data source id of each call
 
 	failEnsureAccount      error
 	failCreateIndex        error
@@ -40,6 +42,7 @@ func newFakeBackend() *fakeBackend {
 		indexes:              map[string]IndexSpec{},
 		docs:                 map[string]map[string][]VectorRow{},
 		replaceDocumentCalls: map[string]int{},
+		replaceDataSources:   map[string][]string{},
 	}
 }
 
@@ -96,13 +99,17 @@ func (f *fakeBackend) hasAccount(accountID string) bool {
 // overwriting whatever was there before -- mirroring pgxBackend's
 // delete-then-reinsert semantics without a real transaction, since a Go map
 // assignment is already all-or-nothing from the caller's perspective.
-func (f *fakeBackend) ReplaceDocument(_ context.Context, accountID, indexID, sourceKey string, rows []VectorRow) error {
+func (f *fakeBackend) ReplaceDocument(_ context.Context, accountID, indexID, dataSourceID, sourceKey string, rows []VectorRow) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	docKey := accountID + "/" + indexID
 	callKey := docKey + "/" + sourceKey
 	f.replaceDocumentCalls[callKey]++
+	if dataSourceID != "" {
+		f.replaceDataSources[callKey] = append(f.replaceDataSources[callKey], dataSourceID)
+		sourceKey = dataSourceID + "|" + sourceKey
+	}
 
 	if f.failReplaceDocument != nil {
 		return f.failReplaceDocument
@@ -116,6 +123,44 @@ func (f *fakeBackend) ReplaceDocument(_ context.Context, accountID, indexID, sou
 	}
 	f.docs[docKey][sourceKey] = append([]VectorRow(nil), rows...)
 	return nil
+}
+
+// RemoveDataSource drops up to batch rows of dataSourceID, never another
+// source's.
+func (f *fakeBackend) RemoveDataSource(_ context.Context, accountID, indexID, dataSourceID string, batch int) (int, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	removed := 0
+	docs := f.docs[accountID+"/"+indexID]
+	for key, rows := range docs {
+		if !strings.HasPrefix(key, dataSourceID+"|") {
+			continue
+		}
+		for len(rows) > 0 && removed < batch {
+			rows = rows[1:]
+			removed++
+		}
+		if len(rows) == 0 {
+			delete(docs, key)
+		} else {
+			docs[key] = rows
+		}
+	}
+	more := false
+	for key := range docs {
+		if strings.HasPrefix(key, dataSourceID+"|") {
+			more = true
+		}
+	}
+	return removed, more, nil
+}
+
+// dataSourceRows returns the rows stored for dataSourceID and sourceKey.
+func (f *fakeBackend) dataSourceRows(accountID, indexID, dataSourceID, sourceKey string) []VectorRow {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.docs[accountID+"/"+indexID][dataSourceID+"|"+sourceKey]
 }
 
 // documentRows returns the current row set stored for sourceKey, or nil if

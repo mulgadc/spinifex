@@ -392,6 +392,11 @@ func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochr
 		Name:           aws.StringValue(input.Name),
 		Dimension:      dimension,
 		EmbeddingModel: embeddingModel,
+		RoleArn:        aws.StringValue(input.RoleArn),
+		Store: &ochrevector.StoreTarget{
+			Instance: target.instance, Database: target.database, Schema: target.schema, Table: target.table,
+			PrimaryKeyField: target.primaryKey, VectorField: target.vector, TextField: target.text, MetadataField: target.metadata,
+		},
 	}, accountID)
 	if err != nil {
 		return nil, translateVectorErr(err)
@@ -966,9 +971,9 @@ func ListIngestionJobs(ctx context.Context, accountID string, kb *ochrevector.KB
 
 // customerStore is the validated RDS store of a knowledge base.
 type customerStore struct {
-	instance                                    string
-	database, schema, table                     string
-	primaryKey, vector, text, metadata          string
+	instance                           string
+	database, schema, table            string
+	primaryKey, vector, text, metadata string
 }
 
 // parseStorageConfiguration accepts only an RDS store that names a DB

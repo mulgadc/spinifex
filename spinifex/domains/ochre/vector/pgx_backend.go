@@ -3,6 +3,7 @@ package vector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -259,10 +260,16 @@ func (b *pgxBackend) DropIndex(ctx context.Context, accountID, indexID string) e
 	})
 }
 
+// RemoveDataSource is not supported: the shared appliance keeps no data source
+// on its rows.
+func (b *pgxBackend) RemoveDataSource(context.Context, string, string, string, int) (int, bool, error) {
+	return 0, false, errors.New("ochrevector: the shared appliance backend cannot remove one data source's rows")
+}
+
 // ReplaceDocument deletes every row for sourceKey then reinserts rows, in one
 // transaction (D7): a query mid-ingest never sees a half-replaced document,
 // and a re-ingest of the same key replaces rather than accumulates.
-func (b *pgxBackend) ReplaceDocument(ctx context.Context, accountID, indexID, sourceKey string, rows []VectorRow) error {
+func (b *pgxBackend) ReplaceDocument(ctx context.Context, accountID, indexID, _, sourceKey string, rows []VectorRow) error {
 	if err := validateIndexID(indexID); err != nil {
 		return err
 	}

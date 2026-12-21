@@ -68,6 +68,20 @@ func sourceSpecEqual(a, b SourceSpec) bool {
 		maps.Equal(a.Metadata, b.Metadata)
 }
 
+// StoreTarget names the customer-owned table that holds an index's vectors: the
+// RDS instance, the database, the table and the four mapped columns. An index
+// with no target has no store, so every operation on it is refused.
+type StoreTarget struct {
+	Instance        string `json:"instance"`
+	Database        string `json:"database"`
+	Schema          string `json:"schema"`
+	Table           string `json:"table"`
+	PrimaryKeyField string `json:"primaryKeyField"`
+	VectorField     string `json:"vectorField"`
+	TextField       string `json:"textField"`
+	MetadataField   string `json:"metadataField"`
+}
+
 // Record is the authoritative registry entry for one vector index (D4).
 type Record struct {
 	ID             string       `json:"id"`
@@ -77,8 +91,12 @@ type Record struct {
 	EmbeddingModel string       `json:"embeddingModel"`
 	State          string       `json:"state"`
 	SourceSpecs    []SourceSpec `json:"sourceSpecs,omitempty"`
-	CreatedAt      time.Time    `json:"createdAt"`
-	UpdatedAt      time.Time    `json:"updatedAt"`
+	// RoleArn is the execution role the index runs as; Store is where its
+	// vectors live. Both are empty for an index created before customer stores.
+	RoleArn   string       `json:"roleArn,omitempty"`
+	Store     *StoreTarget `json:"store,omitempty"`
+	CreatedAt time.Time    `json:"createdAt"`
+	UpdatedAt time.Time    `json:"updatedAt"`
 }
 
 // Registry persists index Records in the ochre-vector-indexes JetStream KV

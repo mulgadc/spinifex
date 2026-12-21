@@ -647,3 +647,22 @@ func TestStopIngestionJob_MissingIngestionJobIDIsValidationException(t *testing.
 	require.Error(t, err)
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationException))
 }
+
+func TestCreateKnowledgeBase_BindsTheIndexToTheCustomerStore(t *testing.T) {
+	kb, _ := newBedrockAgentTestStores(t)
+	vector := &fakeBedrockAgentVectorService{}
+	input := validCreateKBInput()
+
+	_, err := CreateKnowledgeBase(context.Background(), bedrockAgentTestAccount, "us-east-1", kb, vector, &fakeCustomerStore{}, input)
+	require.NoError(t, err)
+
+	require.NotNil(t, vector.createIndexReq)
+	assert.Equal(t, aws.StringValue(input.RoleArn), vector.createIndexReq.RoleArn)
+	require.NotNil(t, vector.createIndexReq.Store)
+	rds := input.StorageConfiguration.RdsConfiguration
+	assert.Equal(t, aws.StringValue(rds.DatabaseName), vector.createIndexReq.Store.Database)
+	assert.Equal(t, aws.StringValue(rds.FieldMapping.VectorField), vector.createIndexReq.Store.VectorField)
+	assert.Equal(t, aws.StringValue(rds.FieldMapping.MetadataField), vector.createIndexReq.Store.MetadataField)
+	assert.NotEmpty(t, vector.createIndexReq.Store.Instance)
+	assert.NotEmpty(t, vector.createIndexReq.Store.Table)
+}

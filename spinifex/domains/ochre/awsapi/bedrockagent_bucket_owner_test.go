@@ -56,7 +56,11 @@ func (b *memoryVectorBackend) IndexExists(context.Context, string, string) (bool
 }
 func (b *memoryVectorBackend) DropIndex(context.Context, string, string) error { return nil }
 
-func (b *memoryVectorBackend) ReplaceDocument(_ context.Context, accountID, indexID, sourceKey string, rows []ochrevector.VectorRow) error {
+func (b *memoryVectorBackend) RemoveDataSource(context.Context, string, string, string, int) (int, bool, error) {
+	return 0, false, nil
+}
+
+func (b *memoryVectorBackend) ReplaceDocument(_ context.Context, accountID, indexID, _, sourceKey string, rows []ochrevector.VectorRow) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	key := accountID + "/" + indexID

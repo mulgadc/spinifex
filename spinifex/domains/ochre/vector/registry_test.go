@@ -284,3 +284,28 @@ func TestRegistry_ListAll(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, all, 2)
 }
+
+func TestRegistry_StoreTargetAndRoleRoundTrip(t *testing.T) {
+	t.Parallel()
+	reg := newRegistryTestStore(t)
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	store := &StoreTarget{Instance: "kb-db", Database: "kb", Schema: "public", Table: "chunks",
+		PrimaryKeyField: "id", VectorField: "embedding", TextField: "chunks", MetadataField: "metadata"}
+	rec := Record{ID: "idx-store", Dimension: 8, State: StateCreating, RoleArn: "arn:aws:iam::111111111111:role/kb-role", Store: store, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, reg.Reserve(ctx, regAccountA, rec))
+
+	got, err := reg.Get(ctx, regAccountA, "idx-store")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, rec.RoleArn, got.RoleArn)
+	assert.Equal(t, store, got.Store)
+
+	// A record written before customer stores has neither.
+	require.NoError(t, reg.Reserve(ctx, regAccountA, Record{ID: "idx-old", Dimension: 8, State: StateReady, CreatedAt: now, UpdatedAt: now}))
+	old, err := reg.Get(ctx, regAccountA, "idx-old")
+	require.NoError(t, err)
+	assert.Nil(t, old.Store)
+	assert.Empty(t, old.RoleArn)
+}

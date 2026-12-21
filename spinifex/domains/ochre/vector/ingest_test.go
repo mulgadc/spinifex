@@ -938,3 +938,30 @@ func TestIngestService_StopJob_UnknownJobErrors(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrJobNotFound)
 }
+
+// Two data sources can hold the same object key in different buckets; each
+// keeps its own rows and a re-run replaces only its own.
+func TestRunJob_SameKeyFromTwoDataSourcesKeepsSeparateRows(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, store, _ := newIngestTestSetup(t)
+	ctx := context.Background()
+
+	for bucket, body := range map[string]string{"bucket-a": "alpha body text", "bucket-b": "bravo body text"} {
+		_, err := store.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("kb/doc.txt"), Body: strings.NewReader(body)})
+		require.NoError(t, err)
+	}
+	for _, ds := range []struct{ id, bucket string }{{"ds-a", "bucket-a"}, {"ds-b", "bucket-b"}} {
+		source := testSource()
+		source.Bucket = ds.bucket
+		job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", source, ds.id)
+		require.NoError(t, err)
+		require.NoError(t, svc.RunJob(ctx, *job))
+	}
+
+	rowsA := backend.dataSourceRows(ingestAccountA, "idx-one", "ds-a", "kb/doc.txt")
+	rowsB := backend.dataSourceRows(ingestAccountA, "idx-one", "ds-b", "kb/doc.txt")
+	require.NotEmpty(t, rowsA)
+	require.NotEmpty(t, rowsB)
+	assert.Contains(t, rowsA[0].Chunk, "alpha")
+	assert.Contains(t, rowsB[0].Chunk, "bravo")
+}

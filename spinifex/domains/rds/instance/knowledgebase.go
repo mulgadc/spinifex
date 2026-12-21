@@ -106,6 +106,12 @@ func (r *KnowledgeBaseReason) Error() string {
 	return r.Code + ": " + r.Detail
 }
 
+// KnowledgeBaseRoleName is the database role a knowledge base runs as: the last
+// path segment of its execution role ARN.
+func KnowledgeBaseRoleName(roleArn string) string {
+	return roleArn[strings.LastIndex(roleArn, "/")+1:]
+}
+
 // KnowledgeBaseSchemaRequest names one customer table and how a knowledge base
 // maps onto it. Schema defaults to public.
 type KnowledgeBaseSchemaRequest struct {

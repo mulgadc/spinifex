@@ -114,7 +114,7 @@ func TestPgxBackend_ReplaceDocument_Integration(t *testing.T) {
 		{Embedding: []float32{1, 0, 0, 0}, Chunk: "first chunk", Metadata: map[string]any{"k": "v"}, SourceOffset: 0},
 		{Embedding: []float32{0, 1, 0, 0}, Chunk: "second chunk", SourceOffset: 100},
 	}
-	require.NoError(t, backend.ReplaceDocument(ctx, pgTestAccountA, indexID, sourceKey, firstRows))
+	require.NoError(t, backend.ReplaceDocument(ctx, pgTestAccountA, indexID, "", sourceKey, firstRows))
 
 	count, err := countDocumentRows(ctx, t, backend, pgTestAccountA, indexID, sourceKey)
 	require.NoError(t, err)
@@ -126,14 +126,14 @@ func TestPgxBackend_ReplaceDocument_Integration(t *testing.T) {
 	secondRows := []VectorRow{
 		{Embedding: []float32{0, 0, 1, 0}, Chunk: "only chunk now", SourceOffset: 0},
 	}
-	require.NoError(t, backend.ReplaceDocument(ctx, pgTestAccountA, indexID, sourceKey, secondRows))
+	require.NoError(t, backend.ReplaceDocument(ctx, pgTestAccountA, indexID, "", sourceKey, secondRows))
 
 	count, err = countDocumentRows(ctx, t, backend, pgTestAccountA, indexID, sourceKey)
 	require.NoError(t, err)
 	assert.Equal(t, 1, count, "ReplaceDocument must replace, not accumulate, rows for the same source key")
 
 	// A different source key's rows are unaffected by another key's replace.
-	require.NoError(t, backend.ReplaceDocument(ctx, pgTestAccountA, indexID, "docs/two.txt", []VectorRow{
+	require.NoError(t, backend.ReplaceDocument(ctx, pgTestAccountA, indexID, "", "docs/two.txt", []VectorRow{
 		{Embedding: []float32{0, 0, 0, 1}, Chunk: "unrelated document", SourceOffset: 0},
 	}))
 	count, err = countDocumentRows(ctx, t, backend, pgTestAccountA, indexID, sourceKey)
@@ -173,7 +173,7 @@ func TestPgxBackend_Query_Integration(t *testing.T) {
 		{"docs/far.txt", VectorRow{Embedding: []float32{0, 0, 1}, Chunk: "unrelated", Metadata: map[string]any{"category": "faq"}}},
 	}
 	for _, r := range rows {
-		require.NoError(t, backend.ReplaceDocument(ctx, pgTestAccountA, indexID, r.key, []VectorRow{r.row}))
+		require.NoError(t, backend.ReplaceDocument(ctx, pgTestAccountA, indexID, "", r.key, []VectorRow{r.row}))
 	}
 
 	// Unfiltered: nearest first, every score in [0,1].

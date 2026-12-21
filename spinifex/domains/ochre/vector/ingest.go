@@ -202,7 +202,7 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 		}
 
 		docCtx, docCancel := context.WithTimeout(runCtx, ingestPerDocTimeout)
-		docErr := s.ingestObject(docCtx, job.AccountID, job.IndexID, key, job.Source)
+		docErr := s.ingestObject(docCtx, job.AccountID, job.IndexID, job.DataSourceID, key, job.Source)
 		docCancel()
 
 		if docErr != nil && runCtx.Err() != nil {
@@ -366,7 +366,7 @@ func (e *ingestDocError) Error() string { return e.err.Error() }
 func (e *ingestDocError) Unwrap() error { return e.err }
 
 // ingestObject reads, chunks, embeds and replaces one source object's rows.
-func (s *IngestService) ingestObject(ctx context.Context, accountID, indexID, key string, source SourceSpec) *ingestDocError {
+func (s *IngestService) ingestObject(ctx context.Context, accountID, indexID, dataSourceID, key string, source SourceSpec) *ingestDocError {
 	obj, err := s.Store.GetObject(ctx, &s3.GetObjectInput{
 		Bucket:              aws.String(source.Bucket),
 		Key:                 aws.String(key),
@@ -411,7 +411,7 @@ func (s *IngestService) ingestObject(ctx context.Context, accountID, indexID, ke
 	if len(chunks) == 0 {
 		// An empty/whitespace-only document is not an error, but any
 		// previously-ingested rows for this key must still be cleared.
-		if err := s.Backend.ReplaceDocument(ctx, accountID, indexID, key, nil); err != nil {
+		if err := s.Backend.ReplaceDocument(ctx, accountID, indexID, dataSourceID, key, nil); err != nil {
 			return &ingestDocError{err: fmt.Errorf("replace document: %w", err)}
 		}
 		return nil
@@ -435,7 +435,7 @@ func (s *IngestService) ingestObject(ctx context.Context, accountID, indexID, ke
 		rows[i] = VectorRow{Embedding: vectors[i], Chunk: c.Text, Metadata: rowMetadata(source, key), SourceOffset: c.Offset}
 	}
 
-	if err := s.Backend.ReplaceDocument(ctx, accountID, indexID, key, rows); err != nil {
+	if err := s.Backend.ReplaceDocument(ctx, accountID, indexID, dataSourceID, key, rows); err != nil {
 		return &ingestDocError{err: fmt.Errorf("replace document: %w", err)}
 	}
 	return nil

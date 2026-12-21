@@ -3,7 +3,6 @@ package awsapi
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
@@ -45,7 +44,7 @@ func checkCustomerStore(ctx context.Context, accountID string, store KnowledgeBa
 		return errors.New(awserrors.ErrorServerInternal)
 	}
 	request := rdsinstance.KnowledgeBaseSchemaRequest{
-		RoleName: roleArn[strings.LastIndex(roleArn, "/")+1:], Database: target.database, Schema: target.schema, Table: target.table,
+		RoleName: rdsinstance.KnowledgeBaseRoleName(roleArn), Database: target.database, Schema: target.schema, Table: target.table,
 		PrimaryKeyField: target.primaryKey, VectorField: target.vector, TextField: target.text, MetadataField: target.metadata,
 		Dimension: dimension,
 	}

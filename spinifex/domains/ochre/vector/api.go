@@ -32,6 +32,9 @@ type CreateIndexRequest struct {
 	Name           string `json:"name"`
 	Dimension      int    `json:"dimension"`
 	EmbeddingModel string `json:"embeddingModel"`
+	// RoleArn and Store bind the index to the customer's table.
+	RoleArn string       `json:"roleArn,omitempty"`
+	Store   *StoreTarget `json:"store,omitempty"`
 }
 
 // CreateIndexResponse carries the newly registered index record.
@@ -235,6 +238,8 @@ func (s *vectorService) CreateIndex(ctx context.Context, req *CreateIndexRequest
 		Name:           req.Name,
 		Dimension:      req.Dimension,
 		EmbeddingModel: req.EmbeddingModel,
+		RoleArn:        req.RoleArn,
+		Store:          req.Store,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("ochrevector: create index %s: %w", req.IndexID, err)

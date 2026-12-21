@@ -91,8 +91,12 @@ func (f *reconcileFakeBackend) DropIndex(_ context.Context, accountID, indexID s
 	return nil
 }
 
-func (f *reconcileFakeBackend) ReplaceDocument(_ context.Context, _, _, _ string, _ []ochrevector.VectorRow) error {
+func (f *reconcileFakeBackend) ReplaceDocument(_ context.Context, _, _, _, _ string, _ []ochrevector.VectorRow) error {
 	return nil
+}
+
+func (f *reconcileFakeBackend) RemoveDataSource(context.Context, string, string, string, int) (int, bool, error) {
+	return 0, false, nil
 }
 
 func (f *reconcileFakeBackend) Query(_ context.Context, _, _ string, _ []float32, _ int, _ *ochrevector.Filter) ([]ochrevector.QueryResult, error) {

@@ -127,6 +127,13 @@ func TestPostgresKBWriteScript_DeletesOnlyInsideReplaceAndKeepOnBothKeys(t *test
 	assert.Contains(t, block(`\if :complete`), "NOT IN", "the keep delete removes only rows outside the keep list")
 	assert.Less(t, strings.Index(script, `\if :complete`), strings.Index(script, "NOT IN"))
 
+	lock := strings.Index(script, "pg_advisory_xact_lock")
+	require.Positive(t, lock, "two keep checks of one object must run one after the other")
+	assert.Less(t, strings.Index(script, "BEGIN;"), lock)
+	assert.Less(t, lock, strings.Index(script, `\if :complete`))
+	assert.Less(t, lock, strings.Index(script, "AS complete"))
+	assert.NotContains(t, script, "FOR UPDATE", "the grants in the guide carry no UPDATE")
+
 	assert.Contains(t, script, "BEGIN;")
 	assert.Contains(t, script, "COMMIT;")
 	assert.NotContains(t, script, "default_transaction_read_only", "a write must not run read-only")

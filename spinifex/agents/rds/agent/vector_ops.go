@@ -182,6 +182,7 @@ func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsv1
 // A keep request carries the keys of one write in that file instead of rows. It
 // deletes the object's other rows only when every one of those keys is stored,
 // so a write that another write of the object has overtaken deletes nothing.
+// An advisory lock on the object makes two such checks run one after the other.
 const postgresKBWriteChunksScript = postgresKBRolePrelude + `\getenv dsid KB_DATA_SOURCE_ID
 \getenv objkey KB_OBJECT_KEY
 \getenv replace KB_REPLACE
@@ -192,6 +193,7 @@ SET ROLE :"role";
 \set rows ` + "`cat \"$KB_ROWS_FILE\"`" + `
 BEGIN;
 \if :kp
+SELECT pg_advisory_xact_lock(hashtextextended(:'dsid' || chr(31) || :'objkey', 0)) \gset
 SELECT count(*) = jsonb_array_length(:'rows'::jsonb) AS complete
   FROM :"schema".:"tbl"
   WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'

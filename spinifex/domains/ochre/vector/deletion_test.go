@@ -3,6 +3,7 @@ package vector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -213,4 +214,19 @@ func TestDeletionReaper_ARequestReturnsWhileARemovalIsBlocked(t *testing.T) {
 
 	close(gate)
 	require.NoError(t, <-done)
+}
+
+func TestDeletionReaper_ADeleteFinishesWhenTheStoreInstanceIsGone(t *testing.T) {
+	t.Parallel()
+	f := newDeletionFixture(t, map[string]string{"ds-1": DataDeletionPolicyDelete})
+	ctx := context.Background()
+	f.backend.failRemove = fmt.Errorf("%w: ValidationException", ErrStoreInstanceGone)
+	require.NoError(t, f.kbs.MarkDeleting(ctx, deleteAccount, deleteKBID))
+	require.NoError(t, f.sources.MarkDeleting(ctx, deleteAccount, "ds-1"))
+
+	require.NoError(t, f.reaper.Run(ctx))
+	assert.Nil(t, f.sourceRecord(t, "ds-1"), "no instance means no rows, so the source record goes")
+	kb, err := f.kbs.Get(ctx, deleteAccount, deleteKBID)
+	require.NoError(t, err)
+	assert.Nil(t, kb)
 }

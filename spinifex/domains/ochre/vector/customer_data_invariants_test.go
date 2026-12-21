@@ -17,13 +17,26 @@ import (
 
 const customerDataClause = `ADR-0003:S7 "Automatic failure handling never destroys an instance that has run or its data"`
 
-// customerStorePath lists the code that serves a knowledge base from the
-// customer's own table and instance. The shared-appliance files are not here.
-var customerStorePath = []string{
-	"agent_backend.go", "authorizer.go", "data_source_removal.go", "deletion.go",
-	"ingest.go", "kbstore.go", "service.go",
-	"../awsapi/bedrockagent.go",
-	"../../../runtime/daemon/ochre_deps.go", "../../../runtime/daemon/ochre_role_store.go",
+// Shared-appliance files are excluded until they are removed.
+var applianceFiles = map[string]bool{
+	"rds_launcher.go": true, "appliance.go": true, "backup.go": true, "pgx_backend.go": true, "hostport.go": true,
+}
+
+// customerStorePath is every non-test source file of the vector and awsapi
+// packages, plus the two daemon files that wire the store.
+func customerStorePath(t *testing.T) []string {
+	t.Helper()
+	var files []string
+	for _, dir := range []string{".", "../awsapi"} {
+		found, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		require.NoError(t, err)
+		for _, f := range found {
+			if !strings.HasSuffix(f, "_test.go") && !applianceFiles[filepath.Base(f)] {
+				files = append(files, f)
+			}
+		}
+	}
+	return append(files, "../../../runtime/daemon/ochre_deps.go", "../../../runtime/daemon/ochre_role_store.go")
 }
 
 var destructiveSQL = regexp.MustCompile(`(?im)(^|;)\s*(drop|truncate)\s+(table|schema|database|index)\b`)
@@ -36,7 +49,7 @@ var destructiveSQL = regexp.MustCompile(`(?im)(^|;)\s*(drop|truncate)\s+(table|s
 func TestS7_NoKnowledgeBasePathDeletesACustomerInstanceOrDropsATable(t *testing.T) {
 	t.Parallel()
 	fset := token.NewFileSet()
-	for _, rel := range customerStorePath {
+	for _, rel := range customerStorePath(t) {
 		path := filepath.Clean(rel)
 		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
 		require.NoError(t, err, path)

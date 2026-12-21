@@ -67,7 +67,13 @@ func (r *DeletionReaper) Run(ctx context.Context) error {
 			continue
 		}
 		if indexID, ok := indexOf[source.AccountID+"/"+source.KnowledgeBaseID]; ok {
-			if _, err := RemoveDataSourceRows(ctx, r.Backend, source.AccountID, indexID, source); err != nil && !errors.Is(err, ErrIndexNotFound) {
+			_, err := RemoveDataSourceRows(ctx, r.Backend, source.AccountID, indexID, source)
+			if errors.Is(err, ErrStoreInstanceGone) {
+				slog.Info("ochrevector: the store instance is gone, so the data source has no rows to remove",
+					"account", source.AccountID, "dataSource", source.ID)
+				err = nil
+			}
+			if err != nil && !errors.Is(err, ErrIndexNotFound) {
 				slog.Warn("ochrevector: removing a deleted data source's rows failed; will retry",
 					"account", source.AccountID, "dataSource", source.ID, "err", err)
 				errs = append(errs, fmt.Errorf("data source %s: %w", source.ID, err))

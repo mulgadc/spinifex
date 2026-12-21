@@ -209,11 +209,14 @@ var customerFixable = []error{
 	rdsinstance.ErrKBDimensionMismatch, rdsinstance.ErrKBTypeMismatch, rdsinstance.ErrKBReplyTooLarge,
 }
 
+// ErrStoreInstanceGone reports that the customer's RDS instance no longer exists.
+var ErrStoreInstanceGone = errors.New("ochrevector: the RDS DB instance does not exist in your account")
+
 // mapAgentError turns a refusal the customer can fix into a ValidationException
 // with the agent's detail. Any other error, such as a timeout, passes unchanged.
 func mapAgentError(err error) error {
 	if awserrors.IsErrorCode(err, awserrors.ErrorDBInstanceNotFound) {
-		return awserrors.Errorf(awserrors.ErrorValidationException, "ochrevector: the RDS DB instance does not exist in your account")
+		return awserrors.Errorf(awserrors.ErrorValidationException, "%w", ErrStoreInstanceGone)
 	}
 	for _, reason := range customerFixable {
 		if errors.Is(err, reason) {

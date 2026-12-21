@@ -208,9 +208,23 @@ GRANT SELECT, INSERT, DELETE ON public.chunks TO %q;`, dimensions, roleName, rol
 	require.NotEmpty(t, kbID)
 	t.Cleanup(func() {
 		_, derr := f.AWS.BedrockAgent.DeleteKnowledgeBase(&bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String(kbID)})
-		if derr != nil && !harness.ErrorCodeIs(derr, "ResourceNotFoundException") {
-			t.Logf("delete-knowledge-base %s: %v (left behind for manual teardown)", kbID, derr)
+		if derr != nil {
+			if !harness.ErrorCodeIs(derr, "ResourceNotFoundException") {
+				t.Logf("delete-knowledge-base %s: %v (left behind for manual teardown)", kbID, derr)
+			}
+			return
 		}
+		// The role and the instance must outlive the delete: the reaper needs both
+		// to remove the knowledge base's rows.
+		deadline := time.Now().Add(5 * time.Minute)
+		for time.Now().Before(deadline) {
+			_, gerr := f.AWS.BedrockAgent.GetKnowledgeBase(&bedrockagent.GetKnowledgeBaseInput{KnowledgeBaseId: aws.String(kbID)})
+			if harness.ErrorCodeIs(gerr, "ResourceNotFoundException") {
+				return
+			}
+			time.Sleep(5 * time.Second)
+		}
+		t.Logf("knowledge base %s was still deleting after 5 minutes (left behind for manual teardown)", kbID)
 	})
 
 	ds, err := f.AWS.BedrockAgent.CreateDataSource(&bedrockagent.CreateDataSourceInput{

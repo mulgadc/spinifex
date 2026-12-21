@@ -196,3 +196,33 @@ func TestADR0020S8_PublicRowsNeedTheVPCRouter(t *testing.T) {
 	require.ErrorContains(t, err, "router vpc-vpc-bbbb")
 	assert.Empty(t, ovn.ReadNLBState(ctx, t, cli).Rows)
 }
+
+// Verifies: ADR-0020:S8
+// Public rows go in only with the shared external switch that holds their
+// drops, and their read-back fails while that switch is missing.
+func TestADR0020S8_PublicRowsNeedTheExternalSwitch(t *testing.T) {
+	cli := filterSetup(t)
+	ctx := t.Context()
+	in := publicIntent(1, nlbListener("tcp", 80, false, "10.0.1.5"))
+	applied := func() map[string]uint64 {
+		got, err := cli.ReadNLBApplied(ctx, nlbVPC, []networkv1.NLBIntent{in})
+		require.NoError(t, err)
+		return got
+	}
+
+	require.NoError(t, cli.DeleteLogicalSwitch(ctx, "ext-shared"))
+	_, err := cli.ApplyNLBIntents(ctx, nlbVPC, []networkv1.NLBIntent{in})
+	require.ErrorContains(t, err, "external switch ext-shared")
+	assert.Empty(t, ovn.ReadNLBState(ctx, t, cli).Rows, "no row goes in before the switch exists")
+	assert.Empty(t, applied())
+
+	nlbSwitch(t, cli, "ext-shared", "", "")
+	nlbExtPort(t, cli)
+	applyFilter(t, cli, in)
+	assert.Contains(t, ovn.ReadNLBState(ctx, t, cli).Rows, "nlb-nlb-1-tcp-pub")
+	assert.Len(t, ovn.SwitchACLs(ctx, t, cli)["ext-shared"], 2, "the drops go in with the row")
+	assert.Equal(t, map[string]uint64{"nlb-1": 1}, applied())
+
+	require.NoError(t, cli.DeleteLogicalSwitch(ctx, "ext-shared"))
+	assert.Empty(t, applied(), "the read-back fails while the switch is missing")
+}

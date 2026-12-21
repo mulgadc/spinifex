@@ -308,6 +308,9 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 		}
 	}
 
+	if public > 0 && !hasSwitch(switches, externalSwitchShared) {
+		return res, fmt.Errorf("external switch %s of the public VIPs is not found", externalSwitchShared)
+	}
 	gwOps, routerOps, gwDeleteOps, err := c.gatewayGroupOps(vpcID, gwGroup, gwMembers, public > 0, routers, switches, &res)
 	if err != nil {
 		return res, err
@@ -783,7 +786,7 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 	out := make(map[string]uint64, len(intents))
 	for _, in := range intents {
 		ok := arpAnswersVIPs(subnetPorts, in) && filtersApplied(in.LoadBalancerID, vpcID, switches, byUUID, filters) &&
-			probesApplied(in.LoadBalancerID, vpcID, probes, probeWant) && routerServes(in.LoadBalancerID, want, byName, gwGroups, routers) &&
+			probesApplied(in.LoadBalancerID, vpcID, probes, probeWant) && routerServes(in.LoadBalancerID, want, byName, gwGroups, routers, switches) &&
 			replyApplied(in.LoadBalancerID, vpcID, switches, reply, marks, allows)
 		expected := 0
 		for name, w := range want {
@@ -806,15 +809,21 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 	return out, nil
 }
 
+// hasSwitch reports whether a switch of that name exists.
+func hasSwitch(switches []nbdb.LogicalSwitch, name string) bool {
+	return slices.ContainsFunc(switches, func(ls nbdb.LogicalSwitch) bool { return ls.Name == name })
+}
+
 // routerServes reports whether each public row of the load balancer is in the
-// gateway group and the VPC router holds that group.
-func routerServes(lbID string, want map[string]*nlbRow, byName map[string]*nbdb.LoadBalancer, gwGroups []nbdb.LoadBalancerGroup, routers []nbdb.LogicalRouter) bool {
+// gateway group, the VPC router holds that group, and the shared external
+// switch that holds the drops of the public VIPs exists.
+func routerServes(lbID string, want map[string]*nlbRow, byName map[string]*nbdb.LoadBalancer, gwGroups []nbdb.LoadBalancerGroup, routers []nbdb.LogicalRouter, switches []nbdb.LogicalSwitch) bool {
 	for name, w := range want {
 		if !w.public || w.lbID != lbID {
 			continue
 		}
 		cur := byName[name]
-		if cur == nil || len(gwGroups) != 1 || len(routers) != 1 ||
+		if cur == nil || len(gwGroups) != 1 || len(routers) != 1 || !hasSwitch(switches, externalSwitchShared) ||
 			!slices.Contains(gwGroups[0].LoadBalancer, cur.UUID) || !slices.Contains(routers[0].LoadBalancerGroup, gwGroups[0].UUID) {
 			return false
 		}

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/bedrockagent"
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
 	"github.com/mulgadc/spinifex/internal/testkit"
@@ -241,9 +242,10 @@ func TestBedrockAgentRequest_DeleteDataSource(t *testing.T) {
 
 	getReq := bedrockAgentRequestWithAccount(http.MethodGet, "/knowledgebases/"+kbID+"/datasources/"+dsID, "")
 	w2 := httptest.NewRecorder()
-	err := gw.BedrockAgent_Request(w2, getReq)
-	require.Error(t, err)
-	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorResourceNotFoundException))
+	require.NoError(t, gw.BedrockAgent_Request(w2, getReq))
+	var got bedrockagent.GetDataSourceOutput
+	require.NoError(t, json.Unmarshal(w2.Body.Bytes(), &got))
+	assert.Equal(t, bedrockagent.DataSourceStatusDeleting, aws.StringValue(got.DataSource.Status))
 }
 
 func TestBedrockAgentRequest_DeleteKnowledgeBase(t *testing.T) {
@@ -258,9 +260,10 @@ func TestBedrockAgentRequest_DeleteKnowledgeBase(t *testing.T) {
 
 	getReq := bedrockAgentRequestWithAccount(http.MethodGet, "/knowledgebases/"+kbID, "")
 	w2 := httptest.NewRecorder()
-	err := gw.BedrockAgent_Request(w2, getReq)
-	require.Error(t, err)
-	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorResourceNotFoundException))
+	require.NoError(t, gw.BedrockAgent_Request(w2, getReq))
+	var got bedrockagent.GetKnowledgeBaseOutput
+	require.NoError(t, json.Unmarshal(w2.Body.Bytes(), &got))
+	assert.Equal(t, bedrockagent.KnowledgeBaseStatusDeleting, aws.StringValue(got.KnowledgeBase.Status))
 }
 
 func TestBedrockAgentRequest_StartAndListAndGetIngestionJob(t *testing.T) {

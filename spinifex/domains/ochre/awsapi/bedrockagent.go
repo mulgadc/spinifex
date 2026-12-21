@@ -65,7 +65,7 @@ var bedrockAgentRoutes = []bedrockAgentRoute{
 		}},
 	{Method: "DELETE", Pattern: "/knowledgebases/{knowledgeBaseId}", Action: "DeleteKnowledgeBase",
 		Handler: func(ctx context.Context, acct, region string, p []string, b []byte, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, vector ochrevector.VectorService) (any, error) {
-			return DeleteKnowledgeBase(ctx, acct, kb, ds, vector, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String(p[0])})
+			return DeleteKnowledgeBase(ctx, acct, kb, ds, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String(p[0])})
 		}},
 	{Method: "PUT", Pattern: "/knowledgebases/{knowledgeBaseId}/datasources/", Action: "CreateDataSource",
 		Handler: func(ctx context.Context, acct, region string, p []string, b []byte, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, _ ochrevector.VectorService) (any, error) {
@@ -503,7 +503,7 @@ func ListKnowledgeBases(ctx context.Context, accountID string, kb *ochrevector.K
 // ResourceNotFoundException), unlike ochre.DeleteGuardrail's
 // idempotent-delete contract, because AWS's own DeleteKnowledgeBase does the
 // same.
-func DeleteKnowledgeBase(ctx context.Context, accountID string, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, vector ochrevector.VectorService, input *bedrockagent.DeleteKnowledgeBaseInput) (*bedrockagent.DeleteKnowledgeBaseOutput, error) {
+func DeleteKnowledgeBase(ctx context.Context, accountID string, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, input *bedrockagent.DeleteKnowledgeBaseInput) (*bedrockagent.DeleteKnowledgeBaseOutput, error) {
 	if input == nil || aws.StringValue(input.KnowledgeBaseId) == "" {
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
@@ -516,25 +516,19 @@ func DeleteKnowledgeBase(ctx context.Context, accountID string, kb *ochrevector.
 		return nil, errKBNotFound(id)
 	}
 
+	// Only the intent is recorded here. The reaper removes each source's rows by
+	// its own deletion policy, then the index and this record, so the request
+	// does not wait for work that grows with the rows.
 	sources, err := ds.ListByKnowledgeBase(ctx, accountID, id)
 	if err != nil {
 		return nil, err
 	}
 	for _, src := range sources {
-		if err := ds.Delete(ctx, accountID, src.ID); err != nil {
+		if err := ds.MarkDeleting(ctx, accountID, src.ID); err != nil {
 			return nil, fmt.Errorf("bedrock-agent: delete cascaded data source %s: %w", src.ID, err)
 		}
 	}
-
-	// A missing bound index is treated as already deleted, not a failure:
-	// the KB record must not be left dangling with no way to retry the
-	// delete just because its index is already gone (Delete is idempotent
-	// w.r.t. the index). Any other error still aborts before the record
-	// itself is removed.
-	if _, err := vector.DeleteIndex(ctx, &ochrevector.DeleteIndexRequest{IndexID: rec.IndexID}, accountID); err != nil && !errors.Is(err, ochrevector.ErrIndexNotFound) {
-		return nil, translateVectorErr(err)
-	}
-	if err := kb.Delete(ctx, accountID, id); err != nil {
+	if err := kb.MarkDeleting(ctx, accountID, id); err != nil {
 		return nil, err
 	}
 	return &bedrockagent.DeleteKnowledgeBaseOutput{
@@ -592,6 +586,9 @@ func CreateDataSource(ctx context.Context, accountID, region string, kb *ochreve
 	}
 	if kbRec == nil {
 		return nil, errKBNotFound(kbID)
+	}
+	if kbRec.Status == ochrevector.StateDeleting {
+		return nil, errors.New(awserrors.ErrorConflictException)
 	}
 	policy := aws.StringValue(input.DataDeletionPolicy)
 	switch policy {
@@ -730,7 +727,9 @@ func DeleteDataSource(ctx context.Context, accountID string, ds *ochrevector.Dat
 	if rec == nil || rec.KnowledgeBaseID != aws.StringValue(input.KnowledgeBaseId) {
 		return nil, errDataSourceNotFound(id)
 	}
-	if err := ds.Delete(ctx, accountID, id); err != nil {
+	// Only the intent is recorded here; the reaper removes the rows by the data
+	// source's deletion policy and then the record.
+	if err := ds.MarkDeleting(ctx, accountID, id); err != nil {
 		return nil, err
 	}
 	return &bedrockagent.DeleteDataSourceOutput{
@@ -796,6 +795,9 @@ func StartIngestionJob(ctx context.Context, accountID string, kb *ochrevector.KB
 	}
 	if dsRec == nil || dsRec.KnowledgeBaseID != kbID {
 		return nil, errDataSourceNotFound(dsID)
+	}
+	if dsRec.Status == ochrevector.StateDeleting || kbRec.Status == ochrevector.StateDeleting {
+		return nil, errors.New(awserrors.ErrorConflictException)
 	}
 
 	resp, err := vector.Ingest(ctx, &ochrevector.IngestRequest{IndexID: kbRec.IndexID, Source: dsRec.Source, DataSourceID: dsRec.ID}, accountID)

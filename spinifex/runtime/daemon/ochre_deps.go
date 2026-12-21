@@ -26,6 +26,7 @@ type ochreServing struct {
 	backend ochrevector.VectorBackend
 	ingest  *ochrevector.IngestService
 	service ochrevector.VectorService
+	reaper  *ochrevector.DeletionReaper
 }
 
 // ochreServingDeps are the parts newOchreServing assembles.
@@ -33,6 +34,8 @@ type ochreServingDeps struct {
 	JS           jetstream.JetStream
 	Registry     *ochrevector.Registry
 	Jobs         *ochrevector.JobStore
+	KBs          *ochrevector.KBStore
+	DataSources  *ochrevector.DataSourceStore
 	Agent        ochrevector.KnowledgeBaseAgent
 	Region       string
 	Embedder     ochrevector.Embedder
@@ -47,8 +50,11 @@ type ochreServingDeps struct {
 func newOchreServing(deps ochreServingDeps) ochreServing {
 	backend := ochrevector.NewAgentBackend(deps.Agent, deps.Registry, deps.Region, deps.Authorizer)
 	ingest := ochrevector.NewIngestService(deps.Jobs, deps.Registry, backend, deps.StoreFactory, deps.Embedder)
-	service := ochrevector.NewVectorService(ochrevector.NewService(deps.Registry, backend), ingest, deps.Jobs, deps.Registry, backend, deps.Embedder, deps.Reranker)
-	return ochreServing{backend: backend, ingest: ingest, service: service}
+	indexes := ochrevector.NewService(deps.Registry, backend)
+	service := ochrevector.NewVectorService(indexes, ingest, deps.Jobs, deps.Registry, backend, deps.Embedder, deps.Reranker)
+	ingest.DataSources = deps.DataSources
+	reaper := &ochrevector.DeletionReaper{KBs: deps.KBs, DataSources: deps.DataSources, Jobs: deps.Jobs, Backend: backend, Indexes: indexes}
+	return ochreServing{backend: backend, ingest: ingest, service: service, reaper: reaper}
 }
 
 // ochreKnowledgeBaseAgent is the RDS service that carries the guest agent
@@ -110,7 +116,8 @@ func (d *Daemon) startOchreVector() {
 	registry := ochrevector.NewRegistry(js)
 	jobs := ochrevector.NewJobStore(js)
 	appliance.WithStores(registry, jobs)
-	appliance.WithKBStores(ochrevector.NewKBStore(js), ochrevector.NewDataSourceStore(js))
+	kbs, dataSources := ochrevector.NewKBStore(js), ochrevector.NewDataSourceStore(js)
+	appliance.WithKBStores(kbs, dataSources)
 
 	// Publish the appliance and register the operator teardown subject BEFORE
 	// Connect: recovering a broken singleton is teardown's whole purpose, so it
@@ -143,11 +150,11 @@ func (d *Daemon) startOchreVector() {
 	// through its guest agent, under the execution role's policy.
 	storeFactory, storeAuthorizer := d.ochreRoleGates(d.ctx, js, masterKey)
 	serving := newOchreServing(ochreServingDeps{
-		JS: js, Registry: registry, Jobs: jobs, Agent: d.ochreKnowledgeBaseAgent(),
+		JS: js, Registry: registry, Jobs: jobs, KBs: kbs, DataSources: dataSources, Agent: d.ochreKnowledgeBaseAgent(),
 		Region: d.config.Region, Embedder: embedder, Reranker: reranker,
 		StoreFactory: storeFactory, Authorizer: storeAuthorizer,
 	})
-	backend, ingest, vectorService := serving.backend, serving.ingest, serving.service
+	backend, ingest, vectorService, reaper := serving.backend, serving.ingest, serving.service, serving.reaper
 
 	// Nothing is registered yet, so a shutdown here leaves nothing to unwind;
 	// the check only skips a subscribe that would fail on a closing connection.
@@ -185,7 +192,7 @@ func (d *Daemon) startOchreVector() {
 	// first Sweep rather than waiting for its next tick.
 	d.reconcileOchreIndexes(d.ctx, registry, backend, ingest)
 
-	go d.runOchreIngestScheduler(ingest)
+	go d.runOchreIngestScheduler(ingest, reaper, ochreIngestSweepInterval)
 	slog.Info("Ochre vector store enabled")
 }
 
@@ -239,23 +246,32 @@ func (d *Daemon) reconcileOchreIndexes(ctx context.Context, registry *ochrevecto
 // jobs and re-drives stale RUNNING ones.
 const ochreIngestSweepInterval = 15 * time.Second
 
-// runOchreIngestScheduler drives the ingestion sweep on a timer until the
-// daemon context is cancelled. An initial sweep keeps submit latency low; the
-// ticker then re-drives PENDING and crash-abandoned RUNNING jobs.
-func (d *Daemon) runOchreIngestScheduler(ingest *ochrevector.IngestService) {
-	if err := ingest.Sweep(d.ctx); err != nil {
-		slog.Warn("Ochre vector store: initial ingest sweep", "err", err)
+// ochreSweepOnce drives pending ingest jobs, then finishes the pending deletes.
+// The order lets a job of a deleted data source stop before the reaper looks
+// for jobs still using it.
+func ochreSweepOnce(ctx context.Context, ingest *ochrevector.IngestService, reaper *ochrevector.DeletionReaper) {
+	if err := ingest.Sweep(ctx); err != nil {
+		slog.Warn("Ochre vector store: ingest sweep", "err", err)
 	}
-	ticker := time.NewTicker(ochreIngestSweepInterval)
+	if err := reaper.Run(ctx); err != nil {
+		slog.Warn("Ochre vector store: pending deletes", "err", err)
+	}
+}
+
+// runOchreIngestScheduler runs the sweep on a timer until the daemon context is
+// cancelled. An initial pass keeps submit latency low and finishes deletes left
+// by a restart; the ticker then re-drives PENDING and crash-abandoned RUNNING
+// jobs and retries pending deletes.
+func (d *Daemon) runOchreIngestScheduler(ingest *ochrevector.IngestService, reaper *ochrevector.DeletionReaper, every time.Duration) {
+	ochreSweepOnce(d.ctx, ingest, reaper)
+	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
 		case <-ticker.C:
-			if err := ingest.Sweep(d.ctx); err != nil {
-				slog.Warn("Ochre vector store: ingest sweep", "err", err)
-			}
+			ochreSweepOnce(d.ctx, ingest, reaper)
 		}
 	}
 }

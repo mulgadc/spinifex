@@ -311,74 +311,74 @@ func TestCreateKnowledgeBase_RollbackFailureIsLoggedNotSwallowed(t *testing.T) {
 	assert.Contains(t, logOutput, "rollback backend unavailable")
 }
 
-func TestDeleteKnowledgeBase_CascadesDataSourcesAndDeletesBoundIndex(t *testing.T) {
+func TestDeleteKnowledgeBase_MarksTheKnowledgeBaseAndItsSourcesDeleting(t *testing.T) {
 	kb, ds := newBedrockAgentTestStores(t)
 	ctx := context.Background()
-
 	require.NoError(t, kb.Create(ctx, bedrockAgentTestAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: "idx-1", Status: ochrevector.StateReady}))
 	require.NoError(t, ds.Create(ctx, bedrockAgentTestAccount, ochrevector.DataSourceRecord{ID: "ds-1", KnowledgeBaseID: "kb-1"}))
 	require.NoError(t, ds.Create(ctx, bedrockAgentTestAccount, ochrevector.DataSourceRecord{ID: "ds-2", KnowledgeBaseID: "kb-1"}))
 
-	vector := &fakeBedrockAgentVectorService{}
-	_, err := DeleteKnowledgeBase(ctx, bedrockAgentTestAccount, kb, ds, vector, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("kb-1")})
+	out, err := DeleteKnowledgeBase(ctx, bedrockAgentTestAccount, kb, ds, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("kb-1")})
 	require.NoError(t, err)
-
-	assert.Equal(t, []string{"idx-1"}, vector.deletedIndexIDs)
-
-	remaining, err := ds.ListByKnowledgeBase(ctx, bedrockAgentTestAccount, "kb-1")
-	require.NoError(t, err)
-	assert.Empty(t, remaining)
+	assert.Equal(t, bedrockagent.KnowledgeBaseStatusDeleting, aws.StringValue(out.Status))
 
 	got, err := kb.Get(ctx, bedrockAgentTestAccount, "kb-1")
 	require.NoError(t, err)
-	assert.Nil(t, got)
+	require.NotNil(t, got, "the record stays until the background cleanup removes the rows")
+	assert.Equal(t, ochrevector.StateDeleting, got.Status)
+
+	sources, err := ds.ListByKnowledgeBase(ctx, bedrockAgentTestAccount, "kb-1")
+	require.NoError(t, err)
+	require.Len(t, sources, 2)
+	for _, src := range sources {
+		assert.Equal(t, ochrevector.StateDeleting, src.Status)
+	}
 }
 
 func TestDeleteKnowledgeBase_UnknownIDReturnsNotFound(t *testing.T) {
 	kb, ds := newBedrockAgentTestStores(t)
-	vector := &fakeBedrockAgentVectorService{}
-	_, err := DeleteKnowledgeBase(context.Background(), bedrockAgentTestAccount, kb, ds, vector, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("does-not-exist")})
+	_, err := DeleteKnowledgeBase(context.Background(), bedrockAgentTestAccount, kb, ds, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("does-not-exist")})
 	require.Error(t, err)
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorResourceNotFoundException))
 }
 
-// TestDeleteKnowledgeBase_TreatsMissingIndexAsAlreadyDeleted proves a bound
-// index that is already gone (ErrIndexNotFound) does not abort the delete
-// before KBStore.Delete runs: a KB record must never be left dangling,
-// pointing at an index that no longer exists, just because that index
-// happened to be deleted (or never provisioned) out from under it. Delete is
-// idempotent w.r.t. a missing index, mirroring KBStore.Delete's own
-// idempotent contract.
-func TestDeleteKnowledgeBase_TreatsMissingIndexAsAlreadyDeleted(t *testing.T) {
-	kb, ds := newBedrockAgentTestStores(t)
-	ctx := context.Background()
-	require.NoError(t, kb.Create(ctx, bedrockAgentTestAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: "idx-gone", Status: ochrevector.StateReady}))
-
-	vector := &fakeBedrockAgentVectorService{deleteIndexErr: ochrevector.ErrIndexNotFound}
-	_, err := DeleteKnowledgeBase(ctx, bedrockAgentTestAccount, kb, ds, vector, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("kb-1")})
-	require.NoError(t, err)
-
-	got, err := kb.Get(ctx, bedrockAgentTestAccount, "kb-1")
-	require.NoError(t, err)
-	assert.Nil(t, got, "the KB record must not dangle once its bound index is confirmed gone")
-}
-
-// TestDeleteKnowledgeBase_GenuineIndexDeleteErrorStillAborts proves the
-// ErrIndexNotFound tolerance above is narrow: any other DeleteIndex failure
-// must still abort before KBStore.Delete runs, so the KB record survives to
-// be retried.
-func TestDeleteKnowledgeBase_GenuineIndexDeleteErrorStillAborts(t *testing.T) {
+func TestDeleteDataSource_MarksTheRecordDeletingAndKeepsIt(t *testing.T) {
 	kb, ds := newBedrockAgentTestStores(t)
 	ctx := context.Background()
 	require.NoError(t, kb.Create(ctx, bedrockAgentTestAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: "idx-1", Status: ochrevector.StateReady}))
+	require.NoError(t, ds.Create(ctx, bedrockAgentTestAccount, ochrevector.DataSourceRecord{ID: "ds-1", KnowledgeBaseID: "kb-1"}))
 
-	vector := &fakeBedrockAgentVectorService{deleteIndexErr: errors.New("backend unavailable")}
-	_, err := DeleteKnowledgeBase(ctx, bedrockAgentTestAccount, kb, ds, vector, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String("kb-1")})
-	require.Error(t, err)
-
-	got, err := kb.Get(ctx, bedrockAgentTestAccount, "kb-1")
+	out, err := DeleteDataSource(ctx, bedrockAgentTestAccount, ds, &bedrockagent.DeleteDataSourceInput{KnowledgeBaseId: aws.String("kb-1"), DataSourceId: aws.String("ds-1")})
 	require.NoError(t, err)
-	assert.NotNil(t, got, "a genuine index-delete failure must leave the KB record in place for retry")
+	assert.Equal(t, bedrockagent.DataSourceStatusDeleting, aws.StringValue(out.Status))
+
+	got, err := ds.Get(ctx, bedrockAgentTestAccount, "ds-1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, ochrevector.StateDeleting, got.Status)
+}
+
+func TestStartIngestionJob_RefusesADeletingDataSource(t *testing.T) {
+	kb, ds := newBedrockAgentTestStores(t)
+	ctx := context.Background()
+	require.NoError(t, kb.Create(ctx, bedrockAgentTestAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: "idx-1", Status: ochrevector.StateReady}))
+	require.NoError(t, ds.Create(ctx, bedrockAgentTestAccount, ochrevector.DataSourceRecord{ID: "ds-1", KnowledgeBaseID: "kb-1", Status: ochrevector.StateDeleting}))
+
+	vector := &fakeBedrockAgentVectorService{}
+	_, err := StartIngestionJob(ctx, bedrockAgentTestAccount, kb, ds, vector, &bedrockagent.StartIngestionJobInput{KnowledgeBaseId: aws.String("kb-1"), DataSourceId: aws.String("ds-1")})
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorConflictException))
+	assert.Nil(t, vector.ingestReq, "no job starts for a source being deleted")
+}
+
+func TestCreateDataSource_RefusesADeletingKnowledgeBase(t *testing.T) {
+	kb, ds := newBedrockAgentTestStores(t)
+	ctx := context.Background()
+	require.NoError(t, kb.Create(ctx, bedrockAgentTestAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: "idx-1", Status: ochrevector.StateDeleting, EmbeddingModel: "titan", Dimension: 1024}))
+
+	_, err := CreateDataSource(ctx, bedrockAgentTestAccount, "us-east-1", kb, ds, createDataSourceInput(nil))
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorConflictException))
 }
 
 func createDataSourceInput(chunking *bedrockagent.VectorIngestionConfiguration) *bedrockagent.CreateDataSourceInput {

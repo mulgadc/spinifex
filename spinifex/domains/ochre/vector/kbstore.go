@@ -168,6 +168,32 @@ func (s *KBStore) List(ctx context.Context, accountID string) ([]KBRecord, error
 	return s.store.List(ctx, accountID+"/")
 }
 
+// ListAll returns every knowledge base across every account, for the deletion
+// reaper.
+func (s *KBStore) ListAll(ctx context.Context) ([]KBRecord, error) {
+	return s.store.List(ctx, "")
+}
+
+// MarkDeleting records the intent to delete accountID's id record: its status
+// reads DELETING until the reaper removes it. Idempotent.
+func (s *KBStore) MarkDeleting(ctx context.Context, accountID, id string) error {
+	err := s.store.Mutate(ctx, kbKey(accountID, id), func(rec *KBRecord) (bool, error) {
+		if rec.Status == StateDeleting {
+			return false, nil
+		}
+		rec.Status = StateDeleting
+		rec.UpdatedAt = time.Now().UTC()
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return ErrKBNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("ochrevector: mark knowledge base %s deleting: %w", id, err)
+	}
+	return nil
+}
+
 // Delete removes accountID's id record. Idempotent: deleting an
 // already-absent record is a no-op success.
 func (s *KBStore) Delete(ctx context.Context, accountID, id string) error {
@@ -253,6 +279,32 @@ func (s *DataSourceStore) ListByKnowledgeBase(ctx context.Context, accountID, kn
 		}
 	}
 	return out, nil
+}
+
+// ListAll returns every data source across every account, for the deletion
+// reaper.
+func (s *DataSourceStore) ListAll(ctx context.Context) ([]DataSourceRecord, error) {
+	return s.store.List(ctx, "")
+}
+
+// MarkDeleting records the intent to delete accountID's id record: its status
+// reads DELETING until the reaper removes it. Idempotent.
+func (s *DataSourceStore) MarkDeleting(ctx context.Context, accountID, id string) error {
+	err := s.store.Mutate(ctx, dataSourceKey(accountID, id), func(rec *DataSourceRecord) (bool, error) {
+		if rec.Status == StateDeleting {
+			return false, nil
+		}
+		rec.Status = StateDeleting
+		rec.UpdatedAt = time.Now().UTC()
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return ErrDataSourceNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("ochrevector: mark data source %s deleting: %w", id, err)
+	}
+	return nil
 }
 
 // Delete removes accountID's id record. Idempotent: deleting an

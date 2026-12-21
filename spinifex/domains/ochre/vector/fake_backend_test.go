@@ -28,6 +28,10 @@ type fakeBackend struct {
 	failReplaceDocument    error
 	failReplaceDocumentFor map[string]error // key: accountID+"/"+indexID+"/"+sourceKey -> error, for per-key failure injection
 
+	failRemove  error // returned by RemoveDataSource until cleared
+	removeCalls int   // RemoveDataSource calls
+	removeGate  chan struct{}
+
 	failQuery       error
 	queryResults    []QueryResult // canned results Query returns, truncated to the clamped k
 	lastQueryK      int           // the clamped k from the most recent Query call
@@ -129,7 +133,17 @@ func (f *fakeBackend) ReplaceDocument(_ context.Context, accountID, indexID, dat
 // source's.
 func (f *fakeBackend) RemoveDataSource(_ context.Context, accountID, indexID, dataSourceID string, batch int) (int, bool, error) {
 	f.mu.Lock()
+	gate := f.removeGate
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.removeCalls++
+	if f.failRemove != nil {
+		return 0, false, f.failRemove
+	}
 
 	removed := 0
 	docs := f.docs[accountID+"/"+indexID]

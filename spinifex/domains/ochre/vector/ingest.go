@@ -84,6 +84,10 @@ type IngestService struct {
 	StoreFor StoreFactory
 	Now      func() time.Time
 
+	// DataSources, when set, lets RunJob stop a job whose data source is being
+	// deleted before it writes anything.
+	DataSources *DataSourceStore
+
 	// cancelMu guards cancelFuncs, the live-run cancel registry StopJob
 	// consults.
 	cancelMu    sync.Mutex
@@ -272,6 +276,11 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 	if job.AccountID == "" {
 		return errors.New("ochrevector: ingest needs the job account to check the source bucket owner")
 	}
+	if gone, err := s.dataSourceBeingDeleted(ctx, job); err != nil {
+		return err
+	} else if gone {
+		return s.stopJobRecord(ctx, job, 0, 0, nil)
+	}
 	if err := s.Jobs.SetState(ctx, job.AccountID, job.ID, JobStateRunning); err != nil {
 		return err
 	}
@@ -411,6 +420,19 @@ func (s *IngestService) StopJob(ctx context.Context, accountID, jobID string) (*
 
 // failJob transitions job to FAILED with cause recorded, and returns cause
 // (joined with any error updating the record itself) so the caller sees why.
+// dataSourceBeingDeleted reports whether the job's data source has a pending
+// delete or no longer exists, in which case the job writes nothing.
+func (s *IngestService) dataSourceBeingDeleted(ctx context.Context, job JobRecord) (bool, error) {
+	if s.DataSources == nil || job.DataSourceID == "" {
+		return false, nil
+	}
+	rec, err := s.DataSources.Get(ctx, job.AccountID, job.DataSourceID)
+	if err != nil {
+		return false, fmt.Errorf("ochrevector: read data source %s: %w", job.DataSourceID, err)
+	}
+	return rec == nil || rec.Status == StateDeleting, nil
+}
+
 func (s *IngestService) failJob(ctx context.Context, job JobRecord, cause error) error {
 	if updErr := s.Jobs.Update(ctx, job.AccountID, job.ID, func(rec *JobRecord) {
 		rec.State = JobStateFailed

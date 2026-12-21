@@ -8,6 +8,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ const (
 // servingAgent answers every store operation and records the queries it gets.
 type servingAgent struct {
 	queries int
+	removes atomic.Int32
 }
 
 var _ ochrevector.KnowledgeBaseAgent = (*servingAgent)(nil)
@@ -38,6 +40,7 @@ func (a *servingAgent) WriteKnowledgeBaseChunks(context.Context, string, string,
 }
 
 func (a *servingAgent) RemoveKnowledgeBaseSource(context.Context, string, string, rdsinstance.KnowledgeBaseRemoveRequest) (int, bool, error) {
+	a.removes.Add(1)
 	return 0, false, nil
 }
 
@@ -177,4 +180,36 @@ func TestStartOchreVector_RegistersTheVectorSubjectsWithNoApplianceReachable(t *
 	assert.NotContains(t, d.natsSubscriptions, ochrevector.SubjectBackupAccount)
 	assert.NotContains(t, d.natsSubscriptions, ochrevector.SubjectRestoreAccount)
 	assert.NotNil(t, d.ochreVectorService)
+}
+
+// A delete recorded after start-up is finished by the scheduler's own tick,
+// through the customer's agent.
+func TestRunOchreIngestScheduler_FinishesADeleteOnItsTick(t *testing.T) {
+	t.Parallel()
+	_, _, js := testutil.StartTestJetStream(t)
+	registry := ochrevector.NewRegistry(js)
+	reserveServingIndex(t, registry)
+	kbs, sources := ochrevector.NewKBStore(js), ochrevector.NewDataSourceStore(js)
+	agent := &servingAgent{}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	serving := newOchreServing(ochreServingDeps{
+		JS: js, Registry: registry, Jobs: ochrevector.NewJobStore(js), KBs: kbs, DataSources: sources,
+		Agent: agent, Region: "us-east-1", Authorizer: allowServingActions,
+	})
+	require.NoError(t, kbs.Create(ctx, servingAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: servingIndex, Status: ochrevector.StateReady}))
+	require.NoError(t, sources.Create(ctx, servingAccount, ochrevector.DataSourceRecord{
+		ID: "ds-1", KnowledgeBaseID: "kb-1", Status: ochrevector.StateReady, DataDeletionPolicy: ochrevector.DataDeletionPolicyDelete,
+	}))
+
+	d := &Daemon{ctx: ctx}
+	go d.runOchreIngestScheduler(serving.ingest, serving.reaper, 10*time.Millisecond)
+
+	require.NoError(t, sources.MarkDeleting(ctx, servingAccount, "ds-1"))
+	require.Eventually(t, func() bool {
+		rec, err := sources.Get(ctx, servingAccount, "ds-1")
+		return err == nil && rec == nil
+	}, 10*time.Second, 20*time.Millisecond)
+	assert.Positive(t, agent.removes.Load(), "the rows were removed through the customer's agent")
 }

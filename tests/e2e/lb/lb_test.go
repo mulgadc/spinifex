@@ -44,6 +44,11 @@ const (
 
 	// sgDependencyBound covers the asynchronous delete of a load balancer.
 	sgDependencyBound = 2 * time.Minute
+
+	// silenceProbes and silenceTimeoutSeconds keep the check that a deleted
+	// VIP no longer answers to a few seconds per attempt.
+	silenceProbes         = 5
+	silenceTimeoutSeconds = 1
 )
 
 // LB kind: ALB or NLB. Used to parameterise the per-suite path.
@@ -826,14 +831,29 @@ func runInternalUDPViaClient(t *testing.T, f *sharedFixture, lbIP, label string)
 // and returns the parsed distribution.
 func internalUDPProbe(t *testing.T, f *sharedFixture, lbIP, label string) harness.TrafficResult {
 	t.Helper()
-	resultsFile := fmt.Sprintf("nlb-udp-%d.txt", time.Now().UnixNano())
-	order := map[string]any{
-		"proto":    "udp",
-		"ip":       lbIP,
-		"count":    probesPerRun,
-		"outfile":  resultsFile,
-		"udp_port": udpPort,
+	order := map[string]any{"proto": "udp", "ip": lbIP, "count": probesPerRun, "udp_port": udpPort}
+	return harness.VerifyResultsLines(runClientOrder(t, f, order, "nlb-udp", label), "udp")
+}
+
+// silenceProbe sends a few short-timeout probes from the shared client to an
+// address that should no longer answer, so a dead VIP costs seconds.
+func silenceProbe(t *testing.T, f *sharedFixture, lbIP, label string, udp bool) harness.TrafficResult {
+	t.Helper()
+	proto := "tcp"
+	if udp {
+		proto = "udp"
 	}
+	order := map[string]any{"proto": proto, "ip": lbIP, "count": silenceProbes, "timeout": silenceTimeoutSeconds,
+		"tcp_port": tcpPort, "udp_port": udpPort}
+	return harness.VerifyResultsLines(runClientOrder(t, f, order, "nlb-silence", label), proto)
+}
+
+// runClientOrder POSTs a probe order to the shared client's trigger server and
+// returns the results file it wrote, one line per probe.
+func runClientOrder(t *testing.T, f *sharedFixture, order map[string]any, prefix, label string) string {
+	t.Helper()
+	resultsFile := fmt.Sprintf("%s-%d.txt", prefix, time.Now().UnixNano())
+	order["outfile"] = resultsFile
 	body, err := json.Marshal(order)
 	require.NoError(t, err)
 
@@ -848,7 +868,7 @@ func internalUDPProbe(t *testing.T, f *sharedFixture, lbIP, label string) harnes
 		fmt.Sprintf("http://%s:%d/%s", f.ClientPublicIP, httpPort, resultsFile),
 		10*time.Second)
 	require.NoErrorf(t, err, "fetch %s", resultsFile)
-	return harness.VerifyResultsLines(results, "udp")
+	return results
 }
 
 // --- LB CRUD helpers -----------------------------------------------------
@@ -1791,36 +1811,12 @@ func runInternalTrafficViaClient(t *testing.T, _ *harness.AWSClient, f *sharedFi
 // returns the parsed distribution.
 func internalProbe(t *testing.T, f *sharedFixture, kind lbKind, lbIP string) harness.TrafficResult {
 	t.Helper()
-	var proto, resultsFile string
+	proto, prefix := "tcp", "nlb"
 	if kind == kindALB {
-		proto, resultsFile = "http", fmt.Sprintf("alb-%d.txt", time.Now().UnixNano())
-	} else {
-		proto, resultsFile = "tcp", fmt.Sprintf("nlb-%d.txt", time.Now().UnixNano())
+		proto, prefix = "http", "alb"
 	}
-
-	order := map[string]any{
-		"proto":     proto,
-		"ip":        lbIP,
-		"count":     probesPerRun,
-		"outfile":   resultsFile,
-		"http_port": httpPort,
-		"tcp_port":  tcpPort,
-	}
-	body, err := json.Marshal(order)
-	require.NoError(t, err)
-
-	triggerURL := fmt.Sprintf("http://%s:%d/", f.ClientPublicIP, triggerPort)
-	client := &http.Client{Timeout: 90 * time.Second}
-	resp, err := client.Post(triggerURL, "application/json", bytes.NewReader(body))
-	require.NoErrorf(t, err, "trigger %s probe", kind)
-	resp.Body.Close()
-	require.Equalf(t, 200, resp.StatusCode, "trigger %s probe HTTP status", kind)
-
-	results, err := plainHTTPGet(
-		fmt.Sprintf("http://%s:%d/%s", f.ClientPublicIP, httpPort, resultsFile),
-		10*time.Second)
-	require.NoErrorf(t, err, "fetch %s", resultsFile)
-	return harness.VerifyResultsLines(results, proto)
+	order := map[string]any{"proto": proto, "ip": lbIP, "count": probesPerRun, "http_port": httpPort, "tcp_port": tcpPort}
+	return harness.VerifyResultsLines(runClientOrder(t, f, order, prefix, string(kind)), proto)
 }
 
 // plainHTTPGet fetches a plain-HTTP URL (no TLS). The probe client serves
@@ -2001,9 +1997,9 @@ func runOVNInternalNLB(t *testing.T, c *harness.AWSClient, f *sharedFixture, lb 
 	require.NoErrorf(t, err, "%s: delete-load-balancer", label)
 	waitForLBGone(t, c, lb.ARN, 2*time.Minute)
 	harness.EventuallyErr(t, func() error {
-		if got := probe(); got.Successful != 0 {
+		if got := silenceProbe(t, f, vip, label, udp); got.Successful != 0 {
 			return fmt.Errorf("VIP %s still answers: %d of %d probes succeeded", vip, got.Successful, got.Total)
 		}
 		return nil
-	}, 2*time.Minute, 5*time.Second)
+	}, 2*time.Minute, 2*time.Second)
 }

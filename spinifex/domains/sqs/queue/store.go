@@ -47,6 +47,13 @@ type kvOps interface {
 	update(ctx context.Context, key string, value []byte, rev uint64) (uint64, error)
 	delete(ctx context.Context, key string, rev uint64) error
 	keys(ctx context.Context, filter string) ([]string, error)
+	entries(ctx context.Context, filter string) ([]kvPair, error)
+}
+
+// kvPair is a listed key with its value as the listing saw it.
+type kvPair struct {
+	Key   string
+	Value []byte
 }
 
 type jsKV struct {

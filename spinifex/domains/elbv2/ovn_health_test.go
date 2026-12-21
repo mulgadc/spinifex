@@ -263,15 +263,20 @@ func TestNLBHealthPass_EgressRulesDecideAndAReadFailureKeepsTheIntent(t *testing
 	assert.Equal(t, rev2, rev3, "a failed read keeps the stored intent")
 }
 
-// fullProbeVIPs reports a full subnet for every probe reserve while full is set.
+// fullProbeVIPs reports a full subnet for every probe reserve while full is
+// set, and probeErr while that is set.
 type fullProbeVIPs struct {
 	*fakeVIPs
-	full bool
+	full     bool
+	probeErr error
 }
 
 func (f *fullProbeVIPs) ReserveProbeSource(ctx context.Context, subnetID, cidr, token string) (string, error) {
 	if f.full {
 		return "", fmt.Errorf("subnet %s exhausted, %w", cidr, ec2vpc.ErrSubnetExhausted)
+	}
+	if f.probeErr != nil {
+		return "", f.probeErr
 	}
 	return f.fakeVIPs.ReserveProbeSource(ctx, subnetID, cidr, token)
 }
@@ -309,9 +314,20 @@ func TestNLBHealthPass_RevokedEgressDropsTheNativeMonitorWhenTheSubnetIsFull(t *
 
 	vips.full = false
 	e.rec.pass(ctx)
-	got, _, _ = e.stored(t)
+	got, rev, _ := e.stored(t)
 	require.Len(t, got.ProbeSources, 1, "the next pass reserves the probe source")
 	assert.Equal(t, "subnet-a", got.ProbeSources[0].SubnetID)
+
+	_, err = e.svc.store.UpdateTargetGroup(ctx, "tg1", func(tg *TargetGroupRecord) (bool, error) {
+		tg.Targets = append(tg.Targets, intentTarget("10.0.1.8", 80))
+		return true, nil
+	})
+	require.NoError(t, err)
+	vips.probeErr = errors.New("kv down")
+	e.rec.pass(ctx)
+	kept, rev2, _ := e.stored(t)
+	assert.Equal(t, rev, rev2, "a transient reserve error keeps the stored intent")
+	assert.Equal(t, got.ProbeSources, kept.ProbeSources, "the working probe source stays")
 }
 
 func TestNLBHealthPass_IndexFailureWritesNothing(t *testing.T) {

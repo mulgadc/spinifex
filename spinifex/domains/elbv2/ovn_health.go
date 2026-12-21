@@ -290,8 +290,9 @@ func (r *nlbIntentReconciler) reserveHealthSources(ctx context.Context, intent *
 // reserveProbeSources gives the load balancer one probe port address in each
 // subnet that holds a prober target. A prober target outside the VPC is probed
 // from the first mapping subnet. A subnet that later holds none keeps its
-// address until delete. A failed reserve leaves that subnet without a probe
-// port, so its targets stay unchecked until a later pass reserves it.
+// address until delete. A full subnet gets no probe port, so its targets stay
+// unchecked until a later pass reserves one. Any other failure keeps the
+// stored intent.
 func (r *nlbIntentReconciler) reserveProbeSources(ctx context.Context, intent *networkv1.NLBIntent, subnets []nlbSubnet) error {
 	if r.vips == nil {
 		return nil
@@ -316,10 +317,13 @@ func (r *nlbIntentReconciler) reserveProbeSources(ctx context.Context, intent *n
 			return fmt.Errorf("subnet %s of a prober target is not in VPC %s", id, intent.VpcID)
 		}
 		ip, err := r.vips.ReserveProbeSource(ctx, id, cidr, nlbProbeToken(intent.LoadBalancerID, id))
-		if err != nil {
+		if errors.Is(err, ec2vpc.ErrSubnetExhausted) {
 			slog.WarnContext(ctx, "ELBv2 NLB probe source not reserved; its targets are not checked",
 				"lbId", intent.LoadBalancerID, "subnetId", id, "err", err)
 			continue
+		}
+		if err != nil {
+			return fmt.Errorf("reserve probe source in %s: %w", id, err)
 		}
 		intent.ProbeSources = append(intent.ProbeSources, networkv1.NLBHealthSource{SubnetID: id, IP: ip})
 	}

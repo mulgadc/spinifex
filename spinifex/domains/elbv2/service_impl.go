@@ -245,11 +245,19 @@ func (s *ELBv2ServiceImpl) ResetTargetHealthOnStartup(ctx context.Context) error
 	if err != nil {
 		return fmt.Errorf("list target groups: %w", err)
 	}
+	// The data-path leader owns the state of the targets of OVN load balancers.
+	ovn, err := s.store.ovnServedTargetGroups(ctx)
+	if err != nil {
+		return fmt.Errorf("find target groups of OVN load balancers: %w", err)
+	}
 	resetTGs := 0
 	resetTargets := 0
 	for _, tg := range tgs {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if ovn[tg.TargetGroupID] {
+			continue
 		}
 		// Counted inside the CAS body and only added on commit, so a retried
 		// attempt does not count the same target twice.
@@ -2834,6 +2842,7 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 			PrivateIP:   privateIP,
 		})
 	}
+	registeredAt := time.Now().UTC()
 
 	if len(invalid) > 0 {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "The following targets are not valid instances: %s", strings.Join(invalid, ", "))
@@ -2848,6 +2857,7 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 		}
 		changed := false
 		for _, t := range pending {
+			t.RegisteredAt = registeredAt
 			key := targetKey(t.Id, t.Port)
 			// Registering a draining target again ends its deregistration.
 			if i, ok := present[key]; ok {
@@ -2908,13 +2918,24 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 		removeSet[targetKey(*td.Id, port)] = true
 	}
 
+	// A target of an OVN load balancer always drains; the data-path leader
+	// removes it once the delay has passed, also when the delay is zero.
+	ovnDrain := false
+	if networkTargetProtocol(tg.Protocol) {
+		ovnDrain, err = s.dependencyBlocks(ctx, dependencyTargetGroup, tg.TargetGroupID, "")
+		if err != nil {
+			slog.ErrorContext(ctx, "DeregisterTargets: failed to read the listeners of a target group", "arn", tgArn, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
+
 	// removed is rebuilt on every attempt, so a lost CAS race cannot leave a
 	// target from an abandoned attempt in the health-checker eviction list.
 	var removed []Target
 	now := s.clockNow().UTC()
 	updated, err := s.updateTargetGroupCAS(ctx, tgArn, accountID, "DeregisterTargets", func(rec *TargetGroupRecord) (bool, error) {
 		removed = nil
-		drains := rec.Protocol == ProtocolGENEVE && deregistrationDelay(rec) > 0
+		drains := ovnDrain || (rec.Protocol == ProtocolGENEVE && deregistrationDelay(rec) > 0)
 		remaining := make([]Target, 0, len(rec.Targets))
 		for _, t := range rec.Targets {
 			if removeSet[targetKey(t.Id, t.Port)] {
@@ -2944,8 +2965,10 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 		s.hc.removeTarget(updated.TargetGroupID, t.Id, t.Port)
 	}
 
-	// A gateway node converges from its heartbeat, as in RegisterTargets.
-	if tg.Protocol != ProtocolGENEVE {
+	// A gateway node converges from its heartbeat, as in RegisterTargets. The
+	// data-path leader converges an OVN load balancer, so its group needs no
+	// configuration fan-out.
+	if tg.Protocol != ProtocolGENEVE && !ovnDrain {
 		if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
 			slog.ErrorContext(ctx, "DeregisterTargets: failed to update config", "arn", tgArn, "err", err)
 			return nil, errors.New(awserrors.ErrorServerInternal)

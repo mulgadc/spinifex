@@ -2,7 +2,6 @@ package elbv2
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 
@@ -16,16 +15,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func admitGateway(ok bool, err error) GatewayAdmission {
-	return func(context.Context) (func(), bool, error) { return func() {}, ok, err }
-}
-
-// setupGatewayService is the subnet test service with the gateway level active
-// and two subnets in one zone and one in another.
+// setupGatewayService is the subnet test service with two subnets in one zone
+// and one in another.
 func setupGatewayService(t *testing.T) (svc *ELBv2ServiceImpl, vpcSvc *ec2vpc.VPCServiceImpl, mock *mockSystemInstanceLauncher, subA1, subA2, subB string) {
 	t.Helper()
 	svc, vpcSvc, mock = setupSubnetTestService(t)
-	svc.SetGatewayActivation(admitGateway(true, nil))
 	vid := vpcID(t, vpcSvc)
 	subA1 = getTestSubnetID(t, vpcSvc, vid, "10.0.30.0/24", "us-east-1a")
 	subA2 = getTestSubnetID(t, vpcSvc, vid, "10.0.31.0/24", "us-east-1a")
@@ -45,28 +39,6 @@ func requireAWSError(t *testing.T, err error, code, msg string) {
 	if msg != "" {
 		assert.Equal(t, msg, gotMsg)
 	}
-}
-
-// Below the feature level a gateway type gets the answer it got before gateway
-// load balancers existed, and nothing is created.
-func TestCreateLoadBalancer_GatewayBelowLevel(t *testing.T) {
-	t.Parallel()
-	for name, admit := range map[string]GatewayAdmission{
-		"not wired":    nil,
-		"level absent": admitGateway(false, nil),
-	} {
-		svc, vpcSvc, mock, subA1, _, _ := setupGatewayService(t)
-		svc.SetGatewayActivation(admit)
-		_, err := svc.CreateLoadBalancer(context.Background(), gatewayInput("gw", subA1), testAccountID)
-		requireAWSError(t, err, awserrors.ErrorInvalidParameterValue, "")
-		assert.Zero(t, countManagedENIs(t, vpcSvc), name)
-		assert.Empty(t, mock.launchCalls, name)
-	}
-
-	svc, _, _, subA1, _, _ := setupGatewayService(t)
-	svc.SetGatewayActivation(admitGateway(false, errors.New("kv down")))
-	_, err := svc.CreateLoadBalancer(context.Background(), gatewayInput("gw", subA1), testAccountID)
-	requireAWSError(t, err, awserrors.ErrorServerInternal, "")
 }
 
 // The refusals AWS gave in the capture, each before any resource is made.

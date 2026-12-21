@@ -20,11 +20,12 @@ const RESOURCE_ID = /^[a-z]+(?:-[a-z]+)?-[0-9a-f]{8,}$/u
 // never wraps; the service is one tap away in the sidebar sheet.
 export function AppBreadcrumbs() {
   const pathname = useLocation({ select: (location) => location.pathname })
-  const { isAdmin } = useAdmin()
+  const { isAdmin, hostedOperator } = useAdmin()
 
   const trail = breadcrumbTrail(
     visibleNav({
       isAdmin,
+      isHostedOperator: hostedOperator,
       ochreEnabled: isOchreEnabled(),
       migrationEnabled: isMigrationEnabled(),
     }),

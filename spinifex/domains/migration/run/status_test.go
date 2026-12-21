@@ -109,6 +109,7 @@ func bigMigration(id string, applied int) *Migration {
 // The status record of a large migration stays small, and a describe
 // reads status records only.
 func TestDescribeReadsOnlySmallStatusRecords(t *testing.T) {
+	t.Parallel()
 	st, reads, _ := statusStore(t)
 	ctx := t.Context()
 	for i := range 3 {
@@ -140,6 +141,7 @@ func TestDescribeReadsOnlySmallStatusRecords(t *testing.T) {
 
 // A status of an older revision never replaces a newer one.
 func TestStatusOfOlderRevisionDoesNotReplaceNewer(t *testing.T) {
+	t.Parallel()
 	st, _, _ := statusStore(t)
 	ctx := t.Context()
 	m := bigMigration("mig-1", 1)
@@ -158,6 +160,7 @@ func TestStatusOfOlderRevisionDoesNotReplaceNewer(t *testing.T) {
 
 // The watcher scan rewrites a status that is missing or older than its record.
 func TestWatcherScanRepairsStatus(t *testing.T) {
+	t.Parallel()
 	st, _, _, gate := statusStoreGate(t)
 	ctx := t.Context()
 	require.NoError(t, st.CreateMigration(ctx, bigMigration("mig-1", 1)))
@@ -197,6 +200,7 @@ func readAllResults(t *testing.T, st *Store, id string) (*ResultsPage, int) {
 // Each results request reads one bounded page object, and the pages of one
 // read come from one snapshot.
 func TestResultsPagesAreBoundedAndStable(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
@@ -256,6 +260,7 @@ func (c *stepClock) now() time.Time {
 // A burst of changes writes one snapshot per interval, and a final change
 // writes at once.
 func TestResultsSnapshotsAreThrottled(t *testing.T) {
+	t.Parallel()
 	st, _, objs, gate := statusStoreGate(t)
 	ctx := t.Context()
 	clk := &stepClock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
@@ -282,6 +287,7 @@ func TestResultsSnapshotsAreThrottled(t *testing.T) {
 // Missing records count against the page size of a job page, so they
 // cannot make one page read on.
 func TestJobPageCountsMissingRecords(t *testing.T) {
+	t.Parallel()
 	st, reads, _ := statusStore(t)
 	ctx := t.Context()
 	require.NoError(t, st.CreateMigration(ctx, bigMigration("mig-0", 1)))

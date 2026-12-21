@@ -10,11 +10,11 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 )
 
-const heartbeatInterval = 10 * time.Second
+var heartbeatInterval = 10 * time.Second
 
 // heartbeatRetry is how soon a failed heartbeat is sent again, so one is in
 // flight soon after the store recovers or a new leader is elected.
-const heartbeatRetry = 2 * time.Second
+var heartbeatRetry = 2 * time.Second
 
 // startHeartbeat launches a goroutine that publishes this daemon's heartbeat
 // to the cluster-state KV store every heartbeatInterval. It fires immediately
@@ -26,8 +26,14 @@ func (d *Daemon) startHeartbeat() {
 	}
 
 	own := d.connectHeartbeat()
+	if d.clusterConfig != nil {
+		go d.runGatewayReadiness()
+	}
 
 	go func() {
+		if d.startBeatHandoff != nil {
+			d.startBeatHandoff()
+		}
 		// Fire immediately on startup
 		var retry <-chan time.Time
 		if !d.publishHeartbeat() {
@@ -58,22 +64,6 @@ func (d *Daemon) startHeartbeat() {
 				if !own {
 					own = d.connectHeartbeat()
 				}
-			}
-		}
-	}()
-
-	// The feature-level tick reads KV on the shared connection and can wait
-	// seconds, so it runs on its own schedule and cannot delay a heartbeat.
-	go func() {
-		d.tickFeatureLevel()
-		ticker := time.NewTicker(heartbeatInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-d.ctx.Done():
-				return
-			case <-ticker.C:
-				d.tickFeatureLevel()
 			}
 		}
 	}()
@@ -121,11 +111,19 @@ func (d *Daemon) connectHeartbeat() bool {
 	return true
 }
 
-// buildHeartbeat constructs a Heartbeat from the daemon's current state.
+// buildHeartbeat is baseHeartbeat with this node's gateway endpoint readiness.
+func (d *Daemon) buildHeartbeat() *Heartbeat {
+	h := d.baseHeartbeat()
+	h.GatewayEndpointsReady = d.localGatewayEndpointsReady()
+	return h
+}
+
+// baseHeartbeat constructs a Heartbeat from the daemon's current state, with
+// gateway endpoints not ready.
 // AvailableVCPU / AvailableMem retain "host - allocated" semantics for
 // observability continuity; the daemon's reserve is surfaced separately
 // so consumers can compute schedulable capacity.
-func (d *Daemon) buildHeartbeat() *Heartbeat {
+func (d *Daemon) baseHeartbeat() *Heartbeat {
 	totalVCPU, totalMem, reservedVCPU, reservedMem, allocVCPU, allocMem, _ := d.resourceMgr.GetResourceStats()
 
 	vmCount := d.vmMgr.Count()
@@ -142,6 +140,6 @@ func (d *Daemon) buildHeartbeat() *Heartbeat {
 		AvailableMem:  totalMem - allocMem,
 		ReservedVCPU:  reservedVCPU,
 		ReservedMem:   reservedMem,
-		FeatureLevel:  d.advertisedFeatureLevel(),
+		Build:         buildVersion,
 	}
 }

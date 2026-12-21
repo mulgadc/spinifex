@@ -99,7 +99,11 @@ const COLUMNS: DataColumn<VpcEndpoint>[] = [
     align: "end",
     sortValue: (e) => e.RouteTableIds?.length ?? 0,
     hideBelow: "lg",
-    cell: (e) => e.RouteTableIds?.length ?? 0,
+    // Only a gateway endpoint has route tables.
+    cell: (e) =>
+      e.VpcEndpointType === "GatewayLoadBalancer"
+        ? "—"
+        : (e.RouteTableIds?.length ?? 0),
   },
 ]
 

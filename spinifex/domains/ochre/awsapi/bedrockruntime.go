@@ -62,6 +62,13 @@ var bedrockRuntimeRoutes = []bedrockRuntimeRoute{
 					return nil, errors.New(awserrors.ErrorValidationException)
 				}
 			}
+			// The SDK drops members it does not model, such as image, so a
+			// block without text is one the guardrail cannot check.
+			for _, c := range input.Content {
+				if c == nil || c.Text == nil {
+					return nil, errors.New(awserrors.ErrorValidationException)
+				}
+			}
 			input.GuardrailIdentifier = aws.String(p[0])
 			input.GuardrailVersion = aws.String(p[1])
 			return ochre.ApplyGuardrail(ctx, acct, guardrails, embedder, input)

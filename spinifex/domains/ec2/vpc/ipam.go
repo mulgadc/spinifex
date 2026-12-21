@@ -59,9 +59,9 @@ func validLiteralKVKey(key string) bool {
 }
 
 // refuseLegacyPurpose stops AllocateIP and ClaimIP minting a load balancer
-// address, which has no exact owner for a later release without its token.
+// or health source address, which has no exact owner for a later release without its token.
 func refuseLegacyPurpose(purpose string) error {
-	if purpose == PurposeLBVIP {
+	if ownedLBPurpose(purpose) {
 		return fmt.Errorf("%w: %s", ErrPurposeReserved, purpose)
 	}
 	return nil
@@ -265,7 +265,7 @@ func (m *IPAM) ReleaseIP(ctx context.Context, subnetId, ip string) error {
 	err := m.store.Mutate(ctx, subnetId, func(record *IPAMRecord) (bool, error) {
 		for i, entry := range record.Allocated {
 			if entry.IP == ip {
-				if entry.Purpose == PurposeLBVIP {
+				if ownedLBPurpose(entry.Purpose) {
 					return false, errVIPSeen
 				}
 				record.Allocated = append(record.Allocated[:i], record.Allocated[i+1:]...)
@@ -317,7 +317,7 @@ func (m *IPAM) releaseLeaderConfirmed(ctx context.Context, subnetId, ip string) 
 		if i < 0 {
 			return ipNotAllocated(subnetId, ip)
 		}
-		if record.Allocated[i].Purpose == PurposeLBVIP {
+		if ownedLBPurpose(record.Allocated[i].Purpose) {
 			return fmt.Errorf("%w: %s in subnet %s is a load balancer address", ErrPurposeReserved, ip, subnetId)
 		}
 		record.Allocated = slices.Delete(record.Allocated, i, i+1)

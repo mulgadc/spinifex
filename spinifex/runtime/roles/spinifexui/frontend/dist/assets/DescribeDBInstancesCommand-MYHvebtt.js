@@ -1,0 +1,1 @@
+import{n as e,r as t,t as n}from"./commandBuilder-CtlalSr6.js";import{z as r}from"./aws-client-DsnyJ11C.js";var i=class extends t(n,e,`DescribeDBInstances`,r){};export{i as t};

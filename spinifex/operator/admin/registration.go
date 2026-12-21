@@ -65,7 +65,10 @@ type Deps struct {
 	StorageCleaner accountteardown.StorageStage
 	Quota          *quota.Service
 	// Branding serves the console branding methods; nil refuses them.
-	Branding          *ConsoleBranding
+	Branding *ConsoleBranding
+	// BrandingRoleARN is the one role whose sessions may also call the console
+	// branding methods, still subject to IAM. Empty admits IAM users only.
+	BrandingRoleARN   string
 	ExpectedNodes     int
 	NodeIDs           []string
 	GatewayNodeIDs    []string

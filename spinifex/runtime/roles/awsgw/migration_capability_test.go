@@ -121,6 +121,7 @@ func (c *migrationCluster) assertRefusedAtGate(t *testing.T, before int) {
 // With every configured gateway and daemon ready, a signed CreateConnection
 // is admitted and writes its record.
 func TestMigrationSignedDispatchAdmitsWorkWhenEveryProcessIsReady(t *testing.T) {
+	t.Parallel()
 	c := newMigrationCluster(t)
 	c.serve(t, migrationv1.RoleGateway, "node-1")
 	c.serve(t, migrationv1.RoleDaemon, "node-1")
@@ -134,6 +135,7 @@ func TestMigrationSignedDispatchAdmitsWorkWhenEveryProcessIsReady(t *testing.T) 
 // One gateway or one daemon that cannot prove the capability refuses the
 // request at the gate, with nothing written.
 func TestMigrationSignedDispatchRefusesWhenOneProcessIsNotReady(t *testing.T) {
+	t.Parallel()
 	for name, setup := range map[string]func(t *testing.T, c *migrationCluster){
 		"gateway lacks the seal": func(t *testing.T, c *migrationCluster) {
 			c.serve(t, migrationv1.RoleGateway, "node-1", migrationv1.MissingAdmissionSeal)
@@ -179,6 +181,7 @@ func TestMigrationSignedDispatchRefusesWhenOneProcessIsNotReady(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			c := newMigrationCluster(t)
 			setup(t, c)
 			c.assertRefusedAtGate(t, 0)
@@ -189,6 +192,7 @@ func TestMigrationSignedDispatchRefusesWhenOneProcessIsNotReady(t *testing.T) {
 // Readiness is asked per request: a daemon that stops after the gateway was
 // ready closes the gate, and the daemon back again opens it.
 func TestMigrationSignedDispatchFollowsADaemonThatStopsAndRestarts(t *testing.T) {
+	t.Parallel()
 	c := newMigrationCluster(t)
 	c.serve(t, migrationv1.RoleGateway, "node-1")
 	c.serve(t, migrationv1.RoleDaemon, "node-1")
@@ -209,6 +213,7 @@ func TestMigrationSignedDispatchFollowsADaemonThatStopsAndRestarts(t *testing.T)
 // real gate stays closed even with every daemon ready and both migration
 // services installed.
 func TestMigrationLiveGatewayResponderKeepsTheGateClosed(t *testing.T) {
+	t.Parallel()
 	c := newMigrationCluster(t)
 	c.installJobs(t)
 	sub, err := capability.Serve(c.nc, migrationv1.RoleGateway, "node-1",
@@ -225,6 +230,7 @@ func TestMigrationLiveGatewayResponderKeepsTheGateClosed(t *testing.T) {
 // the job service, and the admission seal only when both admit each write. A
 // disabled one owns no migration state and writes none.
 func TestMigrationGatewayOwnerWiringNeedsBothServices(t *testing.T) {
+	t.Parallel()
 	gw := []string{migrationv1.MissingAdmissionSeal, migrationv1.MissingParticipantComposition}
 	owner := append(slices.Clone(gw), migrationv1.MissingOwnerWiring)
 	sealed := []string{migrationv1.MissingParticipantComposition}
@@ -297,6 +303,7 @@ var migrationJobStarts = map[string]string{
 
 // With jobs installed and every process ready, each job start is admitted.
 func TestMigrationSignedDispatchAdmitsJobStartsWhenEveryProcessIsReady(t *testing.T) {
+	t.Parallel()
 	c := newMigrationCluster(t)
 	c.installJobs(t)
 	c.serve(t, migrationv1.RoleGateway, "node-1")
@@ -313,6 +320,7 @@ func TestMigrationSignedDispatchAdmitsJobStartsWhenEveryProcessIsReady(t *testin
 // With jobs installed, so no missing job service can refuse first, one
 // process that is not ready refuses each job start at the readiness gate.
 func TestMigrationSignedDispatchRefusesJobStartsAtTheGate(t *testing.T) {
+	t.Parallel()
 	for name, setup := range map[string]func(t *testing.T, c *migrationCluster){
 		"gateway lacks the seal": func(t *testing.T, c *migrationCluster) {
 			c.serve(t, migrationv1.RoleGateway, "node-1", migrationv1.MissingAdmissionSeal)
@@ -325,6 +333,7 @@ func TestMigrationSignedDispatchRefusesJobStartsAtTheGate(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			c := newMigrationCluster(t)
 			c.installJobs(t)
 			setup(t, c)
@@ -341,6 +350,7 @@ func TestMigrationSignedDispatchRefusesJobStartsAtTheGate(t *testing.T) {
 // The checked-in record is not complete, so a signed CreateConnection is
 // refused at the readiness gate even when every process is ready.
 func TestMigrationSignedDispatchRefusesWhileTheRecordIsIncomplete(t *testing.T) {
+	t.Parallel()
 	require.ErrorIs(t, accountlifecycle.RecordComplete(), accountlifecycle.ErrRecordIncomplete)
 	c := newMigrationClusterWith(t, nil)
 	c.serve(t, migrationv1.RoleGateway, "node-1")
@@ -353,6 +363,7 @@ func TestMigrationSignedDispatchRefusesWhileTheRecordIsIncomplete(t *testing.T) 
 // whose owner wiring and seal are installed, every responder is ready, and a
 // signed CreateConnection is still refused while the checked-in record fails.
 func TestMigrationRecordGapRefusesWithEveryRealResponderReady(t *testing.T) {
+	t.Parallel()
 	require.ErrorIs(t, accountlifecycle.RecordComplete(), accountlifecycle.ErrRecordIncomplete)
 	c := newMigrationClusterWith(t, nil)
 	gate := c.deps.Connections.(*connect.Service).Admissions
@@ -384,6 +395,7 @@ func TestMigrationRecordGapRefusesWithEveryRealResponderReady(t *testing.T) {
 // A record gap refuses new work before the probe runs; a complete record
 // defers to it. Other actions need only the probe.
 func TestMigrationReadyChecksTheRecordFirst(t *testing.T) {
+	t.Parallel()
 	probed := 0
 	probe := func(context.Context) error { probed++; return nil }
 	gap := migrationReady(func() error { return accountlifecycle.ErrRecordIncomplete }, probe)
@@ -407,6 +419,7 @@ func TestMigrationReadyChecksTheRecordFirst(t *testing.T) {
 // With a daemon that does not answer, a customer can still delete a
 // connection and still cannot create one. A sealed account cannot delete.
 func TestMigrationDeleteConnectionRunsWithAProcessDown(t *testing.T) {
+	t.Parallel()
 	c := newMigrationCluster(t)
 	c.serve(t, migrationv1.RoleGateway, "node-1")
 	c.serve(t, migrationv1.RoleDaemon, "node-1")
@@ -438,6 +451,7 @@ func TestMigrationDeleteConnectionRunsWithAProcessDown(t *testing.T) {
 // While the checked-in record fails, a customer can still delete a
 // connection made before, and still cannot create one.
 func TestMigrationDeleteConnectionRunsWhileTheRecordIsIncomplete(t *testing.T) {
+	t.Parallel()
 	require.ErrorIs(t, accountlifecycle.RecordComplete(), accountlifecycle.ErrRecordIncomplete)
 	c := newMigrationClusterWith(t, nil)
 	c.serve(t, migrationv1.RoleGateway, "node-1")
@@ -464,6 +478,7 @@ func (noSessions) ContinueSession(string, string, string, string) (*v1sts.Creden
 // An enabled gateway's job service has its seal proof when it is built. The
 // cleanup that serves its work directory starts later and does not write it.
 func TestMigrationJobsHaveTheirSealProofBeforeTheCleanupStarts(t *testing.T) {
+	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)

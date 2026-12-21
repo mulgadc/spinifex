@@ -1,0 +1,1 @@
+import{Ms as e,Ys as t,kr as n}from"./aws-client-DsnyJ11C.js";var r=e(n,`AmazonEC2ContainerServiceV20141113`,`ECSClient`,t),i={},a=(e,t,n,r)=>[];export{a as n,r,i as t};

@@ -305,7 +305,7 @@ fi
 # ---------------------------------------------------------------------------
 log "unloading the host firewall policy"
 if command -v nft >/dev/null 2>&1; then
-    for nft_table in spinifex_filter spinifex_conntrack; do
+    for nft_table in spinifex_filter spinifex_conntrack spinifex_nlb_probe; do
         if sudo nft list table inet "$nft_table" >/dev/null 2>&1; then
             run sudo nft delete table inet "$nft_table"
         else
@@ -664,7 +664,7 @@ if ! $DRY_RUN; then
     for svc in nats gw daemon storage northstar viperblock vpcd ui; do
         id -u "spinifex-${svc}" >/dev/null 2>&1 && LEFT+=("user spinifex-${svc}")
     done
-    for nft_table in spinifex_filter spinifex_conntrack; do
+    for nft_table in spinifex_filter spinifex_conntrack spinifex_nlb_probe; do
         if command -v nft >/dev/null 2>&1 && sudo nft list table inet "$nft_table" >/dev/null 2>&1; then
             LEFT+=("nft table inet $nft_table")
         fi

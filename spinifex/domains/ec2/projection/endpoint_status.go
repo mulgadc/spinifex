@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
+	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	"github.com/nats-io/nats.go"
 )
 
@@ -24,69 +24,34 @@ func EndpointProxyStatusSubject(node string) string {
 // A vpcd refuses a request naming another node.
 type EndpointProxyStatusRequest struct {
 	Node string `json:"node"`
-	// CountPrefixListACLs asks for PrefixListACLs, which reads every ACL; only
-	// the rollback drain asks.
-	CountPrefixListACLs bool `json:"count_prefix_list_acls,omitempty"`
-	// CountInterfaceRoutes asks for the interface-route rows, counted under
-	// the network reconcile lease; only the rollback drain asks.
-	CountInterfaceRoutes bool `json:"count_interface_routes,omitempty"`
 }
 
-// EndpointProxyStatus is vpcd's answer: the feature-level revision read before
-// its last published view, the endpoints that view admits by, its connections,
-// its capture probe and its own gate's mutual TLS. A refusal carries only Error.
+// EndpointProxyStatus is vpcd's answer: the endpoints its last published view
+// admits by, its connections, its capture probe and its own gate's mutual
+// TLS. A refusal carries only Error.
 type EndpointProxyStatus struct {
 	Node        string `json:"node"`
-	Revision    uint64 `json:"revision"`
 	Sessions    int    `json:"sessions"`
 	Endpoints   int    `json:"endpoints"`
 	ProbePassed bool   `json:"probe_passed"`
 	GateReady   bool   `json:"gate_ready"`
-	// Build is vpcd's feature-level build; an older vpcd omits it.
-	Build int `json:"build,omitempty"`
-	// LevelRevision is the record revision of the prefix-list grant vpcd last
-	// observed, read before the applies and ACLs that grant left behind.
-	LevelRevision     uint64 `json:"level_revision,omitempty"`
-	PrefixListApplies int    `json:"prefix_list_applies,omitempty"`
-	PrefixListACLs    int    `json:"prefix_list_acls,omitempty"`
 	// GateContract is the highest endpoint contract version the gate vpcd
-	// probed has accepted; 0 when none has, or from an older vpcd.
-	GateContract int `json:"gate_contract,omitempty"`
-	// The interface-route rows, set only when the request counts them.
-	InterfaceRouteRows int    `json:"interface_route_rows,omitempty"`
-	SourceDestGuards   int    `json:"source_dest_guards,omitempty"`
-	RelaxedPorts       int    `json:"relaxed_ports,omitempty"`
-	Error              string `json:"error,omitempty"`
+	// probed has accepted; 0 when none has.
+	GateContract int    `json:"gate_contract,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // RequestEndpointProxyStatus asks node's vpcd for its endpoint proxy status. A
 // refusal, a malformed reply or a reply naming another node is an error.
 func RequestEndpointProxyStatus(ctx context.Context, nc *nats.Conn, node string) (EndpointProxyStatus, error) {
-	return requestEndpointProxyStatus(ctx, nc, EndpointProxyStatusRequest{Node: node})
-}
-
-// RequestPrefixListStatus is RequestEndpointProxyStatus with PrefixListACLs
-// counted, for the rollback drain.
-func RequestPrefixListStatus(ctx context.Context, nc *nats.Conn, node string) (EndpointProxyStatus, error) {
-	return requestEndpointProxyStatus(ctx, nc, EndpointProxyStatusRequest{Node: node, CountPrefixListACLs: true})
-}
-
-// RequestInterfaceRouteStatus is RequestEndpointProxyStatus with the
-// interface-route rows counted, for the rollback drain.
-func RequestInterfaceRouteStatus(ctx context.Context, nc *nats.Conn, node string) (EndpointProxyStatus, error) {
-	return requestEndpointProxyStatus(ctx, nc, EndpointProxyStatusRequest{Node: node, CountInterfaceRoutes: true})
-}
-
-func requestEndpointProxyStatus(ctx context.Context, nc *nats.Conn, req EndpointProxyStatusRequest) (EndpointProxyStatus, error) {
-	node := req.Node
 	var st EndpointProxyStatus
 	if nc == nil {
 		return st, errors.New("no NATS connection")
 	}
-	if !featurelevel.ValidNode(node) {
+	if !migrationv1.ValidCapabilityNode(node) {
 		return st, errors.New("invalid node ID")
 	}
-	body, err := json.Marshal(req)
+	body, err := json.Marshal(EndpointProxyStatusRequest{Node: node})
 	if err != nil {
 		return st, err
 	}

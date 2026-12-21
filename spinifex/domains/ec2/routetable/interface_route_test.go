@@ -3,7 +3,6 @@ package routetable
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"sync"
 	"testing"
 
@@ -72,7 +71,6 @@ type eniFixture struct {
 	svc   *RouteTableServiceImpl
 	enis  *countingENIs
 	insts *fakeInstances
-	admit *fakeAdmission
 	rtbID string
 }
 
@@ -83,10 +81,9 @@ func eniService(t *testing.T) *eniFixture {
 		svc:   svc,
 		enis:  &countingENIs{inner: svc.enis, reads: map[string]int{}},
 		insts: &fakeInstances{stopped: map[string]bool{}, reads: map[string]int{}},
-		admit: &fakeAdmission{ok: true},
 	}
 	svc.enis = f.enis
-	svc.SetInterfaceRoutes(f.insts, f.admit.admit)
+	svc.SetInterfaceRoutes(f.insts)
 	f.putENI(t, ec2vpc.ENIRecord{NetworkInterfaceId: testENI, VpcId: "vpc-test1", SubnetId: "subnet-test1"})
 	f.putENI(t, ec2vpc.ENIRecord{NetworkInterfaceId: otherENI, VpcId: "vpc-test1", SubnetId: "subnet-test1"})
 	f.putENI(t, ec2vpc.ENIRecord{NetworkInterfaceId: foreignENI, VpcId: "vpc-other", SubnetId: "subnet-other"})
@@ -120,34 +117,6 @@ func createENIRoute(svc *RouteTableServiceImpl, rtbID, dest, eniID string) error
 	return err
 }
 
-func TestCreateRoute_InterfaceRefusedBelowLevel(t *testing.T) {
-	t.Parallel()
-	plain := setupTestService(t)
-	rtbID := createTestRtb(t, plain)
-	testutil.RequireAWSCode(t, createENIRoute(plain, rtbID, "0.0.0.0/0", testENI), awserrors.ErrorInvalidParameterValue)
-	assert.Len(t, storedRoutes(t, plain, rtbID), 1, "only the local route")
-
-	f := eniService(t)
-	f.admit.ok = false
-	testutil.RequireAWSCode(t, createENIRoute(f.svc, f.rtbID, "0.0.0.0/0", testENI), awserrors.ErrorInvalidParameterValue)
-	assert.Len(t, storedRoutes(t, f.svc, f.rtbID), 1)
-	assert.Equal(t, int32(1), f.admit.dones.Load())
-	assert.Zero(t, f.enis.count(testENI), "below the level the interface is not read")
-
-	f.admit.err = errors.New("level store unavailable")
-	testutil.RequireAWSCode(t, createENIRoute(f.svc, f.rtbID, "0.0.0.0/0", testENI), awserrors.ErrorServerInternal)
-	assert.Len(t, storedRoutes(t, f.svc, f.rtbID), 1)
-
-	f.admit.ok, f.admit.err = false, nil
-	require.NoError(t, createIGWRoute(f.svc, f.rtbID, "0.0.0.0/0"))
-	_, err := f.svc.ReplaceRoute(t.Context(), &ec2.ReplaceRouteInput{
-		RouteTableId: aws.String(f.rtbID), DestinationCidrBlock: aws.String("0.0.0.0/0"), NetworkInterfaceId: aws.String(testENI),
-	}, testAccountID)
-	testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValue)
-	assert.Equal(t, "igw-test1", storedRoute(t, f.svc, f.rtbID, "0.0.0.0/0").GatewayId)
-	assert.Equal(t, f.admit.calls.Load(), f.admit.dones.Load(), "every admission is released once")
-}
-
 func TestCreateRoute_InterfaceTarget(t *testing.T) {
 	t.Parallel()
 	f := eniService(t)
@@ -173,7 +142,6 @@ func TestCreateRoute_InterfaceTarget(t *testing.T) {
 	testutil.RequireAWSError(t, createENIRoute(svc, rtbID, "0.0.0.0/0", otherENI),
 		awserrors.ErrorRouteAlreadyExists, "The route identified by 0.0.0.0/0 already exists.")
 	assert.Len(t, storedRoutes(t, svc, rtbID), 2)
-	assert.Equal(t, f.admit.calls.Load(), f.admit.dones.Load(), "every admission is released once")
 }
 
 // Inside the VPC an interface route must equal a subnet's CIDR; the VPC CIDR
@@ -240,7 +208,7 @@ func TestReplaceRoute_SubnetCIDRInterfaceRouteKeepsItsTarget(t *testing.T) {
 	t.Parallel()
 	f := eniService(t)
 	svc, rtbID := f.svc, f.rtbID
-	svc.SetTransitGatewayLookup(&fakeTGWs{routable: map[string]bool{testTGW + "/vpc-test1": true}}, (&fakeAdmission{ok: true}).admit)
+	svc.SetTransitGatewayLookup(&fakeTGWs{routable: map[string]bool{testTGW + "/vpc-test1": true}})
 	require.NoError(t, createENIRoute(svc, rtbID, "10.0.11.0/24", testENI))
 
 	const inside = "The destination CIDR block 10.0.11.0/24 is equal to or more specific than one of this VPC's CIDR blocks. This route can target only an interface or an instance."
@@ -397,31 +365,4 @@ func TestCreateRoute_InterfaceRoutePublishesNoGate(t *testing.T) {
 	}, testAccountID)
 	require.NoError(t, err)
 	assertNoEvents(t, f.svc, sub, "an interface route must not publish gate events")
-}
-
-func TestCountInterfaceRoutes_AndAnOlderWriterDropsThem(t *testing.T) {
-	t.Parallel()
-	f := eniService(t)
-	js := testutil.NewJetStream(t, f.svc.natsConn)
-	require.NoError(t, createENIRoute(f.svc, f.rtbID, "0.0.0.0/0", testENI))
-	require.NoError(t, createENIRoute(f.svc, f.rtbID, "10.0.11.0/24", otherENI))
-	require.NoError(t, createIGWRoute(f.svc, f.rtbID, "192.0.2.0/24"))
-	n, err := CountInterfaceRoutes(t.Context(), js)
-	require.NoError(t, err)
-	require.Equal(t, 2, n)
-
-	key := kvstore.AccountKey(testAccountID, f.rtbID)
-	entry, err := f.svc.rtbKV.Get(t.Context(), key)
-	require.NoError(t, err)
-	var older olderRouteTable
-	require.NoError(t, json.Unmarshal(entry.Value(), &older))
-	data, err := json.Marshal(older)
-	require.NoError(t, err)
-	_, err = f.svc.rtbKV.Update(t.Context(), key, data, entry.Revision())
-	require.NoError(t, err)
-
-	assert.Empty(t, storedRoute(t, f.svc, f.rtbID, "0.0.0.0/0").NetworkInterfaceId)
-	n, err = CountInterfaceRoutes(t.Context(), js)
-	require.NoError(t, err)
-	assert.Zero(t, n)
 }

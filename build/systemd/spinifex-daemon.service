@@ -1,4 +1,4 @@
-# spinifex-unit-version: 7
+# spinifex-unit-version: 8
 [Unit]
 Description=Spinifex Daemon (VM Orchestration)
 PartOf=spinifex.target
@@ -19,6 +19,7 @@ ExecStartPre=-+/usr/local/bin/spx admin node-facts collect
 ExecStart=/usr/local/bin/spx service spinifex start
 Restart=on-failure
 RestartSec=5
+RestartPreventExitStatus=78
 # KillMode=process: guest QEMU survives daemon restart; the new daemon reattaches (DDIL)
 KillMode=process
 TimeoutStopSec=90

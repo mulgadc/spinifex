@@ -38,8 +38,11 @@ type webIdentityContext struct {
 	rawAudience []string
 
 	// external is true only for a token verified with an external issuer's
-	// keys. Only then is `{issuer}:oaud` a supported condition key.
+	// keys. Only then are `{issuer}:oaud` and `{issuer}:amr` supported keys.
 	external bool
+
+	// methods is the verified amr list that `{issuer}:amr` matches; nil when unusable.
+	methods []string
 }
 
 // evalTrustPolicyForWebIdentity evaluates an AssumeRoleWithWebIdentity trust policy.
@@ -187,7 +190,8 @@ func webIdentityHostPath(issuer string) string {
 	return strings.TrimSuffix(strings.TrimPrefix(issuer, "https://"), "/")
 }
 
-// conditionsHold evaluates a Condition block: StringEquals and StringLike on {issuer}:sub, :aud and :oaud.
+// conditionsHold evaluates a Condition block: StringEquals and StringLike on {issuer}:sub, :aud and :oaud,
+// and ForAnyValue:StringEquals on :amr.
 // The issuer is the host-path (AWS form) or the scheme-prefixed legacy form; no Condition = grant.
 // Values under one key are OR'd; keys and operators are AND'd. Anything unrecognised fails closed.
 func conditionsHold(raw json.RawMessage, identity webIdentityContext) (bool, condDenial) {
@@ -202,6 +206,7 @@ func conditionsHold(raw json.RawMessage, identity webIdentityContext) (bool, con
 	subKeys := []string{hostPath + ":sub", "https://" + hostPath + ":sub"}
 	audKeys := []string{hostPath + ":aud", "https://" + hostPath + ":aud"}
 	oaudKeys := []string{hostPath + ":oaud", "https://" + hostPath + ":oaud"}
+	amrKeys := []string{hostPath + ":amr", "https://" + hostPath + ":amr"}
 	for op, kv := range ops {
 		var match func(want, got []string) bool
 		switch op {
@@ -209,6 +214,14 @@ func conditionsHold(raw json.RawMessage, identity webIdentityContext) (bool, con
 			match = anyEquals
 		case "StringLike":
 			match = anyLike
+		case iamdomain.ConditionForAnyValueStringEquals:
+			if !iamdomain.MethodConditions {
+				return false, condDenial{operator: op, unknownKey: true}
+			}
+			if held, cd := methodConditionHolds(op, kv, amrKeys, identity); !held {
+				return false, cd
+			}
+			continue
 		default:
 			// Validator rejects other operators at write time; one here means tampering.
 			return false, condDenial{operator: op, unknownKey: true}
@@ -235,6 +248,27 @@ func conditionsHold(raw json.RawMessage, identity webIdentityContext) (bool, con
 				// Unknown condition key — fail closed rather than silently ignore a stricter check.
 				return false, condDenial{operator: op, key: key, unknownKey: true}
 			}
+		}
+	}
+	return true, condDenial{}
+}
+
+// methodConditionHolds matches the one :amr key of an external token against
+// its verified methods. Any other key, or values that are not non-empty strings, fail.
+func methodConditionHolds(op string, kv map[string]json.RawMessage, amrKeys []string, identity webIdentityContext) (bool, condDenial) {
+	if len(kv) == 0 {
+		return false, condDenial{operator: op, unknownKey: true}
+	}
+	for key, expectedRaw := range kv {
+		if !identity.external || !slices.Contains(amrKeys, key) {
+			return false, condDenial{operator: op, key: key, unknownKey: true}
+		}
+		expected, ok := unmarshalStringOrArray(expectedRaw)
+		if !ok || len(expected) == 0 || slices.Contains(expected, "") {
+			return false, condDenial{operator: op, key: key, unknownKey: true}
+		}
+		if !anyEquals(expected, identity.methods) {
+			return false, condDenial{operator: op, key: key}
 		}
 	}
 	return true, condDenial{}

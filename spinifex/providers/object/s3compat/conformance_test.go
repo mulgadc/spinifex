@@ -1,6 +1,7 @@
 package s3compat_test
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -132,4 +133,23 @@ func TestProfileWithCABundle(t *testing.T) {
 	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, objectprovider.HealthHealthy, status.Health, "%+v", status.Details)
+}
+
+func TestEndpointPathTokenNotShown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	store, err := s3compat.New(t.Context(), s3compat.Config{Endpoint: "http://" + addr + "/tok-123/", Region: "eu-west-1", AccessKey: "AKID", SecretKey: "secret"})
+	require.NoError(t, err)
+	status, err := store.GetStatus(t.Context(), objectprovider.GetStatusRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, "http://"+addr, status.Endpoint)
+	assert.NotContains(t, fmt.Sprintf("%+v", *status), "tok-123")
+
+	_, err = store.DeleteObject(t.Context(), objectprovider.DeleteObjectRequest{Bucket: "bucket", Key: "key"})
+	require.ErrorIs(t, err, objectprovider.ErrUnavailable)
+	assert.Contains(t, err.Error(), addr, "the error still names the endpoint host")
+	assert.NotContains(t, err.Error(), "tok-123")
 }

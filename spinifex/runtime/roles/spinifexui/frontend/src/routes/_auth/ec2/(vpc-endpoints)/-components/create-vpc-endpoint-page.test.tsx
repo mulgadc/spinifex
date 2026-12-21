@@ -1,8 +1,9 @@
 import type { ServiceDetail } from "@aws-sdk/client-ec2"
 import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { partsToText } from "@/components/cli-command-panel"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
 const { sdk } = vi.hoisted(() => {
@@ -38,7 +39,10 @@ import {
   ec2VpcsQueryOptions,
 } from "@/queries/ec2"
 
-import { CreateVpcEndpointPage } from "./create-vpc-endpoint-page"
+import {
+  buildCreateGwlbEndpointCommands,
+  CreateVpcEndpointPage,
+} from "./create-vpc-endpoint-page"
 
 const S3 = "com.amazonaws.ap-southeast-2.s3"
 
@@ -89,6 +93,13 @@ async function pickVpc(option: string) {
   await user.click(await screen.findByRole("option", { name: option }))
 }
 
+async function verify(name: string) {
+  const user = userEvent.setup()
+
+  await user.type(screen.getByRole("textbox", { name: "Service name" }), name)
+  await user.click(screen.getByRole("button", { name: "Verify service" }))
+}
+
 const OFFERED = [{ ServiceName: S3, VpcEndpointPolicySupported: true }]
 
 describe("CreateVpcEndpointPage", () => {
@@ -115,6 +126,7 @@ describe("CreateVpcEndpointPage", () => {
         VpcId: "vpc-a",
         ServiceName: S3,
         RouteTableIds: ["rtb-a2"],
+        SubnetIds: undefined,
         PolicyDocument: undefined,
         TagSpecifications: undefined,
       },
@@ -188,8 +200,17 @@ describe("CreateVpcEndpointPage", () => {
     ).not.toBeInTheDocument()
   })
 
-  it("says no service is offered and cannot be sent", () => {
+  it("says no gateway service is offered and cannot be sent", async () => {
+    const user = userEvent.setup()
     setup([])
+
+    // Without a gateway service the form opens on the other type.
+    expect(
+      screen.getByRole("radio", {
+        name: "Endpoint services that use NLBs and GWLBs",
+      }),
+    ).toBeChecked()
+    await user.click(screen.getByRole("radio", { name: "AWS services" }))
 
     expect(
       screen.getByText(
@@ -259,5 +280,175 @@ describe("CreateVpcEndpointPage", () => {
     expect(JSON.parse(editor.textContent ?? "")).toStrictEqual(
       JSON.parse(policy),
     )
+  })
+
+  describe("Gateway Load Balancer endpoint", () => {
+    const GWLB = "com.amazonaws.vpce.ap-southeast-2.vpce-svc-0123456789abcdef0"
+
+    afterEach(() => {
+      sdk.send.mockImplementation(async () => ({
+        VpcEndpoint: { VpcEndpointId: "vpce-new" },
+      }))
+    })
+
+    // The subnets are read when the form opens, so the answers come first.
+    function setupGwlb() {
+      sdk.send.mockImplementation(async (command) => {
+        if (command.constructor.name === "DescribeVpcEndpointServicesCommand") {
+          return {
+            ServiceDetails: [
+              {
+                ServiceName: GWLB,
+                ServiceType: [{ ServiceType: "GatewayLoadBalancer" }],
+                AvailabilityZones: ["ap-southeast-2a"],
+                AcceptanceRequired: true,
+                Owner: "000000000001",
+              },
+            ],
+          }
+        }
+
+        if (command.constructor.name === "DescribeSubnetsCommand") {
+          return {
+            Subnets: [
+              {
+                SubnetId: "subnet-a1",
+                VpcId: "vpc-a",
+                AvailabilityZone: "ap-southeast-2a",
+                CidrBlock: "10.0.1.0/24",
+              },
+              {
+                SubnetId: "subnet-a2",
+                VpcId: "vpc-a",
+                AvailabilityZone: "ap-southeast-2b",
+                CidrBlock: "10.0.2.0/24",
+              },
+              {
+                SubnetId: "subnet-b1",
+                VpcId: "vpc-b",
+                AvailabilityZone: "ap-southeast-2a",
+                CidrBlock: "10.1.1.0/24",
+              },
+            ],
+          }
+        }
+
+        return { VpcEndpoint: { VpcEndpointId: "vpce-gwlb" } }
+      })
+
+      return setup([])
+    }
+
+    it("creates the endpoint in one subnet of a zone the service supports", async () => {
+      const user = userEvent.setup()
+      const onClose = setupGwlb()
+
+      expect(
+        screen.getByRole("button", { name: "Create endpoint" }),
+      ).toBeDisabled()
+
+      await verify(GWLB)
+      await expect(
+        screen.findByText("Service name verified."),
+      ).resolves.toBeInTheDocument()
+      expect(
+        sdk.send.mock.calls
+          .filter(
+            ([command]) =>
+              command.constructor.name === "DescribeVpcEndpointServicesCommand",
+          )
+          .map(([command]) => command.input),
+      ).toStrictEqual([{ ServiceNames: [GWLB] }])
+
+      await pickVpc("vpc-a (10.0.0.0/16)")
+      await user.click(screen.getByRole("combobox", { name: "Subnet" }))
+
+      // Only vpc-a's subnet in the service's zone can hold the endpoint.
+      expect(
+        screen.queryByRole("option", { name: /subnet-a2/ }),
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole("option", { name: /subnet-b1/ }),
+      ).not.toBeInTheDocument()
+      await user.click(await screen.findByRole("option", { name: /subnet-a1/ }))
+      await user.click(screen.getByRole("button", { name: "Create endpoint" }))
+
+      await waitFor(() => {
+        expect(onClose).toHaveBeenCalledWith("vpce-gwlb")
+      })
+      expect(created()).toStrictEqual([
+        {
+          ClientToken: expect.any(String),
+          VpcEndpointType: "GatewayLoadBalancer",
+          VpcId: "vpc-a",
+          ServiceName: GWLB,
+          RouteTableIds: undefined,
+          SubnetIds: ["subnet-a1"],
+          PolicyDocument: undefined,
+          TagSpecifications: undefined,
+        },
+      ])
+    })
+
+    it("shows the refusal for an unknown service and cannot be sent", async () => {
+      setupGwlb()
+      sdk.send.mockImplementation(async (command) => {
+        if (command.constructor.name === "DescribeVpcEndpointServicesCommand") {
+          throw new Error(
+            "The Vpc Endpoint Service 'com.amazonaws.vpce.ap-southeast-2.vpce-svc-0ffffffffffffffff' does not exist",
+          )
+        }
+
+        return {}
+      })
+
+      await verify(
+        "com.amazonaws.vpce.ap-southeast-2.vpce-svc-0ffffffffffffffff",
+      )
+
+      await expect(
+        screen.findByText(/does not exist/),
+      ).resolves.toBeInTheDocument()
+      expect(
+        screen.getByRole("button", { name: "Create endpoint" }),
+      ).toBeDisabled()
+    })
+
+    it("asks to verify again after the name changes", async () => {
+      const user = userEvent.setup()
+      setupGwlb()
+
+      await verify(GWLB)
+      await expect(
+        screen.findByText("Service name verified."),
+      ).resolves.toBeInTheDocument()
+
+      await user.type(
+        screen.getByRole("textbox", { name: "Service name" }),
+        "1",
+      )
+
+      expect(
+        screen.queryByText("Service name verified."),
+      ).not.toBeInTheDocument()
+      expect(
+        screen.getByText("Verify the service to choose a subnet."),
+      ).toBeInTheDocument()
+      expect(
+        screen.getByRole("button", { name: "Create endpoint" }),
+      ).toBeDisabled()
+    })
+  })
+
+  it("quotes the service name in the copied GWLB command", () => {
+    const text = partsToText(
+      buildCreateGwlbEndpointCommands({
+        vpcId: "vpc-1",
+        serviceName: "com.amazonaws.vpce.x;y",
+        subnetId: "subnet-1",
+      }),
+    )
+
+    expect(text).toContain("--service-name 'com.amazonaws.vpce.x;y'")
   })
 })

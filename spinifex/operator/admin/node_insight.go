@@ -10,6 +10,9 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
@@ -103,7 +106,12 @@ type NetworkTestStore interface {
 	Release(ctx context.Context, testID string) error
 	Put(ctx context.Context, t *NetworkTest) error
 	Get(ctx context.Context, testID string) (*NetworkTest, error)
+	// Index adds a recorded test to the newest ones a bounded history reads.
+	Index(ctx context.Context, t *NetworkTest) error
 	List(ctx context.Context) ([]NetworkTest, error)
+	// Recent is List from the bounded history only. It is refused when that
+	// history is not selected or not yet seeded, and never lists keys.
+	Recent(ctx context.Context) ([]NetworkTest, error)
 	// Holder is the test that holds an unexpired claim, or "" when none does.
 	Holder(ctx context.Context) (string, error)
 }
@@ -111,12 +119,64 @@ type NetworkTestStore interface {
 // ErrNetworkTestBusy is a claim refused because another test is running.
 var ErrNetworkTestBusy = errors.New("a network test is already running")
 
+// ErrNetworkTestHistoryLoading is a bounded history read before this gateway
+// has seeded the recent-test index.
+var ErrNetworkTestHistoryLoading = errors.New("network test history is still loading")
+
+// ErrNetworkTestHistoryOff is a bounded history read on a gateway that has
+// not selected the bounded history.
+var ErrNetworkTestHistoryOff = errors.New("the bounded network test history is not enabled on this gateway")
+
+// NetworkTestRecent is the TestId that selects the bounded history. A gateway
+// that does not know it looks it up as one test, which does not exist.
+const NetworkTestRecent = "recent"
+
 const (
 	networkTestBucket   = "spinifex-network-tests"
 	networkTestTTL      = 7 * 24 * time.Hour
 	networkTestClaimKey = "active"
 	networkTestPrefix   = "test."
+	networkTestIndexKey = "index.recent"
+	networkTestSeedWait = 30 * time.Second
 )
+
+// networkTestIndex names the newest tests, newest first, so the history read
+// gets a bounded number of records. Its key is outside the record prefix.
+type networkTestIndex struct {
+	Tests []networkTestIndexEntry `json:"tests"`
+}
+
+type networkTestIndexEntry struct {
+	TestID    string    `json:"testId"`
+	StartedAt time.Time `json:"startedAt"`
+}
+
+// add merges entries, keeps the newest maxNetworkTestListed and reports
+// whether the index changed. It sorts once, so a seed of n tests costs n log n.
+func (idx *networkTestIndex) add(entries ...networkTestIndexEntry) bool {
+	seen := make(map[string]bool, len(idx.Tests)+len(entries))
+	merged := make([]networkTestIndexEntry, 0, len(idx.Tests)+len(entries))
+	for _, e := range slices.Concat(idx.Tests, entries) {
+		if !seen[e.TestID] {
+			seen[e.TestID] = true
+			merged = append(merged, e)
+		}
+	}
+	slices.SortFunc(merged, func(a, b networkTestIndexEntry) int {
+		if c := b.StartedAt.Compare(a.StartedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(b.TestID, a.TestID)
+	})
+	if len(merged) > maxNetworkTestListed {
+		merged = merged[:maxNetworkTestListed]
+	}
+	if slices.Equal(merged, idx.Tests) {
+		return false
+	}
+	idx.Tests = merged
+	return true
+}
 
 type networkTestClaim struct {
 	TestID string    `json:"testId"`
@@ -128,6 +188,11 @@ type networkTestClaim struct {
 type KVNetworkTests struct {
 	tests  *kvstore.Store[NetworkTest]
 	claims *kvstore.Store[networkTestClaim]
+	index  *kvstore.Store[networkTestIndex]
+	// bounded reads history from the index; seeded is set once this gateway
+	// has merged the retained tests into it.
+	bounded bool
+	seeded  atomic.Bool
 }
 
 var _ NetworkTestStore = (*KVNetworkTests)(nil)
@@ -140,7 +205,7 @@ func NewKVNetworkTests(js jetstream.JetStream) *KVNetworkTests {
 		TTL:     networkTestTTL,
 		Missing: "network tests: no JetStream client configured",
 	})
-	return &KVNetworkTests{tests: kvstore.On[NetworkTest](b), claims: kvstore.On[networkTestClaim](b)}
+	return &KVNetworkTests{tests: kvstore.On[NetworkTest](b), claims: kvstore.On[networkTestClaim](b), index: kvstore.On[networkTestIndex](b)}
 }
 
 // Claim is a create-only write; an expired claim, left by a gateway that died
@@ -202,11 +267,86 @@ func (s *KVNetworkTests) Get(ctx context.Context, testID string) (*NetworkTest, 
 	return t, err
 }
 
+// WithBoundedHistory selects the index for the history read. Every gateway
+// that starts tests must then write the index, so it suits a single gateway.
+func (s *KVNetworkTests) WithBoundedHistory() *KVNetworkTests {
+	s.bounded = true
+	return s
+}
+
+// Index is a revision-guarded merge, so concurrent starts and the seed keep
+// each other's entries. Without the bounded history it writes nothing.
+func (s *KVNetworkTests) Index(ctx context.Context, t *NetworkTest) error {
+	if !s.bounded {
+		return nil
+	}
+	return s.index.Upsert(ctx, networkTestIndexKey, func(idx *networkTestIndex) (bool, error) {
+		return idx.add(networkTestIndexEntry{TestID: t.TestID, StartedAt: t.StartedAt}), nil
+	})
+}
+
+// SeedIndex merges every retained test into the index. It lists the bucket,
+// so it runs at gateway start and never on a request.
+func (s *KVNetworkTests) SeedIndex(ctx context.Context) error {
+	tests, err := s.tests.List(ctx, networkTestPrefix)
+	if err != nil {
+		return err
+	}
+	var seed networkTestIndex
+	entries := make([]networkTestIndexEntry, len(tests))
+	for i, t := range tests {
+		entries[i] = networkTestIndexEntry{TestID: t.TestID, StartedAt: t.StartedAt}
+	}
+	seed.add(entries...)
+	err = s.index.Upsert(ctx, networkTestIndexKey, func(idx *networkTestIndex) (bool, error) {
+		return idx.add(seed.Tests...), nil
+	})
+	if err != nil {
+		return err
+	}
+	s.seeded.Store(true)
+	return nil
+}
+
+// StartIndexSeed seeds the index in the background, retrying until it lands
+// or ctx ends. History reads report that they are loading meanwhile.
+func (s *KVNetworkTests) StartIndexSeed(ctx context.Context) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			err := s.SeedIndex(ctx)
+			if err == nil {
+				return
+			}
+			slog.WarnContext(ctx, "network tests: seed the recent-test index", "err", err)
+			timer := time.NewTimer(jittered(networkTestSeedWait))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	})
+	return func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
 // List also reads the newest test by the key its claim names. A listing can
 // miss a key while it is rewritten, and only the newest test still is, unless
-// its runner overran the claim. The lookup only adds to the listing.
+// its runner overran the claim. The bounded history only refreshes an indexed
+// test, so a test that was never indexed displaces none.
 func (s *KVNetworkTests) List(ctx context.Context) ([]NetworkTest, error) {
-	tests, err := s.tests.List(ctx, networkTestPrefix)
+	var tests []NetworkTest
+	var err error
+	if s.bounded {
+		tests, err = s.recent(ctx)
+	} else {
+		tests, err = s.tests.List(ctx, networkTestPrefix)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +362,43 @@ func (s *KVNetworkTests) List(ctx context.Context) ([]NetworkTest, error) {
 		tests[i] = *newest
 		return tests, nil
 	}
+	if s.bounded {
+		return tests, nil
+	}
 	return append(tests, *newest), nil
+}
+
+func (s *KVNetworkTests) Recent(ctx context.Context) ([]NetworkTest, error) {
+	if !s.bounded {
+		return nil, ErrNetworkTestHistoryOff
+	}
+	return s.List(ctx)
+}
+
+// recent reads the indexed tests, never a listing. Once seeded, a missing
+// index is an empty history.
+func (s *KVNetworkTests) recent(ctx context.Context) ([]NetworkTest, error) {
+	if !s.seeded.Load() {
+		return nil, ErrNetworkTestHistoryLoading
+	}
+	idx, _, err := s.index.Get(ctx, networkTestIndexKey)
+	if errors.Is(err, kvstore.ErrNotFound) {
+		idx = &networkTestIndex{}
+	} else if err != nil {
+		return nil, err
+	}
+	tests := make([]NetworkTest, 0, len(idx.Tests))
+	for _, e := range idx.Tests {
+		t, err := s.Get(ctx, e.TestID)
+		if errors.Is(err, kvstore.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		tests = append(tests, *t)
+	}
+	return tests, nil
 }
 
 func (s *KVNetworkTests) Holder(ctx context.Context) (string, error) {
@@ -295,6 +471,14 @@ func (d Deps) StartNetworkTest(ctx context.Context, args map[string]string) (*Ne
 	if err := d.NetworkTests.Put(ctx, test); err != nil {
 		_ = d.NetworkTests.Release(ctx, test.TestID)
 		slog.ErrorContext(ctx, "StartNetworkTest: record", "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+	// Indexed after the record lands, so a failed record write displaces no
+	// listed test. A test that is not indexed never runs; with its claim
+	// released, a read reports its record as interrupted.
+	if err := d.NetworkTests.Index(ctx, test); err != nil {
+		_ = d.NetworkTests.Release(ctx, test.TestID)
+		slog.ErrorContext(ctx, "StartNetworkTest: index", "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	slog.InfoContext(ctx, "network test started", "test_id", test.TestID, "plane", plane, "runs", len(runs))
@@ -469,12 +653,20 @@ type DescribeNetworkTestsOutput struct {
 	Tests []NetworkTest `json:"tests"`
 }
 
-// DescribeNetworkTests returns one test by ID, or the most recent ones.
+// DescribeNetworkTests returns one test by ID, or the most recent ones. With
+// the bounded history, the TestId NetworkTestRecent reads them from it only;
+// without it, that TestId is one test ID, as on any other gateway.
 func (d Deps) DescribeNetworkTests(ctx context.Context, args map[string]string) (*DescribeNetworkTestsOutput, error) {
 	if d.NetworkTests == nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if id := args["TestId"]; id != "" {
+	id := args["TestId"]
+	var tests []NetworkTest
+	var err error
+	if id == NetworkTestRecent {
+		tests, err = d.NetworkTests.Recent(ctx)
+	}
+	if id != "" && (id != NetworkTestRecent || errors.Is(err, ErrNetworkTestHistoryOff)) {
 		t, err := d.NetworkTests.Get(ctx, id)
 		if errors.Is(err, kvstore.ErrNotFound) {
 			return nil, awserrors.Errorf(awserrors.ErrorResourceNotFound, "no network test %s", id)
@@ -488,7 +680,12 @@ func (d Deps) DescribeNetworkTests(ctx context.Context, args map[string]string) 
 		}
 		return &DescribeNetworkTestsOutput{Tests: tests}, nil
 	}
-	tests, err := d.NetworkTests.List(ctx)
+	if id == "" {
+		tests, err = d.NetworkTests.List(ctx)
+	}
+	if errors.Is(err, ErrNetworkTestHistoryLoading) {
+		return nil, awserrors.Errorf(awserrors.ErrorServiceUnavailable, "%s", err.Error())
+	}
 	if err != nil {
 		return nil, err
 	}

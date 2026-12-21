@@ -85,6 +85,19 @@ describe("visibleNav", () => {
     expect(labels).toContain("Instances")
   })
 
+  it("shows a hosted operator only the node views among admin items", () => {
+    const shown = visibleNav({
+      isAdmin: false,
+      isHostedOperator: true,
+      ochreEnabled: true,
+      migrationEnabled: false,
+    }).flatMap((group) => group.items)
+
+    const admin = shown.filter((item) => item.admin).map((item) => item.to)
+
+    expect(admin).toStrictEqual(["/nodes", "/nodes/topology"])
+  })
+
   it("hides the Ochre group while the flag is off", () => {
     const groups = visibleNav({
       isAdmin: true,

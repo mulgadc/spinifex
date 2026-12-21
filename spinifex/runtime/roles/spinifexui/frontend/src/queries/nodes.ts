@@ -223,6 +223,42 @@ export const networkTestsQueryOptions = queryOptions({
       : false,
 })
 
+// recentNetworkTestsQueryOptions reads the newest tests through the bounded
+// history selector, the history read a hosted sign-in may send. A gateway
+// without the bounded history refuses it.
+export const recentNetworkTestsQueryOptions = queryOptions({
+  queryKey: ["admin", "networkTests", "recent"],
+  queryFn: async () =>
+    await signedFetch<DescribeNetworkTestsOutput>({
+      action: "DescribeNetworkTests",
+      params: { TestId: "recent" },
+    }),
+  // Only a loading history is worth a retry; a refusal falls back at once.
+  retry: (failureCount, error) =>
+    error.name === "ServiceUnavailable" && failureCount < 3,
+  refetchInterval: (query) =>
+    query.state.data?.tests.some((test) => test.status === "running")
+      ? 1500
+      : false,
+})
+
+// networkTestQueryOptions reads one test by ID. A hosted sign-in polls the
+// test it started this way when the gateway refuses the bounded history.
+export function networkTestQueryOptions(testId: string) {
+  return queryOptions({
+    queryKey: ["admin", "networkTests", testId],
+    queryFn: async () =>
+      await signedFetch<DescribeNetworkTestsOutput>({
+        action: "DescribeNetworkTests",
+        params: { TestId: testId },
+      }),
+    refetchInterval: (query) =>
+      query.state.data?.tests.some((test) => test.status === "running")
+        ? 1500
+        : false,
+  })
+}
+
 export interface StartNetworkTestInput {
   plane: Plane
   source?: string

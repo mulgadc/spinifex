@@ -213,6 +213,7 @@ func drainBudget(d time.Duration) accountteardown.ClusterOption {
 // base does, also after a gateway restarts gracefully or is killed without an
 // exit and started again, and no process writes presence.
 func TestAnAllDisabledClusterDeletesAsTheBase(t *testing.T) {
+	t.Parallel()
 	base := baseDeletion(t)
 	for name, before := range map[string]func(*testing.T, *migrationCluster){
 		"started":           func(*testing.T, *migrationCluster) {},
@@ -220,6 +221,7 @@ func TestAnAllDisabledClusterDeletesAsTheBase(t *testing.T) {
 		"gateway killed":    func(t *testing.T, m *migrationCluster) { m.restart(t, migrationv1.RoleGateway, "node-1", true) },
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			m := newMigrationCluster([]string{"node-1"}, false)
 			gw := newDeleteAccountCluster(t, m.serve)
 			before(t, m)
@@ -233,6 +235,7 @@ func TestAnAllDisabledClusterDeletesAsTheBase(t *testing.T) {
 // With migration enabled everywhere, an account that never used it deletes
 // as the base does: each process evicts the sealed account.
 func TestAnEnabledClusterDeletesAProvedEmptyAccountAsTheBase(t *testing.T) {
+	t.Parallel()
 	base := baseDeletion(t)
 	m := newMigrationCluster([]string{"node-1"}, true)
 	gw := newDeleteAccountCluster(t, m.serve)
@@ -255,6 +258,7 @@ func TestADaemonWithNoBaseDirDoesNotHoldTheDeletion(t *testing.T) {
 // A cluster with mixed settings deletes an account that never used migration
 // as the base does, and only the enabled processes write presence.
 func TestAMixedSettingsClusterDeletesAProvedEmptyAccountAsTheBase(t *testing.T) {
+	t.Parallel()
 	base := baseDeletion(t)
 	m := newMigrationCluster([]string{"node-1", "node-2"}, false)
 	m.roster.Daemons = []string{"node-1", "node-3"}
@@ -273,6 +277,7 @@ func TestAMixedSettingsClusterDeletesAProvedEmptyAccountAsTheBase(t *testing.T) 
 // through the seal and fence before the deletion completes, also after that
 // gateway restarts gracefully.
 func TestADisabledGatewaysWorkDirectoryIsRetiredBeforeTheDeletionCompletes(t *testing.T) {
+	t.Parallel()
 	base := baseDeletion(t)
 	m := newMigrationCluster([]string{"node-1", "node-2"}, false)
 	gw := newDeleteAccountCluster(t, m.serve)
@@ -290,6 +295,7 @@ func TestADisabledGatewaysWorkDirectoryIsRetiredBeforeTheDeletionCompletes(t *te
 // it and returns, a daemon's sweeper retires the data and resolves the
 // obligation, and the engine's final read is clean. Only the seal stays.
 func TestAnAccountWithMigrationDataDeletesThroughTheSweep(t *testing.T) {
+	t.Parallel()
 	base := baseDeletion(t)
 	m := newMigrationCluster([]string{"node-1"}, true)
 	gw := newDeleteAccountCluster(t, m.serve)
@@ -324,6 +330,7 @@ func TestAnAccountWithMigrationDataDeletesThroughTheSweep(t *testing.T) {
 // With no migration terminate responder the participant blocks: the account
 // stays TERMINATING and no legacy stage runs.
 func TestNoMigrationResponderKeepsTheAccountTerminating(t *testing.T) {
+	t.Parallel()
 	gw := newDeleteAccountCluster(t, func(*testing.T, *nats.Conn, jetstream.JetStream) {})
 	gw.teardownOptions = append(gw.teardownOptions, drainBudget(2*time.Second))
 	account := newTenantAccount(t, gw, "tenant@example.com")
@@ -340,9 +347,10 @@ func TestNoMigrationResponderKeepsTheAccountTerminating(t *testing.T) {
 // blocks the participant: the record keeps its open export, the account stays
 // TERMINATING and no legacy stage runs.
 func TestAnOpenExportBlocksTheDeletion(t *testing.T) {
+	t.Parallel()
 	m := newMigrationCluster([]string{"node-1"}, false)
 	gw := newDeleteAccountCluster(t, m.serve)
-	gw.teardownOptions = append(gw.teardownOptions, drainBudget(15*time.Second))
+	gw.teardownOptions = append(gw.teardownOptions, drainBudget(2*time.Second))
 	account := newTenantAccount(t, gw, "tenant@example.com")
 	kv, err := m.js.KeyValue(t.Context(), connect.Bucket)
 	require.NoError(t, err)

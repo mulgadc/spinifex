@@ -2,6 +2,8 @@ package ovn
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -128,6 +130,10 @@ type LiveClient struct {
 	// setUUIDs remembers created sets by name, so the request path confirms
 	// one by UUID without reading its row.
 	setUUIDs sync.Map
+	// nlbNames names the sets that VIP filters refer to. It is set once, before use.
+	nlbNames NLBSetNames
+	// nlbProbeChassis is the chassis that probe ports bind to. It is set once, before use.
+	nlbProbeChassis string
 }
 
 var _ Client = (*LiveClient)(nil)
@@ -1963,4 +1969,85 @@ func uuidSet(uuids []string) map[string]struct{} {
 		set[u] = struct{}{}
 	}
 	return set
+}
+
+// IncrementNBCfg adds one to NB_Global nb_cfg and returns the new value. The
+// add and the read share one transaction, so the value is the one this call set.
+func (c *LiveClient) IncrementNBCfg(ctx context.Context) (int64, error) {
+	ops := nbCfgOps(c.nbGlobalWhere(ctx))
+	results, err := c.client.Transact(ctx, ops...)
+	if err == nil {
+		var opErrs []ovsdb.OperationError
+		opErrs, err = ovsdb.CheckOperationResults(results, ops)
+		err = withOperationErrors(err, opErrs)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("increment nb_cfg: %w", err)
+	}
+	if len(results) != len(ops) || len(results[1].Rows) != 1 {
+		return 0, errors.New("increment nb_cfg: NB_Global does not have exactly one row")
+	}
+	switch v := results[1].Rows[0]["nb_cfg"].(type) {
+	case int:
+		return int64(v), nil
+	case int64:
+		return v, nil
+	case float64:
+		return int64(v), nil
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return 0, fmt.Errorf("increment nb_cfg: decode %q: %w", v.String(), err)
+		}
+		return n, nil
+	default:
+		return 0, fmt.Errorf("increment nb_cfg: unexpected value type %T", v)
+	}
+}
+
+// nbGlobalWhere selects the one NB_Global row by its cached UUID, or every row
+// when the cache has none yet. A mutate needs a where clause on the wire.
+func (c *LiveClient) nbGlobalWhere(ctx context.Context) []ovsdb.Condition {
+	var rows []nbdb.NBGlobal
+	if err := c.client.List(ctx, &rows); err == nil && len(rows) == 1 {
+		return []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionEqual, Value: ovsdb.UUID{GoUUID: rows[0].UUID}}}
+	}
+	return allNBGlobalRows
+}
+
+// allNBGlobalRows matches every row: no row has the all-zero UUID.
+var allNBGlobalRows = []ovsdb.Condition{{Column: "_uuid", Function: ovsdb.ConditionNotEqual, Value: ovsdb.UUID{GoUUID: "00000000-0000-0000-0000-000000000000"}}}
+
+// nbCfgOps adds one to nb_cfg of the rows that where selects, then reads it.
+func nbCfgOps(where []ovsdb.Condition) []ovsdb.Operation {
+	return []ovsdb.Operation{
+		{
+			Op:        ovsdb.OperationMutate,
+			Table:     nbdb.NBGlobalTable,
+			Where:     where,
+			Mutations: []ovsdb.Mutation{{Column: "nb_cfg", Mutator: ovsdb.MutateOperationAdd, Value: 1}},
+		},
+		{
+			Op:      ovsdb.OperationSelect,
+			Table:   nbdb.NBGlobalTable,
+			Where:   where,
+			Columns: []string{"nb_cfg"},
+		},
+	}
+}
+
+// withOperationErrors adds the reason of each failed operation to err.
+func withOperationErrors(err error, opErrs []ovsdb.OperationError) error {
+	if err == nil || len(opErrs) == 0 {
+		return err
+	}
+	errs := []error{err}
+	for _, oe := range opErrs {
+		if op := oe.Operation(); op != nil {
+			errs = append(errs, fmt.Errorf("%s on %s: %w", op.Op, op.Table, oe))
+			continue
+		}
+		errs = append(errs, oe)
+	}
+	return errors.Join(errs...)
 }

@@ -177,7 +177,7 @@ func (s *VPCServiceImpl) CreateNetworkInterface(ctx context.Context, input *ec2.
 }
 
 // CreateManagedNetworkInterface creates an ENI for a service with the type and
-// check that m sets. The caller holds the feature level that admits them.
+// check that m sets.
 func (s *VPCServiceImpl) CreateManagedNetworkInterface(ctx context.Context, input *ec2.CreateNetworkInterfaceInput, accountID string, m ManagedInterface) (*ec2.CreateNetworkInterfaceOutput, error) {
 	return s.createNetworkInterface(ctx, input, accountID, m, nil)
 }
@@ -608,13 +608,6 @@ func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, in
 	if input.SourceDestCheck != nil && input.SourceDestCheck.Value != nil {
 		sdc = input.SourceDestCheck.Value
 	}
-	if sdc != nil && !*sdc {
-		done, err := s.admitSourceDestCheckDisable(ctx)
-		defer done()
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	eniId := *input.NetworkInterfaceId
 	key := kvstore.AccountKey(accountID, eniId)
@@ -694,24 +687,6 @@ func (s *VPCServiceImpl) ModifyNetworkInterfaceAttribute(ctx context.Context, in
 	}
 
 	return &ec2.ModifyNetworkInterfaceAttributeOutput{}, nil
-}
-
-// admitSourceDestCheckDisable admits a disabled check at the feature level.
-// The caller holds done until the record is written. Below the level the
-// value stays unsupported, as on a build that does not know it.
-func (s *VPCServiceImpl) admitSourceDestCheckDisable(ctx context.Context) (func(), error) {
-	if s.interfaceRouteAdmit == nil {
-		return func() {}, errors.New(awserrors.ErrorUnsupported)
-	}
-	done, ok, err := s.interfaceRouteAdmit(ctx)
-	if err != nil {
-		slog.ErrorContext(ctx, "source/destination check admission unreadable", "err", err)
-		return done, errors.New(awserrors.ErrorServerInternal)
-	}
-	if !ok {
-		return done, errors.New(awserrors.ErrorUnsupported)
-	}
-	return done, nil
 }
 
 // isRequesterManaged reports an interface a Spinifex service manages for the
@@ -1552,11 +1527,16 @@ func (s *VPCServiceImpl) validateSGAttachment(ctx context.Context, accountID str
 		return errors.New(awserrors.ErrorSecurityGroupsPerInterfaceLimitExceeded)
 	}
 
+	return s.ValidateSecurityGroupsInVPC(ctx, accountID, sgIds, vpcId)
+}
+
+// ValidateSecurityGroupsInVPC checks that vpcId exists and that each group is
+// in accountID and vpcId. It reads each group by key: InvalidGroup.NotFound for
+// a missing group, InvalidParameterValue for a group of another VPC.
+func (s *VPCServiceImpl) ValidateSecurityGroupsInVPC(ctx context.Context, accountID string, sgIds []string, vpcId string) error {
 	if err := s.requireVPCExists(ctx, accountID, vpcId); err != nil {
 		return err
 	}
-
-	// Each SG must exist in the caller's account and belong to the same VPC.
 	for _, sgId := range sgIds {
 		sgEntry, err := s.sgKV.Get(ctx, kvstore.AccountKey(accountID, sgId))
 		if err != nil {

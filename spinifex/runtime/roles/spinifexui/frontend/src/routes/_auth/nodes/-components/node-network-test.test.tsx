@@ -23,7 +23,9 @@ function renderTest() {
     <NodeNetworkTest
       facts={facts}
       node="node2"
+      onStarted={() => {}}
       peers={["node1", "node2", "node3"]}
+      startedId={null}
     />,
     queryClient,
   )

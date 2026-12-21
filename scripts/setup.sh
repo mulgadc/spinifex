@@ -57,6 +57,9 @@ SPINIFEX_TOML="/etc/spinifex/spinifex.toml"
 # The daemon runs with ProtectKernelModules=yes, so every module it needs must
 # already be loaded when it starts.
 SPINIFEX_KERNEL_MODULES="openvswitch geneve vhost_net tun"
+# Loaded when the kernel has them, never required: a host without them installs,
+# and only the feature that needs one is lost (vrf: NLB HTTP health checks).
+SPINIFEX_OPTIONAL_KERNEL_MODULES="vrf"
 
 # Whether the policy is armed, not merely installed. The ISO is an appliance on
 # hardware we define, so a default-deny policy is the product; a curl-to-bash
@@ -2391,19 +2394,43 @@ setup_wan_bridge() {
         bash -c '. "$1"; wan_bridge_run' _ "$lib" || true
 }
 
+# Prints the optional modules the running kernel can load. The ISO kernel is
+# ours and has them; a chroot cannot ask it.
+present_optional_modules() {
+    local mod modinfo present=""
+    if [ "${ISO_BUILD:-0}" = "1" ]; then
+        echo "$SPINIFEX_OPTIONAL_KERNEL_MODULES"
+        return 0
+    fi
+    modinfo=$(PATH="$PATH:${SPINIFEX_SBIN_PATH:-/usr/local/sbin:/usr/sbin:/sbin}" command -v modinfo) || return 0
+    for mod in $SPINIFEX_OPTIONAL_KERNEL_MODULES; do
+        if "$modinfo" -F filename "$mod" > /dev/null 2>&1; then
+            present="${present:+$present }$mod"
+        else
+            warn "The running kernel $(uname -r) has no $mod module. Spinifex installs without it; NLB HTTP and HTTPS health checks stay unknown on this host" >&2
+        fi
+    done
+    echo "$present"
+}
+
 install_kernel_modules() {
     stage "installing kernel module list"
+    local optional mod
+    optional=$(present_optional_modules)
     $SUDO install -d /etc/modules-load.d
     # shellcheck disable=SC2086  # one module per line
-    printf '# Managed by spinifex setup.sh — do not edit.\n%s\n' $SPINIFEX_KERNEL_MODULES \
+    printf '# Managed by spinifex setup.sh — do not edit.\n%s\n' $SPINIFEX_KERNEL_MODULES $optional \
         | $SUDO tee /etc/modules-load.d/spinifex.conf > /dev/null
     $SUDO chmod 0644 /etc/modules-load.d/spinifex.conf
     # A chroot would load them into the build host's kernel.
     if [ "${ISO_BUILD:-0}" != "1" ]; then
         # shellcheck disable=SC2086  # a whitespace-separated module list
         load_kernel_modules $SPINIFEX_KERNEL_MODULES
+        for mod in $optional; do
+            $SUDO modprobe "$mod" || warn "Cannot load the $mod kernel module; NLB HTTP and HTTPS health checks stay unknown on this host"
+        done
     fi
-    info "Kernel modules: $SPINIFEX_KERNEL_MODULES (/etc/modules-load.d/spinifex.conf)"
+    info "Kernel modules: $SPINIFEX_KERNEL_MODULES${optional:+ $optional} (/etc/modules-load.d/spinifex.conf)"
     if is_gb10_host; then install_gb10_modules; fi
 }
 

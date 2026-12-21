@@ -35,6 +35,7 @@ func (s *blockingServer) Close() error {
 // The gateway closes its NATS connection when serving returns, so serving
 // must return only after the migration exit is recorded on that connection.
 func TestTheGatewayRecordsItsMigrationExitBeforeItStops(t *testing.T) {
+	t.Parallel()
 	srv, _, js := testutil.StartTestJetStream(t)
 	nc, err := nats.Connect(srv.ClientURL())
 	require.NoError(t, err)
@@ -64,6 +65,7 @@ func TestTheGatewayRecordsItsMigrationExitBeforeItStops(t *testing.T) {
 // A stop while a request holds an admission waits for its release, then
 // records the exit, so the presence never reads exited with work in flight.
 func TestTheGatewayStopWaitsForAHeldAdmission(t *testing.T) {
+	t.Parallel()
 	srv, _, js := testutil.StartTestJetStream(t)
 	nc, err := nats.Connect(srv.ClientURL())
 	require.NoError(t, err)

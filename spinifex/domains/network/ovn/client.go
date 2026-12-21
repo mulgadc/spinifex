@@ -37,6 +37,23 @@ type ACLSpec struct {
 // ports, guards, entry routes, no-route drops and reroutes. A route's drop does not.
 const ExternalIDPcxID = "spinifex:pcx_id"
 
+// ExternalIDVPCID stamps a row with the VPC it belongs to.
+const ExternalIDVPCID = "spinifex:vpc_id"
+
+// ExternalIDSubnetID stamps a subnet switch with its subnet.
+const ExternalIDSubnetID = "spinifex:subnet_id"
+
+// ExternalIDNLBID stamps every load balancer row a network load balancer owns
+// with that load balancer's ID.
+const ExternalIDNLBID = "spinifex:nlb_id"
+
+// ExternalIDNLBAccount stamps a network load balancer row with its account.
+const ExternalIDNLBAccount = "spinifex:account_id"
+
+// ExternalIDNLBGeneration stamps a network load balancer row with the intent
+// generation it was written for, as a decimal string.
+const ExternalIDNLBGeneration = "spinifex:nlb_generation"
+
 // ExternalIDRole names what a spinifex-owned row is for.
 const ExternalIDRole = "spinifex:role"
 

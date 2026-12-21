@@ -429,6 +429,7 @@ var unitBodyHashes = map[string]map[int]string{
 		5: "d3d25d7eb0051ccf97f70838ddff763bade38bef934b8f85733e048151ac9319",
 		6: "4db31f63c0b9b297a3ec33c34df99c2ec1424374d39f1752f1fd1dc4ec887316",
 		7: "1d4a369cb8150a8bf3c42a6acf654462e759cb0f20346b56c8b640304284ef5e",
+		8: "c42bd1e23662a396de5952dbbb2e3e6424db9d7a9afbddba8f4d390b1a88b21e",
 	},
 	"spinifex-firewall.service": {
 		1: "01d0a7a79f47eedca02aaab3ff97a0b6462d61b7834e16c7336a7b96034dc392",

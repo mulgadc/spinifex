@@ -29,6 +29,7 @@ func unitDirective(t *testing.T, unit, key string) string {
 // role sessions and records the exit before NATS closes. systemd must not
 // kill the daemon first.
 func TestTheDaemonStopCoversTheLastExportCloseAndItsRecords(t *testing.T) {
+	t.Parallel()
 	unit, ok := systemd.Units["spinifex-daemon.service"]
 	require.True(t, ok)
 	stop, err := time.ParseDuration(unitDirective(t, unit, "TimeoutStopSec") + "s")

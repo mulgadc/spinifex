@@ -316,3 +316,15 @@ func dhcpIngressACL(portGroupName string) ovn.ACLSpec {
 		Name:      portGroupName + "-allow-dhcp-ingress",
 	}
 }
+
+// NLBSetNames names the sets that the VIP filter of a network load balancer
+// refers to, with the same names the security group ACLs use.
+func NLBSetNames() ovn.NLBSetNames {
+	return ovn.NLBSetNames{
+		SecurityGroup: func(sgID string) (string, string) {
+			pg := topology.SecurityGroupPortGroup(sgID)
+			return pg, addressSetName(pg)
+		},
+		PrefixList: PrefixListAddressSet,
+	}
+}

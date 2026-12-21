@@ -13,6 +13,7 @@ import {
 } from "@/components/detail-panel"
 import {
   AttributesEditor,
+  geneveTargetGroupAttributeSpecs,
   targetGroupAttributeSpecs,
 } from "@/components/elbv2/attributes-editor"
 import { Elbv2TagsSection } from "@/components/elbv2/tags-section"
@@ -132,11 +133,21 @@ function Overview({ tg, active }: { tg: TargetGroup; active: boolean }) {
   )
 }
 
-function AttributesSection({ arn }: { arn: string }) {
+function AttributesSection({
+  arn,
+  protocol,
+}: {
+  arn: string
+  protocol: string | undefined
+}) {
   const { data } = useSuspenseQuery(elbv2TargetGroupAttributesQueryOptions(arn))
   const modify = useModifyTargetGroupAttributes()
   // Each protocol reports its own key set, so show only the keys this group has.
   const keys = new Set(data.Attributes?.map((a) => a.Key))
+  const specs =
+    protocol === "GENEVE"
+      ? geneveTargetGroupAttributeSpecs
+      : targetGroupAttributeSpecs
 
   return (
     <AttributesEditor
@@ -147,7 +158,7 @@ function AttributesSection({ arn }: { arn: string }) {
       onSubmit={(changed) => {
         modify.mutate({ targetGroupArn: arn, attributes: changed })
       }}
-      specs={targetGroupAttributeSpecs.filter((s) => keys.has(s.key))}
+      specs={specs.filter((s) => keys.has(s.key))}
     />
   )
 }
@@ -167,7 +178,7 @@ function Settings({
     <>
       <PanelSection title="Attributes">
         <Loading>
-          <AttributesSection arn={arn} />
+          <AttributesSection arn={arn} protocol={tg.Protocol} />
         </Loading>
       </PanelSection>
       <PanelSection title="Tags">

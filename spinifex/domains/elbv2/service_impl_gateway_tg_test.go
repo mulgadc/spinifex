@@ -22,22 +22,10 @@ func createGENEVEGroup(t *testing.T, svc *ELBv2ServiceImpl, in *elbv2.CreateTarg
 	return out.TargetGroups[0]
 }
 
-// Below the feature level GENEVE gets the answer it got before.
-func TestCreateTargetGroup_GENEVEBelowLevel(t *testing.T) {
-	t.Parallel()
-	svc := setupTestService(t)
-	_, err := svc.CreateTargetGroup(context.Background(), geneveGroupInput("g"), testAccountID)
-	requireAWSError(t, err, awserrors.ErrorInvalidParameterValue, "")
-	svc.SetGatewayActivation(admitGateway(false, nil))
-	_, err = svc.CreateTargetGroup(context.Background(), geneveGroupInput("g"), testAccountID)
-	requireAWSError(t, err, awserrors.ErrorInvalidParameterValue, "")
-}
-
 // The defaults AWS gave a GENEVE group: TCP probes to port 80 every 10 seconds.
 func TestCreateTargetGroup_GENEVEDefaults(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
-	svc.SetGatewayActivation(admitGateway(true, nil))
 	tg := createGENEVEGroup(t, svc, geneveGroupInput("g"))
 	assert.Equal(t, "GENEVE", aws.StringValue(tg.Protocol))
 	assert.Equal(t, int64(6081), aws.Int64Value(tg.Port))
@@ -56,7 +44,6 @@ func TestCreateTargetGroup_GENEVEDefaults(t *testing.T) {
 func TestCreateTargetGroup_GENEVERefusals(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
-	svc.SetGatewayActivation(admitGateway(true, nil))
 
 	wrongPort := geneveGroupInput("g")
 	wrongPort.Port = aws.Int64(6080)
@@ -85,7 +72,6 @@ func TestCreateTargetGroup_GENEVERefusals(t *testing.T) {
 func TestRegisterTargets_GENEVERefusals(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
-	svc.SetGatewayActivation(admitGateway(true, nil))
 	inst := createGENEVEGroup(t, svc, geneveGroupInput("inst"))
 	ipIn := geneveGroupInput("ip")
 	ipIn.TargetType = aws.String("ip")
@@ -117,7 +103,6 @@ func TestRegisterTargets_GENEVERefusals(t *testing.T) {
 func TestTargetGroupAttributes_GENEVE(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
-	svc.SetGatewayActivation(admitGateway(true, nil))
 	tg := createGENEVEGroup(t, svc, geneveGroupInput("g"))
 
 	got, err := svc.DescribeTargetGroupAttributes(context.Background(), &elbv2.DescribeTargetGroupAttributesInput{TargetGroupArn: tg.TargetGroupArn}, testAccountID)
@@ -160,7 +145,6 @@ func TestTargetGroupAttributes_GENEVE(t *testing.T) {
 func TestModifyTargetGroup_GENEVEHealthCheckProtocol(t *testing.T) {
 	t.Parallel()
 	svc := setupTestService(t)
-	svc.SetGatewayActivation(admitGateway(true, nil))
 	tg := createGENEVEGroup(t, svc, geneveGroupInput("g"))
 	_, err := svc.ModifyTargetGroup(context.Background(), &elbv2.ModifyTargetGroupInput{TargetGroupArn: tg.TargetGroupArn, HealthCheckProtocol: aws.String("UDP")}, testAccountID)
 	requireAWSError(t, err, awserrors.ErrorValidationError, "Health check protocol 'UDP' must be one of 'TCP, HTTP, HTTPS'")

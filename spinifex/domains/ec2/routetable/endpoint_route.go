@@ -23,11 +23,10 @@ var (
 	_ ec2vpcendpoint.EndpointRoutes = (*RouteTableServiceImpl)(nil)
 )
 
-// SetEndpointRoutes installs the endpoint query and the feature level
-// admission for routes that name a gateway load balancer endpoint.
-func (s *RouteTableServiceImpl) SetEndpointRoutes(targets EndpointTargets, admit Admission) {
+// SetEndpointRoutes installs the endpoint query for routes that name a gateway
+// load balancer endpoint.
+func (s *RouteTableServiceImpl) SetEndpointRoutes(targets EndpointTargets) {
 	s.vpceTargets = targets
-	s.vpceAdmit = admit
 }
 
 // endpointAvailable is the endpoint state in which its routes forward.
@@ -38,40 +37,30 @@ func endpointNotFoundError(id string) error {
 }
 
 // endpointRoute checks that vpceID is an available gateway load balancer
-// endpoint in the route table's VPC. The caller holds done until the route is
-// written or refused.
-func (s *RouteTableServiceImpl) endpointRoute(ctx context.Context, accountID string, record *RouteTableRecord, vpceID string) (RouteRecord, func(), error) {
-	noop := func() {}
-	if s.vpceAdmit == nil || s.vpceTargets == nil {
-		return RouteRecord{}, noop, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-	done, ok, err := s.vpceAdmit(ctx)
-	if err != nil {
-		slog.ErrorContext(ctx, "Endpoint route admission failed", "vpcEndpointId", vpceID, "err", err)
-		return RouteRecord{}, done, errors.New(awserrors.ErrorServerInternal)
-	}
-	if !ok {
-		return RouteRecord{}, done, errors.New(awserrors.ErrorInvalidParameterValue)
+// endpoint in the route table's VPC.
+func (s *RouteTableServiceImpl) endpointRoute(ctx context.Context, accountID string, record *RouteTableRecord, vpceID string) (RouteRecord, error) {
+	if s.vpceTargets == nil {
+		return RouteRecord{}, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
 	target, err := s.vpceTargets.RouteTarget(ctx, accountID, vpceID)
 	if err != nil {
 		slog.ErrorContext(ctx, "Endpoint route target lookup failed", "vpcEndpointId", vpceID, "err", err)
-		return RouteRecord{}, done, errors.New(awserrors.ErrorServerInternal)
+		return RouteRecord{}, errors.New(awserrors.ErrorServerInternal)
 	}
 	switch {
 	case target == nil:
-		return RouteRecord{}, done, endpointNotFoundError(vpceID)
+		return RouteRecord{}, endpointNotFoundError(vpceID)
 	case !target.GatewayLoadBalancer:
-		return RouteRecord{}, done, errors.New(awserrors.ErrorInvalidParameterValue)
+		return RouteRecord{}, errors.New(awserrors.ErrorInvalidParameterValue)
 	case target.VpcID != record.VpcId:
 		// AWS names the endpoint's interface: the route is a route to it.
-		return RouteRecord{}, done, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+		return RouteRecord{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"route table %s and interface interface-%s belong to different networks", record.RouteTableId, strings.TrimPrefix(target.NetworkInterfaceID, "eni-"))
 	case target.State != endpointAvailable:
-		return RouteRecord{}, done, awserrors.Errorf(awserrors.ErrorRouteNotSupported,
+		return RouteRecord{}, awserrors.Errorf(awserrors.ErrorRouteNotSupported,
 			"Route table contains unsupported route target: %s. VPC Endpoints of this type cannot be used as route targets.", vpceID)
 	}
-	return RouteRecord{VpcEndpointId: vpceID, Origin: ec2.RouteOriginCreateRoute}, done, nil
+	return RouteRecord{VpcEndpointId: vpceID, Origin: ec2.RouteOriginCreateRoute}, nil
 }
 
 // deriveEndpointStates sets each endpoint route's state in memory: active

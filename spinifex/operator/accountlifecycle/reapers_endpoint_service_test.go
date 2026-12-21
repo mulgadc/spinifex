@@ -2,12 +2,10 @@ package accountlifecycle
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
-	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,13 +16,9 @@ type fakeEndpointServices struct {
 	services map[string]bool
 	conns    map[string]string // endpoint id -> state, all on svc-1
 	refuse   string
-	closed   bool
 }
 
 func (f *fakeEndpointServices) DescribeVpcEndpointServiceConfigurations(context.Context, *ec2.DescribeVpcEndpointServiceConfigurationsInput, string) (*ec2.DescribeVpcEndpointServiceConfigurationsOutput, error) {
-	if f.closed {
-		return nil, errors.New(awserrors.ErrorInvalidAction)
-	}
 	out := &ec2.DescribeVpcEndpointServiceConfigurationsOutput{}
 	for id := range f.services {
 		out.ServiceConfigurations = append(out.ServiceConfigurations, &ec2.ServiceConfiguration{ServiceId: aws.String(id), ServiceState: aws.String("Available")})
@@ -33,9 +27,6 @@ func (f *fakeEndpointServices) DescribeVpcEndpointServiceConfigurations(context.
 }
 
 func (f *fakeEndpointServices) DescribeVpcEndpointConnections(context.Context, *ec2.DescribeVpcEndpointConnectionsInput, string) (*ec2.DescribeVpcEndpointConnectionsOutput, error) {
-	if f.closed {
-		return nil, errors.New(awserrors.ErrorInvalidAction)
-	}
 	out := &ec2.DescribeVpcEndpointConnectionsOutput{}
 	for id, state := range f.conns {
 		out.VpcEndpointConnections = append(out.VpcEndpointConnections, &ec2.VpcEndpointConnection{
@@ -103,14 +94,4 @@ func TestEndpointServiceReaper_RefusalFailsThePass(t *testing.T) {
 	f := &fakeEndpointServices{services: map[string]bool{"svc-1": true}, refuse: "svc-1"}
 	r := &endpointServiceReaper{svc: f}
 	require.Error(t, r.Delete(t.Context(), "000000000001", Resource{Kind: r.Kind(), ID: "svc-1"}, false))
-}
-
-// Below the gateway load balancer level no endpoint service can exist, so the
-// refused API is an empty inventory, not a failed termination.
-func TestEndpointServiceReaper_BelowTheLevelFindsNothing(t *testing.T) {
-	r := &endpointServiceReaper{svc: &fakeEndpointServices{closed: true}}
-	found, err := r.List(t.Context(), "000000000001")
-	require.NoError(t, err)
-	assert.Empty(t, found)
-	require.NoError(t, r.Delete(t.Context(), "000000000001", Resource{Kind: r.Kind(), ID: "svc-1"}, false))
 }

@@ -11,6 +11,7 @@ import (
 )
 
 func TestClientsOpenEachClientOfAMigration(t *testing.T) {
+	t.Parallel()
 	c := Clients{Config: Config{Region: "ap-southeast-2", Endpoints: generate.Endpoints{EC2: "https://gw:9999", S3: "https://s3:8443"}}}
 
 	a := c.AWS(connect.Record{Region: "ap-southeast-2", DataRoleARN: "arn:aws:iam::1:role/data"})

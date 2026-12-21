@@ -373,7 +373,7 @@ func TestLoad_ClobberMakesThePrefixEqualToTheBackup(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, "chunk of vol-a", body(t, lf.dst, "vol-a/"+chunkA1))
-	assert.Equal(t, "config of vol-a", body(t, lf.dst, "vol-a/config.json"))
+	assert.Equal(t, configBody("vol-a"), body(t, lf.dst, "vol-a/config.json"))
 	_, err = lf.dst.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: aws.String(testBucket), Key: aws.String("vol-a/chunks/chunk.00000000000000000020.00000000000000000002.bin")})
 	assert.True(t, objectstore.IsNoSuchKeyError(err), "load must delete an object that the backup does not name")
 	require.Len(t, res.Volumes, 1)
@@ -538,8 +538,9 @@ func TestLoad_FilteredLoadSkipsAnUnrelatedSnapshotRecord(t *testing.T) {
 func TestLoad_RefusesAnEncryptedVolumeWithAnotherKey(t *testing.T) {
 	lf := newLoadFixture(t)
 	lf.key = newMasterKey(t)
-	lf.store.putVolume(t, ebsmetadata.Volume{VolumeID: "vol-enc", Encrypted: true})
-	lf.store.put(t, "vol-enc/config.json", "sealed")
+	lf.store.putVolume(t, ebsmetadata.Volume{VolumeID: "vol-enc", Encrypted: true, CapacityGiB: 1})
+	lf.store.put(t, "vol-enc/config.json", configBody("vol-enc"))
+	lf.seedMap(t, "vol-enc")
 	lf.mustDump(t)
 	lf.onEmptyTarget()
 
@@ -669,7 +670,7 @@ func TestLoad_AdvancesTheLeaseStreamBeforeItHoldsALease(t *testing.T) {
 	const epoch = 1_000_000_000
 	highHead := "map/head.00000000001000000000.00000000000000000003"
 	lf.seedVolume(t, "vol-a")
-	lf.store.put(t, "vol-a/"+highHead, "head of a longer lease history")
+	lf.store.put(t, "vol-a/"+highHead, "vol-a/"+baseA1)
 	lf.mustDump(t)
 	lf.store.put(t, "vol-a/"+chunkA1, "chunk written after the dump")
 
@@ -759,8 +760,9 @@ func TestLoad_ClobberOfAnEncryptedVolumeKeepsTheCounters(t *testing.T) {
 	vb := newFileVolume(t, filepath.Join(t.TempDir(), "vb"), "vol-enc", "", lf.key)
 	older, err := vb.Backend.Read(types.FileTypeConfig, 0, 0, 0)
 	require.NoError(t, err)
-	lf.store.putVolume(t, ebsmetadata.Volume{VolumeID: "vol-enc", Encrypted: true})
+	lf.store.putVolume(t, ebsmetadata.Volume{VolumeID: "vol-enc", Encrypted: true, CapacityGiB: 1})
 	lf.store.put(t, "vol-enc/config.json", string(older))
+	lf.seedMap(t, "vol-enc")
 	lf.mustDump(t)
 
 	// The volume writes again after the dump.
@@ -792,7 +794,7 @@ func TestLoad_TamperedTargetConfigStopsBeforeAnyWrite(t *testing.T) {
 	vb := newFileVolume(t, filepath.Join(t.TempDir(), "vb"), "vol-b", "", lf.key)
 	sealed, err := vb.Backend.Read(types.FileTypeConfig, 0, 0, 0)
 	require.NoError(t, err)
-	lf.store.putVolume(t, ebsmetadata.Volume{VolumeID: "vol-b", Encrypted: true})
+	lf.store.putVolume(t, ebsmetadata.Volume{VolumeID: "vol-b", Encrypted: true, CapacityGiB: 1})
 	lf.store.put(t, "vol-b/config.json", string(sealed))
 	lf.mustDump(t)
 	// Each of these changes needs a write that load must not do.

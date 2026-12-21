@@ -6,6 +6,7 @@ import {
   albAttributeSpecs,
   AttributesEditor,
   type AttributeSpec,
+  geneveTargetGroupAttributeSpecs,
   targetGroupAttributeSpecs,
 } from "./attributes-editor"
 
@@ -36,6 +37,17 @@ const INITIAL = [
   { Key: "idle_timeout.timeout_seconds", Value: "60" },
   { Key: "access_logs.s3.bucket", Value: "" },
   { Key: "routing.http.desync_mitigation_mode", Value: "defensive" },
+]
+
+// The attributes AWS reports for a new GENEVE target group.
+const GENEVE_DEFAULTS = [
+  { Key: "deregistration_delay.timeout_seconds", Value: "300" },
+  { Key: "stickiness.enabled", Value: "false" },
+  { Key: "stickiness.type", Value: "source_ip_dest_ip_proto" },
+  { Key: "target_failover.on_deregistration", Value: "no_rebalance" },
+  { Key: "target_failover.on_unhealthy", Value: "no_rebalance" },
+  { Key: "send_tcp_reset.on_deregistration.enabled", Value: "false" },
+  { Key: "send_tcp_reset.on_unhealthy.enabled", Value: "false" },
 ]
 
 describe("AttributesEditor", () => {
@@ -155,6 +167,48 @@ describe("AttributesEditor", () => {
       />,
     )
     expect(screen.getByRole("alert")).toHaveTextContent("boom")
+  })
+
+  it("sets both GENEVE failover keys to one value, as AWS requires", async () => {
+    const user = userEvent.setup()
+    const onSubmit = vi.fn()
+    render(
+      <AttributesEditor
+        attributes={GENEVE_DEFAULTS}
+        isPending={false}
+        onSubmit={onSubmit}
+        specs={geneveTargetGroupAttributeSpecs}
+      />,
+    )
+
+    await user.click(screen.getByLabelText("Target failover"))
+    await user.click(await screen.findByRole("option", { name: "rebalance" }))
+
+    expect(screen.getByText("1 change pending")).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /save changes/i }))
+
+    expect(onSubmit).toHaveBeenCalledWith([
+      { key: "target_failover.on_unhealthy", value: "rebalance" },
+      { key: "target_failover.on_deregistration", value: "rebalance" },
+    ])
+  })
+
+  it("does not let the GENEVE TCP reset keys be turned on", () => {
+    render(
+      <AttributesEditor
+        attributes={GENEVE_DEFAULTS}
+        isPending={false}
+        onSubmit={() => {}}
+        specs={geneveTargetGroupAttributeSpecs}
+      />,
+    )
+
+    expect(
+      screen.getByRole("switch", { name: "TCP reset on unhealthy target" }),
+    ).toHaveAttribute("aria-disabled", "true")
+    expect(
+      screen.getByRole("switch", { name: "TCP reset on deregistration" }),
+    ).toHaveAttribute("aria-disabled", "true")
   })
 
   it("exports spec sets covering every DefaultLoadBalancerAttributes/TG key", () => {

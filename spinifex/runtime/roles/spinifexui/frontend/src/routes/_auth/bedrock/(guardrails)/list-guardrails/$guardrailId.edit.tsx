@@ -33,6 +33,7 @@ function RouteComponent() {
       defaultValues={guardrailToForm(guardrail)}
       guardrailId={guardrailId}
       mode="edit"
+      status={guardrail.status}
     />
   )
 }

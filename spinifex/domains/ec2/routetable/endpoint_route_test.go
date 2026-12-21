@@ -40,7 +40,7 @@ func (f *fakeEndpointTargets) setState(id, state string) {
 	f.targets[id].State = state
 }
 
-func vpceService(t *testing.T) (*RouteTableServiceImpl, *fakeEndpointTargets, *fakeAdmission, string) {
+func vpceService(t *testing.T) (*RouteTableServiceImpl, *fakeEndpointTargets, string) {
 	t.Helper()
 	svc := setupTestService(t)
 	targets := &fakeEndpointTargets{targets: map[string]*ec2vpcendpoint.RouteTarget{
@@ -49,9 +49,8 @@ func vpceService(t *testing.T) (*RouteTableServiceImpl, *fakeEndpointTargets, *f
 		foreignVPCE: {GatewayLoadBalancer: true, VpcID: "vpc-other", NetworkInterfaceID: "eni-0e0000000000000a3", State: "available"},
 		s3VPCE:      {VpcID: "vpc-test1", State: "available"},
 	}}
-	admit := &fakeAdmission{ok: true}
-	svc.SetEndpointRoutes(targets, admit.admit)
-	return svc, targets, admit, createTestRtb(t, svc)
+	svc.SetEndpointRoutes(targets)
+	return svc, targets, createTestRtb(t, svc)
 }
 
 func createVPCERoute(svc *RouteTableServiceImpl, rtbID, dest, vpceID string) error {
@@ -61,22 +60,9 @@ func createVPCERoute(svc *RouteTableServiceImpl, rtbID, dest, vpceID string) err
 	return err
 }
 
-func TestCreateRoute_EndpointRefusedBelowLevel(t *testing.T) {
-	t.Parallel()
-	plain := setupTestService(t)
-	rtbID := createTestRtb(t, plain)
-	testutil.RequireAWSCode(t, createVPCERoute(plain, rtbID, "0.0.0.0/0", testVPCE), awserrors.ErrorInvalidParameterValue)
-
-	svc, _, admit, rtbID := vpceService(t)
-	admit.ok = false
-	testutil.RequireAWSCode(t, createVPCERoute(svc, rtbID, "0.0.0.0/0", testVPCE), awserrors.ErrorInvalidParameterValue)
-	assert.Len(t, storedRoutes(t, svc, rtbID), 1, "only the local route")
-	assert.Equal(t, admit.calls.Load(), admit.dones.Load())
-}
-
 func TestCreateRoute_EndpointTarget(t *testing.T) {
 	t.Parallel()
-	svc, _, admit, rtbID := vpceService(t)
+	svc, _, rtbID := vpceService(t)
 
 	const unknown = "vpce-0bbbbbbbbbbbbbbbb"
 	testutil.RequireAWSError(t, createVPCERoute(svc, rtbID, "0.0.0.0/0", unknown),
@@ -101,14 +87,13 @@ func TestCreateRoute_EndpointTarget(t *testing.T) {
 	shown := describedRoute(t, svc, rtbID, "0.0.0.0/0")
 	assert.Equal(t, testVPCE, aws.StringValue(shown.GatewayId), "AWS shows the endpoint as the gateway")
 	assert.Equal(t, ec2.RouteStateActive, aws.StringValue(shown.State))
-	assert.Equal(t, admit.calls.Load(), admit.dones.Load())
 }
 
 // Destinations follow the interface rules: a subnet CIDR inside the VPC is
 // allowed, a narrower prefix is not.
 func TestCreateRoute_EndpointDestinationInsideVPC(t *testing.T) {
 	t.Parallel()
-	svc, _, _, rtbID := vpceService(t)
+	svc, _, rtbID := vpceService(t)
 	require.NoError(t, createVPCERoute(svc, rtbID, "10.0.1.0/24", testVPCE))
 	testutil.RequireAWSError(t, createVPCERoute(svc, rtbID, "10.0.1.0/25", testVPCE),
 		awserrors.ErrorInvalidParameterValue, "Route destination doesn't match any subnet CIDR blocks.")
@@ -116,7 +101,7 @@ func TestCreateRoute_EndpointDestinationInsideVPC(t *testing.T) {
 
 func TestEndpointRoute_BlackholeAndDeleteGuard(t *testing.T) {
 	t.Parallel()
-	svc, targets, _, rtbID := vpceService(t)
+	svc, targets, rtbID := vpceService(t)
 	require.NoError(t, createVPCERoute(svc, rtbID, "0.0.0.0/0", testVPCE))
 
 	routed, err := svc.EndpointRouted(t.Context(), testAccountID, "vpc-test1", testVPCE)
@@ -144,7 +129,7 @@ func TestEndpointRoute_BlackholeAndDeleteGuard(t *testing.T) {
 
 func TestReplaceRoute_ToAndFromEndpoint(t *testing.T) {
 	t.Parallel()
-	svc, _, _, rtbID := vpceService(t)
+	svc, _, rtbID := vpceService(t)
 	require.NoError(t, createIGWRoute(svc, rtbID, "0.0.0.0/0"))
 	_, err := svc.ReplaceRoute(t.Context(), &ec2.ReplaceRouteInput{
 		RouteTableId: aws.String(rtbID), DestinationCidrBlock: aws.String("0.0.0.0/0"), VpcEndpointId: aws.String(testVPCE),

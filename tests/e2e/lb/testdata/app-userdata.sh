@@ -36,12 +36,22 @@ PYEOF
 nohup python3 /tmp/httpd.py > /dev/null 2>&1 &
 
 cat > /tmp/tcp_echo.py << 'PYEOF'
-import socketserver, os
+import socket, socketserver, os
 class Handler(socketserver.StreamRequestHandler):
+    # Answer, then read what the client sent before the close: a close with
+    # unread data sends a reset, which can discard the answer at the client.
     def handle(self):
         self.wfile.write((os.uname()[1] + "\n").encode())
-socketserver.TCPServer.allow_reuse_address = True
-socketserver.TCPServer(("0.0.0.0", 9000), Handler).serve_forever()
+        self.wfile.flush()
+        self.connection.shutdown(socket.SHUT_WR)
+        self.connection.settimeout(2)
+        try:
+            while self.connection.recv(4096):
+                pass
+        except OSError:
+            pass
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer(("0.0.0.0", 9000), Handler).serve_forever()
 PYEOF
 nohup python3 /tmp/tcp_echo.py > /dev/null 2>&1 &
 

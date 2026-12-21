@@ -1,0 +1,1 @@
+import{Ga as e,Ms as t,Ys as n}from"./aws-client-DsnyJ11C.js";var r=t(e,`AmazonBedrockFrontendService`,`BedrockRuntimeClient`,n),i={},a=(e,t,n,r)=>[];export{a as n,r,i as t};

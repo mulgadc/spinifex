@@ -23,6 +23,7 @@ func planned(zone string) *copyPlan {
 }
 
 func TestClaimRefusedWhileLeaseLiveAndAllowedAfterGrace(t *testing.T) {
+	t.Parallel()
 	m := &Migration{CopyState: CopyRequested, Role: &applyRole}
 	require.NoError(t, m.canClaim(t0, "az1"))
 	m.claim("node-a", t0)
@@ -41,6 +42,7 @@ func TestClaimRefusedWhileLeaseLiveAndAllowedAfterGrace(t *testing.T) {
 }
 
 func TestClaimRefusedForTerminalDeletedOrForeignRecords(t *testing.T) {
+	t.Parallel()
 	for name, m := range map[string]*Migration{
 		"prototype record": {Role: &applyRole},
 		"no role":          {CopyState: CopyRequested},
@@ -51,12 +53,14 @@ func TestClaimRefusedForTerminalDeletedOrForeignRecords(t *testing.T) {
 			Volumes: []VolumeCopy{{CopyItem: generate.CopyItem{AZ: "az2"}}}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			require.ErrorIs(t, m.canClaim(t0.Add(24*time.Hour), "az1"), errNotClaimable)
 		})
 	}
 }
 
 func TestTransitionsFollowTheTable(t *testing.T) {
+	t.Parallel()
 	m := &Migration{CopyState: CopyRequested}
 	require.ErrorIs(t, m.startCopying(planned("az1")), errNotTransition, "requested cannot start copying")
 	require.ErrorIs(t, m.finishCopied(), errNotTransition)
@@ -80,11 +84,13 @@ func TestTransitionsFollowTheTable(t *testing.T) {
 }
 
 func TestCopiedNeedsAStoredPlan(t *testing.T) {
+	t.Parallel()
 	m := &Migration{CopyState: CopyCopying}
 	require.ErrorIs(t, m.finishCopied(), errNotTransition, "an empty record cannot be copied")
 }
 
 func TestTakeoverKeepsAStoredPlanAndFailsRunningBuckets(t *testing.T) {
+	t.Parallel()
 	m := &Migration{CopyState: CopyRequested, Role: &applyRole}
 	m.claim("node-a", t0)
 	require.NoError(t, m.startCopying(planned("az1")))
@@ -105,6 +111,7 @@ func TestTakeoverKeepsAStoredPlanAndFailsRunningBuckets(t *testing.T) {
 }
 
 func TestFailedShowsTheError(t *testing.T) {
+	t.Parallel()
 	m := &Migration{CopyState: CopyClaimed, Status: StatusRunning}
 	require.NoError(t, m.finishFailed("boom", t0))
 	assert.Equal(t, CopyFailed, m.CopyState)
@@ -114,6 +121,7 @@ func TestFailedShowsTheError(t *testing.T) {
 }
 
 func TestUpdateMigrationRetriesALostRace(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)

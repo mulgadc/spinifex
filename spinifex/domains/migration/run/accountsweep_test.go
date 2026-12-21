@@ -35,6 +35,7 @@ func (f *retireFixture) pending() bool {
 // obligation names, then deletes the obligation and keeps the seal. Another
 // account and a repeated seal of the same operation are left as they are.
 func TestTheSweeperRetiresTheAccountAndResolvesItsObligation(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	acct := testAccount
 	otherKV := without(f.kvState(), acct)
@@ -88,6 +89,7 @@ func (s *stopObjects) DeleteObject(ctx context.Context, in *s3.DeleteObjectInput
 // A sweep that stops in the middle of a page keeps what it deleted and the
 // obligation. The next sweep goes on from there and resolves it.
 func TestASweepStoppedInAPageResumesAndResolves(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	acct := testAccount
 	f.retire.Page = 3
@@ -116,6 +118,7 @@ func TestASweepStoppedInAPageResumesAndResolves(t *testing.T) {
 // An obligation whose operation no longer holds the account is not retired
 // and stays.
 func TestTheSweeperLeavesAnObligationWithoutAuthority(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	acct := testAccount
 	kv, objects := f.kvState(), f.objectKeys("")
@@ -138,6 +141,7 @@ func TestTheSweeperLeavesAnObligationWithoutAuthority(t *testing.T) {
 // after the account's data is gone, and both reads list nothing while it
 // exists. This is the state a rollback waits on.
 func TestAPendingObligationKeepsTheAccountFromClean(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	require.True(t, f.run().Clean)
 	require.True(t, f.pending())
@@ -180,6 +184,7 @@ func (f followerKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntr
 // A replica that misses the obligation does not make the full inventory list
 // the account: the obligation is read where it was written.
 func TestAFollowerMissOfTheObligationStillAnswersDraining(t *testing.T) {
+	t.Parallel()
 	f := newRetireFixture(t)
 	require.True(t, f.run().Clean)
 	require.True(t, f.pending())
@@ -202,6 +207,7 @@ func TestAFollowerMissOfTheObligationStillAnswersDraining(t *testing.T) {
 // before any delete: the account's objects and records stay, and so does the
 // obligation.
 func TestAnInvalidWorkDirectoryHoldsTheSweepBeforeAnyDelete(t *testing.T) {
+	t.Parallel()
 	for name, add := range map[string]func(t *testing.T, dir string){
 		"a file": func(t *testing.T, dir string) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "notes"), []byte("x"), 0o600))
@@ -212,6 +218,7 @@ func TestAnInvalidWorkDirectoryHoldsTheSweepBeforeAnyDelete(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := newRetireFixture(t)
 			keys, objects := keysOf(f.kvState()), f.objectKeys("")
 			add(t, filepath.Join(f.nodes[1].Config.WorkDir, testAccount))

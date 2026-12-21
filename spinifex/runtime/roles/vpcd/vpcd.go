@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/guestmetadata"
 	ec2igw "github.com/mulgadc/spinifex/spinifex/domains/ec2/igw"
@@ -122,6 +123,8 @@ type Config struct {
 	NatsToken string
 	// NatsCACert is the path to the CA certificate for NATS TLS.
 	NatsCACert string
+	// Build is this binary's release version, checked against the formation's.
+	Build string
 	// CACert is the path to the deployment CA. IMDS serves it at
 	// /spinifex/ca.pem so a guest can install it into its own trust store.
 	CACert string
@@ -271,6 +274,28 @@ var checkOVNController = func() error {
 	}
 
 	return fmt.Errorf("ovn-controller is not running: run ./scripts/setup-ovn.sh --management")
+}
+
+// startNLBProbes binds probe ports to this chassis, installs the probe guard
+// and removes the probe ports that an earlier run of this node left. It
+// returns nil when the chassis is unknown; then this node plugs no probe port.
+func startNLBProbes(ctx context.Context, nb *ovn.LiveClient) *nlbProbes {
+	chassis, err := localSystemID()
+	if err != nil || chassis == "" {
+		slog.WarnContext(ctx, "vpcd NLB: local chassis unknown, no probe ports on this node", "err", err)
+		return nil
+	}
+	nb.SetNLBProbeChassis(chassis)
+	run := host.NewExecRunner()
+	if err := host.EnsureNLBProbeGuard(ctx, run); err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: probe guard not installed, no probe ports on this node", "err", err)
+		return nil
+	}
+	probes := newNLBProbes(execProbeHost{run: run})
+	if err := probes.clear(ctx); err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: remove probe ports left by an earlier run failed", "err", err)
+	}
+	return probes
 }
 
 // localSystemID returns the OVS external-ids:system-id (the chassis name in the Southbound DB).
@@ -458,6 +483,7 @@ func launchService(cfg *Config) error {
 	}
 
 	liveClient := ovn.NewLiveClient(cfg.OVNNBAddr)
+	liveClient.SetNLBSetNames(policy.NLBSetNames())
 	ctx := context.Background()
 	if err := liveClient.Connect(ctx); err != nil {
 		slog.Error("Failed to connect to OVN NB DB", "endpoint", cfg.OVNNBAddr, "err", err)
@@ -559,24 +585,15 @@ func launchService(cfg *Config) error {
 		return fmt.Errorf("get JetStream context: %w", err)
 	}
 
-	// Read before anything applies a security group: a level above this build
-	// refuses to start, and prefix-list peers grant only while level 2 holds.
-	level := &levelWatch{read: featureLevelRecord(js), changed: make(chan struct{}, 1)}
-	if err := level.start(ctx); err != nil {
+	// Read before anything applies a security group: a build below the
+	// formation's recorded release refuses to start.
+	if err := checkReleaseBuild(ctx, recordedBuild(js), releaseRetrySleep, cfg.Build, cfg.Cluster != nil && len(cfg.Cluster.Nodes) > 1); err != nil {
 		slog.Error("vpcd: refusing to start", "err", err)
 		return err
 	}
 	s3Lists, s3ListID := s3PrefixLists(cfg.Region, cfg.Cluster)
-	sgMgr := policy.NewSecurityGroupManager(liveClient, egressPolicy,
-		policy.WithPrefixLists(s3Lists, s3ListID),
-		policy.WithPrefixListGrants(level.Granted))
-	grant := &prefixListGrant{
-		level:   level,
-		applies: sgMgr.GrantingApplies,
-		acls:    liveClient.ListACLs,
-		set:     nbPrefixListSet(liveClient),
-		id:      s3ListID,
-	}
+	sgMgr := policy.NewSecurityGroupManager(liveClient, egressPolicy, policy.WithPrefixLists(s3Lists, s3ListID))
+	lists := &prefixListSet{set: nbPrefixListSet(liveClient), id: s3ListID}
 
 	natOpts := []policy.Option{
 		policy.WithFlowsBarrier(flowsBarrier),
@@ -661,7 +678,7 @@ func launchService(cfg *Config) error {
 	if cfg.Cluster != nil {
 		imdsSvc.ServeBindRequests(cfg.Cluster.Node, host.IMDSEndpointName)
 	}
-	endpoints, err := setupEndpointProxy(cfg, js, imdsSvc, grant)
+	endpoints, err := setupEndpointProxy(cfg, js, imdsSvc, lists)
 	if err != nil {
 		return err
 	}
@@ -862,20 +879,28 @@ func launchService(cfg *Config) error {
 	// Periodic drift detection, leader-gated so only one vpcd scans at a time.
 	loopCtx, loopCancel := context.WithCancel(ctx)
 	defer loopCancel()
-	// A level raised above this build while vpcd runs stops it, ending its
-	// security-group subscriptions and its drift loop.
-	fatal := make(chan error, 1)
-	go level.run(loopCtx, js, func(err error) {
-		select {
-		case fatal <- err:
-		default:
-		}
-	})
 	loopDone := make(chan struct{})
 	go func() {
-		reconcile.DriftLoop(loopCtx, rec, nc, leader, cfg.AZ, startupErr, level.changed)
+		reconcile.DriftLoop(loopCtx, rec, nc, leader, cfg.AZ, startupErr, nil)
 		close(loopDone)
 	}()
+
+	// One vpcd, under its own lease, keeps the NLB rows equal to the intents in KV.
+	// The Southbound client feeds target health only; it never gates the realizer.
+	var nlbSBClient *ovn.SBClient
+	if cfg.OVNSBAddr != "" {
+		nlbSBClient = ovn.NewSBClient(cfg.OVNSBAddr)
+		defer nlbSBClient.Close()
+		go connectSBWithRetry(loopCtx, nlbSBClient, sbRetryInterval)
+	}
+	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder), nlbSBClient, startNLBProbes(ctx, liveClient))
+
+	// Every node flushes its own conntrack entries of NLB targets no longer served.
+	flushSub, err := newNLBFlusher(host.NewExecRunner(), liveClient).subscribe(loopCtx, nc)
+	if err != nil {
+		return fmt.Errorf("subscribe %s: %w", networkv1.NLBFlushSubject, err)
+	}
+	defer func() { _ = flushSub.Unsubscribe() }()
 
 	// Per-host ovn-controller wedge watchdog. Not leader-gated: a stale-SB wedge is
 	// local to this chassis and usually strikes a non-leader placement host, so the
@@ -917,9 +942,6 @@ func launchService(cfg *Config) error {
 	// Gateway endpoint capture, proxy view and status, on every node: the
 	// capture rules and the proxy serve this host's own guests.
 	if endpoints != nil {
-		endpoints.interfaceRows = func(ctx context.Context) (reconcile.InterfaceRouteRows, error) {
-			return reconcile.CountInterfaceRouteRows(ctx, leader, liveClient)
-		}
 		statusSub, err := endpoints.run(loopCtx, nc, js)
 		if err != nil {
 			return err
@@ -934,16 +956,11 @@ func launchService(cfg *Config) error {
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	var stopErr error
-	select {
-	case <-sigChan:
-		slog.Info("vpcd service shutting down")
-	case stopErr = <-fatal:
-		slog.Error("vpcd: stopping; the cluster feature level is above this build", "err", stopErr)
-	}
+	<-sigChan
+	slog.Info("vpcd service shutting down")
 	loopCancel()
 	<-loopDone
-	return stopErr
+	return nil
 }
 
 // resolverDNSServer returns the OVN dhcp_options dns_server advertised to

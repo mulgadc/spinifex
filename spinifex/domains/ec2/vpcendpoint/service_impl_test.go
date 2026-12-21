@@ -168,27 +168,29 @@ func TestCreate_DefaultPolicyGivenExplicitly(t *testing.T) {
 	}
 }
 
-func TestCreate_InactiveServiceDoesNotExist(t *testing.T) {
+// While the S3 gateway service is not ready it does not exist: a create is
+// refused and writes nothing, and the service is not listed.
+func TestCreate_NotReadyServiceDoesNotExist(t *testing.T) {
 	t.Parallel()
-	f := newFixture(t)
-	f.svc.SetActivation(nil, nil)
-	_, err := f.createIn(t, vpcA, rtbA1)
-	requireCode(t, err, awserrors.ErrorInvalidServiceName, "The Vpc Endpoint Service '"+s3Service+"' does not exist")
-	assert.Empty(t, f.keys(t))
+	for name, install := range map[string]bool{"not ready": true, "no check": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			f.ready.closed = true
+			if !install {
+				f.svc.SetGatewayEndpointsReady(nil)
+			}
+			_, err := f.createIn(t, vpcA, rtbA1)
+			requireCode(t, err, awserrors.ErrorInvalidServiceName, "The Vpc Endpoint Service '"+s3Service+"' does not exist")
+			assert.Empty(t, f.keys(t))
 
-	out, err := f.svc.DescribeVpcEndpointServices(t.Context(), &ec2.DescribeVpcEndpointServicesInput{}, testAccount)
-	require.NoError(t, err)
-	assert.Empty(t, out.ServiceDetails, "the service is not listed until it is offered")
-	_, err = f.svc.DescribeVpcEndpointServices(t.Context(), &ec2.DescribeVpcEndpointServicesInput{ServiceNames: aws.StringSlice([]string{s3Service})}, testAccount)
-	requireCode(t, err, awserrors.ErrorInvalidServiceName, "")
-
-	got, err := f.svc.DescribeVpcEndpoints(t.Context(), &ec2.DescribeVpcEndpointsInput{
-		VpcEndpointIds: aws.StringSlice([]string{"vpce-0123456789abcdef0"}),
-		Filters:        []*ec2.Filter{{Name: aws.String("no-such-filter"), Values: aws.StringSlice([]string{"x"})}},
-	}, testAccount)
-	require.NoError(t, err, "without activation the inventory answers as it did before endpoints existed")
-	assert.Empty(t, got.VpcEndpoints)
-	assert.NotNil(t, got.VpcEndpoints)
+			out, err := f.svc.DescribeVpcEndpointServices(t.Context(), &ec2.DescribeVpcEndpointServicesInput{}, testAccount)
+			require.NoError(t, err)
+			assert.Empty(t, out.ServiceDetails, "the service is not listed until it is ready")
+			_, err = f.svc.DescribeVpcEndpointServices(t.Context(), &ec2.DescribeVpcEndpointServicesInput{ServiceNames: aws.StringSlice([]string{s3Service})}, testAccount)
+			requireCode(t, err, awserrors.ErrorInvalidServiceName, "")
+		})
+	}
 }
 
 func TestCreate_OneEndpointRoutePerTable(t *testing.T) {
@@ -443,90 +445,67 @@ func TestVpcBlocksDeletion(t *testing.T) {
 	assert.False(t, blocked)
 }
 
-// A create holds the feature-level admission until its record is written, so a
-// rollback waiting on in-flight work cannot pass while an endpoint is landing.
-func TestCreate_HoldsAdmissionUntilWritten(t *testing.T) {
+func TestCreate_UnreadableReadinessRefuses(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	var keysAtRelease []string
-	f.gate.onDone = func() { keysAtRelease = f.keys(t) }
-	id := f.create(t, rtbA1)
-	assert.Contains(t, keysAtRelease, recordKey(testAccount, id), "admission released before the record was written")
-	assert.Zero(t, f.gate.held, "admission not released")
-}
-
-func TestCreate_AdmissionRefusals(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.gate.closed = true
+	f.ready.err = errors.New("kv down")
 	_, err := f.createIn(t, vpcA, rtbA1)
-	requireCode(t, err, awserrors.ErrorInvalidServiceName, "")
-
-	f.gate.closed, f.gate.err = false, errors.New("kv down")
-	_, err = f.createIn(t, vpcA, rtbA1)
 	requireCode(t, err, awserrors.ErrorServerInternal, "")
 	assert.Empty(t, f.keys(t), "a refused create writes nothing")
-	assert.Zero(t, f.gate.held, "a refusal still releases admission")
-}
-
-// With the level closed, as during a rollback, an endpoint cannot gain a route,
-// but can still lose one or change its policy, so customers can drain it.
-func TestModify_AddingATableNeedsAdmission(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	id := f.create(t, rtbA1, rtbA3)
-	f.gate.closed = true
-
-	requireCode(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id),
-		AddRouteTableIds: aws.StringSlice([]string{rtbA2})}), awserrors.ErrorServiceUnavailable, "")
-	assert.Empty(t, f.routeOn(t, rtbA2))
-
-	require.NoError(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id),
-		RemoveRouteTableIds: aws.StringSlice([]string{rtbA3}), ResetPolicy: aws.Bool(true)}))
-	assert.Equal(t, []string{rtbA1}, aws.StringValueSlice(f.describe(t, id).RouteTableIds))
-	assert.Zero(t, f.gate.held)
-
-	f.gate.closed = false
-	var routeAtRelease string
-	f.gate.onDone = func() { routeAtRelease = f.routeOn(t, rtbA2) }
-	require.NoError(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id),
-		AddRouteTableIds: aws.StringSlice([]string{rtbA2})}))
-	assert.Equal(t, id, routeAtRelease, "admission released before the table's claim was written")
-}
-
-// The rollback drain counts every account's available endpoints and creates
-// still in flight, and nothing a delete or an abandoned create left.
-func TestCountLive(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	count := func() int {
-		n, err := CountLive(t.Context(), f.js, f.clock.now())
-		require.NoError(t, err)
-		return n
-	}
-	assert.Zero(t, count(), "an empty bucket holds none")
-
-	f.create(t, rtbA1)
-	gone := f.create(t, rtbA2)
-	f.del(t, gone)
-	require.NoError(t, putJSON(t.Context(), f.svc.kv, recordKey(otherAccount, "vpce-0aaaaaaaaaaaaaaa1"),
-		&EndpointRecord{ID: "vpce-0aaaaaaaaaaaaaaa1", AccountID: otherAccount, State: StatePending, CreatedAt: f.clock.now()}))
-	assert.Equal(t, 2, count(), "the available endpoint and the create in flight; not the deleted one")
-
-	f.clock.t = f.clock.t.Add(claimGrace)
-	assert.Equal(t, 1, count(), "a pending record past the grace is an abandoned create")
 }
 
 // readOnly allows reads of one bucket, as customers scope a gateway endpoint.
 const readOnly = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*",` +
 	`"Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::reports","arn:aws:s3:::reports/*"]}]}`
 
+// While the S3 gateway service is not ready, every change to an endpoint is
+// refused before anything is written; once ready, each change is made.
+func TestModify_RefusedWhileNotReady(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	id := f.create(t, rtbA1, rtbA3)
+	require.NoError(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id), PolicyDocument: aws.String(readOnly)}))
+	unchanged := func(t *testing.T) {
+		t.Helper()
+		e := f.describe(t, id)
+		assert.ElementsMatch(t, []string{rtbA1, rtbA3}, aws.StringValueSlice(e.RouteTableIds))
+		assert.Equal(t, readOnly, aws.StringValue(e.PolicyDocument))
+		assert.Empty(t, f.routeOn(t, rtbA2))
+		assert.Equal(t, id, f.routeOn(t, rtbA3))
+	}
+	changes := map[string]*ec2.ModifyVpcEndpointInput{
+		"add a table":    {AddRouteTableIds: aws.StringSlice([]string{rtbA2})},
+		"remove a table": {RemoveRouteTableIds: aws.StringSlice([]string{rtbA3})},
+		"reset policy":   {ResetPolicy: aws.Bool(true)},
+		"set policy":     {PolicyDocument: aws.String(DefaultPolicy)},
+	}
+
+	f.ready.closed = true
+	// In sequence on one fixture, so no subtests.
+	for _, in := range changes {
+		in.VpcEndpointId = aws.String(id)
+		requireCode(t, f.modify(t, in), awserrors.ErrorServiceUnavailable, "")
+		unchanged(t)
+	}
+	f.ready.closed, f.ready.err = false, errors.New("kv down")
+	requireCode(t, f.modify(t, changes["remove a table"]), awserrors.ErrorServerInternal, "")
+	unchanged(t)
+
+	f.ready.err = nil
+	require.NoError(t, f.modify(t, changes["remove a table"]))
+	assert.Equal(t, []string{rtbA1}, aws.StringValueSlice(f.describe(t, id).RouteTableIds))
+	assert.Empty(t, f.routeOn(t, rtbA3))
+	require.NoError(t, f.modify(t, changes["reset policy"]))
+	assert.Equal(t, DefaultPolicy, aws.StringValue(f.describe(t, id).PolicyDocument))
+	require.NoError(t, f.modify(t, changes["add a table"]))
+	assert.Equal(t, id, f.routeOn(t, rtbA2))
+}
+
 // Once every node enforces endpoint policies, a custom policy is stored as
 // written and described back, and a reset returns the default.
 func TestPolicy_CustomPolicyIsStoredOnceEnforced(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	policies := f.gate
 
 	out, err := f.svc.CreateVpcEndpoint(t.Context(), &ec2.CreateVpcEndpointInput{
 		VpcId: aws.String(vpcA), ServiceName: aws.String(s3Service), PolicyDocument: aws.String(readOnly),
@@ -541,52 +520,6 @@ func TestPolicy_CustomPolicyIsStoredOnceEnforced(t *testing.T) {
 	assert.Equal(t, deny, aws.StringValue(f.describe(t, id).PolicyDocument))
 
 	require.NoError(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id), ResetPolicy: aws.Bool(true)}))
-	assert.Equal(t, DefaultPolicy, aws.StringValue(f.describe(t, id).PolicyDocument))
-	assert.Zero(t, policies.held, "admission not released")
-}
-
-// A custom policy write holds the policy admission until the policy is stored,
-// so a rollback waiting on in-flight work cannot pass while one is landing.
-func TestPolicy_WriteHoldsAdmissionUntilStored(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	policies := f.gate
-	id := f.create(t, rtbA1)
-	var atRelease string
-	policies.onDone = func() { atRelease = aws.StringValue(f.describe(t, id).PolicyDocument) }
-
-	require.NoError(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id), PolicyDocument: aws.String(readOnly)}))
-	assert.Equal(t, readOnly, atRelease, "admission released before the policy was stored")
-	assert.Equal(t, 1, policies.maxHeld)
-
-	// The default needs no admission: it is what every node already enforces.
-	policies.closed = true
-	require.NoError(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id), PolicyDocument: aws.String(DefaultPolicy)}))
-	require.NoError(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id), ResetPolicy: aws.Bool(true)}))
-	assert.Zero(t, policies.held)
-}
-
-// While a rollback below the level is written, a custom policy is refused on
-// modify and nothing is stored; a create is refused before it as for any.
-func TestPolicy_RefusedUntilEveryNodeEnforces(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	id := f.create(t, rtbA1)
-	policies := f.gate
-	policies.closed = true
-
-	_, err := f.svc.CreateVpcEndpoint(t.Context(), &ec2.CreateVpcEndpointInput{
-		VpcId: aws.String(vpcB), ServiceName: aws.String(s3Service), PolicyDocument: aws.String(readOnly),
-	}, testAccount)
-	requireCode(t, err, awserrors.ErrorInvalidServiceName, "")
-	requireCode(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id), PolicyDocument: aws.String(readOnly)}),
-		awserrors.ErrorServiceUnavailable, "")
-	assert.Equal(t, DefaultPolicy, aws.StringValue(f.describe(t, id).PolicyDocument))
-
-	policies.closed, policies.err = false, errors.New("kv down")
-	requireCode(t, f.modify(t, &ec2.ModifyVpcEndpointInput{VpcEndpointId: aws.String(id), PolicyDocument: aws.String(readOnly)}),
-		awserrors.ErrorServerInternal, "")
-	assert.Zero(t, policies.held, "a refusal still releases admission")
 	assert.Equal(t, DefaultPolicy, aws.StringValue(f.describe(t, id).PolicyDocument))
 }
 
@@ -603,10 +536,9 @@ func TestPolicy_RefusesWhatTheGateWouldNotEnforce(t *testing.T) {
 	assert.Equal(t, DefaultPolicy, aws.StringValue(f.describe(t, id).PolicyDocument))
 }
 
-func TestDescribe_InactiveStillValidatesPaging(t *testing.T) {
+func TestDescribe_ValidatesPaging(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	f.svc.SetActivation(nil, nil)
 	_, err := f.svc.DescribeVpcEndpoints(t.Context(), &ec2.DescribeVpcEndpointsInput{MaxResults: aws.Int64(4)}, testAccount)
 	requireCode(t, err, awserrors.ErrorInvalidParameterValue,
 		"Value ( 4 ) for parameter maxResults is invalid. Expecting a value greater than or equal to 5.")

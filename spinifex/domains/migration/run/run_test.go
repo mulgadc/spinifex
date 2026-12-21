@@ -38,6 +38,7 @@ func feed(s *Service, m *Migration, lines string, kinds map[string]generate.Plan
 }
 
 func TestOnEventTracksPlanAndApply(t *testing.T) {
+	t.Parallel()
 	s := &Service{}
 	m := &Migration{}
 	kinds := map[string]generate.Planned{"aws_vpc.shop": {Address: "aws_vpc.shop", Kind: "vpc", Name: "shop-vpc"}}
@@ -58,6 +59,7 @@ func TestOnEventTracksPlanAndApply(t *testing.T) {
 }
 
 func TestCopyProgressWeighsEachItem(t *testing.T) {
+	t.Parallel()
 	m := &Migration{
 		Volumes: []VolumeCopy{{Status: StatusSucceeded}, {Status: StatusRunning, BlocksTotal: 100, BlocksChecked: 50}},
 		Buckets: []BucketCopy{{Status: StatusRunning, ObjectsTotal: 10, ObjectsCopied: 0}},
@@ -68,6 +70,7 @@ func TestCopyProgressWeighsEachItem(t *testing.T) {
 }
 
 func TestLogKeepsTheLastLines(t *testing.T) {
+	t.Parallel()
 	m := &Migration{}
 	for i := range maxLog + 5 {
 		m.logLine(strings.Repeat("x", i))
@@ -77,6 +80,7 @@ func TestLogKeepsTheLastLines(t *testing.T) {
 }
 
 func TestStoreRoundTrip(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
@@ -120,6 +124,7 @@ func TestStoreRoundTrip(t *testing.T) {
 }
 
 func TestExecRunnerStreamsLinesAndReportsFailure(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tofu")
 	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho \"out $1\"\necho \"err $FOO\" >&2\n[ \"$1\" = ok ]\n"), 0o700))
@@ -134,6 +139,7 @@ func TestExecRunnerStreamsLinesAndReportsFailure(t *testing.T) {
 }
 
 func TestExecRunnerFailsOnOutputItCannotRead(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tofu")
 	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nhead -c 5000000 /dev/zero | tr '\\0' x\necho\n"), 0o700))
@@ -146,11 +152,13 @@ func TestExecRunnerFailsOnOutputItCannotRead(t *testing.T) {
 }
 
 func TestSanitizeName(t *testing.T) {
+	t.Parallel()
 	assert.Equal(t, "shop-web-1", sanitizeName("shop web/1"))
 	assert.Equal(t, "instance", sanitizeName(""))
 }
 
 func TestWriteProjectMakesSubdirectoriesAndStaysInside(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := writeProject(dir, map[string][]byte{"main.tf": []byte("a"), "user-data/web.sh": []byte("b")}); err != nil {
 		t.Fatalf("writeProject: %v", err)
@@ -165,6 +173,7 @@ func TestWriteProjectMakesSubdirectoriesAndStaysInside(t *testing.T) {
 }
 
 func TestCopiedResultsNeedsEveryCopy(t *testing.T) {
+	t.Parallel()
 	m := &Migration{
 		Buckets: []BucketCopy{{Address: "aws_s3_bucket.a", Status: StatusSucceeded}},
 		Volumes: []VolumeCopy{
@@ -188,6 +197,7 @@ func TestCopiedResultsNeedsEveryCopy(t *testing.T) {
 }
 
 func TestOnEventKeepsTheRawActionOfAnImportThatReplaces(t *testing.T) {
+	t.Parallel()
 	s := &Service{}
 	actions := map[string]string{}
 	feed(s, &Migration{}, `{"type":"planned_change","change":{"resource":{"addr":"aws_ebs_volume.data"},"action":"replace","importing":{"id":"vol-1"}}}
@@ -199,6 +209,7 @@ func TestOnEventKeepsTheRawActionOfAnImportThatReplaces(t *testing.T) {
 }
 
 func TestOnEventRecordsTheIDOfAnAppliedResource(t *testing.T) {
+	t.Parallel()
 	s := &Service{}
 	m := &Migration{}
 	feed(s, m, `{"type":"apply_complete","hook":{"resource":{"addr":"aws_vpc.shop","resource_type":"aws_vpc","resource_name":"shop"},"action":"create","id_key":"id","id_value":"vpc-123"}}`,
@@ -228,6 +239,7 @@ func (c *countingKV) ListKeysFiltered(ctx context.Context, filters ...string) (j
 // A page reads a bounded number of records, however many jobs the account
 // has made, and the pages together name every job once, newest first.
 func TestPageReadsBoundedRecordsNewestFirst(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
@@ -275,6 +287,7 @@ func TestPageReadsBoundedRecordsNewestFirst(t *testing.T) {
 // The status record that polling reads holds no resource map, so its size
 // stays the same however many resources the assessment found.
 func TestAssessmentStatusDoesNotGrowWithTheMap(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)
@@ -307,6 +320,7 @@ func TestAssessmentStatusDoesNotGrowWithTheMap(t *testing.T) {
 // A token that names a chunk past the index head is refused before the
 // request reads any chunk or record.
 func TestPageRefusesATokenPastTheIndexHead(t *testing.T) {
+	t.Parallel()
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := connect.OpenBucket(t.Context(), js)
 	require.NoError(t, err)

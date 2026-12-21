@@ -1992,6 +1992,7 @@ func endFakeQEMU(t *testing.T, id string) {
 // for the argv of every launch so far.
 func withFakeQEMU(t *testing.T) func() [][]string {
 	t.Helper()
+	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
 	path := filepath.Join(t.TempDir(), "qemu-system-x86_64")
 	require.NoError(t, os.WriteFile(path, []byte(fakeQEMUScript), 0o755))
 	withQEMUResolver(t, func(string) (string, error) { return path, nil })

@@ -298,6 +298,7 @@ func TestWaitForClusterReady_ReturnsOnShutdown(t *testing.T) {
 // TestInitServiceWithRetry_StopsOnShutdown asserts a stop during a startup
 // retry ends it after the failed attempt, instead of retrying for 5 minutes.
 func TestInitServiceWithRetry_StopsOnShutdown(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	attempts := 0
@@ -312,6 +313,7 @@ func TestInitServiceWithRetry_StopsOnShutdown(t *testing.T) {
 // TestInitJetStream_StopsOnShutdown asserts the JetStream init loop ends on a
 // stop rather than waiting for quorum.
 func TestInitJetStream_StopsOnShutdown(t *testing.T) {
+	t.Parallel()
 	_, nc := testutil.StartTestNATS(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -352,6 +354,7 @@ func TestReadyForRecovery_TimeoutStillRecovers(t *testing.T) {
 // TestInitKVBucket_StopsOnShutdown asserts a stop ends the startup bucket open,
 // which also bounds the record migration that runs inside it.
 func TestInitKVBucket_StopsOnShutdown(t *testing.T) {
+	t.Parallel()
 	_, nc, _ := testutil.StartTestJetStream(t)
 	m, err := NewJetStreamManager(nc)
 	require.NoError(t, err)

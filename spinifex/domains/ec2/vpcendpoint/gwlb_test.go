@@ -97,7 +97,6 @@ type gwlbFixture struct {
 	services *svc.ServiceImpl
 	enis     *fakeInterfaces
 	routes   *fakeRoutes
-	gwlbGate *fakeGate
 	name     string
 	svcID    string
 }
@@ -108,8 +107,6 @@ func newGWLBFixture(t *testing.T, acceptance bool) *gwlbFixture {
 	store, err := svc.OpenStore(t.Context(), f.js)
 	require.NoError(t, err)
 	services := svc.NewServiceImpl(store, testRegion)
-	gate := &fakeGate{}
-	services.SetActivation(gate.admit, gate.offered)
 	services.SetGatewayLoadBalancers(fakeLBs{})
 	out, err := services.CreateVpcEndpointServiceConfiguration(t.Context(), &ec2.CreateVpcEndpointServiceConfigurationInput{
 		GatewayLoadBalancerArns: aws.StringSlice([]string{gwlbArnA}), AcceptanceRequired: aws.Bool(acceptance)}, gwlbAdmin)
@@ -121,8 +118,8 @@ func newGWLBFixture(t *testing.T, acceptance bool) *gwlbFixture {
 		testAccount + "/" + subnetA: {vpcA, zoneA}, testAccount + "/" + subnetA2: {vpcA, zoneA}, testAccount + "/" + subnetB: {vpcA, zoneB},
 	}}
 	routes := &fakeRoutes{routed: map[string]bool{}}
-	f.svc.SetGatewayLoadBalancerEndpoints(gate.admit, services, enis, routes)
-	return &gwlbFixture{fixture: f, services: services, enis: enis, routes: routes, gwlbGate: gate,
+	f.svc.SetGatewayLoadBalancerEndpoints(services, enis, routes)
+	return &gwlbFixture{fixture: f, services: services, enis: enis, routes: routes,
 		name: aws.StringValue(out.ServiceConfiguration.ServiceName), svcID: aws.StringValue(out.ServiceConfiguration.ServiceId)}
 }
 
@@ -143,13 +140,6 @@ func (g *gwlbFixture) connection(t *testing.T, id string) *svc.ConnectionRecord 
 	c, err := g.services.Connection(t.Context(), g.svcID, id)
 	require.NoError(t, err)
 	return c
-}
-
-func TestGWLBEndpoint_BelowFeatureLevelServiceDoesNotExist(t *testing.T) {
-	g := newGWLBFixture(t, true)
-	g.gwlbGate.closed = true
-	_, err := g.svc.CreateVpcEndpoint(t.Context(), g.input(subnetA), testAccount)
-	requireCode(t, err, awserrors.ErrorInvalidServiceName, "The Vpc Endpoint Service '"+g.name+"' does not exist")
 }
 
 func TestGWLBEndpoint_CreateWaitsForAcceptance(t *testing.T) {

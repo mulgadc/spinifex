@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -23,44 +22,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeLevel is the feature-level admission: whether level 2 is active, and
-// what each admitted write held.
-type fakeLevel struct {
-	mu       sync.Mutex
-	active   bool
-	err      error
-	inFlight int
-	admits   int
-	onDone   func()
+// fakeReady is the prefix-list readiness check: its answer, and how many
+// times a write asked it.
+type fakeReady struct {
+	ready bool
+	err   error
+	calls int
 }
 
-func (f *fakeLevel) admit(context.Context) (func(), bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.inFlight++
-	f.admits++
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			if f.onDone != nil {
-				f.onDone()
-			}
-			f.mu.Lock()
-			f.inFlight--
-			f.mu.Unlock()
-		})
-	}, f.active, f.err
+func (f *fakeReady) check(context.Context) (bool, error) {
+	f.calls++
+	return f.ready, f.err
 }
 
-func (f *fakeLevel) held() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.inFlight
-}
-
-func activatePrefixLists(svc *VPCServiceImpl) *fakeLevel {
-	f := &fakeLevel{active: true}
-	svc.SetPrefixListAdmission(f.admit)
+func activatePrefixLists(svc *VPCServiceImpl) *fakeReady {
+	f := &fakeReady{ready: true}
+	svc.SetPrefixListReady(f.check)
 	return f
 }
 
@@ -345,19 +322,18 @@ func TestPrefixListRule_RevokeWithAStaleDescriptionIsNotFound(t *testing.T) {
 	assert.Empty(t, storedEgressPrefixListRules(t, svc, sgID))
 }
 
-// Below level 2 the list does not exist yet: a write adding it answers as an
-// unknown list and stores nothing, with or without an admission installed,
+// While the list is not ready it does not exist: a write adding it answers as
+// an unknown list and stores nothing, with or without a check installed,
 // while a write naming no list is not gated.
-func TestPrefixListRule_BelowLevelIsNotFound(t *testing.T) {
+func TestPrefixListRule_NotReadyIsNotFound(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	for name, install := range map[string]bool{"inactive": true, "no admission": false} {
+	for name, install := range map[string]bool{"not ready": true, "no check": false} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			svc := setupTestVPCService(t)
-			level := &fakeLevel{}
 			if install {
-				svc.SetPrefixListAdmission(level.admit)
+				svc.SetPrefixListReady((&fakeReady{}).check)
 			}
 			vpcID := createTestVPC(t, svc, "10.0.0.0/16")
 			sgID := createTestSG(t, svc, vpcID, "pl-below")
@@ -376,38 +352,25 @@ func TestPrefixListRule_BelowLevelIsNotFound(t *testing.T) {
 			assert.Empty(t, prefixListRules(t, svc, sgID, false))
 
 			authorizeIngressTCP(t, svc, sgID, 22, "10.0.0.0/24")
-			assert.Zero(t, level.held(), "every admission is released")
 		})
 	}
 }
 
-// An admitted write holds its admission until its record is written, so a
-// rollback's in-flight wait covers it; an unreadable level refuses the write.
-func TestPrefixListRule_AdmissionHeldUntilWritten(t *testing.T) {
+// An unreadable readiness check refuses the write and stores nothing.
+func TestPrefixListRule_UnreadableReadinessRefuses(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	svc := setupTestVPCService(t)
-	level := activatePrefixLists(svc)
+	ready := activatePrefixLists(svc)
 	vpcID := createTestVPC(t, svc, "10.0.0.0/16")
-	sgID := createTestSG(t, svc, vpcID, "pl-held")
-	storedAtRelease := -1
-	level.onDone = func() { storedAtRelease = len(storedEgressPrefixListRules(t, svc, sgID)) }
+	sgID := createTestSG(t, svc, vpcID, "pl-unreadable")
+	ready.err = errors.New("readiness record unreadable")
 
 	_, err := svc.AuthorizeSecurityGroupEgress(ctx, &ec2.AuthorizeSecurityGroupEgressInput{
 		GroupId: aws.String(sgID), IpPermissions: []*ec2.IpPermission{s3Permission(svc, 443, "s3")},
 	}, testAccountID)
-	require.NoError(t, err)
-	assert.Equal(t, 1, storedAtRelease, "the admission is released only after the rule is stored")
-	assert.Zero(t, level.held())
-
-	level.onDone = nil
-	level.err = errors.New("level record unreadable")
-	_, err = svc.AuthorizeSecurityGroupEgress(ctx, &ec2.AuthorizeSecurityGroupEgressInput{
-		GroupId: aws.String(sgID), IpPermissions: []*ec2.IpPermission{s3Permission(svc, 8443, "s3")},
-	}, testAccountID)
 	require.ErrorContains(t, err, awserrors.ErrorServerInternal)
-	assert.Len(t, storedEgressPrefixListRules(t, svc, sgID), 1)
-	assert.Zero(t, level.held())
+	assert.Empty(t, storedEgressPrefixListRules(t, svc, sgID))
 }
 
 func storedEgressPrefixListRules(t *testing.T, svc *VPCServiceImpl, sgID string) []SGRule {
@@ -425,26 +388,24 @@ func storedEgressPrefixListRules(t *testing.T, svc *VPCServiceImpl, sgID string)
 	return out
 }
 
-// While a rollback below level 2 is pending, a customer can still remove the
-// rules it waits on, by permission or by rule ID, and update their
-// descriptions; only adding a peer is refused.
-func TestPrefixListRule_RemovableDuringRollback(t *testing.T) {
+// While the list is not ready, a customer can still remove its rules, by
+// permission or by rule ID, and update their descriptions; only adding a peer
+// is refused.
+func TestPrefixListRule_RemovableWhileNotReady(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	svc := setupTestVPCService(t)
-	level := activatePrefixLists(svc)
+	ready := activatePrefixLists(svc)
 	vpcID := createTestVPC(t, svc, "10.0.0.0/16")
-	sgID := createTestSG(t, svc, vpcID, "pl-rollback")
+	sgID := createTestSG(t, svc, vpcID, "pl-not-ready")
 	perm := []*ec2.IpPermission{s3Permission(svc, 443, "s3")}
 	_, err := svc.AuthorizeSecurityGroupEgress(ctx, &ec2.AuthorizeSecurityGroupEgressInput{GroupId: aws.String(sgID), IpPermissions: perm}, testAccountID)
 	require.NoError(t, err)
 	in, err := svc.AuthorizeSecurityGroupIngress(ctx, &ec2.AuthorizeSecurityGroupIngressInput{GroupId: aws.String(sgID), IpPermissions: perm}, testAccountID)
 	require.NoError(t, err)
 
-	level.mu.Lock()
-	level.active = false
-	level.mu.Unlock()
-	admits := level.admits
+	ready.ready = false
+	calls := ready.calls
 
 	_, err = svc.UpdateSecurityGroupRuleDescriptionsEgress(ctx, &ec2.UpdateSecurityGroupRuleDescriptionsEgressInput{
 		GroupId: aws.String(sgID), IpPermissions: []*ec2.IpPermission{s3Permission(svc, 443, "renamed")},
@@ -465,7 +426,7 @@ func TestPrefixListRule_RemovableDuringRollback(t *testing.T) {
 	require.NoError(t, err, "revoke by rule ID")
 	assert.Empty(t, prefixListRules(t, svc, sgID, true))
 	assert.Empty(t, prefixListRules(t, svc, sgID, false))
-	assert.Equal(t, admits+1, level.admits, "only the authorize asked for admission")
+	assert.Equal(t, calls+1, ready.calls, "only the authorize asked for readiness")
 }
 
 // A revoke naming an unknown list, in either direction, and a permission with
@@ -512,13 +473,13 @@ func TestPrefixListRule_PeersValidatedBeforeAnyMatch(t *testing.T) {
 	assert.ElementsMatch(t, before, describeRules(t, svc, sgID), "a refused request changes nothing")
 }
 
-// A modify naming an unknown list, or the S3 list below the level, is not
-// found before its rule ID is matched or its peer type compared.
+// A modify naming an unknown list, or the S3 list while it is not ready, is
+// not found before its rule ID is matched or its peer type compared.
 func TestPrefixListRule_ModifyValidatesPeersBeforeAnyMatch(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	svc := setupTestVPCService(t)
-	level := activatePrefixLists(svc)
+	ready := activatePrefixLists(svc)
 	vpcID := createTestVPC(t, svc, "10.0.0.0/16")
 	sgID := createTestSG(t, svc, vpcID, "pl-modify-validate")
 	out, err := svc.AuthorizeSecurityGroupEgress(ctx, &ec2.AuthorizeSecurityGroupEgressInput{
@@ -550,7 +511,7 @@ func TestPrefixListRule_ModifyValidatesPeersBeforeAnyMatch(t *testing.T) {
 		assert.Contains(t, err.Error(), "The prefix list ID '"+unknown+"' does not exist", name)
 	}
 
-	level.active = false
+	ready.ready = false
 	s3 := prefixlist.ID(svc.region())
 	_, err = svc.ModifySecurityGroupRules(ctx, &ec2.ModifySecurityGroupRulesInput{
 		GroupId: aws.String(sgID),
@@ -561,19 +522,18 @@ func TestPrefixListRule_ModifyValidatesPeersBeforeAnyMatch(t *testing.T) {
 			},
 		}},
 	}, testAccountID)
-	require.ErrorContains(t, err, awserrors.ErrorInvalidPrefixListIDNotFound, "below the level the S3 list does not exist either")
+	require.ErrorContains(t, err, awserrors.ErrorInvalidPrefixListIDNotFound, "while not ready the S3 list does not exist either")
 	assert.Contains(t, err.Error(), "The prefix list ID '"+s3+"' does not exist")
 	assert.ElementsMatch(t, before, describeRules(t, svc, sgID), "a refused modify changes nothing")
 }
 
-// A modify that sets a prefix-list peer is admitted like an authorize: below
-// level 2 it is not found and changes nothing, and while active the admission
-// is released only after the new body is stored.
-func TestPrefixListRule_ModifyIsAdmittedUntilWritten(t *testing.T) {
+// A modify that sets a prefix-list peer is checked like an authorize: while
+// the list is not ready it is not found and changes nothing.
+func TestPrefixListRule_ModifyRefusedWhileNotReady(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	svc := setupTestVPCService(t)
-	level := activatePrefixLists(svc)
+	ready := activatePrefixLists(svc)
 	vpcID := createTestVPC(t, svc, "10.0.0.0/16")
 	sgID := createTestSG(t, svc, vpcID, "pl-modify-held")
 	out, err := svc.AuthorizeSecurityGroupEgress(ctx, &ec2.AuthorizeSecurityGroupEgressInput{
@@ -594,17 +554,15 @@ func TestPrefixListRule_ModifyIsAdmittedUntilWritten(t *testing.T) {
 		return err
 	}
 
-	level.active = false
+	ready.ready = false
 	require.ErrorContains(t, modify(8443), awserrors.ErrorInvalidPrefixListIDNotFound)
 	stored := storedEgressPrefixListRules(t, svc, sgID)
 	require.Len(t, stored, 1)
 	assert.Equal(t, int64(443), stored[0].FromPort, "a refused modify changes nothing")
-	assert.Zero(t, level.held())
 
-	level.active = true
-	storedAtRelease := int64(-1)
-	level.onDone = func() { storedAtRelease = storedEgressPrefixListRules(t, svc, sgID)[0].FromPort }
+	ready.ready = true
 	require.NoError(t, modify(8443))
-	assert.Equal(t, int64(8443), storedAtRelease, "the admission is released only after the new body is stored")
-	assert.Zero(t, level.held())
+	stored = storedEgressPrefixListRules(t, svc, sgID)
+	require.Len(t, stored, 1)
+	assert.Equal(t, int64(8443), stored[0].FromPort)
 }

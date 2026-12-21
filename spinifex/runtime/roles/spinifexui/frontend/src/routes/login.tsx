@@ -39,8 +39,11 @@ import {
 } from "@/lib/auth"
 import { clearClients } from "@/lib/aws-client"
 import { productName } from "@/lib/branding"
+import { isHostedSignInEnabled } from "@/lib/cluster-config"
 import { startConsoleHandoff } from "@/lib/console-handoff"
 import { isDirectHostAccess } from "@/lib/host-access"
+import { endHostedSession, loadHostedSession } from "@/lib/hosted-session"
+import { signOut } from "@/lib/query-client"
 import { exchangeForSession } from "@/lib/sts"
 import { cn } from "@/lib/utils"
 
@@ -52,6 +55,8 @@ const LEAVE_MS = 300
 /* oxlint-disable promise/prefer-await-to-then, unicorn/no-useless-undefined -- zod's .catch() supplies a schema fallback, not a promise handler */
 const searchSchema = z.object({
   reason: z.enum(["expired", "signed-out"]).optional().catch(undefined),
+  // The console server returns here after an SSO sign-in.
+  signin: z.literal("sso").optional().catch(undefined),
   // The router's search parser coerces `handoff=1` to the number 1, so accept
   // either and normalise. Matching only the string strips the param from the
   // URL and the handoff then silently never runs.
@@ -65,7 +70,17 @@ const searchSchema = z.object({
 
 export const Route = createFileRoute("/login")({
   validateSearch: searchSchema,
-  beforeLoad: () => {
+  beforeLoad: async ({ search, context }) => {
+    // A new SSO session replaces any access-key session in this browser.
+    if (search.signin === "sso") {
+      if (isHostedSignInEnabled() && (await loadHostedSession())) {
+        signOut(context.queryClient)
+        throw redirect({ to: "/", replace: true })
+      }
+
+      throw redirect({ to: "/login", replace: true })
+    }
+
     if (getCredentials()) {
       throw redirect({ to: "/" })
     }
@@ -110,6 +125,15 @@ function LoginPage() {
 
   async function onSubmit(data: AwsCredentialsInput) {
     setAuthError(null)
+
+    // Choosing keys ends any stale or live SSO session first.
+    if (isHostedSignInEnabled() && !(await endHostedSession())) {
+      setAuthError(
+        "Could not end the SSO session in this browser. Try again to sign in with access keys.",
+      )
+
+      return
+    }
 
     try {
       // Exchange the long-lived creds for short-lived session creds; this both
@@ -226,6 +250,22 @@ function LoginPage() {
               </Button>
             </FieldGroup>
           </form>
+          {isHostedSignInEnabled() && (
+            <>
+              <p className="my-4 text-center text-xs text-muted-foreground">
+                or
+              </p>
+              <a
+                className="inline-flex h-9 w-full items-center justify-center rounded-md border border-input bg-background px-3 text-sm font-medium hover:bg-accent hover:text-accent-foreground"
+                href="/auth/oidc/start"
+                onClick={() => {
+                  signOut(queryClient)
+                }}
+              >
+                Continue with SSO
+              </a>
+            </>
+          )}
         </CardContent>
       </Card>
 

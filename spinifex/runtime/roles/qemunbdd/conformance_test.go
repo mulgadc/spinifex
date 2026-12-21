@@ -61,12 +61,22 @@ func shortTempDir(t testing.TB) string {
 // its pid file before the process exits, so /proc is the only full record.
 func killQEMUNBDUnder(t testing.TB, dir string) {
 	t.Helper()
-	cmdlines, err := filepath.Glob("/proc/[0-9]*/cmdline")
+	names, err := os.ReadDir("/proc")
 	require.NoError(t, err)
-	for _, path := range cmdlines {
-		data, err := os.ReadFile(path)
+	for _, entry := range names {
+		pid, err := strconv.Atoi(entry.Name())
 		if err != nil {
-			continue // the process exited after the glob
+			continue
+		}
+		// One readlink per process is far cheaper than reading every cmdline,
+		// so only a process running a qemu-nbd binary has its cmdline read.
+		exe, err := os.Readlink(filepath.Join("/proc", entry.Name(), "exe"))
+		if err != nil || !strings.HasPrefix(filepath.Base(exe), "qemu-nbd") {
+			continue // not ours, not a qemu-nbd, or it exited after the listing
+		}
+		data, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
+		if err != nil {
+			continue
 		}
 		args := strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
 		if filepath.Base(args[0]) != "qemu-nbd" || !slices.ContainsFunc(args[1:], func(arg string) bool {
@@ -74,8 +84,6 @@ func killQEMUNBDUnder(t testing.TB, dir string) {
 		}) {
 			continue
 		}
-		pid, err := strconv.Atoi(filepath.Base(filepath.Dir(path)))
-		require.NoError(t, err)
 		assert.NoError(t, hostprocess.ForceKillProcess(pid, 5*time.Second), "kill qemu-nbd %d left by the test", pid)
 	}
 }
@@ -106,8 +114,16 @@ func killQEMUExport(t *testing.T, published *ebsprovider.PublishedVolume) {
 	require.NoError(t, hostprocess.ForceKillProcess(pid, 5*time.Second))
 }
 
+// shortenExitPoll polls for a stopped qemu-nbd every few milliseconds, as most
+// of a test that unpublishes otherwise sleeps in the default poll. The interval
+// is process-wide, so a caller must not call t.Parallel.
+func shortenExitPoll(t *testing.T) {
+	t.Helper()
+	hostprocess.ShortenProcessExitPollForTest(t, 5*time.Millisecond)
+}
+
 func TestQEMUNBDProviderConformance(t *testing.T) {
-	t.Parallel()
+	shortenExitPoll(t)
 	requireQEMUTools(t)
 	conformance.RunSuiteWithConfig(t, newQEMUProvider, conformance.SuiteConfig{KillExport: killQEMUExport})
 }
@@ -116,7 +132,7 @@ func TestQEMUNBDProviderConformance(t *testing.T) {
 // client can never check: whether the export we publish is usable by an NBD
 // client that knows nothing about this codebase.
 func TestQEMUNBDExternalNBDClient(t *testing.T) {
-	t.Parallel()
+	shortenExitPoll(t)
 	requireQEMUTools(t)
 	conformance.RunNBDClientSuite(t, newQEMUProvider)
 }
@@ -125,7 +141,7 @@ func TestQEMUNBDExternalNBDClient(t *testing.T) {
 // same wire contract, the same neutral server, a provider with no viperblock
 // in it, and a client that cannot tell the difference.
 func TestQEMUNBDProviderNATSConformance(t *testing.T) {
-	t.Parallel()
+	shortenExitPoll(t)
 	requireQEMUTools(t)
 	conformance.RunSuiteWithConfig(t, func(t *testing.T) ebsprovider.EBSProvider {
 		t.Helper()
@@ -139,8 +155,8 @@ func TestQEMUNBDProviderNATSConformance(t *testing.T) {
 
 // A test that fails with a volume still published must not leave its forked
 // qemu-nbd running once the test's cleanup has run.
-func TestQEMUNBDTestCleanupStopsForkedExports(t *testing.T) { //nolint:tparallel // the assertion needs the subtest and its cleanup finished first
-	t.Parallel()
+func TestQEMUNBDTestCleanupStopsForkedExports(t *testing.T) {
+	shortenExitPoll(t)
 	requireQEMUTools(t)
 	var pid int
 	t.Run("publishes and never unpublishes", func(t *testing.T) {

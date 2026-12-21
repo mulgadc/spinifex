@@ -6,12 +6,27 @@ import {
   setSessionCredentials,
 } from "./auth"
 import { isStaleCredentialsError } from "./auth-error"
+import type { HostedIdentity } from "./hosted-session"
 import {
+  JSON_CONTENT_TYPE,
   signedAdminFetch,
   SignedFetchError,
   signedFetch,
+  signedProxyFetch,
   signedProxyXmlFetch,
+  signedStream,
 } from "./signed-fetch"
+
+// The hosted session the mocked module reports.
+interface HostedSessionStub {
+  identity: HostedIdentity | null
+}
+
+const hosted = vi.hoisted((): HostedSessionStub => ({ identity: null }))
+
+vi.mock("./hosted-session", () => ({
+  getHostedSession: () => hosted.identity,
+}))
 
 const credentials: SessionCredentials = {
   accessKeyId: "ASIAIOSFODNN7EXAMPLE",
@@ -291,5 +306,225 @@ describe("signedProxyXmlFetch", () => {
 
     expect(err).toBeInstanceOf(SignedFetchError)
     expect(err.message).toContain("not valid XML")
+  })
+})
+
+describe("signedFetch with a hosted session", () => {
+  beforeEach(() => {
+    hosted.identity = {
+      account: "000000000001",
+      arn: "arn:aws:sts::000000000001:assumed-role/operator/session",
+      expiration: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    }
+  })
+  afterEach(() => {
+    hosted.identity = null
+    vi.unstubAllGlobals()
+    clearCredentials()
+  })
+
+  it.each([
+    "GetNodes",
+    "GetVMs",
+    "GetNodeFacts",
+    "StartNetworkTest",
+    "DescribeNetworkTests",
+    "GetVersion",
+  ])("sends %s unsigned with the session cookie", async (action) => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response('{"ok":true}', { status: 200 }))
+
+    vi.stubGlobal("fetch", fetchMock)
+
+    // The body parses in the fetch realm, so compare its JSON text.
+    expect(JSON.stringify(await signedFetch({ action }))).toBe('{"ok":true}')
+
+    // SAFETY: the hosted read calls fetch with a string URL and an init object.
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toMatch(/\/proxy\/awsgw\/$/)
+    expect(init.body).toBe(`Action=${action}`)
+    expect(init.credentials).toBe("same-origin")
+    // SAFETY: the hosted read sets headers as a plain object.
+    const headers = init.headers as Record<string, string>
+    expect(findHeader(headers, "authorization")).toBeUndefined()
+    expect(findHeader(headers, "x-spx-service")).toBeUndefined()
+  })
+
+  it("shows a gateway denial as the AWS error code", async () => {
+    stubFetch(
+      "<ErrorResponse><Error><Code>AccessDenied</Code><Message>denied</Message></Error></ErrorResponse>",
+      403,
+    )
+
+    const error = await rejection(signedFetch({ action: "GetNodes" }))
+
+    expect(error).toBeInstanceOf(SignedFetchError)
+    expect(error.name).toBe("AccessDenied")
+  })
+
+  it("streams node metrics unsigned and passes the abort signal", async () => {
+    const body = "id: 1\nevent: sample\ndata: {}\n\n"
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(body, { status: 200 }))
+
+    vi.stubGlobal("fetch", fetchMock)
+
+    const controller = new AbortController()
+
+    const response = await signedStream({
+      action: "GetNodeMetrics",
+      params: { NodeId: "node1" },
+      signal: controller.signal,
+    })
+
+    await expect(response.text()).resolves.toBe(body)
+    // SAFETY: the hosted send calls fetch with a string URL and an init object.
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toMatch(/\/proxy\/awsgw\/$/)
+    expect(init.body).toBe("Action=GetNodeMetrics&NodeId=node1")
+    expect(init.credentials).toBe("same-origin")
+    expect(init.signal).toBe(controller.signal)
+    // SAFETY: the hosted send sets headers as a plain object.
+    const headers = init.headers as Record<string, string>
+    expect(findHeader(headers, "authorization")).toBeUndefined()
+  })
+
+  it("shows a refused metrics stream as the AWS error code", async () => {
+    stubFetch(
+      "<ErrorResponse><Error><Code>AccessDenied</Code><Message>denied</Message></Error></ErrorResponse>",
+      403,
+    )
+
+    const error = await rejection(
+      signedStream({ action: "GetNodeMetrics", params: { NodeId: "node1" } }),
+    )
+
+    expect(error).toBeInstanceOf(SignedFetchError)
+    expect(error.name).toBe("AccessDenied")
+  })
+
+  it("sends any other operator action unsigned", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response('{"ok":true}', { status: 200 }))
+
+    vi.stubGlobal("fetch", fetchMock)
+
+    expect(
+      JSON.stringify(await signedFetch({ action: "GetStorageStatus" })),
+    ).toBe('{"ok":true}')
+    // SAFETY: the hosted send calls fetch with a string URL and an init object.
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(init.body).toBe("Action=GetStorageStatus")
+  })
+
+  it("sends an admin REST call unsigned with a JSON body", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response('{"ok":true}', { status: 200 }))
+
+    vi.stubGlobal("fetch", fetchMock)
+
+    await signedAdminFetch({ method: "GetThing", body: { id: "x" } })
+
+    // SAFETY: the hosted send calls fetch with a string URL and an init object.
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toMatch(/\/proxy\/awsgw\/admin\/GetThing$/)
+    expect(init.method).toBe("POST")
+    expect(init.body).toBe('{"id":"x"}')
+    expect(init.credentials).toBe("same-origin")
+    // SAFETY: the hosted send sets headers as a plain object.
+    const headers = init.headers as Record<string, string>
+    expect(findHeader(headers, "content-type")).toBe("application/json")
+    expect(findHeader(headers, "authorization")).toBeUndefined()
+    expect(findHeader(headers, "x-spx-service")).toBeUndefined()
+  })
+
+  it("sends a JSON-1.1 target call unsigned", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response("{}", { status: 200 }))
+
+    vi.stubGlobal("fetch", fetchMock)
+
+    await signedProxyFetch({
+      label: "Provision",
+      service: "ecs",
+      contentType: JSON_CONTENT_TYPE,
+      target: "AmazonEC2ContainerServiceV20141113.Provision",
+      body: "{}",
+    })
+
+    // SAFETY: the hosted send calls fetch with a string URL and an init object.
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    // SAFETY: the hosted send sets headers as a plain object.
+    const headers = init.headers as Record<string, string>
+    expect(findHeader(headers, "x-amz-target")).toBe(
+      "AmazonEC2ContainerServiceV20141113.Provision",
+    )
+    expect(findHeader(headers, "content-type")).toBe(JSON_CONTENT_TYPE)
+    expect(findHeader(headers, "authorization")).toBeUndefined()
+    expect(findHeader(headers, "x-amz-date")).toBeUndefined()
+  })
+
+  it("sends a REST-XML GET unsigned with no body", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response("<ok/>", { status: 200 }))
+
+    vi.stubGlobal("fetch", fetchMock)
+
+    await signedProxyXmlFetch({
+      label: "Get",
+      service: "route53",
+      method: "GET",
+      path: "/2013-04-01/hostedzone/Z1/activation",
+    })
+
+    // SAFETY: the hosted send calls fetch with a string URL and an init object.
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toMatch(
+      /\/proxy\/awsgw\/2013-04-01\/hostedzone\/Z1\/activation$/,
+    )
+    expect(init.method).toBe("GET")
+    expect(init.body).toBeUndefined()
+    // SAFETY: the hosted send sets headers as a plain object.
+    const headers = init.headers as Record<string, string>
+    expect(findHeader(headers, "authorization")).toBeUndefined()
+  })
+
+  it("refuses with neither keys nor a hosted session", async () => {
+    hosted.identity = null
+    const fetchMock = vi.fn()
+
+    vi.stubGlobal("fetch", fetchMock)
+
+    const error = await rejection(signedFetch({ action: "GetStorageStatus" }))
+
+    expect(error.message).toBe("Not authenticated")
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("signs the read when key credentials are present", async () => {
+    setSessionCredentials(credentials)
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response("{}", { status: 200 }))
+
+    vi.stubGlobal("fetch", fetchMock)
+
+    await signedFetch({ action: "GetNodes" })
+
+    // SAFETY: sendSigned calls fetch with a string URL and an init object.
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    // SAFETY: sendSigned passes the signed headers as a plain object.
+    const headers = init.headers as Record<string, string>
+    expect(findHeader(headers, "authorization")).toContain(
+      "/spinifex/aws4_request",
+    )
   })
 })

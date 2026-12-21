@@ -91,7 +91,6 @@ import (
 	route53domain "github.com/mulgadc/spinifex/spinifex/domains/route53"
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/workerlaunch"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
@@ -210,9 +209,12 @@ type Daemon struct {
 	insight               *nodeInsight
 	eipService            ec2eip.EIPService
 	elbv2Service          *elbv2domain.ELBv2ServiceImpl
-	featureGate           *featurelevel.Gate // admission for N-only work; set by checkFeatureLevel
-	// advertisedLevel is the last level the heartbeat reported, 0 before the first.
-	advertisedLevel    atomic.Int64
+	// advertisedReady is the gateway endpoint readiness the heartbeat last reported.
+	advertisedReady atomic.Bool
+	// formationReady is the last evaluation of every node's readiness.
+	formationReady formationReadiness
+	// startBeatHandoff stops the start check's heartbeat; the steady one follows.
+	startBeatHandoff   func()
 	eksService         *ekscluster.EKSServiceImpl
 	ecsService         *ecsdomain.Service
 	ecsScheduler       *ecsdomain.Scheduler
@@ -1513,20 +1515,8 @@ func (d *Daemon) subscribeAll() error {
 	} else {
 		slog.Error("Not serving migration capability: node ID is not a single NATS subject token", "node", d.node)
 	}
-	subs = append(subs, d.featureLevelStatusSubs()...)
 
 	return d.registerNatsSubs(subs)
-}
-
-// featureLevelStatusSubs serves the status route only once the gate exists, so a
-// node that has not read the record never answers as having nothing in flight.
-// Per-node, no queue group, like the seal responder.
-func (d *Daemon) featureLevelStatusSubs() []natsSub {
-	if d.featureGate == nil || !featurelevel.ValidNode(d.node) {
-		slog.Error("Not serving feature level status", "node", d.node, "gate_ready", d.featureGate != nil)
-		return nil
-	}
-	return []natsSub{{featurelevel.StatusSubject(d.node), handleNATSRequest(d.node, d.featureGate.ServeStatus(d.node, featurelevel.Build)), ""}}
 }
 
 // registerNatsSubs turns each entry in subs into a live NATS subscription and
@@ -2158,15 +2148,16 @@ func (d *Daemon) startCluster() error {
 		return fmt.Errorf("initialize JetStream: %w", err)
 	}
 
-	// Before any cluster state is claimed: a build below the recorded feature
-	// level would write what the newer builds no longer read. A refusal exits so
-	// the unit shows failed rather than a healthy idle daemon.
-	if err := d.checkFeatureLevel(); err != nil {
+	// Before any cluster state is claimed: a build other than its running
+	// peers', or below the recorded one, would write what they do not read.
+	// A refusal exits with exitReleaseRefused, which the unit does not restart,
+	// so the unit shows failed and this node's heartbeat goes stale.
+	if err := d.checkReleaseBuild(); err != nil {
 		if errors.Is(err, errStartupPermanent) {
-			slog.Error("Refusing to start: cluster feature level", "err", err)
-			d.exitFunc(1)
+			slog.Error("Refusing to start: release build", "err", err)
+			d.exitFunc(exitReleaseRefused)
 		}
-		return fmt.Errorf("feature level: %w", err)
+		return fmt.Errorf("release build: %w", err)
 	}
 
 	// Before any service is built: a node on a different provider from the
@@ -2361,7 +2352,7 @@ func (d *Daemon) startCluster() error {
 		return fmt.Errorf("failed to initialize VPC endpoint service: %w", err)
 	}
 	d.vpcEndpointService.SetTableLookup(d.routeTableService)
-	d.vpcEndpointService.SetActivation(endpointAdmission(d.featureGate), endpointOffered(d.featureGate))
+	d.vpcEndpointService.SetGatewayEndpointsReady(d.gatewayEndpointsReady)
 	d.vpcEndpointService.SetCentralTagStore(d.tagsService)
 	d.routeTableService.SetEndpointLookup(d.vpcEndpointService.Store)
 	d.vpcService.SetDependencyCheck("vpc-endpoint", d.vpcEndpointService.VpcBlocksDeletion)
@@ -2372,10 +2363,8 @@ func (d *Daemon) startCluster() error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize VPC endpoint service configurations: %w", err)
 	}
-	d.endpointSvcService.SetActivation(vpcendpointservice.Admission(gatewayLBAdmission(d.featureGate)), gatewayLBOffered(d.featureGate))
-	d.vpcEndpointService.SetGatewayLoadBalancerEndpoints(ec2vpcendpoint.Admission(gatewayLBAdmission(d.featureGate)),
-		d.endpointSvcService, d.vpcService, d.routeTableService)
-	d.routeTableService.SetEndpointRoutes(d.vpcEndpointService, ec2routetable.Admission(gatewayLBAdmission(d.featureGate)))
+	d.vpcEndpointService.SetGatewayLoadBalancerEndpoints(d.endpointSvcService, d.vpcService, d.routeTableService)
+	d.routeTableService.SetEndpointRoutes(d.vpcEndpointService)
 
 	d.tgwService, err = initServiceWithRetry(d.runCtx(), "Transit Gateway service", func() (*ec2tgw.ServiceImpl, error) {
 		return ec2tgw.NewServiceImplWithNATS(d.ctx, d.natsConn, d.config.Region)
@@ -2383,27 +2372,23 @@ func (d *Daemon) startCluster() error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize Transit Gateway service: %w", err)
 	}
-	d.tgwService.SetActivation(tgwAdmission(d.featureGate), tgwOffered(d.featureGate))
 	d.tgwService.SetCentralTagStore(d.tagsService)
-	d.routeTableService.SetTransitGatewayLookup(d.tgwService.Store, tgwAdmission(d.featureGate))
+	d.routeTableService.SetTransitGatewayLookup(d.tgwService.Store)
 	routeStates := routeInstanceStates{}
 	if d.jsManager != nil {
 		routeStates.states = d.jsManager
 	}
-	d.routeTableService.SetInterfaceRoutes(routeStates, interfaceRouteAdmission(d.featureGate))
+	d.routeTableService.SetInterfaceRoutes(routeStates)
 	d.vpcService.SetDependencyCheck("transit-gateway-attachment", d.tgwService.VpcBlocksDeletion)
 	d.vpcService.SetSubnetDependencyCheck("transit-gateway-attachment", d.tgwService.SubnetBlocksDeletion)
-	d.vpcService.SetDeletionMarkAdmission(tgwAdmission(d.featureGate))
 	tgwAccountsJS, err := jetstream.New(d.natsConn)
 	if err != nil {
 		return fmt.Errorf("jetstream handle for Transit Gateway account status: %w", err)
 	}
 	var _ ec2tgw.AccountStatus = (*iamdomain.AccountStatusReader)(nil)
 	d.tgwService.SetAccountStatus(iamdomain.NewAccountStatusReader(tgwAccountsJS))
-	d.prefixListService = ec2prefixlist.NewServiceImpl(d.config.Region, d.mgmtBridgeIP, func() *config.ClusterConfig { return d.clusterConfig })
-	d.prefixListService.SetGossiped(prefixListGossiped(d.featureGate))
-	d.vpcService.SetPrefixListAdmission(prefixListAdmission(d.featureGate))
-	d.vpcService.SetInterfaceRouteAdmission(interfaceRouteAdmission(d.featureGate))
+	d.prefixListService = ec2prefixlist.NewServiceImpl(d.config.Region, func() *config.ClusterConfig { return d.clusterConfig })
+	d.vpcService.SetPrefixListReady(d.gatewayEndpointsReady)
 
 	// A node declaring public pools must serve EIPs or refuse to start: EIP
 	// subjects are a queue group, so one node silently on the disabled stub
@@ -2547,8 +2532,9 @@ func (d *Daemon) startCluster() error {
 
 	if d.vpcService != nil {
 		d.elbv2Service.VPCService = d.vpcService
+		d.vpcService.SetSubnetDependencyCheck("load-balancer", d.elbv2Service.SubnetBlocksDeletion)
+		d.vpcService.SetSecurityGroupDependencyCheck("load-balancer", d.elbv2Service.SecurityGroupBlocksDeletion)
 	}
-	d.elbv2Service.SetGatewayActivation(gatewayLBAdmission(d.featureGate))
 	d.elbv2Service.SetEndpointServiceLookup(d.endpointSvcService.ServiceExists)
 	d.endpointSvcService.SetGatewayLoadBalancers(d.elbv2Service)
 	d.elbv2Service.SetGatewayEndpoints(gatewayEndpoints{d.vpcEndpointService})

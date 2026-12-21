@@ -29,13 +29,8 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/projection"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/host"
-	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/mock"
-	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/policy"
-	"github.com/mulgadc/spinifex/spinifex/domains/network/reconcile"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
-	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/runtime/daemon"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -91,8 +86,6 @@ type loopHarness struct {
 	// gateV2Err answers the version 2 checks, which gateV2Asked records.
 	gateV2Err   error
 	gateV2Asked []netip.Addr
-	rev         uint64
-	revErr      error
 }
 
 // newLoopHarness builds the loop; ownGate makes n1 check its own gate rather
@@ -114,9 +107,6 @@ func newLoopHarness(ownGate bool) *loopHarness {
 			return h.endpoints, h.loadErr
 		},
 		proxy: h.sink,
-		levelRevision: func(context.Context) (uint64, error) {
-			return h.rev, h.revErr
-		},
 	}
 	h.loop.ownGate = ownGate
 	h.loop.gate = func(_ context.Context, addr netip.Addr, version uint8) error {
@@ -181,9 +171,9 @@ func TestEndpointLoop_LoadFailureWithdrawsTheViewAndLeavesTheRules(t *testing.T)
 	assert.Empty(t, h.captures)
 }
 
-// The gate is checked at this node's own service address on every pass until
-// it accepts once, then never again.
-func TestEndpointLoop_GateReadinessIsCheckedUntilItHoldsThenSticks(t *testing.T) {
+// The gate is checked at this node's own service address on every pass, so
+// readiness clears when the listener stops and returns when it comes back.
+func TestEndpointLoop_GateReadinessFollowsTheListenerEveryPass(t *testing.T) {
 	h := newLoopHarness(true)
 	h.gateErr = errors.New("handshake refused")
 	revisit, err := h.loop.reconcile(t.Context())
@@ -197,17 +187,22 @@ func TestEndpointLoop_GateReadinessIsCheckedUntilItHoldsThenSticks(t *testing.T)
 	assert.True(t, mustStatus(t, h.loop).GateReady)
 	assert.Zero(t, revisit)
 
-	h.gateErr = errors.New("gate restarted")
+	h.gateErr = errors.New("listener stopped")
+	revisit, err = h.loop.reconcile(t.Context())
+	require.NoError(t, err)
+	assert.False(t, mustStatus(t, h.loop).GateReady, "a listener that stops after it passed reads not ready")
+	assert.Equal(t, endpointProbeRetry, revisit)
+
+	h.gateErr = nil
 	_, err = h.loop.reconcile(t.Context())
 	require.NoError(t, err)
-	assert.True(t, mustStatus(t, h.loop).GateReady)
-	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("10.0.0.2")}, h.gateAsked)
+	assert.True(t, mustStatus(t, h.loop).GateReady, "a listener that returns reads ready with no restart")
+	assert.Len(t, h.gateAsked, 4)
 }
 
-// Once the gate accepts the proxy, it is asked for contract version 2 on every
-// pass until it accepts that once; until then the node reports version 1 and
-// the pass asks to be revisited.
-func TestEndpointLoop_GateContractIsCheckedUntilVersion2Holds(t *testing.T) {
+// A gate is asked for contract version 2 only once it accepts the proxy; the
+// contract reported is the one the last pass saw.
+func TestEndpointLoop_GateContractIsTheLastPasssResult(t *testing.T) {
 	h := newLoopHarness(true)
 	h.gateErr = errors.New("handshake refused")
 	_, err := h.loop.reconcile(t.Context())
@@ -229,12 +224,10 @@ func TestEndpointLoop_GateContractIsCheckedUntilVersion2Holds(t *testing.T) {
 	assert.Equal(t, 2, mustStatus(t, h.loop).GateContract)
 	assert.Zero(t, revisit)
 
-	h.gateErr, h.gateV2Err = errors.New("gate restarted"), errors.New("gate restarted")
+	h.gateV2Err = errors.New("gate downgraded")
 	_, err = h.loop.reconcile(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, 2, mustStatus(t, h.loop).GateContract)
-	assert.Len(t, h.gateAsked, 2)
-	assert.Len(t, h.gateV2Asked, 2)
+	assert.Equal(t, 1, mustStatus(t, h.loop).GateContract)
 }
 
 // A node running no Predastore is ready only once a peer's gate accepts its
@@ -293,51 +286,12 @@ func TestEndpointLoop_UnusableCredentialsAreNeverReady(t *testing.T) {
 	}
 }
 
-// The revision acknowledged is the one read before the endpoints the published
-// view was built from: a rollback written during the load waits for the next
-// pass, and a pass that publishes nothing acknowledges nothing.
-func TestEndpointLoop_AcknowledgesOnlyARevisionItsViewPostdates(t *testing.T) {
-	h := newLoopHarness(false)
-	h.rev, h.endpoints = 7, loopEndpoints
-	load := h.loop.load
-	h.loop.load = func(ctx context.Context) (map[string]projection.GatewayEndpoint, error) {
-		h.rev = 8
-		return load(ctx)
-	}
-	_, err := h.loop.reconcile(t.Context())
-	require.NoError(t, err)
-	st := mustStatus(t, h.loop)
-	assert.Equal(t, uint64(7), st.Revision)
-	assert.Equal(t, 1, st.Endpoints)
-
-	h.loadErr = errors.New("kv down")
-	_, err = h.loop.reconcile(t.Context())
-	require.Error(t, err)
-	st = mustStatus(t, h.loop)
-	assert.Equal(t, uint64(7), st.Revision)
-	assert.Zero(t, st.Endpoints, "a withdrawn view admits by no endpoint")
-
-	h.loadErr, h.endpoints = nil, nil
-	h.loop.load = load
-	_, err = h.loop.reconcile(t.Context())
-	require.NoError(t, err)
-	st = mustStatus(t, h.loop)
-	assert.Equal(t, uint64(8), st.Revision)
-	assert.Zero(t, st.Endpoints)
-
-	h.rev, h.revErr = 9, errors.New("kv down")
-	_, err = h.loop.reconcile(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, uint64(8), mustStatus(t, h.loop).Revision)
-}
-
 // The status subject answers for its own node only; anything else gets an
 // error and nothing that could be read as a status.
 func TestEndpointLoop_StatusAnswersOnlyItsOwnNode(t *testing.T) {
 	_, nc, _ := testutil.StartTestJetStream(t)
 	h := newLoopHarness(false)
 	h.sink.sessions = 3
-	h.rev = 42
 	h.endpoints = loopEndpoints
 	_, err := h.loop.reconcile(t.Context())
 	require.NoError(t, err)
@@ -354,7 +308,7 @@ func TestEndpointLoop_StatusAnswersOnlyItsOwnNode(t *testing.T) {
 
 	var got projection.EndpointProxyStatus
 	require.NoError(t, json.Unmarshal(ask([]byte(`{"node":"n1"}`)), &got))
-	assert.Equal(t, projection.EndpointProxyStatus{Node: "n1", Revision: 42, Sessions: 3, Endpoints: 1, ProbePassed: true, GateReady: true, Build: featurelevel.Build, GateContract: 2}, got)
+	assert.Equal(t, projection.EndpointProxyStatus{Node: "n1", Sessions: 3, Endpoints: 1, ProbePassed: true, GateReady: true, GateContract: 2}, got)
 
 	for _, body := range [][]byte{[]byte(`{"node":"n2"}`), []byte(`not json`)} {
 		var refusal map[string]any
@@ -362,97 +316,6 @@ func TestEndpointLoop_StatusAnswersOnlyItsOwnNode(t *testing.T) {
 		require.Len(t, refusal, 1, "%s", body)
 		assert.NotEmpty(t, refusal["error"])
 	}
-}
-
-// The heartbeat's status never reads the ACL table, so an unreadable NB view
-// cannot hold a node below level 2; only the drain's request reads and counts.
-func TestEndpointLoop_OnlyTheDrainsRequestReadsACLs(t *testing.T) {
-	_, nc, _ := testutil.StartTestJetStream(t)
-	h := newLoopHarness(false)
-	h.loop.grant = &prefixListGrant{
-		level:   grantedLevel(true, 4),
-		applies: func() int { return 0 },
-		acls:    func(context.Context) ([]nbdb.ACL, error) { return nil, errors.New("nb gone") },
-	}
-	sub, err := nc.Subscribe(projection.EndpointProxyStatusSubject("n1"), h.loop.serveStatus("n1"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sub.Unsubscribe() })
-
-	st, err := projection.RequestEndpointProxyStatus(t.Context(), nc, "n1")
-	require.NoError(t, err)
-	assert.Equal(t, uint64(4), st.LevelRevision)
-	_, err = projection.RequestPrefixListStatus(t.Context(), nc, "n1")
-	require.ErrorContains(t, err, "nb gone")
-}
-
-// Only the drain's request counts interface-route rows. The count runs under
-// the reconcile lease, so a running pass refuses it, and the reply carries it.
-// Verifies: ADR-0006:S5.
-func TestEndpointLoop_DrainsRequestCountsInterfaceRoutesUnderTheLease(t *testing.T) {
-	_, nc, js := testutil.StartTestJetStream(t)
-	h := newLoopHarness(false)
-	nb := mock.New()
-	require.NoError(t, nb.CreateLogicalRouter(t.Context(), &nbdb.LogicalRouter{Name: "vpc-a"}))
-	require.NoError(t, nb.AddLogicalRouterPolicy(t.Context(), "vpc-a", &nbdb.LogicalRouterPolicy{
-		Priority: 1260, Match: "1", Action: "drop",
-		ExternalIDs: map[string]string{ovn.ExternalIDRole: policy.SourceDestGuardRole},
-	}))
-	lease := reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), reconcile.KeyVPCDReconcile, "n1")
-	counted := 0
-	h.loop.interfaceRows = func(ctx context.Context) (reconcile.InterfaceRouteRows, error) {
-		counted++
-		return reconcile.CountInterfaceRouteRows(ctx, lease, nb)
-	}
-	sub, err := nc.Subscribe(projection.EndpointProxyStatusSubject("n1"), h.loop.serveStatus("n1"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sub.Unsubscribe() })
-
-	st, err := projection.RequestEndpointProxyStatus(t.Context(), nc, "n1")
-	require.NoError(t, err)
-	assert.Zero(t, counted)
-	assert.Zero(t, st.SourceDestGuards)
-
-	release, _, ok := reconcile.ElectPass(t.Context(), lease)
-	require.True(t, ok)
-	_, err = projection.RequestInterfaceRouteStatus(t.Context(), nc, "n1")
-	require.ErrorContains(t, err, reconcile.ErrPassRunning.Error())
-	release()
-
-	st, err = projection.RequestInterfaceRouteStatus(t.Context(), nc, "n1")
-	require.NoError(t, err)
-	assert.Equal(t, 1, st.SourceDestGuards)
-	assert.Zero(t, st.InterfaceRouteRows)
-
-	h.loop.interfaceRows = nil
-	_, err = projection.RequestInterfaceRouteStatus(t.Context(), nc, "n1")
-	require.ErrorContains(t, err, "not counted")
-}
-
-// The revision read is the feature-level record's latest version, and 0 before
-// one is written.
-func TestFeatureLevelRevision_ReadsTheLatestVersion(t *testing.T) {
-	_, _, js := testutil.StartTestJetStream(t)
-	ctx := t.Context()
-	read := featureLevelRevision(js)
-	rev, err := read(ctx)
-	require.NoError(t, err)
-	assert.Zero(t, rev)
-
-	kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: daemon.ClusterConfigBucket})
-	require.NoError(t, err)
-	rev, err = read(ctx)
-	require.NoError(t, err)
-	assert.Zero(t, rev)
-
-	_, err = kv.Put(ctx, featurelevel.Key, []byte("1"))
-	require.NoError(t, err)
-	second, err := kv.Put(ctx, featurelevel.Key, []byte("2"))
-	require.NoError(t, err)
-	_, err = kv.Put(ctx, "other", []byte("x"))
-	require.NoError(t, err)
-	rev, err = read(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, second, rev)
 }
 
 func putSecurityGroup(t *testing.T, kv jetstream.KeyValue, account string, rec ec2vpc.SecurityGroupRecord) {
@@ -501,22 +364,12 @@ func TestSecurityGroupEgress_UsesTheStoredGroups(t *testing.T) {
 
 func mustStatus(t *testing.T, l *endpointLoop) projection.EndpointProxyStatus {
 	t.Helper()
-	st, err := l.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{CountPrefixListACLs: true})
-	require.NoError(t, err)
-	return st
-}
-
-// grantedLevel is a level watch that has observed level 2 active, or not.
-func grantedLevel(granted bool, rev uint64) *levelWatch {
-	w := &levelWatch{}
-	w.granted.Store(granted)
-	w.revision.Store(rev)
-	return w
+	return l.status("n1")
 }
 
 // A rule naming the S3 prefix list allows exactly the members of the list's NB
-// set, which the ACLs match, on the rule's ports; an absent set, another
-// Region's list, or a withdrawn grant allows nothing.
+// set, which the ACLs match, on the rule's ports; an absent set or another
+// Region's list allows nothing.
 func TestSecurityGroupEgress_PrefixListRuleReadsTheNBSet(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: ec2vpc.KVBucketSecurityGroups})
@@ -529,8 +382,8 @@ func TestSecurityGroupEgress_PrefixListRuleReadsTheNBSet(t *testing.T) {
 	m := mock.New()
 	set, err := policy.PrefixListAddressSet(id)
 	require.NoError(t, err)
-	grant := &prefixListGrant{level: grantedLevel(true, 1), set: nbPrefixListSet(m), id: id}
-	egress := securityGroupEgress(js, grant.lists())
+	lists := &prefixListSet{set: nbPrefixListSet(m), id: id}
+	egress := securityGroupEgress(js, lists.lists())
 	allows := func(dst string) bool {
 		ok, err := egress(t.Context(), account, []string{"sg-s3"}, netip.MustParseAddrPort(dst))
 		require.NoError(t, err)
@@ -549,10 +402,7 @@ func TestSecurityGroupEgress_PrefixListRuleReadsTheNBSet(t *testing.T) {
 		assert.Equal(t, want, allows(dst), dst)
 	}
 
-	grant.level.granted.Store(false)
-	assert.False(t, allows("10.0.0.2:8443"), "a withdrawn grant allows nothing, as the ACL compiler then renders nothing")
-
-	other := &prefixListGrant{level: grantedLevel(true, 1), set: nbPrefixListSet(m), id: prefixlist.ID("eu-west-1")}
+	other := &prefixListSet{set: nbPrefixListSet(m), id: prefixlist.ID("eu-west-1")}
 	ok, err := securityGroupEgress(js, other.lists())(t.Context(), account, []string{"sg-s3"}, netip.MustParseAddrPort("10.0.0.2:8443"))
 	require.NoError(t, err)
 	assert.False(t, ok, "another Region's list is unknown here and grants nothing")
@@ -585,84 +435,22 @@ func TestS3PrefixLists_EveryPassWinnerDerivesTheSameMembers(t *testing.T) {
 	assert.Empty(t, cidrs)
 }
 
-// The status names vpcd's build and, read after the grant's revision, the
-// applies that started while it held and the ACLs naming a prefix-list set.
-func TestEndpointLoop_StatusReportsThePrefixListGrant(t *testing.T) {
-	h := newLoopHarness(false)
-	m := mock.New()
-	applies := 0
-	h.loop.grant = &prefixListGrant{
-		level:   grantedLevel(false, 9),
-		applies: func() int { return applies },
-		acls:    m.ListACLs,
-	}
-	st := mustStatus(t, h.loop)
-	assert.Equal(t, featurelevel.Build, st.Build)
-	assert.Equal(t, uint64(9), st.LevelRevision)
-	assert.Zero(t, st.PrefixListApplies)
-	assert.Zero(t, st.PrefixListACLs)
-
-	_, _, err := m.EnsurePortGroup(t.Context(), "pg_sg_a", nil)
-	require.NoError(t, err)
-	require.NoError(t, m.ReplaceACLs(t.Context(), "pg_sg_a", []ovn.ACLSpec{
-		{Direction: "from-lport", Priority: 1000, Match: "inport == @pg_sg_a && ip4 && ip4.dst == $spx_pl_6ca54005", Action: "allow-related"},
-		{Direction: "from-lport", Priority: 1000, Match: "inport == @pg_sg_a && ip4 && ip4.dst == 10.0.0.0/16", Action: "allow-related"},
-	}))
-	applies = 2
-	st = mustStatus(t, h.loop)
-	assert.Equal(t, 2, st.PrefixListApplies)
-	assert.Equal(t, 1, st.PrefixListACLs)
-
-	h.loop.grant.acls = func(context.Context) ([]nbdb.ACL, error) { return nil, errors.New("nb gone") }
-	_, err = h.loop.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{CountPrefixListACLs: true})
-	require.Error(t, err, "an unreadable NB view is no answer, never a zero count")
-	st, err = h.loop.status(t.Context(), "n1", projection.EndpointProxyStatusRequest{})
-	require.NoError(t, err, "a status that does not ask for ACLs never reads them")
-	assert.Equal(t, 2, st.PrefixListApplies)
-	assert.Zero(t, st.PrefixListACLs)
-}
-
-// A drain poll that finds a prefix-list ACL left after the grant was withdrawn
-// wakes the reconcile pass to remove it; while the grant holds it wakes none.
-func TestEndpointLoop_DrainPollWakesThePassForALeftoverACL(t *testing.T) {
-	m := mock.New()
-	_, _, err := m.EnsurePortGroup(t.Context(), "pg_sg_a", nil)
-	require.NoError(t, err)
-	require.NoError(t, m.ReplaceACLs(t.Context(), "pg_sg_a", []ovn.ACLSpec{
-		{Direction: "from-lport", Priority: 1000, Match: "inport == @pg_sg_a && ip4 && ip4.dst == $spx_pl_6ca54005", Action: "allow-related"},
-	}))
-	for _, granted := range []bool{true, false} {
-		h := newLoopHarness(false)
-		level := grantedLevel(granted, 3)
-		level.changed = make(chan struct{}, 1)
-		h.loop.grant = &prefixListGrant{level: level, applies: func() int { return 0 }, acls: m.ListACLs}
-		assert.Equal(t, 1, mustStatus(t, h.loop).PrefixListACLs)
-		assert.Equal(t, !granted, len(level.changed) == 1, "granted=%v", granted)
-	}
-}
-
-// While level 2 holds, capture and the proxy's view use the gossiped
-// derivation, ignoring this node's bridge address.
-func TestEndpointLoop_GossipedDerivationWhileGranted(t *testing.T) {
+// Capture and the proxy's view use the gossiped derivation, ignoring this
+// node's bridge address, so every node lists one set of addresses.
+func TestEndpointLoop_UsesTheGossipedDerivation(t *testing.T) {
 	h := newLoopHarness(false)
 	h.loop.cluster.Nodes["n1"] = config.Config{Predastore: config.PredastoreConfig{Host: "0.0.0.0:8443"}}
 	h.loop.mgmtIP = func() string { return "10.9.9.9" }
 	h.endpoints = loopEndpoints
-	h.loop.grant = &prefixListGrant{level: grantedLevel(false, 1)}
 
 	_, err := h.loop.reconcile(t.Context())
-	require.NoError(t, err)
-	assert.Contains(t, h.sink.last().Entries, netip.MustParseAddrPort("10.9.9.9:8443"))
-
-	h.loop.grant.level.granted.Store(true)
-	_, err = h.loop.reconcile(t.Context())
 	require.NoError(t, err)
 	assert.NotContains(t, h.sink.last().Entries, netip.MustParseAddrPort("10.9.9.9:8443"))
 }
 
-// The feature-level read uses the bucket the daemon writes.
-func TestFeatureLevelBucket_IsTheDaemonsClusterConfigBucket(t *testing.T) {
-	assert.Equal(t, daemon.ClusterConfigBucket, featureLevelBucket)
+// The release record read uses the bucket the daemon writes.
+func TestClusterConfigBucket_IsTheDaemons(t *testing.T) {
+	assert.Equal(t, daemon.ClusterConfigBucket, clusterConfigBucket)
 }
 
 type testPKI struct {
@@ -875,4 +663,92 @@ func TestEndpointLoop_RunSubscribesOnlyForAValidNode(t *testing.T) {
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
 	_, err = nc.Request(projection.EndpointProxyStatusSubject("n1"), []byte(`{"node":"n1"}`), 2*time.Second)
 	require.NoError(t, err)
+}
+
+// Verifies: Q-527
+// A peer's gate is checked at the cluster-plane address its node section
+// records, not at the advertise address the guest dials.
+func TestEndpointLoop_APeersGateIsCheckedAtItsClusterAddress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spinifex.toml")
+	toml := `
+version = "1.0"
+epoch = 1
+node = "n1"
+
+[nodes.n1]
+node = "n1"
+advertise = "203.0.113.2"
+bind = "10.0.0.2"
+services = ["vpcd"]
+
+[nodes.n1.predastore]
+host = "0.0.0.0:8443"
+
+[nodes.n2]
+node = "n2"
+advertise = "203.0.113.3"
+bind = "10.0.0.3"
+
+[nodes.n2.predastore]
+host = "0.0.0.0:8443"
+`
+	require.NoError(t, os.WriteFile(path, []byte(toml), 0o600))
+	cc, err := config.LoadConfig(path)
+	require.NoError(t, err)
+
+	h := newLoopHarness(false)
+	h.loop.cluster = cc
+	_, err = h.loop.reconcile(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.3")}, h.gateAsked)
+}
+
+// Verifies: Q-527
+// The proxy relays to the addressed node at its recorded cluster address, and
+// keeps the guest's destination for a node that records no usable one.
+func TestRelayToClusterPlane_DialsTheAddressedNodesBindAddress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "spinifex.toml")
+	toml := `
+version = "1.0"
+epoch = 1
+node = "n1"
+
+[nodes.n1]
+node = "n1"
+advertise = "203.0.113.1"
+bind = "10.0.0.1"
+
+[nodes.n2]
+node = "n2"
+advertise = "203.0.113.2"
+
+[nodes.n3]
+node = "n3"
+advertise = "203.0.113.3"
+bind = "0.0.0.0"
+
+[nodes.n4]
+node = "n4"
+advertise = "203.0.113.4"
+bind = "203.0.113.4"
+`
+	require.NoError(t, os.WriteFile(path, []byte(toml), 0o600))
+	cc, err := config.LoadConfig(path)
+	require.NoError(t, err)
+
+	var dialled []netip.Addr
+	dial := relayToClusterPlane(func(_ context.Context, addr netip.Addr) (net.Conn, error) {
+		dialled = append(dialled, addr)
+		return nil, errors.New("not dialled")
+	}, cc, func() string { return "" })
+
+	for _, dst := range []string{"203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"} {
+		_, _ = dial(t.Context(), netip.MustParseAddr(dst))
+	}
+	assert.Equal(t, []netip.Addr{
+		netip.MustParseAddr("10.0.0.1"),
+		netip.MustParseAddr("203.0.113.2"),
+		netip.MustParseAddr("203.0.113.3"),
+		netip.MustParseAddr("203.0.113.4"),
+	}, dialled)
 }

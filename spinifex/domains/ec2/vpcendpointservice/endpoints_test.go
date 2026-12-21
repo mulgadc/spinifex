@@ -15,7 +15,7 @@ func connection(svcID, endpointID string) *ConnectionRecord {
 // Each endpoint of a node gets its own tag on the node's trunk. A repeated
 // connect keeps the tag, and a disconnect frees it for the next endpoint.
 func TestConnect_OneVLANPerEndpointOfANode(t *testing.T) {
-	s, _, _ := newTestService(t)
+	s, _ := newTestService(t)
 	svcID := *create(t, s, lbA).ServiceId
 
 	first, err := s.Connect(t.Context(), connection(svcID, "vpce-1"))
@@ -38,7 +38,7 @@ func TestConnect_OneVLANPerEndpointOfANode(t *testing.T) {
 
 // An endpoint with no subnet has no node, so it takes no tag.
 func TestConnect_NoNodeNoVLAN(t *testing.T) {
-	s, _, _ := newTestService(t)
+	s, _ := newTestService(t)
 	svcID := *create(t, s, lbA).ServiceId
 	c := connection(svcID, "vpce-1")
 	c.GatewayLoadBalancerArns, c.LoadBalancerSubnet = nil, ""

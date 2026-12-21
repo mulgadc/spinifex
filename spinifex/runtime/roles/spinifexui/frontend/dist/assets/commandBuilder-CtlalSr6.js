@@ -1,0 +1,1 @@
+import{Ms as e,Ys as t,et as n}from"./aws-client-DsnyJ11C.js";var r=e(n,`AmazonRDSv19`,`RDSClient`,t),i={},a=(e,t,n,r)=>[];export{a as n,r,i as t};

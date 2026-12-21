@@ -1,5 +1,6 @@
 import {
   type Action,
+  type CreateLoadBalancerCommandInput,
   type CreateTargetGroupCommandInput,
   type RuleCondition,
   type TargetDescription,
@@ -27,6 +28,7 @@ import {
   type CreateLoadBalancerFormData,
   type CreateTargetGroupFormData,
   type ListenerProtocolValue,
+  isHttpHealthCheck,
   isSecureProtocol,
 } from "@/types/elbv2"
 import { toSdkTags } from "@/types/tags"
@@ -139,11 +141,12 @@ export function useSetSubnets() {
   })
 }
 
-// Path and Matcher are HTTP-only; a TCP health check (NLB) rejects them.
+// Path and Matcher apply only to an HTTP or HTTPS health check; a TCP health
+// check rejects them.
 function targetGroupInput(
   tg: CreateTargetGroupFormData,
 ): CreateTargetGroupCommandInput {
-  const httpHealthCheck = tg.healthCheck.protocol === "HTTP"
+  const httpHealthCheck = isHttpHealthCheck(tg.healthCheck.protocol)
 
   return {
     Name: tg.name,
@@ -242,11 +245,11 @@ interface TlsListenerFields {
 }
 
 function tlsListenerFields(
-  protocol: ListenerProtocolValue,
+  protocol: ListenerProtocolValue | undefined,
   certificateArn?: string,
   sslPolicy?: string,
 ): TlsListenerFields {
-  if (!isSecureProtocol(protocol) || !certificateArn) {
+  if (!protocol || !isSecureProtocol(protocol) || !certificateArn) {
     return {}
   }
 
@@ -256,10 +259,19 @@ function tlsListenerFields(
   }
 }
 
+// A gateway listener has no protocol and no port, and AWS refuses either one.
+function protocolPortFields(
+  protocol: ListenerProtocolValue | undefined,
+  port: number | undefined,
+): { Protocol?: ListenerProtocolValue; Port?: number } {
+  return protocol === undefined ? {} : { Protocol: protocol, Port: port }
+}
+
 export interface CreateListenerParams {
   loadBalancerArn: string
-  protocol: ListenerProtocolValue
-  port: number
+  // Unset for a gateway listener.
+  protocol?: ListenerProtocolValue
+  port?: number
   defaultTargetGroupArn: string
   certificateArn?: string
   sslPolicy?: string
@@ -279,8 +291,7 @@ export function useCreateListener() {
 
       const command = new CreateListenerCommand({
         LoadBalancerArn: params.loadBalancerArn,
-        Protocol: params.protocol,
-        Port: params.port,
+        ...protocolPortFields(params.protocol, params.port),
         DefaultActions: defaultActions,
         ...tlsListenerFields(
           params.protocol,
@@ -317,8 +328,9 @@ export function useDeleteListener() {
 export interface ModifyListenerParams {
   listenerArn: string
   loadBalancerArn: string
-  protocol: ListenerProtocolValue
-  port: number
+  // Unset for a gateway listener.
+  protocol?: ListenerProtocolValue
+  port?: number
   defaultTargetGroupArn: string
   certificateArn?: string
   sslPolicy?: string
@@ -338,8 +350,7 @@ export function useModifyListener() {
 
       const command = new ModifyListenerCommand({
         ListenerArn: params.listenerArn,
-        Protocol: params.protocol,
-        Port: params.port,
+        ...protocolPortFields(params.protocol, params.port),
         DefaultActions: defaultActions,
         ...tlsListenerFields(
           params.protocol,
@@ -381,6 +392,30 @@ export interface CreateLoadBalancerWizardParams {
     sslPolicy?: string
     newTargetGroup?: CreateTargetGroupFormData
   }
+}
+
+// AWS refuses a scheme or security groups on a Gateway Load Balancer.
+function loadBalancerInput(
+  lb: CreateLoadBalancerWizardParams["lb"],
+): CreateLoadBalancerCommandInput {
+  const gateway = lb.type === "gateway"
+  const securityGroups =
+    !gateway && lb.securityGroupIds.length > 0 ? lb.securityGroupIds : undefined
+
+  const input: CreateLoadBalancerCommandInput = {
+    Name: lb.name,
+    Type: lb.type,
+    IpAddressType: "ipv4",
+    Subnets: lb.subnetIds,
+    SecurityGroups: securityGroups,
+    Tags: toSdkTags(lb.tags),
+  }
+
+  if (!gateway) {
+    input.Scheme = lb.scheme
+  }
+
+  return input
 }
 
 export function useCreateLoadBalancerWizard() {
@@ -432,18 +467,7 @@ export function useCreateLoadBalancerWizard() {
         currentStep = "creating load balancer"
 
         const lbResult = await client.send(
-          new CreateLoadBalancerCommand({
-            Name: params.lb.name,
-            Scheme: params.lb.scheme,
-            Type: params.lb.type,
-            IpAddressType: "ipv4",
-            Subnets: params.lb.subnetIds,
-            SecurityGroups:
-              params.lb.securityGroupIds.length > 0
-                ? params.lb.securityGroupIds
-                : undefined,
-            Tags: toSdkTags(params.lb.tags),
-          }),
+          new CreateLoadBalancerCommand(loadBalancerInput(params.lb)),
         )
 
         const loadBalancerArn = lbResult.LoadBalancers?.[0]?.LoadBalancerArn
@@ -458,16 +482,18 @@ export function useCreateLoadBalancerWizard() {
 
         // Step 3: create listener
         currentStep = "creating listener"
+        const listenerProtocol =
+          params.lb.type === "gateway" ? undefined : params.listener.protocol
+
         await client.send(
           new CreateListenerCommand({
             LoadBalancerArn: loadBalancerArn,
-            Protocol: params.listener.protocol,
-            Port: params.listener.port,
+            ...protocolPortFields(listenerProtocol, params.listener.port),
             DefaultActions: [
               { Type: "forward", TargetGroupArn: targetGroupArn },
             ],
             ...tlsListenerFields(
-              params.listener.protocol,
+              listenerProtocol,
               params.listener.certificateArn,
               params.listener.sslPolicy,
             ),

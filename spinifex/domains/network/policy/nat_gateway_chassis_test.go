@@ -21,7 +21,7 @@ func gatewayOn(b *listingBinder, elsewhere bool) HostEIPBinder {
 }
 
 func natGatewayAddress() []EIPSpec {
-	return []EIPSpec{{VPCID: "vpc-1", ExternalIP: "192.168.1.200", NATGateway: true}}
+	return []EIPSpec{{VPCID: "vpc-1", ExternalIP: "192.168.1.200", GatewayHeld: true}}
 }
 
 // The gateway chassis is where the SNAT runs and where egress leaves, so it is

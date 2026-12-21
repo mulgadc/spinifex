@@ -256,3 +256,32 @@ func TestNLBFlushCommand_UDPAndIPv6(t *testing.T) {
 		t.Fatalf("ipv6: got %q want %q", v6, wantV6)
 	}
 }
+
+// Verifies: ADR-0020:S9
+// The router translates a public VIP in its own DNAT zone, so the flush also
+// runs there. Only the VIP tuple is flushed: a direct connection to the target
+// has the target as its destination and stays. Another VPC's router is left.
+func TestADR0020S9_FlushCoversTheVPCRouterDNATZone(t *testing.T) {
+	f, h, _ := newFlushEnv(7, 7)
+	h.zones += "vpc-" + flushVPC + "_dnat 13\nvpc-" + flushVPC + "_snat 14\nvpc-" + twinVPC + "_dnat 15\n"
+	req := flushReq(7)
+	req.Flows = append(req.Flows, networkv1.NLBFlushFlow{VIP: "198.51.100.7", Port: 80, Protocol: "tcp", TargetIP: flushTIP, TargetPort: 8080})
+	f.handle(context.Background(), req)
+	want := []string{
+		"ovs-appctl dpctl/flush-conntrack zone=3 ct_nw_dst=10.0.0.50,ct_nw_proto=6,ct_tp_dst=80 ct_nw_src=10.0.1.4,ct_tp_src=8080",
+		"ovs-appctl dpctl/flush-conntrack zone=5 ct_nw_dst=10.0.0.50,ct_nw_proto=6,ct_tp_dst=80 ct_nw_src=10.0.1.4,ct_tp_src=8080",
+		"ovs-appctl dpctl/flush-conntrack zone=13 ct_nw_dst=10.0.0.50,ct_nw_proto=6,ct_tp_dst=80 ct_nw_src=10.0.1.4,ct_tp_src=8080",
+		"ovs-appctl dpctl/flush-conntrack zone=3 ct_nw_dst=198.51.100.7,ct_nw_proto=6,ct_tp_dst=80 ct_nw_src=10.0.1.4,ct_tp_src=8080",
+		"ovs-appctl dpctl/flush-conntrack zone=5 ct_nw_dst=198.51.100.7,ct_nw_proto=6,ct_tp_dst=80 ct_nw_src=10.0.1.4,ct_tp_src=8080",
+		"ovs-appctl dpctl/flush-conntrack zone=13 ct_nw_dst=198.51.100.7,ct_nw_proto=6,ct_tp_dst=80 ct_nw_src=10.0.1.4,ct_tp_src=8080",
+	}
+	got := h.flushes()
+	if !slices.Equal(got, want) {
+		t.Fatalf("flush commands:\n got %q\nwant %q", got, want)
+	}
+	for _, c := range got {
+		if strings.Contains(c, "ct_nw_dst="+flushTIP) {
+			t.Fatalf("a flush matches a direct connection to the target: %q", c)
+		}
+	}
+}

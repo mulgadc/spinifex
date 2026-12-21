@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -170,6 +171,34 @@ func TestCompileNLBIntent_FiltersTargetsListenersAndGroups(t *testing.T) {
 	for _, m := range in.Mappings {
 		assert.Len(t, m.Listeners, 1, "TLS listener and the unattached group add nothing")
 	}
+}
+
+// A draining or unhealthy target stays in the registered targets, so its
+// replies keep their path until the drain ends and the target is removed.
+func TestCompileNLBIntent_RegisteredKeepsDrainingTargetsUntilRemoved(t *testing.T) {
+	draining := intentTarget("10.0.1.6", 80)
+	draining.HealthState = TargetHealthDraining
+	unhealthy := intentTarget("10.0.1.7", 0)
+	unhealthy.HealthState = TargetHealthUnhealthy
+	tg := intentTG(intentTGArn, nil, intentTarget("10.0.1.5", 80), draining, unhealthy)
+	ls := []*ListenerRecord{intentListener("l1", ProtocolTCP, 443, intentTGArn)}
+
+	listener := func(in networkv1.NLBIntent) networkv1.NLBListener {
+		for _, m := range in.Mappings {
+			if m.SubnetID == "subnet-a" {
+				return m.Listeners[0]
+			}
+		}
+		t.Fatal("no subnet-a mapping")
+		return networkv1.NLBListener{}
+	}
+	l := listener(compileFor(t, intentLB(nil), ls, tg))
+	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}}, l.Backends)
+	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}, {IP: "10.0.1.6", Port: 80}, {IP: "10.0.1.7", Port: 80}}, l.Registered)
+
+	tg.Targets = slices.DeleteFunc(tg.Targets, func(x Target) bool { return x.HealthState == TargetHealthDraining })
+	l = listener(compileFor(t, intentLB(nil), ls, tg))
+	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}, {IP: "10.0.1.7", Port: 80}}, l.Registered)
 }
 
 func TestCompileNLBIntent_IsDeterministic(t *testing.T) {
@@ -450,6 +479,47 @@ func TestADR0020S10_DNSNameResolvesOnlyWhileActive(t *testing.T) {
 	_, err = e.svc.store.intentKV.Put(ctx, "lb1", data)
 	require.NoError(t, err)
 	assert.Equal(t, map[string][]string{vm.DNSName: {"10.0.0.12"}}, names(), "active with no VIP: no record")
+}
+
+// Verifies: ADR-0020:S10
+// An internet-facing name resolves to the public VIPs and an internal name to
+// the private VIPs. A mapping with no VIP of the scheme adds no address.
+func TestADR0020S10_DNSNameResolvesToTheVIPsOfTheScheme(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	e.svc.dnsBaseDomain = "spx3.net"
+	e.setState(t, StateProvisioning)
+	e.rec.pass(ctx)
+
+	in, _, _ := e.stored(t)
+	require.Len(t, in.Mappings, 2)
+	in.Mappings[0].PrivateVIP, in.Mappings[0].PublicVIP = "10.0.1.10", "198.51.100.10"
+	in.Mappings[1].PrivateVIP = "10.0.2.10"
+	data, err := json.Marshal(in)
+	require.NoError(t, err)
+	_, err = e.svc.store.intentKV.Put(ctx, "lb1", data)
+	require.NoError(t, err)
+
+	e.putApplied(t, 1)
+	lb, err := e.svc.store.GetLoadBalancer(ctx, "lb1")
+	require.NoError(t, err)
+	require.NoError(t, e.rec.activate(ctx, lb, 1))
+	require.Equal(t, StateActive, e.state(t))
+
+	values := func(scheme string) []string {
+		lb, err := e.svc.store.GetLoadBalancer(ctx, "lb1")
+		require.NoError(t, err)
+		lb.Scheme = scheme
+		require.NoError(t, e.svc.store.PutLoadBalancer(ctx, lb))
+		changes, ok := e.svc.DesiredDNSChanges()
+		require.True(t, ok)
+		require.Len(t, changes, 1)
+		assert.Equal(t, dns.ActionUpsertSet, changes[0].Action)
+		assert.Equal(t, "nlb-lb1.us-east-1.elb.spx3.net", changes[0].Name)
+		return changes[0].Values
+	}
+	assert.Equal(t, []string{"198.51.100.10"}, values(SchemeInternetFacing), "internet-facing: public VIPs only")
+	assert.Equal(t, []string{"10.0.1.10", "10.0.2.10"}, values(SchemeInternal), "internal: private VIPs")
 }
 
 type fakeVIPs struct {

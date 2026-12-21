@@ -1,6 +1,13 @@
 package external
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrOwnerChanged is the refusal of a gateway bind whose expected owner no
+// longer holds the address, as after a release and a new allocation.
+var ErrOwnerChanged = errors.New("address has another owner")
 
 // ClaimResult reports what an affinity pass moved, so a caller can log it and a
 // test can assert on it without reading a fake's internals.

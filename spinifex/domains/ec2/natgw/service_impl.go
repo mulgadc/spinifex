@@ -40,7 +40,9 @@ type NatGatewayServiceImpl struct {
 	// CreateNatGateway decides that its subnet and its address exist from these.
 	subnetLeader leaderRead
 	eipLeader    leaderRead
-	natsConn     *nats.Conn
+	// natgwLeader tells a failed store write from one that landed.
+	natgwLeader leaderRead
+	natsConn    *nats.Conn
 	// publicRefusal, when set, refuses public gateways: the cluster has no public IP pool.
 	publicRefusal error
 }
@@ -108,6 +110,7 @@ func NewNatGatewayServiceImplWithNATS(ctx context.Context, natsConn *nats.Conn) 
 		vpcKV:          vpcKV,
 		subnetLeader:   leaderReadOf(js, ec2vpc.KVBucketSubnets),
 		eipLeader:      leaderReadOf(js, ec2eip.KVBucketEIPs),
+		natgwLeader:    leaderReadOf(js, KVBucketNatGateways),
 		natsConn:       natsConn,
 	}, nil
 }
@@ -153,30 +156,33 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
-	// Validate EIP exists and is not already associated
-	eipData, eipRevision, err := s.eipLeader(ctx, kvstore.AccountKey(accountID, allocID))
+	natgwID := awsidentifiers.GenerateResourceID("nat")
+	holder := ec2eip.Holder{
+		NatGatewayId:  natgwID,
+		AssociationId: awsidentifiers.GenerateResourceID("eipassoc"),
+		VpcId:         subnetRecord.VpcId,
+	}
+	// The claim comes first, so two creates for one address cannot both pass. A
+	// load balancer or an interface that holds the address refuses it.
+	eipRecord, err := ec2eip.ClaimHolder(ctx, s.eipKV, ec2eip.RecordReader(s.eipLeader), accountID, allocID, holder)
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+		switch {
+		case errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey):
 			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidElasticIpIDNotFound, "elasticIp", allocID)
+		case errors.Is(err, ec2eip.ErrAddressHeld):
+			return nil, errors.New(awserrors.ErrorResourceAlreadyAssociated)
 		}
+		slog.ErrorContext(ctx, "CreateNatGateway: failed to claim EIP", "allocationId", allocID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	var eipRecord ec2eip.EIPRecord
-	if err := json.Unmarshal(eipData, &eipRecord); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	if eipRecord.AssociationId != "" {
-		return nil, errors.New(awserrors.ErrorResourceAlreadyAssociated)
 	}
 
-	natgwID := awsidentifiers.GenerateResourceID("nat")
 	record := NatGatewayRecord{
 		NatGatewayId:  natgwID,
 		VpcId:         subnetRecord.VpcId,
 		SubnetId:      subnetID,
 		AllocationId:  allocID,
 		PublicIp:      eipRecord.PublicIp,
-		AssociationId: awsidentifiers.GenerateResourceID("eipassoc"),
+		AssociationId: holder.AssociationId,
 		State:         "available",
 		AccountID:     accountID,
 		Tags:          awstags.Extract(input.TagSpecifications, ec2.ResourceTypeNatgateway),
@@ -185,6 +191,7 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 
 	data, err := json.Marshal(record)
 	if err != nil {
+		s.unclaimEIP(ctx, accountID, natgwID, holder, allocID)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	// Indexed before the record is stored, so no stored gateway is missing from
@@ -193,25 +200,13 @@ func (s *NatGatewayServiceImpl) CreateNatGateway(ctx context.Context, input *ec2
 	idxKey := ec2vpc.SubnetNatGatewayKey(accountID, subnetID, natgwID)
 	if _, err := s.natgwIdxKV.Put(ctx, idxKey, []byte(natgwID)); err != nil {
 		slog.ErrorContext(ctx, "Failed to index NAT Gateway by subnet", "natGatewayId", natgwID, "err", err)
+		s.unclaimEIP(ctx, accountID, natgwID, holder, allocID)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	if _, err := s.natgwKV.Put(ctx, kvstore.AccountKey(accountID, natgwID), data); err != nil {
 		slog.ErrorContext(ctx, "Failed to store NAT Gateway", "natGatewayId", natgwID, "err", err)
+		s.unclaimEIP(ctx, accountID, natgwID, holder, allocID)
 		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	// Mark the EIP associated to this NAT gateway (AWS parity + stops a second
-	// NAT GW reusing the same allocation). Linkage is the shared AllocationId;
-	// DeleteNatGateway clears it back to allocated. Non-fatal: the NAT GW is
-	// already stored, so a failed mark only weakens the reuse guard until then.
-	eipRecord.AssociationId = record.AssociationId
-	eipRecord.NatGatewayId = natgwID
-	eipRecord.VpcId = subnetRecord.VpcId
-	eipRecord.State = "associated"
-	if marked, err := json.Marshal(eipRecord); err == nil {
-		if _, err := s.eipKV.Update(ctx, kvstore.AccountKey(accountID, allocID), marked, eipRevision); err != nil {
-			slog.WarnContext(ctx, "CreateNatGateway: failed to mark EIP associated", "natGatewayId", natgwID, "allocationId", allocID, "err", err)
-		}
 	}
 
 	slog.InfoContext(ctx, "CreateNatGateway completed", "natGatewayId", natgwID, "subnetId", subnetID,
@@ -431,35 +426,25 @@ func (s *NatGatewayServiceImpl) disassociateEIP(ctx context.Context, record *Nat
 	if record.AllocationId == "" {
 		return
 	}
-	key := kvstore.AccountKey(accountID, record.AllocationId)
-	entry, err := s.eipKV.Get(ctx, key)
-	if err != nil {
-		if !errors.Is(err, jetstream.ErrKeyNotFound) {
-			slog.WarnContext(ctx, "DeleteNatGateway: EIP read failed during disassociate", "allocationId", record.AllocationId, "err", err)
-		}
-		return
-	}
-	var eip ec2eip.EIPRecord
-	if err := json.Unmarshal(entry.Value(), &eip); err != nil {
-		return
-	}
-	if eip.AssociationId == "" && eip.State == "allocated" {
-		return
-	}
-	eip.AssociationId = ""
-	eip.ENIId = ""
-	eip.InstanceId = ""
-	eip.PrivateIp = ""
-	eip.MacAddress = ""
-	eip.VpcId = ""
-	eip.NatGatewayId = ""
-	eip.State = "allocated"
-	data, err := json.Marshal(eip)
-	if err != nil {
-		return
-	}
-	if _, err := s.eipKV.Update(ctx, key, data, entry.Revision()); err != nil {
+	holder := ec2eip.Holder{NatGatewayId: record.NatGatewayId}
+	if err := ec2eip.ClearHolder(ctx, s.eipKV, nil, accountID, record.AllocationId, holder); err != nil {
 		slog.WarnContext(ctx, "DeleteNatGateway: failed to disassociate EIP", "allocationId", record.AllocationId, "err", err)
+	}
+}
+
+// unclaimEIP gives the address back after a failed create, unless the gateway
+// record landed anyway. A failed clear leaves the address held by no gateway.
+func (s *NatGatewayServiceImpl) unclaimEIP(ctx context.Context, accountID, natgwID string, holder ec2eip.Holder, allocID string) {
+	_, _, err := s.natgwLeader(ctx, kvstore.AccountKey(accountID, natgwID))
+	if err == nil {
+		return
+	}
+	if !errors.Is(err, jetstream.ErrKeyNotFound) {
+		slog.WarnContext(ctx, "CreateNatGateway: EIP stays claimed, gateway record state unknown", "natGatewayId", natgwID, "allocationId", allocID, "err", err)
+		return
+	}
+	if err := ec2eip.ClearHolder(ctx, s.eipKV, nil, accountID, allocID, holder); err != nil {
+		slog.WarnContext(ctx, "CreateNatGateway: failed to clear EIP claim", "natGatewayId", natgwID, "allocationId", allocID, "err", err)
 	}
 }
 

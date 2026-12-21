@@ -176,40 +176,47 @@ func (s *EIPServiceImpl) ReleaseAddress(ctx context.Context, input *ec2.ReleaseA
 	allocID := *input.AllocationId
 	key := kvstore.AccountKey(accountID, allocID)
 
-	entry, err := s.eipKV.Get(ctx, key)
-	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
-			return nil, awserrors.IDNotFound(awserrors.ErrorInvalidAllocationIDNotFound, "allocation", allocID)
+	// The delete carries the revision the checks read, so a release that races
+	// a claim fails on the revision and frees nothing; it then reads again.
+	for range claimAttempts {
+		entry, err := s.eipKV.Get(ctx, key)
+		if err != nil {
+			if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
+				return nil, awserrors.IDNotFound(awserrors.ErrorInvalidAllocationIDNotFound, "allocation", allocID)
+			}
+			return nil, errors.New(awserrors.ErrorServerInternal)
 		}
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
 
-	var record EIPRecord
-	if err := json.Unmarshal(entry.Value(), &record); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
+		var record EIPRecord
+		if err := json.Unmarshal(entry.Value(), &record); err != nil {
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
 
-	if record.NatGatewayId != "" {
-		return nil, errNatGatewayHeld()
-	}
-	// Cannot release an EIP that is still associated.
-	if record.State == "associated" {
-		return nil, awserrors.Errorf(awserrors.ErrorInvalidIPAddressInUse, "Address %s is in use.", record.PublicIp)
-	}
+		if record.HeldByService() {
+			return nil, errNatGatewayHeld()
+		}
+		// Cannot release an EIP that is still associated.
+		if record.State == "associated" {
+			return nil, awserrors.Errorf(awserrors.ErrorInvalidIPAddressInUse, "Address %s is in use.", record.PublicIp)
+		}
 
-	// Release IP back to IPAM pool. User-driven release of an already-detached
-	// EIP — unconditional (no owner ENI to scope to).
-	if err := s.externalIPAM.ReleaseIP(ctx, record.PoolName, record.PublicIp, ""); err != nil {
-		slog.WarnContext(ctx, "Failed to release IP back to IPAM pool", "allocationId", allocID, "ip", record.PublicIp, "pool", record.PoolName, "err", err)
+		if err := s.eipKV.Delete(ctx, key, jetstream.LastRevision(entry.Revision())); err != nil {
+			if kvstore.IsRevisionConflict(err) {
+				continue
+			}
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+
+		// Release IP back to IPAM pool. User-driven release of an already-detached
+		// EIP — unconditional (no owner ENI to scope to).
+		if err := s.externalIPAM.ReleaseIP(ctx, record.PoolName, record.PublicIp, ""); err != nil {
+			slog.WarnContext(ctx, "Failed to release IP back to IPAM pool", "allocationId", allocID, "ip", record.PublicIp, "pool", record.PoolName, "err", err)
+		}
+
+		slog.InfoContext(ctx, "ReleaseAddress completed", "allocationId", allocID, "publicIp", record.PublicIp, "accountID", accountID)
+		return &ec2.ReleaseAddressOutput{}, nil
 	}
-
-	if err := s.eipKV.Delete(ctx, key); err != nil {
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-
-	slog.InfoContext(ctx, "ReleaseAddress completed", "allocationId", allocID, "publicIp", record.PublicIp, "accountID", accountID)
-
-	return &ec2.ReleaseAddressOutput{}, nil
+	return nil, errors.New(awserrors.ErrorServerInternal)
 }
 
 // AssociateAddress associates an Elastic IP with an ENI or instance.
@@ -245,7 +252,7 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 	if err := json.Unmarshal(entry.Value(), &record); err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if record.NatGatewayId != "" {
+	if record.HeldByService() {
 		return nil, errNatGatewayHeld()
 	}
 
@@ -336,7 +343,7 @@ func (s *EIPServiceImpl) DisassociateAddress(ctx context.Context, input *ec2.Dis
 	if err != nil {
 		return nil, err
 	}
-	if record.NatGatewayId != "" {
+	if record.HeldByService() {
 		return nil, errNatGatewayHeld()
 	}
 
@@ -489,7 +496,8 @@ func (s *EIPServiceImpl) stampENIPublicIP(ctx context.Context, accountID, eniID,
 }
 
 // errNatGatewayHeld is AWS's answer to disassociating or releasing the address
-// a NAT gateway holds; associating it elsewhere is refused the same way.
+// a NAT gateway holds; associating it elsewhere is refused the same way. An
+// address a load balancer holds gets the same answer.
 func errNatGatewayHeld() error {
 	return awserrors.Errorf(awserrors.ErrorAuthFailure, "You do not have permission to access the specified resource.")
 }

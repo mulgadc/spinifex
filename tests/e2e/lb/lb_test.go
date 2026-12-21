@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -97,7 +98,7 @@ func TestLoadBalancer(t *testing.T) {
 
 	artifacts := harness.ArtifactDir(t, env)
 	client := harness.NewAWSClient(t, env)
-	fixture := setupSharedFixture(t, client, artifacts)
+	fixture := setupSharedFixture(t, client, artifacts, peer)
 
 	// A live peer implies the 3-node multinode cluster, which has the spare capacity to run
 	// the scenarios' LBs concurrently. The two health suites stay serial because they flip a
@@ -240,9 +241,16 @@ type sharedFixture struct {
 	AppInstanceIDs   []string
 	ClientID         string
 	ClientPublicIP   string
+	// The private subnet and its target exist only when a peer can reach the
+	// internet-facing load balancers.
+	PrivSubnetID       string
+	PrivRouteTableID   string
+	PrivTargetID       string
+	PublicAllocationID string
+	privAssociationID  string
 }
 
-func setupSharedFixture(t *testing.T, c *harness.AWSClient, artifacts string) *sharedFixture {
+func setupSharedFixture(t *testing.T, c *harness.AWSClient, artifacts, peer string) *sharedFixture {
 	t.Helper()
 	f := &sharedFixture{}
 
@@ -264,6 +272,16 @@ func setupSharedFixture(t *testing.T, c *harness.AWSClient, artifacts string) *s
 	addPublicRoute(t, c, f)
 	t.Cleanup(func() { deletePublicRoute(t, c, f) })
 	configureDefaultSG(t, c, f)
+	if peer != "" {
+		createPrivateSubnet(t, c, f)
+		t.Cleanup(func() { deletePrivateSubnet(t, c, f) })
+		launchPrivateTarget(t, c, f, peer)
+		t.Cleanup(func() { terminateInstances(t, c, []string{f.PrivTargetID}) })
+		if nlbOnOVN() && !externalPoolOwnsByToken() {
+			allocatePublicAddress(t, c, f)
+			t.Cleanup(func() { releasePublicAddress(t, c, f) })
+		}
+	}
 
 	harness.Phase(t, "Launching app instances (2× %s)", f.InstanceType)
 	launchAppInstances(t, c, f)
@@ -547,8 +565,14 @@ func runLBSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture, kind lbKin
 	tgArn := createTargetGroup(t, c, f, fmt.Sprintf("lb-e2e-%s-%s-tg", lbName, suffix), proto, port, hcPath)
 	t.Cleanup(func() { deleteTargetGroup(t, c, tgArn) })
 
-	registerTargets(t, c, tgArn, f.AppInstanceIDs)
-	t.Cleanup(func() { deregisterTargets(t, c, tgArn, f.AppInstanceIDs) })
+	targets := f.AppInstanceIDs
+	private := kind == kindNLB && scheme == "internet-facing" && f.PrivTargetID != ""
+	if private {
+		harness.WaitForInstanceRunning(t, c, f.PrivTargetID, 120*time.Second)
+		targets = append(slices.Clone(targets), f.PrivTargetID)
+	}
+	registerTargets(t, c, tgArn, targets)
+	t.Cleanup(func() { deregisterTargets(t, c, tgArn, targets) })
 
 	// ALB scenarios get their own LB-facing SG so concurrent scenarios (parallel
 	// internal group) never share one SG; NLBs auto-isolate via their managed SG.
@@ -565,23 +589,45 @@ func runLBSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture, kind lbKin
 		assert.Contains(t, lb.ARN, "/net/", label+" ARN must contain /net/")
 	}
 
-	ovn := kind == kindNLB && scheme == "internal" && nlbOnOVN()
-	if ovn {
+	ovn := kind == kindNLB && nlbOnOVN()
+	if ovn && scheme == "internal" {
 		runOVNInternalNLB(t, c, f, lb, label, false)
+		return
+	}
+	if ovn {
+		harness.WaitForTargetsHealthy(t, c, tgArn, len(targets), label, 2*time.Minute)
+		vips := lbPublicVIP(t, c, lb.ARN)
+		require.Lenf(t, vips, 1, "%s: DescribeLoadBalancers must report one public address", label)
+		assertNoLBSystemVM(t, c, lb, label)
+		if private {
+			onPrivateTargetFailure(t, c, f, peer, vips[0])
+		}
+		assertLBDNSResolves(t, lb.DNSName, vips[0], label)
+		remote := runInternetFacingTrafficSingle(t, kind, ssh, peer, vips[0])
+		if private {
+			checkPrivateTarget(t, c, f, peer, vips[0], label, remote)
+		}
+		runNLBDeregisterDraining(t, c, tgArn, f.AppInstanceIDs[0])
 		return
 	}
 	if kind == kindNLB {
 		captureLBConsoleOnFailure(t, c, eniDescPrefix, lb)
 	}
-	harness.WaitForTargetsHealthy(t, c, tgArn, 2, label, 2*time.Minute)
+	harness.WaitForTargetsHealthy(t, c, tgArn, len(targets), label, 2*time.Minute)
 
 	eni := lbENI(t, c, eniDescPrefix, lb)
 
 	if scheme == "internet-facing" {
 		ip := publicIP(eni)
 		require.NotEmpty(t, ip, label+" needs public IP")
+		if private {
+			onPrivateTargetFailure(t, c, f, peer, ip)
+		}
 		assertLBDNSResolves(t, lb.DNSName, ip, label)
-		runInternetFacingTrafficSingle(t, kind, ssh, peer, ip)
+		remote := runInternetFacingTrafficSingle(t, kind, ssh, peer, ip)
+		if private {
+			checkPrivateTarget(t, c, f, peer, ip, label, remote)
+		}
 		if kind == kindNLB {
 			runNLBDeregisterDraining(t, c, tgArn, f.AppInstanceIDs[0])
 		}
@@ -975,6 +1021,10 @@ func createLB(t *testing.T, c *harness.AWSClient, f *sharedFixture, name, lbType
 	}
 	if lbType == "network" {
 		in.Type = aws.String("network")
+		if scheme == "internet-facing" && f.PublicAllocationID != "" {
+			in.Subnets = nil
+			in.SubnetMappings = []*elbv2.SubnetMapping{{SubnetId: aws.String(f.SubnetID), AllocationId: aws.String(f.PublicAllocationID)}}
+		}
 	}
 	if len(sgIDs) > 0 {
 		in.SecurityGroups = aws.StringSlice(sgIDs)
@@ -1680,7 +1730,8 @@ func assertLBDNSResolves(t *testing.T, dnsName, wantIP, label string) {
 // runInternetFacingTrafficSingle drives one LB (ALB or NLB) over its public
 // IP. Runs probes locally from the test driver, and if a peer node is wired
 // up, also runs the same probes from there to exercise inter-node routing.
-func runInternetFacingTrafficSingle(t *testing.T, kind lbKind, ssh *harness.PeerSSH, peer, ip string) {
+// It returns the NLB result seen from the peer.
+func runInternetFacingTrafficSingle(t *testing.T, kind lbKind, ssh *harness.PeerSSH, peer, ip string) harness.TrafficResult {
 	t.Helper()
 	if kind == kindALB {
 		url := fmt.Sprintf("http://%s:%d", ip, httpPort)
@@ -1694,18 +1745,19 @@ func runInternetFacingTrafficSingle(t *testing.T, kind lbKind, ssh *harness.Peer
 				remoteHTTPRoundRobin(t, ctx, ssh, peer, url, probesPerRun),
 				2, probesPerRun/2, "ALB inet (remote)")
 		}
-		return
+		return harness.TrafficResult{}
 	}
 	harness.AssertRoundRobin(t,
 		harness.TCPRoundRobin(ip, tcpPort, probesPerRun, 5*time.Second),
 		1, probesPerRun/2, "NLB inet (local)")
+	var remote harness.TrafficResult
 	if ssh != nil && peer != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		harness.AssertRoundRobin(t,
-			remoteTCPRoundRobin(t, ctx, ssh, peer, ip, tcpPort, probesPerRun),
-			1, probesPerRun/2, "NLB inet (remote)")
+		remote = remoteTCPRoundRobin(t, ctx, ssh, peer, ip, tcpPort, probesPerRun)
+		harness.AssertRoundRobin(t, remote, 1, probesPerRun/2, "NLB inet (remote)")
 	}
+	return remote
 }
 
 func remoteHTTPRoundRobin(t *testing.T, ctx context.Context, ssh *harness.PeerSSH, peer, url string, n int) harness.TrafficResult {

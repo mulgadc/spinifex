@@ -42,6 +42,34 @@ func SwitchACLs(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *L
 	return out
 }
 
+// SwitchQoS reads the QoS rows of each switch, by switch name, sorted by match.
+func SwitchQoS(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient) map[string][]nbdb.QoS {
+	var switches []nbdb.LogicalSwitch
+	var rows []nbdb.QoS
+	if err := c.client.List(ctx, &switches); err != nil {
+		t.Fatalf("list switches: %v", err)
+	}
+	if err := c.client.List(ctx, &rows); err != nil {
+		t.Fatalf("list QoS rows: %v", err)
+	}
+	out := map[string][]nbdb.QoS{}
+	for _, ls := range switches {
+		for _, u := range ls.QOSRules {
+			for _, q := range rows {
+				if q.UUID == u {
+					q.UUID = ""
+					out[ls.Name] = append(out[ls.Name], q)
+				}
+			}
+		}
+		slices.SortFunc(out[ls.Name], func(a, b nbdb.QoS) int { return strings.Compare(a.Match, b.Match) })
+	}
+	return out
+}
+
+// SubnetRouterPortName is the router port of a subnet on the VPC router.
+var SubnetRouterPortName = subnetRouterPortName
+
 // AddSwitchACL attaches a foreign ACL row to the named switch.
 func AddSwitchACL(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient, switchName string, acl nbdb.ACL) {
 	acl.UUID = "acl_foreign"
@@ -218,5 +246,44 @@ func SetPortOptions(ctx context.Context, t interface{ Fatalf(string, ...any) }, 
 	}
 	if err != nil {
 		t.Fatalf("set options of %s: %v", name, err)
+	}
+}
+
+// ExternalSwitchShared is the shared external switch name this package keeps.
+const ExternalSwitchShared = externalSwitchShared
+
+// VPCRouterName is the VPC router name this package keeps.
+func VPCRouterName(vpcID string) string { return vpcRouterName(vpcID) }
+
+// DetachRouterGroups removes every load balancer group from the named router,
+// as a drift would.
+func DetachRouterGroups(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient, name string) {
+	var cur []nbdb.LogicalRouter
+	if err := c.client.WhereCache(func(r *nbdb.LogicalRouter) bool { return r.Name == name }).List(ctx, &cur); err != nil || len(cur) != 1 {
+		t.Fatalf("find router %s: %v", name, err)
+	}
+	lr := &cur[0]
+	ops, err := c.client.Where(lr).Mutate(lr, model.Mutation{Field: &lr.LoadBalancerGroup, Mutator: ovsdb.MutateOperationDelete, Value: lr.LoadBalancerGroup})
+	if err == nil {
+		err = c.transactOps(ctx, ops)
+	}
+	if err != nil {
+		t.Fatalf("detach groups of %s: %v", name, err)
+	}
+}
+
+// DetachSwitchACLs removes every ACL from the named switch, as a drift would.
+func DetachSwitchACLs(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient, name string) {
+	var cur []nbdb.LogicalSwitch
+	if err := c.client.WhereCache(func(r *nbdb.LogicalSwitch) bool { return r.Name == name }).List(ctx, &cur); err != nil || len(cur) != 1 {
+		t.Fatalf("find switch %s: %v", name, err)
+	}
+	ls := &cur[0]
+	ops, err := c.client.Where(ls).Mutate(ls, model.Mutation{Field: &ls.ACLs, Mutator: ovsdb.MutateOperationDelete, Value: ls.ACLs})
+	if err == nil {
+		err = c.transactOps(ctx, ops)
+	}
+	if err != nil {
+		t.Fatalf("detach ACLs of %s: %v", name, err)
 	}
 }

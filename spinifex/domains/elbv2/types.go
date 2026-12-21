@@ -121,6 +121,14 @@ const (
 	GENEVEPort = 6081
 )
 
+// PublicAddress is the public address of one mapping: the Elastic IP the
+// caller named, with its address, or the external pool that owns one for it.
+type PublicAddress struct {
+	AllocationID string `json:"allocation_id,omitempty"`
+	PublicIP     string `json:"public_ip,omitempty"`
+	Pool         string `json:"pool,omitempty"`
+}
+
 // LoadBalancerRecord represents a stored load balancer (ALB or NLB).
 type LoadBalancerRecord struct {
 	LoadBalancerArn string `json:"load_balancer_arn"`
@@ -141,6 +149,9 @@ type LoadBalancerRecord struct {
 	// RequestedAddresses holds the private address a caller asked for in each
 	// subnet of an OVN network load balancer, by subnet ID.
 	RequestedAddresses map[string]string `json:"requested_addresses,omitempty"`
+	// PublicAddresses holds the public address source of each subnet of an
+	// internet-facing OVN network load balancer, by subnet ID.
+	PublicAddresses map[string]PublicAddress `json:"public_addresses,omitempty"`
 	// NLBManagedSGID is the managed SG minted for an NLB created without customer
 	// SGs; attached to every LB ENI with listener-port ingress authorized on it.
 	// A gateway load balancer holds its open managed SG here too.

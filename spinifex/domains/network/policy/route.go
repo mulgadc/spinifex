@@ -247,8 +247,8 @@ func (m *routeManager) AddSubnetEgressDrop(ctx context.Context, vpcID string, sp
 		Action:   "drop",
 		Options:  map[string]string{},
 		ExternalIDs: map[string]string{
-			"spinifex:subnet": spec.SubnetID,
-			"spinifex:gate":   "drop",
+			ovn.ExternalIDGateSubnet: spec.SubnetID,
+			ovn.ExternalIDGate:       ovn.GateDrop,
 		},
 	}
 	if err := m.ovn.AddLogicalRouterPolicy(ctx, router, row); err != nil {

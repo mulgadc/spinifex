@@ -8,6 +8,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/tagmirror"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -74,10 +75,13 @@ type GatePublisher interface {
 type IGWServiceImpl struct {
 	config        *config.Config
 	igwKV         jetstream.KeyValue
+	vpcIdxKV      jetstream.KeyValue
 	vpcKV         jetstream.KeyValue
 	eipKV         jetstream.KeyValue
 	natsConn      *nats.Conn
 	gatePublisher GatePublisher
+	// indexed is set once every gateway attached before the index is in it.
+	indexed atomic.Bool
 }
 
 // SetGatePublisher installs the cross-handler fan-out hook. Called by the
@@ -88,6 +92,10 @@ func (s *IGWServiceImpl) SetGatePublisher(p GatePublisher) {
 
 // NewIGWServiceImplWithNATS creates an Internet Gateway service with NATS JetStream for persistence.
 func NewIGWServiceImplWithNATS(ctx context.Context, cfg *config.Config, natsConn *nats.Conn) (*IGWServiceImpl, error) {
+	return newIGWService(ctx, cfg, natsConn, backfillVPCIndex, backfillRetryInterval)
+}
+
+func newIGWService(ctx context.Context, cfg *config.Config, natsConn *nats.Conn, backfill backfillFunc, retryEvery time.Duration) (*IGWServiceImpl, error) {
 	js, err := jetstream.New(natsConn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get JetStream context: %w", err)
@@ -101,6 +109,10 @@ func NewIGWServiceImplWithNATS(ctx context.Context, cfg *config.Config, natsConn
 		return nil, fmt.Errorf("migrate %s: %w", KVBucketIGW, err)
 	}
 
+	vpcIdxKV, err := kvstore.GetOrCreateBucket(ctx, js, KVBucketIGWByVPC, 1)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create KV bucket %s: %w", KVBucketIGWByVPC, err)
+	}
 	// Get or create VPC KV bucket for cross-resource ownership validation
 	vpcKV, err := kvstore.GetOrCreateBucket(ctx, js, ec2vpc.KVBucketVPCs, 10)
 	if err != nil {
@@ -115,13 +127,16 @@ func NewIGWServiceImplWithNATS(ctx context.Context, cfg *config.Config, natsConn
 
 	slog.Info("IGW service initialized with JetStream KV", "bucket", KVBucketIGW)
 
-	return &IGWServiceImpl{
+	svc := &IGWServiceImpl{
 		config:   cfg,
 		igwKV:    igwKV,
+		vpcIdxKV: vpcIdxKV,
 		vpcKV:    vpcKV,
 		eipKV:    eipKV,
 		natsConn: natsConn,
-	}, nil
+	}
+	svc.startBackfill(ctx, backfill, retryEvery)
+	return svc, nil
 }
 
 // CreateInternetGateway creates a new Internet Gateway (initially detached).
@@ -375,6 +390,10 @@ func (s *IGWServiceImpl) AttachInternetGateway(ctx context.Context, input *ec2.A
 	if err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
+	if err := s.indexAttach(ctx, accountID, vpcID, igwID); err != nil {
+		slog.ErrorContext(ctx, "AttachInternetGateway: failed to index gateway", "internetGatewayId", igwID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 	if _, err := s.igwKV.Put(ctx, key, data); err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
@@ -441,6 +460,7 @@ func (s *IGWServiceImpl) DetachInternetGateway(ctx context.Context, input *ec2.D
 	if _, err := s.igwKV.Put(ctx, key, data); err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
+	s.indexDetach(ctx, accountID, vpcID, igwID)
 
 	// Publish event for vpcd to clean up OVN external switch + gateway + NAT
 	projection.New(s.natsConn).DetachInternetGateway(networkv1.InternetGatewayEvent{
@@ -526,6 +546,10 @@ func (s *IGWServiceImpl) CreateAttachedInternetGateway(ctx context.Context, acco
 		CreatedAt:         time.Now(),
 	})
 	if err != nil {
+		return false, errors.New(awserrors.ErrorServerInternal)
+	}
+	if err := s.indexAttach(ctx, accountID, vpcID, igwID); err != nil {
+		slog.ErrorContext(ctx, "CreateAttachedInternetGateway: failed to index gateway", "internetGatewayId", igwID, "err", err)
 		return false, errors.New(awserrors.ErrorServerInternal)
 	}
 	if _, err := s.igwKV.Create(ctx, key, data); err != nil {

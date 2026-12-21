@@ -167,6 +167,11 @@ type ResourceManager struct {
 // handler's GatePublisher hook — the two services are wired together below.
 var _ ec2igw.GatePublisher = (*ec2routetable.RouteTableServiceImpl)(nil)
 
+var (
+	_ elbv2domain.IGWAttachment = (*ec2igw.IGWServiceImpl)(nil)
+	_ elbv2domain.EIPHolder     = (*ec2eip.EIPServiceImpl)(nil)
+)
+
 // Daemon represents the main daemon service.
 type Daemon struct {
 	// rejoin holds the heartbeat confirmation times that the isolation fence
@@ -2524,6 +2529,11 @@ func (d *Daemon) startCluster() error {
 		d.elbv2Service.VPCService = d.vpcService
 		d.vpcService.SetSubnetDependencyCheck("load-balancer", d.elbv2Service.SubnetBlocksDeletion)
 		d.vpcService.SetSecurityGroupDependencyCheck("load-balancer", d.elbv2Service.SecurityGroupBlocksDeletion)
+	}
+	// An internet-facing OVN network load balancer needs the gateway index, the
+	// Elastic IP hold and the external pool; without them it stays on a VM.
+	if eipSvc, ok := d.eipService.(*ec2eip.EIPServiceImpl); ok && d.igwService != nil && d.externalIPAM != nil {
+		d.elbv2Service.SetPublicAddressSources(d.igwService, eipSvc, d.externalIPAM)
 	}
 	d.elbv2Service.SetEndpointServiceLookup(d.endpointSvcService.ServiceExists)
 	d.endpointSvcService.SetGatewayLoadBalancers(d.elbv2Service)

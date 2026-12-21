@@ -69,6 +69,12 @@ func (r *nlbIntentReconciler) reapDeleting(ctx context.Context, lb *LoadBalancer
 	if err != nil {
 		return err
 	}
+	if !held {
+		held, err = r.releasePublicAddresses(ctx, lb)
+		if err != nil {
+			return err
+		}
+	}
 	if held {
 		slog.InfoContext(ctx, "ELBv2 NLB delete: an address was held again, retry next pass", "lbId", lb.LoadBalancerID)
 		return nil
@@ -147,6 +153,11 @@ func (r *nlbIntentReconciler) deletingIntent(ctx context.Context, lb *LoadBalanc
 	slices.SortFunc(intent.Mappings, func(a, b networkv1.NLBMapping) int { return cmp.Compare(a.SubnetID, b.SubnetID) })
 	for i := range intent.Mappings {
 		m := &intent.Mappings[i]
+		if m.PublicVIP == "" {
+			if m.PublicVIP, err = r.lookupPublicVIP(ctx, lb, m.SubnetID); err != nil {
+				return intent, fmt.Errorf("look up public address in %s: %w", m.SubnetID, err)
+			}
+		}
 		if m.PrivateVIP != "" {
 			continue
 		}

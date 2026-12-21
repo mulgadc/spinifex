@@ -197,20 +197,22 @@ func intentServes(in networkv1.NLBIntent, tgID, ip string, port int) bool {
 }
 
 // flushFlowsFor lists the flows that reached the target through the listeners
-// of the intent for its group.
+// of the intent for its group, on the private and the public VIP.
 func flushFlowsFor(in networkv1.NLBIntent, p nlbFlushPending) []networkv1.NLBFlushFlow {
 	var out []networkv1.NLBFlushFlow
 	for _, m := range in.Mappings {
-		if m.PrivateVIP == "" {
-			continue
-		}
-		for _, l := range m.Listeners {
-			if l.TargetGroupID != p.TargetGroupID {
+		for _, vip := range []string{m.PrivateVIP, m.PublicVIP} {
+			if vip == "" {
 				continue
 			}
-			out = append(out, networkv1.NLBFlushFlow{
-				VIP: m.PrivateVIP, Port: l.Port, Protocol: l.Protocol, TargetIP: p.TargetIP, TargetPort: p.TargetPort,
-			})
+			for _, l := range m.Listeners {
+				if l.TargetGroupID != p.TargetGroupID {
+					continue
+				}
+				out = append(out, networkv1.NLBFlushFlow{
+					VIP: vip, Port: l.Port, Protocol: l.Protocol, TargetIP: p.TargetIP, TargetPort: p.TargetPort,
+				})
+			}
 		}
 	}
 	return sortFlushFlows(out)

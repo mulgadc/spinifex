@@ -14,6 +14,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/network/host"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/nbdb"
+	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/nats-io/nats.go"
 )
@@ -150,8 +151,9 @@ type localZone struct {
 	zone int
 }
 
-// vpcZones returns the conntrack zones of the local logical ports in vpcID,
-// sorted by zone. Datapath zones and ports with no VPC are left out.
+// vpcZones returns the conntrack zones of the local logical ports in vpcID and
+// the DNAT zone of its router, where the router translates the public VIPs,
+// sorted by zone. Other datapath zones and ports with no VPC are left out.
 func (f *nlbFlusher) vpcZones(ctx context.Context, vpcID string) ([]localZone, error) {
 	local, err := host.ListLocalPorts(ctx, f.run)
 	if err != nil {
@@ -161,17 +163,22 @@ func (f *nlbFlusher) vpcZones(ctx context.Context, vpcID string) ([]localZone, e
 	if err != nil {
 		return nil, fmt.Errorf("ct-zone-list: %s: %w", strings.TrimSpace(string(out)), err)
 	}
+	routerDNAT := topology.VPCRouter(vpcID) + "_dnat"
 	var zones []localZone
 	for line := range strings.Lines(string(out)) {
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
 			continue
 		}
-		if _, ok := local[fields[0]]; !ok {
-			continue
-		}
 		zone, err := strconv.Atoi(fields[1])
 		if err != nil {
+			continue
+		}
+		if fields[0] == routerDNAT {
+			zones = append(zones, localZone{zone: zone})
+			continue
+		}
+		if _, ok := local[fields[0]]; !ok {
 			continue
 		}
 		lsp, err := f.nb.GetLogicalSwitchPort(ctx, fields[0])

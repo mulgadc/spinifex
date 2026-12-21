@@ -610,7 +610,7 @@ func launchService(cfg *Config) error {
 	// Also handed to the reconciler, whose EIP datapath probe has to ARP the same
 	// on-wire address the NAT rule is built from.
 	var datapathIP policy.DatapathResolver
-	var bindGatewayVPC func(ctx context.Context, externalIP, vpcID string) error
+	var bindGatewayVPC func(ctx context.Context, externalIP, vpcID, owner string) error
 	if ociPools := ociPoolNames(cfg.ExternalPools); len(ociPools) > 0 {
 		lookup := ocinet.NewLookup(ocinet.NewKVStore(js), ociPools)
 		datapathIP = lookup.DatapathIP
@@ -1155,9 +1155,9 @@ func floatingPoolNames(pools []external.ExternalPoolConfig) []string {
 }
 
 // chainGatewayBinders calls each non-nil binder, so OCI and floating pools in
-// one cluster both learn a NAT gateway's VPC.
-func chainGatewayBinders(binders ...func(ctx context.Context, externalIP, vpcID string) error) func(ctx context.Context, externalIP, vpcID string) error {
-	var live []func(ctx context.Context, externalIP, vpcID string) error
+// one cluster both learn the VPC of a gateway-held address.
+func chainGatewayBinders(binders ...func(ctx context.Context, externalIP, vpcID, owner string) error) func(ctx context.Context, externalIP, vpcID, owner string) error {
+	var live []func(ctx context.Context, externalIP, vpcID, owner string) error
 	for _, b := range binders {
 		if b != nil {
 			live = append(live, b)
@@ -1166,10 +1166,10 @@ func chainGatewayBinders(binders ...func(ctx context.Context, externalIP, vpcID 
 	if len(live) == 0 {
 		return nil
 	}
-	return func(ctx context.Context, externalIP, vpcID string) error {
+	return func(ctx context.Context, externalIP, vpcID, owner string) error {
 		var errs []error
 		for _, b := range live {
-			if err := b(ctx, externalIP, vpcID); err != nil {
+			if err := b(ctx, externalIP, vpcID, owner); err != nil {
 				errs = append(errs, err)
 			}
 		}

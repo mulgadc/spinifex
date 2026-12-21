@@ -22,8 +22,11 @@ type EIPRecord struct {
 	VpcId      string `json:"vpc_id,omitempty"`
 	// NatGatewayId names the NAT gateway holding the association. AWS refuses
 	// to disassociate or release such an address until the gateway is deleted.
-	NatGatewayId string            `json:"nat_gateway_id,omitempty"`
-	State        string            `json:"state"` // "allocated", "associated"
-	Tags         map[string]string `json:"tags"`
-	CreatedAt    time.Time         `json:"created_at"`
+	NatGatewayId string `json:"nat_gateway_id,omitempty"`
+	// LoadBalancerArn names the network load balancer holding the address. It
+	// is refused the same way as a NAT gateway's.
+	LoadBalancerArn string            `json:"load_balancer_arn,omitempty"`
+	State           string            `json:"state"` // "allocated", "associated"
+	Tags            map[string]string `json:"tags"`
+	CreatedAt       time.Time         `json:"created_at"`
 }

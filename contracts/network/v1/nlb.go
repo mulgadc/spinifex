@@ -89,6 +89,9 @@ type NLBMapping struct {
 	PrivateVIP       string        `json:"private_vip"`
 	PublicVIP        string        `json:"public_vip"`
 	Listeners        []NLBListener `json:"listeners"`
+	// PublicOwner is the allocation ID that the pool binding of PublicVIP
+	// carries: the Elastic IP allocation, or the owner token of a pool address.
+	PublicOwner string `json:"public_owner,omitempty"`
 }
 
 // NLBListener is one protocol and port with the targets eligible behind the
@@ -100,6 +103,9 @@ type NLBListener struct {
 	Stickiness    NLBStickiness  `json:"stickiness"`
 	HealthCheck   NLBHealthCheck `json:"health_check"`
 	Backends      []NLBBackend   `json:"backends"`
+	// Registered holds every registered target with an address, of any health,
+	// draining ones included until the drain ends. It is sorted.
+	Registered []NLBBackend `json:"registered,omitempty"`
 }
 
 // NLBStickiness holds the effective stickiness attributes of the target group.

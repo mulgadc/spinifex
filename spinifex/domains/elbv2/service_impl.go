@@ -157,6 +157,11 @@ type ELBv2ServiceImpl struct {
 	nlbRealization string
 	// nlbVIPs reserves the private address of a mapping; nil uses VPCService.
 	nlbVIPs nlbVIPAllocator
+	// igws, eips and publicPool serve internet-facing OVN network load
+	// balancers; without all three those stay on the system VM realization.
+	igws       IGWAttachment
+	eips       EIPHolder
+	publicPool PublicPool
 }
 
 // WaitLaunches blocks until every in-flight asynchronous LB-VM launch started by
@@ -1502,14 +1507,27 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		}
 	}
 
-	// Calls that wait for the data path (EKS) and internet-facing NLBs, which
-	// the OVN realization cannot serve yet, stay on the system VM realization.
-	ovn := s.nlbRealization == RealizationOVN && lbType == LoadBalancerTypeNetwork && scheme == SchemeInternal &&
+	// Calls that wait for the data path (EKS) stay on the system VM
+	// realization, and so do internet-facing NLBs where the OVN realization
+	// cannot give every subnet a public address.
+	allocations := requestedAllocations(input.SubnetMappings)
+	ovn := s.nlbRealization == RealizationOVN && lbType == LoadBalancerTypeNetwork &&
+		(scheme == SchemeInternal || s.ovnServesPublic(subnets, allocations, accountID)) &&
 		!syncLaunch && len(crossAccountENIs) == 0
+	if ovn && scheme == SchemeInternal && len(allocations) > 0 {
+		return nil, awserrors.Errorf(awserrors.ErrorELBv2InvalidConfigurationRequest,
+			"An internal load balancer cannot have an Elastic IP address")
+	}
 
 	want := &LoadBalancerRecord{Type: lbType, Scheme: scheme, Subnets: subnets, SecurityGroups: securityGroups, Tags: tags}
 	if ovn {
 		want.RequestedAddresses = requestedMappingAddresses(input.SubnetMappings)
+		for id, alloc := range allocations {
+			if want.PublicAddresses == nil {
+				want.PublicAddresses = map[string]PublicAddress{}
+			}
+			want.PublicAddresses[id] = PublicAddress{AllocationID: alloc}
+		}
 	}
 	if out, err := s.repeatCreateLoadBalancer(ctx, want, name, accountID); out != nil || err != nil {
 		return out, err
@@ -1519,6 +1537,11 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		var err error
 		if ovnPlan, err = s.planOVNCreate(ctx, subnets, securityGroups, want.RequestedAddresses, accountID); err != nil {
 			return nil, err
+		}
+		if scheme == SchemeInternetFacing {
+			if err := s.planOVNPublic(ctx, &ovnPlan, allocations, accountID); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1573,6 +1596,7 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 			Subnets:            subnets,
 			AvailZones:         ovnPlan.zones,
 			RequestedAddresses: want.RequestedAddresses,
+			PublicAddresses:    ovnPlan.public,
 			IPAddressType:      IPAddressTypeIPv4,
 			NodeID:             s.nodeID,
 			Tags:               tags,
@@ -1771,7 +1795,8 @@ func (s *ELBv2ServiceImpl) repeatCreateLoadBalancer(ctx context.Context, want *L
 	}
 	if existing.Type == want.Type && existing.Scheme == want.Scheme &&
 		sameStringSet(existing.Subnets, want.Subnets) && sameStringSet(existing.SecurityGroups, want.SecurityGroups) &&
-		maps.Equal(existing.Tags, want.Tags) && maps.Equal(existing.RequestedAddresses, want.RequestedAddresses) {
+		maps.Equal(existing.Tags, want.Tags) && maps.Equal(existing.RequestedAddresses, want.RequestedAddresses) &&
+		maps.Equal(allocationIDs(existing.PublicAddresses), allocationIDs(want.PublicAddresses)) {
 		return &elbv2.CreateLoadBalancerOutput{
 			LoadBalancers: []*elbv2.LoadBalancer{s.lbRecordToSDK(ctx, existing)},
 		}, nil
@@ -1906,9 +1931,10 @@ func (s *ELBv2ServiceImpl) DesiredDNSChanges() (changes []dns.Change, ok bool) {
 }
 
 // ovnDNSChanges returns the record of an OVN-realized load balancer. The name
-// resolves only while the load balancer is active and then to the private VIP
-// of each mapping. ok is false when the stored intent cannot be read, so the
-// caller does not prune on a partial view.
+// resolves only while the load balancer is active, to the public VIP of each
+// mapping when internet-facing and to the private VIP when internal. ok is
+// false when the stored intent cannot be read, so the caller does not prune on
+// a partial view.
 func (s *ELBv2ServiceImpl) ovnDNSChanges(lb *LoadBalancerRecord) (changes []dns.Change, ok bool) {
 	if lb.State != StateActive || lb.DNSName == "" {
 		return nil, true
@@ -1921,10 +1947,15 @@ func (s *ELBv2ServiceImpl) ovnDNSChanges(lb *LoadBalancerRecord) (changes []dns.
 	if err != nil {
 		return nil, false
 	}
+	public := lb.Scheme == SchemeInternetFacing
 	var vips []string
 	for _, m := range intent.Mappings {
-		if m.PrivateVIP != "" {
-			vips = append(vips, m.PrivateVIP)
+		vip := m.PrivateVIP
+		if public {
+			vip = m.PublicVIP
+		}
+		if vip != "" {
+			vips = append(vips, vip)
 		}
 	}
 	if len(vips) == 0 || s.dnsBaseDomain == "" {
@@ -3937,7 +3968,7 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 		}
 	}
 
-	vipBySubnet := s.ovnVIPsBySubnet(ctx, r)
+	ovnBySubnet := s.ovnVIPsBySubnet(ctx, r)
 	for _, az := range r.AvailZones {
 		sdkAZ := &elbv2.AvailabilityZone{
 			ZoneName: aws.String(az.ZoneName),
@@ -3948,10 +3979,8 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 				PrivateIPv4Address: aws.String(privateIP),
 			})
 		}
-		if vip := vipBySubnet[az.SubnetId]; vip != "" {
-			sdkAZ.LoadBalancerAddresses = append(sdkAZ.LoadBalancerAddresses, &elbv2.LoadBalancerAddress{
-				PrivateIPv4Address: aws.String(vip),
-			})
+		if addr := ovnAddress(ovnBySubnet[az.SubnetId], r.PublicAddresses[az.SubnetId]); addr != nil {
+			sdkAZ.LoadBalancerAddresses = append(sdkAZ.LoadBalancerAddresses, addr)
 		}
 		if az.PublicIP != "" {
 			sdkAZ.LoadBalancerAddresses = append(sdkAZ.LoadBalancerAddresses, &elbv2.LoadBalancerAddress{
@@ -3964,10 +3993,10 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 	return lb
 }
 
-// ovnVIPsBySubnet returns the private address of each mapping of an OVN load
-// balancer, from its stored intent. It is empty for any other load balancer and
-// while no intent or address exists.
-func (s *ELBv2ServiceImpl) ovnVIPsBySubnet(ctx context.Context, r *LoadBalancerRecord) map[string]string {
+// ovnVIPsBySubnet returns each mapping of an OVN load balancer, with its
+// addresses, from its stored intent. It is empty for any other load balancer
+// and while no intent exists.
+func (s *ELBv2ServiceImpl) ovnVIPsBySubnet(ctx context.Context, r *LoadBalancerRecord) map[string]networkv1.NLBMapping {
 	if r.Realization != RealizationOVN || r.Type != LoadBalancerTypeNetwork || s.store == nil || s.store.intentKV == nil {
 		return nil
 	}
@@ -3983,13 +4012,33 @@ func (s *ELBv2ServiceImpl) ovnVIPsBySubnet(ctx context.Context, r *LoadBalancerR
 		slog.DebugContext(ctx, "lbRecordToSDK: stored NLB intent unreadable; addresses omitted", "lbArn", r.LoadBalancerArn, "err", err)
 		return nil
 	}
-	out := make(map[string]string, len(intent.Mappings))
+	out := make(map[string]networkv1.NLBMapping, len(intent.Mappings))
 	for _, m := range intent.Mappings {
-		if m.PrivateVIP != "" {
-			out[m.SubnetID] = m.PrivateVIP
-		}
+		out[m.SubnetID] = m
 	}
 	return out
+}
+
+// ovnAddress is the one address entry of an OVN mapping, or nil when it has no
+// address yet. An Elastic IP shows from the record before the first intent.
+func ovnAddress(m networkv1.NLBMapping, pub PublicAddress) *elbv2.LoadBalancerAddress {
+	addr := &elbv2.LoadBalancerAddress{}
+	if m.PrivateVIP != "" {
+		addr.PrivateIPv4Address = aws.String(m.PrivateVIP)
+	}
+	switch {
+	case m.PublicVIP != "":
+		addr.IpAddress = aws.String(m.PublicVIP)
+	case pub.PublicIP != "":
+		addr.IpAddress = aws.String(pub.PublicIP)
+	}
+	if pub.AllocationID != "" {
+		addr.AllocationId = aws.String(pub.AllocationID)
+	}
+	if addr.PrivateIPv4Address == nil && addr.IpAddress == nil && addr.AllocationId == nil {
+		return nil
+	}
+	return addr
 }
 
 // targetGroupLoadBalancers maps each target group ARN to the live load

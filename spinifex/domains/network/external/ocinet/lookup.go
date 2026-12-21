@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 )
 
@@ -74,14 +75,19 @@ func (l *Lookup) DatapathIP(ctx context.Context, externalIP string) (string, err
 //
 // Written from the reconcile pass rather than from CreateNatGateway because the
 // answer is the gateway chassis, which reconcile is what decides. Idempotent:
-// an unchanged VPC is not a write, so the steady state costs one read.
-func (l *Lookup) BindGateway(ctx context.Context, externalIP, vpcID string) error {
+// an unchanged VPC is not a write, so the steady state costs one read. A
+// non-empty owner must be the allocation ID of the binding; otherwise the bind
+// writes nothing and fails with external.ErrOwnerChanged.
+func (l *Lookup) BindGateway(ctx context.Context, externalIP, vpcID, owner string) error {
 	if l == nil || externalIP == "" {
 		return nil
 	}
 	for _, pool := range l.pools {
 		err := l.store.Mutate(ctx, pool, func(rec *Record) (bool, error) {
 			b, ok := rec.Bindings[externalIP]
+			if ok && owner != "" && b.AllocationID != owner {
+				return false, fmt.Errorf("%s %s: %w", externalIP, b.AllocationID, external.ErrOwnerChanged)
+			}
 			if !ok || b.GatewayVPCID == vpcID {
 				return false, nil
 			}

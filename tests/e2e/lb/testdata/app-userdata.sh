@@ -50,8 +50,13 @@ class Handler(socketserver.StreamRequestHandler):
                 pass
         except OSError:
             pass
-socketserver.ThreadingTCPServer.allow_reuse_address = True
-socketserver.ThreadingTCPServer(("0.0.0.0", 9000), Handler).serve_forever()
+# SO_REUSEPORT lets a probe open a connection from port 9000 while it listens.
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    def server_bind(self):
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        super().server_bind()
+Server(("0.0.0.0", 9000), Handler).serve_forever()
 PYEOF
 nohup python3 /tmp/tcp_echo.py > /dev/null 2>&1 &
 

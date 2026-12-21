@@ -130,6 +130,8 @@ func TestPostgresKBWriteScript_DeletesOnlyInsideReplaceAndKeepOnBothKeys(t *test
 	lock := strings.Index(script, "pg_advisory_xact_lock")
 	require.Positive(t, lock, "two keep checks of one object must run one after the other")
 	assert.Less(t, strings.Index(script, "BEGIN;"), lock)
+	assert.Less(t, lock, strings.Index(script, `\if :kp`), "the replace path takes the lock too")
+	assert.Less(t, lock, strings.Index(script, `\if :rep`))
 	assert.Less(t, lock, strings.Index(script, `\if :complete`))
 	assert.Less(t, lock, strings.Index(script, "AS complete"))
 	assert.NotContains(t, script, "FOR UPDATE", "the grants in the guide carry no UPDATE")

@@ -131,3 +131,44 @@ func TestClearHolder_OnlyTheHolderClears(t *testing.T) {
 	assert.Equal(t, "allocated", rec.State)
 	require.NoError(t, svc.ReleaseLoadBalancerHold(t.Context(), testAccountID, "eipalloc-missing", "arn:lb/one"), "a missing allocation has nothing to clear")
 }
+
+// claimAfterGet runs claim once, right after the first read of the address
+// returns, so the caller acts on a revision that is already stale.
+type claimAfterGet struct {
+	jetstream.KeyValue
+	claim func()
+}
+
+func (k *claimAfterGet) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	e, err := k.KeyValue.Get(ctx, key)
+	if c := k.claim; c != nil {
+		k.claim = nil
+		c()
+	}
+	return e, err
+}
+
+// Verifies: ADR-0020:S8
+// A release that read the address before an NLB claimed it frees nothing: the
+// claim, the allocation and the pool entry all stay.
+func TestADR0020S8_ReleaseRacingAnNLBClaimFreesNothing(t *testing.T) {
+	t.Parallel()
+	svc, ipam, _ := setupTestEIP(t)
+	allocID := allocateForClaim(t, svc)
+	ip := readClaimRecord(t, svc, allocID).PublicIp
+
+	kv := &claimAfterGet{KeyValue: svc.eipKV}
+	kv.claim = func() {
+		_, err := svc.ClaimForLoadBalancer(t.Context(), testAccountID, allocID, "arn:lb/one", "vpc-a")
+		require.NoError(t, err)
+	}
+	svc.eipKV = kv
+
+	_, err := svc.ReleaseAddress(t.Context(), &ec2.ReleaseAddressInput{AllocationId: aws.String(allocID)}, testAccountID)
+	require.Error(t, err, "a release that raced the claim must fail")
+	assert.Equal(t, "arn:lb/one", readClaimRecord(t, svc, allocID).LoadBalancerArn)
+	pool, err := ipam.GetPoolRecord("test-pool")
+	require.NoError(t, err)
+	_, held := pool.Allocated[ip]
+	assert.True(t, held, "the pool entry of a held address must stay allocated")
+}

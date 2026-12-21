@@ -13,6 +13,7 @@ import (
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -20,6 +21,14 @@ import (
 // newMigrationRoleSessions is the daemon's adapter on a real IAM and STS, with
 // an active account and a role in it. trusted names the service the role trusts.
 func newMigrationRoleSessions(t *testing.T, trusted string) (migrationRoleSessions, *stsdomain.STSServiceImpl, string, run.RoleBinding) {
+	t.Helper()
+	roles, sts, acct, role, _ := newMigrationRoleSessionsJS(t, trusted)
+	return roles, sts, acct, role
+}
+
+// newMigrationRoleSessionsJS is newMigrationRoleSessions that also returns
+// the JetStream of the STS buckets.
+func newMigrationRoleSessionsJS(t *testing.T, trusted string) (migrationRoleSessions, *stsdomain.STSServiceImpl, string, run.RoleBinding, jetstream.JetStream) {
 	t.Helper()
 	_, nc, js := testutil.StartTestJetStream(t)
 	masterKey, err := iamdomain.GenerateMasterKey()
@@ -35,7 +44,7 @@ func newMigrationRoleSessions(t *testing.T, trusted string) (migrationRoleSessio
 			trusted + `"},"Action":"sts:AssumeRole"}]}`)})
 	require.NoError(t, err)
 	role := run.RoleBinding{RoleARN: aws.StringValue(out.Role.Arn), RoleID: aws.StringValue(out.Role.RoleId), SessionName: "spinifex-mig-a"}
-	return migrationRoleSessions{sts: sts}, sts, acct.AccountID, role
+	return migrationRoleSessions{sts: sts}, sts, acct.AccountID, role, js
 }
 
 func held(context.Context) error { return nil }
@@ -102,4 +111,29 @@ func TestMigrationRoleSessionsRevokeByKey(t *testing.T) {
 	kept, err := sts.LookupSessionCredential(aws.StringValue(second.AccessKeyId))
 	require.NoError(t, err)
 	assert.NotNil(t, kept)
+}
+
+// A failed revoke by label names the operation and the count of failed
+// records, but no session access key, so the copy can log it.
+func TestMigrationRoleSessionsRevokeFailureNamesNoKey(t *testing.T) {
+	roles, sts, acct, role, js := newMigrationRoleSessionsJS(t, migrationv1.ServicePrincipal)
+	_, err := roles.IssueRoleSession(t.Context(), acct, role, "mig-a", 1, held)
+	require.NoError(t, err)
+	kv, err := js.KeyValue(t.Context(), stsdomain.KVBucketSessionCredentials)
+	require.NoError(t, err)
+	bad := []string{"corrupt-session-1", "corrupt-session-2"}
+	for _, k := range bad {
+		_, err = kv.Put(t.Context(), k, []byte("not json"))
+		require.NoError(t, err)
+	}
+	_, raw := sts.RevokeMigrationSessions(t.Context(), acct, "mig-a", 1)
+	require.ErrorContains(t, raw, bad[0], "the STS error names the key")
+
+	err = roles.RevokeRoleSessions(t.Context(), acct, "mig-a", 1)
+	require.ErrorIs(t, err, stsdomain.ErrMigrationRevokeFailed)
+	assert.Contains(t, err.Error(), "revoke the role sessions of claim epoch 1: 2 failure(s)")
+	for _, k := range bad {
+		assert.NotContains(t, err.Error(), k)
+	}
+	assert.NotContains(t, err.Error(), "ASIA")
 }

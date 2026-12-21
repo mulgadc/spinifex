@@ -242,9 +242,19 @@ func (r migrationRoleSessions) IssueRoleSession(ctx context.Context, accountID s
 	return c, nil
 }
 
+// RevokeRoleSessions returns a failure with only the operation and the
+// count of failed records: the STS errors name session access keys.
 func (r migrationRoleSessions) RevokeRoleSessions(ctx context.Context, accountID, jobID string, epoch int64) error {
 	_, err := r.sts.RevokeMigrationSessions(ctx, accountID, jobID, epoch)
-	return err
+	if err == nil {
+		return nil
+	}
+	failed := 1
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		failed = len(joined.Unwrap())
+	}
+	return fmt.Errorf("%w: revoke the role sessions of claim epoch %d: %d failure(s)", stsdomain.ErrMigrationRevokeFailed, epoch, failed)
 }
 
 // RevokeRoleSessionKeys deletes exactly the sessions of the given keys and

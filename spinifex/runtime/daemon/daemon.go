@@ -2525,6 +2525,11 @@ func (d *Daemon) startCluster() error {
 		d.vpcService.SetSubnetDependencyCheck("load-balancer", d.elbv2Service.SubnetBlocksDeletion)
 		d.vpcService.SetSecurityGroupDependencyCheck("load-balancer", d.elbv2Service.SecurityGroupBlocksDeletion)
 	}
+	// An internet-facing OVN network load balancer needs the gateway index, the
+	// Elastic IP hold and the external pool; without them it stays on a VM.
+	if eipSvc, ok := d.eipService.(*ec2eip.EIPServiceImpl); ok && d.igwService != nil && d.externalIPAM != nil {
+		d.elbv2Service.SetPublicAddressSources(d.igwService, eipSvc, d.externalIPAM)
+	}
 	d.elbv2Service.SetEndpointServiceLookup(d.endpointSvcService.ServiceExists)
 	d.endpointSvcService.SetGatewayLoadBalancers(d.elbv2Service)
 	d.elbv2Service.SetGatewayEndpoints(gatewayEndpoints{d.vpcEndpointService})

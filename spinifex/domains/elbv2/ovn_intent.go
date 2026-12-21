@@ -452,6 +452,9 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	if err := r.reserveVIPs(ctx, &intent, subnets, lb.RequestedAddresses); err != nil {
 		return err
 	}
+	if err := r.reservePublicVIPs(ctx, lb, &intent); err != nil {
+		return err
+	}
 	if err := r.reserveHealthSources(ctx, &intent, subnets); err != nil {
 		return err
 	}

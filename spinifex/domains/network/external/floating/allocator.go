@@ -86,6 +86,7 @@ var (
 	_ external.Allocator      = (*PoolAllocator)(nil)
 	_ external.OwnerTracker   = (*PoolAllocator)(nil)
 	_ external.AddressClaimer = (*PoolAllocator)(nil)
+	_ external.OwnerLookup    = (*PoolAllocator)(nil)
 )
 
 // holderLabel names a provider-reported holder for a log or a stall reason. For a fixed set
@@ -139,7 +140,7 @@ func (a *PoolAllocator) Allocate(ctx context.Context, req external.AllocateReque
 	}
 
 	if fs, ok := a.provider.(FixedSet); ok {
-		return a.allocateFixed(ctx, fs, req)
+		return a.allocateFixed(ctx, fs, req, false)
 	}
 
 	addr, err := a.provider.Create(ctx, a.label(req))
@@ -177,7 +178,7 @@ func (a *PoolAllocator) Allocate(ctx context.Context, req external.AllocateReque
 // allocateFixed hands out a member of the provider's set that has no binding.
 // The member is chosen inside the record update, which reruns on a conflict,
 // so the choice is made against the record that is actually written.
-func (a *PoolAllocator) allocateFixed(ctx context.Context, fs FixedSet, req external.AllocateRequest) (netip.Addr, error) {
+func (a *PoolAllocator) allocateFixed(ctx context.Context, fs FixedSet, req external.AllocateRequest, owned bool) (netip.Addr, error) {
 	members, err := fs.Members(ctx)
 	if err != nil {
 		return netip.Addr{}, capacityErr(req.Purpose, fmt.Errorf("floating: list pool members: %w", err), err)
@@ -189,8 +190,15 @@ func (a *PoolAllocator) allocateFixed(ctx context.Context, fs FixedSet, req exte
 		return netip.Addr{}, err
 	}
 	var picked Address
+	var reused bool
 	err = a.store.Mutate(ctx, a.cfg.Pool.Name, func(rec *Record) (bool, error) {
-		picked = Address{}
+		picked, reused = Address{}, false
+		if owned {
+			if ip, b, ok := ownedBinding(rec, req.Purpose, req.AllocationID); ok {
+				picked, reused = Address{ID: b.AddrID, IP: ip}, true
+				return false, nil
+			}
+		}
 		for _, m := range members {
 			if !m.IP.IsValid() || m.Failed {
 				continue
@@ -215,10 +223,61 @@ func (a *PoolAllocator) allocateFixed(ctx context.Context, fs FixedSet, req exte
 	if err != nil {
 		return netip.Addr{}, capacityErr(req.Purpose, fmt.Errorf("floating: allocate from pool: %w", err), err)
 	}
+	if reused {
+		return picked.IP, nil
+	}
 	slog.InfoContext(ctx, "floating allocated external IP",
 		"pool", a.cfg.Pool.Name, "public_ip", picked.IP.String(), "addr_id", picked.ID,
 		"purpose", req.Purpose, "eni_id", req.ENIID)
 	return picked.IP, nil
+}
+
+// OwnsByToken implements external.OwnerLookup. Only a fixed set qualifies: a
+// pool that creates addresses would buy one before it could check the token.
+func (a *PoolAllocator) OwnsByToken() bool { return a.fixed }
+
+// AllocateOwned implements external.OwnerLookup.
+func (a *PoolAllocator) AllocateOwned(ctx context.Context, req external.AllocateRequest) (netip.Addr, error) {
+	if req.PoolName != "" && req.PoolName != a.cfg.Pool.Name {
+		return netip.Addr{}, fmt.Errorf("floating: pool mismatch (got %q, bound to %q)", req.PoolName, a.cfg.Pool.Name)
+	}
+	if req.Purpose == "" || req.AllocationID == "" {
+		return netip.Addr{}, errors.New("floating: an owned allocation needs a purpose and a token")
+	}
+	fs, ok := a.provider.(FixedSet)
+	if !ok {
+		return netip.Addr{}, fmt.Errorf("floating: pool %s cannot own addresses by token", a.cfg.Pool.Name)
+	}
+	return a.allocateFixed(ctx, fs, req, true)
+}
+
+// LookupOwned implements external.OwnerLookup.
+func (a *PoolAllocator) LookupOwned(ctx context.Context, poolName, purpose, token string) (netip.Addr, bool, error) {
+	if poolName != "" && poolName != a.cfg.Pool.Name {
+		return netip.Addr{}, false, fmt.Errorf("floating: pool mismatch (got %q, bound to %q)", poolName, a.cfg.Pool.Name)
+	}
+	rec, err := a.store.Get(ctx, a.cfg.Pool.Name)
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return netip.Addr{}, false, nil
+	}
+	if err != nil {
+		return netip.Addr{}, false, err
+	}
+	ip, _, ok := ownedBinding(&rec, purpose, token)
+	return ip, ok, nil
+}
+
+// ownedBinding returns the address whose binding carries purpose and token.
+func ownedBinding(rec *Record, purpose, token string) (netip.Addr, Binding, bool) {
+	for key, b := range rec.Bindings {
+		if b.Purpose != purpose || b.AllocationID != token {
+			continue
+		}
+		if ip, err := netip.ParseAddr(key); err == nil {
+			return ip, b, true
+		}
+	}
+	return netip.Addr{}, Binding{}, false
 }
 
 // Release drops the binding and deletes the address. ownerENIID scopes the

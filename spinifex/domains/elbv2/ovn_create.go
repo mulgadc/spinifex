@@ -77,6 +77,8 @@ type ovnCreatePlan struct {
 	vpcID string
 	zones []AvailZoneInfo
 	cidrs map[string]string
+	// public is the public address source of each subnet; nil when internal.
+	public map[string]PublicAddress
 }
 
 // planOVNCreate checks the request of an OVN network load balancer against its
@@ -147,6 +149,13 @@ func (s *ELBv2ServiceImpl) checkOVNSecurityGroups(ctx context.Context, vpcID str
 // first address does, so a failed create leaves a mark that cleanup acts on and
 // never an address that nothing names.
 func (s *ELBv2ServiceImpl) createOVNLoadBalancer(ctx context.Context, record *LoadBalancerRecord, plan ovnCreatePlan) (*elbv2.CreateLoadBalancerOutput, error) {
+	// An Elastic IP is held before the record names it, so an address in use
+	// is refused at once and two holders never share it.
+	if err := s.claimPublicAllocations(ctx, &plan, record.LoadBalancerArn, record.AccountID); err != nil {
+		s.releaseLBNameClaim(ctx, record.Name, record.AccountID, record.LoadBalancerID)
+		return nil, err
+	}
+	record.PublicAddresses = plan.public
 	// The subnets and groups are marked in use before the record names them.
 	err := s.store.PutDependencyKeys(ctx, record.LoadBalancerID, dependencySubnet, record.Subnets)
 	if err == nil {
@@ -154,12 +163,16 @@ func (s *ELBv2ServiceImpl) createOVNLoadBalancer(ctx context.Context, record *Lo
 	}
 	if err != nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: failed to mark subnets and security groups in use", "lbId", record.LoadBalancerID, "err", err)
-		s.releaseLBNameClaim(ctx, record.Name, record.AccountID, record.LoadBalancerID)
+		s.unwindOVNCreate(ctx, record)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	if err := s.store.PutLoadBalancer(ctx, record); err != nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: failed to persist record", "lbId", record.LoadBalancerID, "err", err)
-		s.releaseLBNameClaim(ctx, record.Name, record.AccountID, record.LoadBalancerID)
+		if stored, getErr := s.store.GetLoadBalancer(ctx, record.LoadBalancerID); getErr == nil && stored == nil {
+			s.unwindOVNCreate(ctx, record)
+		} else {
+			s.releaseLBNameClaim(ctx, record.Name, record.AccountID, record.LoadBalancerID)
+		}
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	vips := s.vipSource()
@@ -175,11 +188,34 @@ func (s *ELBv2ServiceImpl) createOVNLoadBalancer(ctx context.Context, record *Lo
 			return nil, s.abandonOVNCreate(ctx, record, subnetID, record.RequestedAddresses[subnetID], err)
 		}
 	}
+	for _, subnetID := range record.Subnets {
+		addr := record.PublicAddresses[subnetID]
+		if addr.Pool == "" {
+			continue
+		}
+		token := nlbPublicToken(record.LoadBalancerID, subnetID)
+		if _, err := s.publicPool.AllocateOwnedIP(ctx, addr.Pool, ec2vpc.PurposeNLBPublic, token); err != nil {
+			return nil, s.abandonOVNCreate(ctx, record, subnetID, "", err)
+		}
+	}
 	slog.InfoContext(ctx, "CreateLoadBalancer accepted", "name", record.Name, "lbArn", record.LoadBalancerArn,
 		"realization", record.Realization, "state", record.State, "accountID", record.AccountID)
 	return &elbv2.CreateLoadBalancerOutput{
 		LoadBalancers: []*elbv2.LoadBalancer{s.lbRecordToSDK(ctx, record)},
 	}, nil
+}
+
+// unwindOVNCreate gives back the name and the Elastic IP holds of a create
+// whose record was never stored.
+func (s *ELBv2ServiceImpl) unwindOVNCreate(ctx context.Context, record *LoadBalancerRecord) {
+	var held []string
+	for _, id := range record.Subnets {
+		if alloc := record.PublicAddresses[id].AllocationID; alloc != "" {
+			held = append(held, alloc)
+		}
+	}
+	s.releasePublicAllocations(ctx, record.AccountID, record.LoadBalancerArn, held)
+	s.releaseLBNameClaim(ctx, record.Name, record.AccountID, record.LoadBalancerID)
 }
 
 // abandonOVNCreate ends a create whose address reservation failed. The record
@@ -216,6 +252,9 @@ func reserveVIPError(err error, subnetID, requested string) error {
 	case errors.Is(err, ec2vpc.ErrSubnetExhausted):
 		return awserrors.Errorf(awserrors.ErrorInvalidSubnet,
 			"The subnet %s is out of available addresses", subnetID)
+	case awserrors.ValidErrorCodeFromError(err) == awserrors.ErrorInsufficientAddressCapacity:
+		return awserrors.Errorf(awserrors.ErrorInvalidSubnet,
+			"The public address pool of subnet %s is out of available addresses", subnetID)
 	}
 	return errors.New(awserrors.ErrorServerInternal)
 }

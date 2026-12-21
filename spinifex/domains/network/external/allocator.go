@@ -43,3 +43,16 @@ type Allocator interface {
 	// unconditionally.
 	Release(ctx context.Context, poolName string, ip netip.Addr, ownerENIID string) error
 }
+
+// OwnerLookup is an Allocator that finds an address by the owner token in
+// AllocationID, so a service that has no interface can own an address and
+// take it again after a retry without a second allocation.
+type OwnerLookup interface {
+	// OwnsByToken reports whether this pool supports the two methods below.
+	OwnsByToken() bool
+	// AllocateOwned returns the address that already carries req.Purpose and
+	// req.AllocationID, or takes a free one for them in the same update.
+	AllocateOwned(ctx context.Context, req AllocateRequest) (netip.Addr, error)
+	// LookupOwned returns the address that carries purpose and token, if any.
+	LookupOwned(ctx context.Context, poolName, purpose, token string) (netip.Addr, bool, error)
+}

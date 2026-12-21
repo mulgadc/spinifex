@@ -144,8 +144,8 @@ func TestCreateLoadBalancer_EKSCreateStaysOnTheVMPathWithTheSettingOn(t *testing
 	assert.Len(t, e.launcher.launchCalls, 2)
 }
 
-// The OVN realization serves only internal NLBs so far. An internet-facing one,
-// named or by the default scheme, stays on the VM path with the setting on.
+// Without the public address sources wired, an internet-facing NLB, named or
+// by the default scheme, stays on the VM path with the setting on.
 func TestCreateLoadBalancer_InternetFacingNLBStaysOnTheVMPath(t *testing.T) {
 	t.Parallel()
 	e := newOVNCreateEnv(t)

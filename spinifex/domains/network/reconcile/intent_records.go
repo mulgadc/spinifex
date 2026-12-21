@@ -87,9 +87,9 @@ func usableIGW(r *ec2igw.IGWRecord) error {
 	return nil
 }
 
-// usableEIP checks an associated address that is not a NAT gateway's; a NAT
-// gateway's snat comes from its own record. An empty MAC is the older
-// centralised form and stays valid.
+// usableEIP checks an associated address that no NAT gateway or load balancer
+// holds; such a service's rows come from its own record. An empty MAC is the
+// older centralised form and stays valid.
 func usableEIP(r *ec2eip.EIPRecord) error {
 	if r.AllocationId == "" || r.State == "" {
 		return errors.New("no allocation ID or state")
@@ -97,7 +97,7 @@ func usableEIP(r *ec2eip.EIPRecord) error {
 	if !strings.EqualFold(r.State, "allocated") && !strings.EqualFold(r.State, "associated") {
 		return errors.New("unknown state")
 	}
-	if !strings.EqualFold(r.State, "associated") || r.NatGatewayId != "" {
+	if !strings.EqualFold(r.State, "associated") || r.HeldByService() {
 		return nil
 	}
 	switch {

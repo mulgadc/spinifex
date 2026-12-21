@@ -74,6 +74,7 @@ type GatePublisher interface {
 type IGWServiceImpl struct {
 	config        *config.Config
 	igwKV         jetstream.KeyValue
+	vpcIdxKV      jetstream.KeyValue
 	vpcKV         jetstream.KeyValue
 	eipKV         jetstream.KeyValue
 	natsConn      *nats.Conn
@@ -101,6 +102,14 @@ func NewIGWServiceImplWithNATS(ctx context.Context, cfg *config.Config, natsConn
 		return nil, fmt.Errorf("migrate %s: %w", KVBucketIGW, err)
 	}
 
+	vpcIdxKV, err := kvstore.GetOrCreateBucket(ctx, js, KVBucketIGWByVPC, 1)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create KV bucket %s: %w", KVBucketIGWByVPC, err)
+	}
+	if err := backfillVPCIndex(ctx, igwKV, vpcIdxKV); err != nil {
+		return nil, fmt.Errorf("backfill %s: %w", KVBucketIGWByVPC, err)
+	}
+
 	// Get or create VPC KV bucket for cross-resource ownership validation
 	vpcKV, err := kvstore.GetOrCreateBucket(ctx, js, ec2vpc.KVBucketVPCs, 10)
 	if err != nil {
@@ -118,6 +127,7 @@ func NewIGWServiceImplWithNATS(ctx context.Context, cfg *config.Config, natsConn
 	return &IGWServiceImpl{
 		config:   cfg,
 		igwKV:    igwKV,
+		vpcIdxKV: vpcIdxKV,
 		vpcKV:    vpcKV,
 		eipKV:    eipKV,
 		natsConn: natsConn,
@@ -375,6 +385,10 @@ func (s *IGWServiceImpl) AttachInternetGateway(ctx context.Context, input *ec2.A
 	if err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
+	if err := s.indexAttach(ctx, accountID, vpcID, igwID); err != nil {
+		slog.ErrorContext(ctx, "AttachInternetGateway: failed to index gateway", "internetGatewayId", igwID, "err", err)
+		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
 	if _, err := s.igwKV.Put(ctx, key, data); err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
@@ -441,6 +455,7 @@ func (s *IGWServiceImpl) DetachInternetGateway(ctx context.Context, input *ec2.D
 	if _, err := s.igwKV.Put(ctx, key, data); err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
+	s.indexDetach(ctx, accountID, vpcID, igwID)
 
 	// Publish event for vpcd to clean up OVN external switch + gateway + NAT
 	projection.New(s.natsConn).DetachInternetGateway(networkv1.InternetGatewayEvent{
@@ -526,6 +541,10 @@ func (s *IGWServiceImpl) CreateAttachedInternetGateway(ctx context.Context, acco
 		CreatedAt:         time.Now(),
 	})
 	if err != nil {
+		return false, errors.New(awserrors.ErrorServerInternal)
+	}
+	if err := s.indexAttach(ctx, accountID, vpcID, igwID); err != nil {
+		slog.ErrorContext(ctx, "CreateAttachedInternetGateway: failed to index gateway", "internetGatewayId", igwID, "err", err)
 		return false, errors.New(awserrors.ErrorServerInternal)
 	}
 	if _, err := s.igwKV.Create(ctx, key, data); err != nil {

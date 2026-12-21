@@ -213,6 +213,37 @@ func TestLoadIntentFromKV_EIPStateFilter(t *testing.T) {
 	}
 }
 
+// A load balancer's address has no interface or private IP. It is neither an
+// address row nor a broken record: a broken record would make intent
+// incomplete and stop every removal.
+func TestLoadIntentFromKV_LoadBalancerHeldEIPIsNotAnAddressRow(t *testing.T) {
+	t.Parallel()
+	js := startKV(t)
+
+	testutil.SeedKV(t, js, ec2vpc.KVBucketVPCs, map[string][]byte{
+		"acct.vpc-local": mustJSON(t, ec2vpc.VPCRecord{
+			VpcId: "vpc-local", CidrBlock: "10.0.0.0/16", AZ: "us-east-1a",
+		}),
+	})
+	testutil.SeedKV(t, js, ec2eip.KVBucketEIPs, map[string][]byte{
+		"acct.eipalloc-lb": mustJSON(t, ec2eip.EIPRecord{
+			AllocationId: "eipalloc-lb", PublicIp: "203.0.113.12", AssociationId: "eipassoc-lb",
+			VpcId: "vpc-local", State: "associated", LoadBalancerArn: "arn:aws:elasticloadbalancing:lb/net/a/1",
+		}),
+	})
+
+	intent, err := LoadIntentFromKV(context.Background(), js, "us-east-1a")
+	if err != nil {
+		t.Fatalf("LoadIntentFromKV: %v", err)
+	}
+	if intent.TopologyIncomplete != nil {
+		t.Errorf("TopologyIncomplete = %v, want nil: a load balancer's address is not a broken record", intent.TopologyIncomplete)
+	}
+	if len(intent.EIPs) != 0 {
+		t.Errorf("got %d address rows, want 0: the load balancer record owns its address", len(intent.EIPs))
+	}
+}
+
 func TestLoadIntentFromKV_IGWAttachedFilter(t *testing.T) {
 	t.Parallel()
 	js := startKV(t)

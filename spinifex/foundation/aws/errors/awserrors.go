@@ -596,6 +596,7 @@ var (
 	ErrorELBv2InvalidScheme                = "InvalidScheme"
 	ErrorELBv2SubnetNotFound               = "SubnetNotFound"
 	ErrorELBv2AvailabilityZoneNotSupported = "AvailabilityZoneNotSupported"
+	ErrorELBv2AllocationIdNotFound         = "AllocationIdNotFound"
 	ErrorELBv2InvalidConfigurationRequest  = "InvalidConfigurationRequest"
 	ErrorELBv2RuleNotFound                 = "RuleNotFound"
 	ErrorELBv2PriorityInUse                = "PriorityInUse"
@@ -1430,6 +1431,7 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorELBv2InvalidScheme:                {HTTPCode: 400, Message: "The specified scheme is not valid. Specify 'internet-facing' or 'internal'."},
 	ErrorELBv2SubnetNotFound:               {HTTPCode: 400, Message: "The specified subnet does not exist."},
 	ErrorELBv2AvailabilityZoneNotSupported: {HTTPCode: 400, Message: "The specified Availability Zone is not supported."},
+	ErrorELBv2AllocationIdNotFound:         {HTTPCode: 400, Message: "The specified allocation ID does not exist."},
 	ErrorELBv2InvalidConfigurationRequest:  {HTTPCode: 400, Message: "The requested configuration change is not valid."},
 	ErrorELBv2RuleNotFound:                 {HTTPCode: 400, Message: "One or more rules not found"},
 	ErrorELBv2PriorityInUse:                {HTTPCode: 400, Message: "The specified priority is in use."},

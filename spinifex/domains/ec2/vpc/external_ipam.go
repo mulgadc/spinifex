@@ -197,6 +197,77 @@ func (m *ExternalIPAM) getPoolRecord(ctx context.Context, poolName string) (*ext
 	return m.static.GetPoolRecord(ctx, poolName)
 }
 
+// OwnedPool returns the pool for region and az when its allocator can own an
+// address by token. ok is false when no pool matches or it cannot.
+func (m *ExternalIPAM) OwnedPool(region, az string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	pool := external.FindPool(m.pools, region, az)
+	if pool == nil {
+		return "", false
+	}
+	_, ok := m.ownerLookup(pool.Name)
+	return pool.Name, ok
+}
+
+// AllocateOwnedIP returns the address in poolName that carries purpose and
+// token, or takes a free one for them.
+func (m *ExternalIPAM) AllocateOwnedIP(ctx context.Context, poolName, purpose, token string) (string, error) {
+	lookup, ok := m.ownerLookup(poolName)
+	if !ok {
+		return "", fmt.Errorf("pool %q cannot own addresses by token", poolName)
+	}
+	addr, err := lookup.AllocateOwned(ctx, external.AllocateRequest{PoolName: poolName, Purpose: purpose, AllocationID: token})
+	if err != nil {
+		return "", err
+	}
+	return addr.String(), nil
+}
+
+// LookupOwnedIP returns the address in poolName that carries purpose and token.
+func (m *ExternalIPAM) LookupOwnedIP(ctx context.Context, poolName, purpose, token string) (string, bool, error) {
+	lookup, ok := m.ownerLookup(poolName)
+	if !ok {
+		return "", false, fmt.Errorf("pool %q cannot own addresses by token", poolName)
+	}
+	addr, found, err := lookup.LookupOwned(ctx, poolName, purpose, token)
+	if err != nil || !found {
+		return "", false, err
+	}
+	return addr.String(), true, nil
+}
+
+// ownerLookup returns the pool's allocator when it can own addresses by token.
+// A pool of another source with no installed allocator must not fall through
+// to the static allocator.
+func (m *ExternalIPAM) ownerLookup(poolName string) (external.OwnerLookup, bool) {
+	if m == nil {
+		return nil, false
+	}
+	alloc, installed := m.perPool[poolName]
+	if !installed {
+		if m.static == nil || !m.isStaticPool(poolName) {
+			return nil, false
+		}
+		alloc = m.static
+	}
+	lookup, ok := alloc.(external.OwnerLookup)
+	if !ok || !lookup.OwnsByToken() {
+		return nil, false
+	}
+	return lookup, true
+}
+
+func (m *ExternalIPAM) isStaticPool(poolName string) bool {
+	for _, p := range filterStatic(m.pools) {
+		if p.Name == poolName {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *ExternalIPAM) allocatorFor(poolName string) (external.Allocator, error) {
 	if a, ok := m.perPool[poolName]; ok {
 		return a, nil

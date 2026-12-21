@@ -703,7 +703,7 @@ func loadEIPs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 			skips.add(key)
 			continue
 		}
-		if strings.EqualFold(rec.State, "associated") && rec.NatGatewayId == "" && foreign(localVPCs, rec.VpcId) {
+		if strings.EqualFold(rec.State, "associated") && !rec.HeldByService() && foreign(localVPCs, rec.VpcId) {
 			continue
 		}
 		// An unusable record would read as unassociated; it makes intent
@@ -713,9 +713,9 @@ func loadEIPs(ctx context.Context, js jetstream.JetStream, localVPCs map[string]
 			skips.add(key)
 			continue
 		}
-		// A NAT gateway's address has no private IP; its snat comes from the
-		// NAT gateway record.
-		if !strings.EqualFold(rec.State, "associated") || rec.NatGatewayId != "" {
+		// A NAT gateway's or a load balancer's address has no private IP; its
+		// rows come from the record of the service that holds it.
+		if !strings.EqualFold(rec.State, "associated") || rec.HeldByService() {
 			continue
 		}
 		if _, ok := localVPCs[rec.VpcId]; !ok {

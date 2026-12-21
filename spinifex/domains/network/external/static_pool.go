@@ -96,7 +96,10 @@ type StaticPoolAllocator struct {
 	pools []ExternalPoolConfig
 }
 
-var _ Allocator = (*StaticPoolAllocator)(nil)
+var (
+	_ Allocator   = (*StaticPoolAllocator)(nil)
+	_ OwnerLookup = (*StaticPoolAllocator)(nil)
+)
 
 // NewStaticPoolAllocator creates the KV bucket (if missing), runs pending
 // migrations, and seeds each pool's record.
@@ -126,12 +129,65 @@ func (a *StaticPoolAllocator) Pools() []ExternalPoolConfig { return a.pools }
 
 // Allocate implements Allocator.
 func (a *StaticPoolAllocator) Allocate(ctx context.Context, req AllocateRequest) (netip.Addr, error) {
+	return a.allocate(ctx, req, false)
+}
+
+// OwnsByToken implements OwnerLookup.
+func (a *StaticPoolAllocator) OwnsByToken() bool { return true }
+
+// AllocateOwned implements OwnerLookup.
+func (a *StaticPoolAllocator) AllocateOwned(ctx context.Context, req AllocateRequest) (netip.Addr, error) {
+	if req.Purpose == "" || req.AllocationID == "" {
+		return netip.Addr{}, errors.New("external IPAM: an owned allocation needs a purpose and a token")
+	}
+	return a.allocate(ctx, req, true)
+}
+
+// LookupOwned implements OwnerLookup.
+func (a *StaticPoolAllocator) LookupOwned(ctx context.Context, poolName, purpose, token string) (netip.Addr, bool, error) {
+	record, err := a.GetPoolRecord(ctx, poolName)
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return netip.Addr{}, false, nil
+	}
+	if err != nil {
+		return netip.Addr{}, false, err
+	}
+	ip, ok := ownedEntry(record, purpose, token)
+	if !ok {
+		return netip.Addr{}, false, nil
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Addr{}, false, fmt.Errorf("parse owned ip %q: %w", ip, err)
+	}
+	return addr, true, nil
+}
+
+// ownedEntry returns the address whose entry carries purpose and token.
+func ownedEntry(record *PoolRecord, purpose, token string) (string, bool) {
+	for ip, alloc := range record.Allocated {
+		if alloc.Purpose == purpose && alloc.AllocationID == token {
+			return ip, true
+		}
+	}
+	return "", false
+}
+
+func (a *StaticPoolAllocator) allocate(ctx context.Context, req AllocateRequest, owned bool) (netip.Addr, error) {
 	var ip string
+	var reused bool
 	err := a.store.Mutate(ctx, req.PoolName, func(record *PoolRecord) (bool, error) {
+		reused = false
 		// A record written before the field existed decodes to a nil map, which
 		// the assignment below would panic on.
 		if record.Allocated == nil {
 			record.Allocated = map[string]ExternalIPAllocation{}
+		}
+		if owned {
+			if held, ok := ownedEntry(record, req.Purpose, req.AllocationID); ok {
+				ip, reused = held, true
+				return false, nil
+			}
 		}
 		next, err := nextAvailableIP(record)
 		if err != nil {
@@ -155,7 +211,9 @@ func (a *StaticPoolAllocator) Allocate(ctx context.Context, req AllocateRequest)
 	if !ok {
 		return netip.Addr{}, fmt.Errorf("parse allocated ip %q", ip)
 	}
-	slog.InfoContext(ctx, "external IPAM allocated IP", "pool", req.PoolName, "ip", ip, "purpose", req.Purpose)
+	if !reused {
+		slog.InfoContext(ctx, "external IPAM allocated IP", "pool", req.PoolName, "ip", ip, "purpose", req.Purpose)
+	}
 	return addr.Unmap(), nil
 }
 

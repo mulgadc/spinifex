@@ -189,7 +189,7 @@ func (s *EIPServiceImpl) ReleaseAddress(ctx context.Context, input *ec2.ReleaseA
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
 
-	if record.NatGatewayId != "" {
+	if record.HeldByService() {
 		return nil, errNatGatewayHeld()
 	}
 	// Cannot release an EIP that is still associated.
@@ -245,7 +245,7 @@ func (s *EIPServiceImpl) AssociateAddress(ctx context.Context, input *ec2.Associ
 	if err := json.Unmarshal(entry.Value(), &record); err != nil {
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if record.NatGatewayId != "" {
+	if record.HeldByService() {
 		return nil, errNatGatewayHeld()
 	}
 
@@ -336,7 +336,7 @@ func (s *EIPServiceImpl) DisassociateAddress(ctx context.Context, input *ec2.Dis
 	if err != nil {
 		return nil, err
 	}
-	if record.NatGatewayId != "" {
+	if record.HeldByService() {
 		return nil, errNatGatewayHeld()
 	}
 
@@ -489,7 +489,8 @@ func (s *EIPServiceImpl) stampENIPublicIP(ctx context.Context, accountID, eniID,
 }
 
 // errNatGatewayHeld is AWS's answer to disassociating or releasing the address
-// a NAT gateway holds; associating it elsewhere is refused the same way.
+// a NAT gateway holds; associating it elsewhere is refused the same way. An
+// address a load balancer holds gets the same answer.
 func errNatGatewayHeld() error {
 	return awserrors.Errorf(awserrors.ErrorAuthFailure, "You do not have permission to access the specified resource.")
 }

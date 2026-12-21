@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"log/slog"
 	"strings"
@@ -3062,6 +3063,46 @@ func requireIAMError(t *testing.T, err error, wantCode, wantMsg string) {
 	require.True(t, ok, "error must carry a registered code: %v", err)
 	assert.Equal(t, wantCode, code)
 	assert.Equal(t, wantMsg, msg)
+}
+
+func TestAttachUserPolicy_Quota(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	createTestUser(t, svc, "quotauser")
+
+	attached := make([]*iam.Policy, 0, maxAttachedPoliciesPerUser)
+	for i := range maxAttachedPoliciesPerUser {
+		p := createTestPolicy(t, svc, fmt.Sprintf("UserQuotaPolicy%d", i))
+		_, err := svc.AttachUserPolicy(testAccountID, &iam.AttachUserPolicyInput{
+			UserName: aws.String("quotauser"), PolicyArn: p.Arn,
+		})
+		require.NoError(t, err)
+		attached = append(attached, p)
+	}
+
+	// A re-attach at the quota is still a no-op.
+	_, err := svc.AttachUserPolicy(testAccountID, &iam.AttachUserPolicyInput{
+		UserName: aws.String("quotauser"), PolicyArn: attached[0].Arn,
+	})
+	require.NoError(t, err)
+
+	// A new attach beyond the quota is LimitExceeded.
+	extra := createTestPolicy(t, svc, "UserQuotaPolicyExtra")
+	_, err = svc.AttachUserPolicy(testAccountID, &iam.AttachUserPolicyInput{
+		UserName: aws.String("quotauser"), PolicyArn: extra.Arn,
+	})
+	requireIAMError(t, err, awserrors.ErrorIAMLimitExceeded,
+		"Cannot exceed quota for AttachedPoliciesPerUser: 10")
+
+	// Detaching one frees a slot.
+	_, err = svc.DetachUserPolicy(testAccountID, &iam.DetachUserPolicyInput{
+		UserName: aws.String("quotauser"), PolicyArn: attached[0].Arn,
+	})
+	require.NoError(t, err)
+	_, err = svc.AttachUserPolicy(testAccountID, &iam.AttachUserPolicyInput{
+		UserName: aws.String("quotauser"), PolicyArn: extra.Arn,
+	})
+	require.NoError(t, err)
 }
 
 func TestValidatePath(t *testing.T) {

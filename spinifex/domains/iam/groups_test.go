@@ -2,6 +2,7 @@ package iam
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -32,6 +33,27 @@ func createTestGroup(t *testing.T, svc *IAMServiceImpl, name string) *iam.Group 
 // ============================================================================
 // Group CRUD Tests
 // ============================================================================
+
+func TestAttachGroupPolicy_Quota(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	createTestGroup(t, svc, "quotagroup")
+
+	for i := range maxAttachedPoliciesPerGroup {
+		p := createTestPolicy(t, svc, fmt.Sprintf("GroupQuotaPolicy%d", i))
+		_, err := svc.AttachGroupPolicy(testAccountID, &iam.AttachGroupPolicyInput{
+			GroupName: aws.String("quotagroup"), PolicyArn: p.Arn,
+		})
+		require.NoError(t, err)
+	}
+
+	extra := createTestPolicy(t, svc, "GroupQuotaPolicyExtra")
+	_, err := svc.AttachGroupPolicy(testAccountID, &iam.AttachGroupPolicyInput{
+		GroupName: aws.String("quotagroup"), PolicyArn: extra.Arn,
+	})
+	requireIAMError(t, err, awserrors.ErrorIAMLimitExceeded,
+		"Cannot exceed quota for AttachedPoliciesPerGroup: 10")
+}
 
 func TestCreateGroup(t *testing.T) {
 	t.Parallel()

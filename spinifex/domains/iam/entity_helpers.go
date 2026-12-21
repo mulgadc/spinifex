@@ -10,14 +10,20 @@ import (
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
-// attachPolicyARN records arn on an entity's attached policies, reporting
-// false when it is already attached, which AWS treats as a no-op.
-func attachPolicyARN(attached *[]string, arn string) bool {
+// attachPolicyARNWithinQuota records arn on an entity's attached policies,
+// reporting false when it is already attached, which AWS treats as a no-op.
+// It enforces AWS's per-principal managed-policy quota: a re-attach at the
+// quota is still a no-op, a new attach beyond it is LimitExceeded.
+func attachPolicyARNWithinQuota(attached *[]string, arn string, quota int, quotaName string) (bool, error) {
 	if slices.Contains(*attached, arn) {
-		return false
+		return false, nil
+	}
+	if len(*attached) >= quota {
+		return false, awserrors.Errorf(awserrors.ErrorIAMLimitExceeded,
+			"Cannot exceed quota for %s: %d", quotaName, quota)
 	}
 	*attached = append(*attached, arn)
-	return true
+	return true, nil
 }
 
 // detachPolicyARN drops arn from an entity's attached policies, or refuses

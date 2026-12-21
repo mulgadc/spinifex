@@ -461,7 +461,7 @@ func (d *dumper) volume(ctx context.Context, v ebsmetadata.Volume, snapSource bo
 			return objs, err
 		}
 		if attempt == maxHeadReads {
-			return nil, fmt.Errorf("volume %s: %d head reads each met a deleted or changed object, the last %v: %w", v.VolumeID, attempt, err, ErrChanged)
+			return nil, fmt.Errorf("volume %s: %d head reads each met a deleted or changed object, the last %w: %w", v.VolumeID, attempt, err, ErrChanged)
 		}
 	}
 }

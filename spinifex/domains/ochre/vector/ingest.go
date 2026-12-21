@@ -2,6 +2,8 @@ package vector
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -245,6 +247,13 @@ func (s *IngestService) StartIngest(ctx context.Context, accountID, indexID stri
 	return &rec, nil
 }
 
+// newJobOwner returns the token that marks one run's claim on a job.
+func newJobOwner() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
 // RunJob is the synchronous ingestion worker: lists job.Source, and for each
 // object, reads/chunks/embeds/replaces its rows. A per-document failure
 // (unreadable object, oversize, exhausted embed retries, a per-document
@@ -267,13 +276,19 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 	if job.AccountID == "" {
 		return errors.New("ochrevector: ingest needs the job account to check the source bucket owner")
 	}
+	owner := newJobOwner()
+	claimed, err := s.Jobs.Claim(ctx, job.AccountID, job.ID, owner, jobStaleAfter)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		return nil
+	}
+	job.Owner = owner
 	if gone, err := s.dataSourceBeingDeleted(ctx, job); err != nil {
 		return err
 	} else if gone {
 		return s.stopJobRecord(ctx, job, 0, 0, nil)
-	}
-	if err := s.Jobs.SetState(ctx, job.AccountID, job.ID, JobStateRunning); err != nil {
-		return err
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -338,7 +353,7 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 			done++
 		}
 
-		if updErr := s.Jobs.Update(ctx, job.AccountID, job.ID, func(rec *JobRecord) {
+		if updErr := s.Jobs.UpdateOwned(ctx, job.AccountID, job.ID, job.Owner, func(rec *JobRecord) {
 			rec.DocumentsTotal = len(keys)
 			rec.DocumentsDone = done
 			rec.FailedDocuments = failedDocs
@@ -362,7 +377,7 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 		return s.failJob(ctx, job, fmt.Errorf("record source spec: %w", err))
 	}
 
-	return s.Jobs.Update(ctx, job.AccountID, job.ID, func(rec *JobRecord) {
+	return s.Jobs.UpdateOwned(ctx, job.AccountID, job.ID, job.Owner, func(rec *JobRecord) {
 		rec.State = JobStateReady
 		rec.DocumentsTotal = len(keys)
 		rec.DocumentsDone = done
@@ -374,7 +389,7 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 // stopJobRecord transitions job to JobStateStopped with whatever progress it
 // made before its run was cancelled.
 func (s *IngestService) stopJobRecord(ctx context.Context, job JobRecord, done, total int, failedDocs []FailedDoc) error {
-	return s.Jobs.Update(ctx, job.AccountID, job.ID, func(rec *JobRecord) {
+	return s.Jobs.UpdateOwned(ctx, job.AccountID, job.ID, job.Owner, func(rec *JobRecord) {
 		rec.State = JobStateStopped
 		rec.DocumentsTotal = total
 		rec.DocumentsDone = done
@@ -425,7 +440,7 @@ func (s *IngestService) dataSourceBeingDeleted(ctx context.Context, job JobRecor
 }
 
 func (s *IngestService) failJob(ctx context.Context, job JobRecord, cause error) error {
-	if updErr := s.Jobs.Update(ctx, job.AccountID, job.ID, func(rec *JobRecord) {
+	if updErr := s.Jobs.UpdateOwned(ctx, job.AccountID, job.ID, job.Owner, func(rec *JobRecord) {
 		rec.State = JobStateFailed
 		rec.Error = cause.Error()
 	}); updErr != nil {
@@ -452,7 +467,7 @@ func (s *IngestService) Reconcile(ctx context.Context) error {
 		if now.Sub(job.UpdatedAt) < jobStaleAfter {
 			continue
 		}
-		if err := s.RunJob(ctx, job); err != nil {
+		if err := s.RunJob(ctx, job); err != nil && !errors.Is(err, ErrJobSuperseded) {
 			errs = append(errs, fmt.Errorf("ochrevector: reconcile job %s: %w", job.ID, err))
 		}
 	}
@@ -477,7 +492,7 @@ func (s *IngestService) Sweep(ctx context.Context) error {
 		default:
 			continue
 		}
-		if err := s.RunJob(ctx, job); err != nil {
+		if err := s.RunJob(ctx, job); err != nil && !errors.Is(err, ErrJobSuperseded) {
 			errs = append(errs, fmt.Errorf("ochrevector: sweep job %s: %w", job.ID, err))
 		}
 	}

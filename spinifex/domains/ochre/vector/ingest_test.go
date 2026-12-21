@@ -327,8 +327,13 @@ func TestRunJob_IdempotentRerun(t *testing.T) {
 	firstRows := backend.documentRows(ingestAccountA, "idx-one", key)
 	require.NotEmpty(t, firstRows)
 
-	// Re-fetch the job (state now READY) and run it again, as Reconcile
-	// would for a stale RUNNING job.
+	// Age the record to a stale RUNNING job, as a crashed worker leaves it, and
+	// run it again as Reconcile would.
+	require.NoError(t, svc.Jobs.store.Mutate(ctx, jobKey(ingestAccountA, job.ID), func(rec *JobRecord) (bool, error) {
+		rec.State = JobStateRunning
+		rec.UpdatedAt = time.Now().Add(-2 * jobStaleAfter)
+		return true, nil
+	}))
 	rerun, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
 	require.NoError(t, err)
 	require.NoError(t, svc.RunJob(ctx, *rerun))

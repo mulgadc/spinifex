@@ -34,6 +34,10 @@ const (
 // already reserved for that account.
 var ErrJobExists = errors.New("ochrevector: job already exists")
 
+// ErrJobSuperseded reports that another run now owns the job, so this run's
+// write was refused.
+var ErrJobSuperseded = errors.New("ochrevector: job is owned by another run")
+
 // ErrJobNotFound reports that an operation targeted an account+job pair with
 // no job record.
 var ErrJobNotFound = errors.New("ochrevector: job not found")
@@ -62,8 +66,11 @@ type JobRecord struct {
 	DocumentsDone   int         `json:"documentsDone"`
 	FailedDocuments []FailedDoc `json:"failedDocuments,omitempty"`
 	Error           string      `json:"error,omitempty"`
-	CreatedAt       time.Time   `json:"createdAt"`
-	UpdatedAt       time.Time   `json:"updatedAt"`
+	// Owner is the token of the run that claimed the job. Only that run may
+	// write progress or a terminal state.
+	Owner     string    `json:"owner,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // JobStore persists JobRecords in the ochre-vector-jobs JetStream KV bucket,
@@ -142,6 +149,55 @@ func (s *JobStore) Update(ctx context.Context, accountID, jobID string, fn func(
 	}
 	if err != nil {
 		return fmt.Errorf("ochrevector: update job %s: %w", jobID, err)
+	}
+	return nil
+}
+
+// Claim moves a PENDING job, or a RUNNING job idle for staleAfter, to RUNNING
+// under owner. It reports false when another run holds the job.
+func (s *JobStore) Claim(ctx context.Context, accountID, jobID, owner string, staleAfter time.Duration) (bool, error) {
+	claimed := false
+	err := s.store.Mutate(ctx, jobKey(accountID, jobID), func(rec *JobRecord) (bool, error) {
+		now := time.Now().UTC()
+		claimed = rec.State == JobStatePending || (rec.State == JobStateRunning && now.Sub(rec.UpdatedAt) >= staleAfter)
+		if !claimed {
+			return false, nil
+		}
+		rec.State = JobStateRunning
+		rec.Owner = owner
+		rec.UpdatedAt = now
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return false, ErrJobNotFound
+	}
+	if err != nil {
+		return false, fmt.Errorf("ochrevector: claim job %s: %w", jobID, err)
+	}
+	return claimed, nil
+}
+
+// UpdateOwned is Update for the run that claimed the job: a record now held by
+// another owner is left unchanged and ErrJobSuperseded is returned.
+func (s *JobStore) UpdateOwned(ctx context.Context, accountID, jobID, owner string, fn func(rec *JobRecord)) error {
+	superseded := false
+	err := s.store.Mutate(ctx, jobKey(accountID, jobID), func(rec *JobRecord) (bool, error) {
+		if rec.Owner != owner {
+			superseded = true
+			return false, nil
+		}
+		fn(rec)
+		rec.UpdatedAt = time.Now().UTC()
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return ErrJobNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("ochrevector: update job %s: %w", jobID, err)
+	}
+	if superseded {
+		return ErrJobSuperseded
 	}
 	return nil
 }

@@ -29,6 +29,9 @@ import (
 // gateway-owned KB/DataSource stores over a real (embedded) JetStream and an
 // allow-everything IAMService, so the policy gate passes on a real evaluation
 // rather than a bypass, mirroring newBedrockRequestGateway.
+// The region the fixtures' ARNs name.
+const bedrockAgentTestRegion = "us-east-1"
+
 func newBedrockAgentRequestGateway(t *testing.T, vector ochrevector.VectorService) *testGateway {
 	t.Helper()
 	_, _, js := testutil.StartTestJetStream(t)
@@ -36,7 +39,7 @@ func newBedrockAgentRequestGateway(t *testing.T, vector ochrevector.VectorServic
 		KB:          ochrevector.NewKBStore(js),
 		DataSources: ochrevector.NewDataSourceStore(js),
 		Vector:      vector,
-	}}
+	}, region: bedrockAgentTestRegion}
 }
 
 func bedrockAgentRequestWithAccount(method, path, body string) *http.Request {
@@ -47,7 +50,10 @@ func bedrockAgentRequestWithAccount(method, path, body string) *http.Request {
 const createKnowledgeBaseRequestBody = `{
 	"name": "docs",
 	"roleArn": "arn:aws:iam::111111111111:role/kb-role",
-	"storageConfiguration": {"type": "OPENSEARCH_SERVERLESS"},
+	"storageConfiguration": {"type": "RDS", "rdsConfiguration": {
+		"resourceArn": "arn:aws:rds:us-east-1:111111111111:db:kb-db",
+		"databaseName": "kb", "tableName": "bedrock_integration.chunks",
+		"fieldMapping": {"primaryKeyField": "id", "vectorField": "embedding", "textField": "chunks", "metadataField": "metadata"}}},
 	"knowledgeBaseConfiguration": {
 		"type": "VECTOR",
 		"vectorKnowledgeBaseConfiguration": {
@@ -508,4 +514,75 @@ func TestBedrockAgentRequest_CreateKnowledgeBase_RoleOutageIsNotARefusal(t *test
 	err := createKnowledgeBaseForRole(t, gw)
 	require.Error(t, err)
 	assert.False(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationException), "an outage must not read as a caller fault: %v", err)
+}
+
+func validRDSStorage() string {
+	return `{"type": "RDS", "rdsConfiguration": {
+		"resourceArn": "arn:aws:rds:us-east-1:111111111111:db:kb-db",
+		"databaseName": "kb", "tableName": "chunks",
+		"fieldMapping": {"primaryKeyField": "id", "vectorField": "embedding", "textField": "chunks", "metadataField": "metadata"}}}`
+}
+
+func TestBedrockAgentRequest_CreateKnowledgeBase_RefusesAnInvalidRDSStoreBeforeCreatingAnything(t *testing.T) {
+	rds := func(edit func(string) string) string { return edit(validRDSStorage()) }
+	replace := func(old, replacement string) func(string) string {
+		return func(s string) string {
+			require.Contains(t, s, old)
+			return strings.Replace(s, old, replacement, 1)
+		}
+	}
+	long := strings.Repeat("x", 64)
+	cases := []struct {
+		name    string
+		storage string
+		message string
+	}{
+		{"no rdsConfiguration", `{"type": "RDS"}`, "rdsConfiguration is required"},
+		{"secret ARN", rds(replace(`"databaseName"`, `"credentialsSecretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:s", "databaseName"`)), "Secrets Manager"},
+		{"another region", rds(replace("rds:us-east-1", "rds:eu-west-1")), "region"},
+		{"another account", rds(replace("111111111111:db", "222222222222:db")), "another account"},
+		{"cluster ARN", rds(replace("111111111111:db:kb-db", "111111111111:cluster:kb-db")), "Aurora clusters"},
+		{"snapshot ARN", rds(replace("111111111111:db:kb-db", "111111111111:snapshot:kb-snap")), "DB instance"},
+		{"malformed ARN", rds(replace("arn:aws:rds:us-east-1:111111111111:db:kb-db", "kb-db")), "DB instance ARN"},
+		{"no database", rds(replace(`"databaseName": "kb"`, `"databaseName": ""`)), "databaseName is required"},
+		{"no table", rds(replace(`"tableName": "chunks"`, `"tableName": ""`)), "tableName is required"},
+		{"long table", rds(replace(`"tableName": "chunks"`, `"tableName": "`+long+`"`)), "tableName is longer"},
+		{"table with two dots", rds(replace(`"tableName": "chunks"`, `"tableName": "a.b.c"`)), "tableName"},
+		{"no field mapping", `{"type": "RDS", "rdsConfiguration": {"resourceArn": "arn:aws:rds:us-east-1:111111111111:db:kb-db", "databaseName": "kb", "tableName": "chunks"}}`, "fieldMapping is required"},
+		{"no vector field", rds(replace(`"vectorField": "embedding"`, `"vectorField": ""`)), "vectorField is required"},
+		{"long text field", rds(replace(`"textField": "chunks"`, `"textField": "`+long+`"`)), "textField is longer"},
+		{"two fields on one column", rds(replace(`"textField": "chunks"`, `"textField": "metadata"`)), "same column"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vector := &fakeBedrockAgentVectorService{}
+			gw := newBedrockAgentRequestGateway(t, vector)
+
+			req := bedrockAgentRequestWithAccount(http.MethodPut, "/knowledgebases/", createKnowledgeBaseBodyWithStorage(tc.storage))
+			err := gw.BedrockAgent_Request(httptest.NewRecorder(), req)
+
+			require.Error(t, err)
+			assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationException), "got %v", err)
+			assert.Contains(t, err.Error(), tc.message)
+			assert.Nil(t, vector.createIndexReq, "a refused create must not create an index")
+		})
+	}
+}
+
+func TestBedrockAgentRequest_CreateKnowledgeBase_AcceptsAnRDSInstanceStoreOfTheCaller(t *testing.T) {
+	for name, storage := range map[string]string{
+		"schema-qualified table": validRDSStorage(),
+		"bare table":             strings.Replace(validRDSStorage(), `"tableName": "chunks"`, `"tableName": "bedrock_integration.chunks"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			vector := &fakeBedrockAgentVectorService{}
+			gw := newBedrockAgentRequestGateway(t, vector)
+
+			req := bedrockAgentRequestWithAccount(http.MethodPut, "/knowledgebases/", createKnowledgeBaseBodyWithStorage(storage))
+			w := httptest.NewRecorder()
+			require.NoError(t, gw.BedrockAgent_Request(w, req))
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.NotNil(t, vector.createIndexReq)
+		})
+	}
 }

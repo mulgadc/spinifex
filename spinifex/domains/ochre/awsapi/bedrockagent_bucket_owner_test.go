@@ -133,7 +133,7 @@ func TestBedrockAgentRequest_IngestionRefusesBucketOfAnotherAccount(t *testing.T
 		KB:          ochrevector.NewKBStore(js),
 		DataSources: ochrevector.NewDataSourceStore(js),
 		Vector:      ochrevector.NewVectorService(ochrevector.NewService(registry, backend), ingest, jobs, registry, backend, embedder, nil),
-	}}
+	}, region: bedrockAgentTestRegion}
 
 	kbID := createTestKnowledgeBase(t, gw)
 	dsBody := `{"name": "other", "dataSourceConfiguration": {"type": "S3", "s3Configuration": {"bucketArn": "arn:aws:s3:::` + bucket + `", "inclusionPrefixes": ["docs/"]}}}`

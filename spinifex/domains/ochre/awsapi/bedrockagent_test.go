@@ -224,7 +224,18 @@ func validCreateKBInput() *bedrockagent.CreateKnowledgeBaseInput {
 	return &bedrockagent.CreateKnowledgeBaseInput{
 		Name:                 aws.String("docs"),
 		RoleArn:              aws.String("arn:aws:iam::111111111111:role/kb-role"),
-		StorageConfiguration: &bedrockagent.StorageConfiguration{Type: aws.String("OPENSEARCH_SERVERLESS")},
+		StorageConfiguration: &bedrockagent.StorageConfiguration{
+			Type: aws.String(bedrockagent.KnowledgeBaseStorageTypeRds),
+			RdsConfiguration: &bedrockagent.RdsConfiguration{
+				ResourceArn:  aws.String("arn:aws:rds:us-east-1:111111111111:db:kb-db"),
+				DatabaseName: aws.String("kb"),
+				TableName:    aws.String("chunks"),
+				FieldMapping: &bedrockagent.RdsFieldMapping{
+					PrimaryKeyField: aws.String("id"), VectorField: aws.String("embedding"),
+					TextField: aws.String("chunks"), MetadataField: aws.String("metadata"),
+				},
+			},
+		},
 		KnowledgeBaseConfiguration: &bedrockagent.KnowledgeBaseConfiguration{
 			Type: aws.String(bedrockagent.KnowledgeBaseTypeVector),
 			VectorKnowledgeBaseConfiguration: &bedrockagent.VectorKnowledgeBaseConfiguration{

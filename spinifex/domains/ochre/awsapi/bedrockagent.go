@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/bedrockagent"
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
+	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
@@ -348,8 +349,8 @@ func kbRecordToOutput(region, accountID string, rec ochrevector.KBRecord) (*bedr
 // CreateKnowledgeBase maps CreateKnowledgeBaseInput onto
 // VectorService.CreateIndex (D1: one KB binds exactly one index,
 // embeddingModelArn -> EmbeddingModel+Dimension) and persists a KBRecord.
-// storageConfiguration and roleArn are accepted and stored verbatim for
-// round-trip echo but never honored (D5). A KBStore.Create collision (id
+// roleArn is stored verbatim for round-trip echo but never honored (D5).
+// storageConfiguration must name an RDS instance of the caller's account. A KBStore.Create collision (id
 // reuse) rolls the just-created index back, so no orphan index survives a
 // failed claim.
 func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochrevector.KBStore, vector ochrevector.VectorService, input *bedrockagent.CreateKnowledgeBaseInput) (*bedrockagent.CreateKnowledgeBaseOutput, error) {
@@ -367,6 +368,9 @@ func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochr
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
 	embeddingModel := embeddingModelIDFromARN(embeddingModelArn)
+	if err := validateStorageConfiguration(region, accountID, input.StorageConfiguration); err != nil {
+		return nil, err
+	}
 
 	dimension := 0
 	if vecConfig.EmbeddingModelConfiguration != nil && vecConfig.EmbeddingModelConfiguration.BedrockEmbeddingModelConfiguration != nil {
@@ -953,4 +957,87 @@ func ListIngestionJobs(ctx context.Context, accountID string, kb *ochrevector.KB
 		})
 	}
 	return &bedrockagent.ListIngestionJobsOutput{IngestionJobSummaries: summaries, NextToken: nonEmptyStringPtr(next)}, nil
+}
+
+// validateStorageConfiguration accepts only an RDS store that names a DB
+// instance in the caller's account and region, with the table and field names a
+// PostgreSQL identifier can hold. It reads the request alone and runs before
+// any index or record is created.
+func validateStorageConfiguration(region, accountID string, storage *bedrockagent.StorageConfiguration) error {
+	if storageType := aws.StringValue(storage.Type); storageType != bedrockagent.KnowledgeBaseStorageTypeRds {
+		return awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: storageConfiguration.type %q is not supported; a knowledge base stores its vectors in an RDS PostgreSQL instance of your account (type RDS)", storageType)
+	}
+	rds := storage.RdsConfiguration
+	if rds == nil {
+		return awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: storageConfiguration.rdsConfiguration is required for type RDS")
+	}
+	if aws.StringValue(rds.CredentialsSecretArn) != "" {
+		return awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: rdsConfiguration.credentialsSecretArn is not supported because Spinifex has no Secrets Manager yet; omit it")
+	}
+
+	resourceArn := aws.StringValue(rds.ResourceArn)
+	arn, err := rdsinstance.ParseARN(resourceArn, region, accountID)
+	switch {
+	case strings.Contains(resourceArn, ":cluster:"):
+		return awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: rdsConfiguration.resourceArn names a cluster; Spinifex supports RDS PostgreSQL DB instances only, not Aurora clusters")
+	case err != nil:
+		return awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: rdsConfiguration.resourceArn must be an RDS DB instance ARN of your account and region (arn:aws:rds:%s:%s:db:<identifier>): %v", region, accountID, err)
+	case arn.Kind != rdsinstance.ResourceKindDBInstance:
+		return awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: rdsConfiguration.resourceArn must name a DB instance, not a %q resource; Aurora clusters are not supported", arn.Kind)
+	}
+
+	if err := validateStorageIdentifier("rdsConfiguration.databaseName", aws.StringValue(rds.DatabaseName)); err != nil {
+		return err
+	}
+	// AWS writes the table as schema.table.
+	schema, table, qualified := strings.Cut(aws.StringValue(rds.TableName), ".")
+	if !qualified {
+		schema, table = "public", schema
+	}
+	if err := validateStorageIdentifier("rdsConfiguration.tableName schema", schema); err != nil {
+		return err
+	}
+	if err := validateStorageIdentifier("rdsConfiguration.tableName", table); err != nil {
+		return err
+	}
+	mapping := rds.FieldMapping
+	if mapping == nil {
+		return awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: rdsConfiguration.fieldMapping is required")
+	}
+	fields := []struct{ name, value string }{
+		{"fieldMapping.primaryKeyField", aws.StringValue(mapping.PrimaryKeyField)},
+		{"fieldMapping.vectorField", aws.StringValue(mapping.VectorField)},
+		{"fieldMapping.textField", aws.StringValue(mapping.TextField)},
+		{"fieldMapping.metadataField", aws.StringValue(mapping.MetadataField)},
+	}
+	seen := map[string]string{}
+	for _, field := range fields {
+		if err := validateStorageIdentifier("rdsConfiguration."+field.name, field.value); err != nil {
+			return err
+		}
+		if other, dup := seen[field.value]; dup {
+			return awserrors.Errorf(awserrors.ErrorValidationException,
+				"bedrock-agent: rdsConfiguration.%s and rdsConfiguration.%s name the same column %q", other, field.name, field.value)
+		}
+		seen[field.value] = field.name
+	}
+	return nil
+}
+
+func validateStorageIdentifier(name, value string) error {
+	switch {
+	case value == "":
+		return awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: %s is required", name)
+	case len(value) > rdsinstance.MaxKBIdentifierBytes:
+		return awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: %s is longer than the %d bytes a PostgreSQL identifier holds", name, rdsinstance.MaxKBIdentifierBytes)
+	case strings.ContainsRune(value, 0) || strings.Contains(value, "."):
+		return awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: %s holds a character a name cannot hold", name)
+	}
+	return nil
 }

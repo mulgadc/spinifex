@@ -2,10 +2,14 @@ package vector
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,8 +79,16 @@ type IngestService struct {
 	Jobs     *JobStore
 	Registry *Registry
 	Backend  VectorBackend
-	Store    objectstore.ObjectStore
 	Embedder Embedder
+
+	// StoreFor gives each job a store that reads as the index's execution role;
+	// a nil StoreFor fails every job. Now is the clock for renewing it.
+	StoreFor StoreFactory
+	Now      func() time.Time
+
+	// DataSources, when set, lets RunJob stop a job whose data source is being
+	// deleted before it writes anything.
+	DataSources *DataSourceStore
 
 	// cancelMu guards cancelFuncs, the live-run cancel registry StopJob
 	// consults.
@@ -84,10 +96,103 @@ type IngestService struct {
 	cancelFuncs map[string]context.CancelFunc
 }
 
+// StoreFactory returns an object store that reads as the execution role, and the
+// time its credentials end. The session name identifies the job and never holds
+// a credential.
+type StoreFactory func(ctx context.Context, accountID, roleArn, sessionName string) (objectstore.ObjectStore, time.Time, error)
+
+// credentialRenewMargin is how long before expiry a job takes new credentials.
+const credentialRenewMargin = 120 * time.Second
+
+// sessionNameRegex is the syntax of a session name the role service accepts.
+var sessionNameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{1,62}$`)
+
+// ingestSessionName is the job ID when it is a valid session name, or a fixed
+// prefix and the job ID's safe characters cut to fit.
+func ingestSessionName(jobID string) string {
+	if sessionNameRegex.MatchString(jobID) {
+		return jobID
+	}
+	safe := strings.Map(func(r rune) rune {
+		if r < 128 && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return r
+		}
+		return -1
+	}, jobID)
+	name := "ingest-" + safe
+	if len(name) > 63 {
+		name = name[:63]
+	}
+	return name
+}
+
+// jobSource is the store one job reads from, renewed before its credentials end.
+type jobSource struct {
+	svc     *IngestService
+	account string
+	roleArn string
+	session string
+	store   objectstore.ObjectStore
+	expires time.Time
+}
+
+func (s *IngestService) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// openSource builds the job's store. With a factory the job reads as the index's
+// execution role and fails when there is none or no factory.
+func (s *IngestService) openSource(ctx context.Context, job JobRecord) (*jobSource, error) {
+	if s.StoreFor == nil {
+		return nil, errors.New("ochrevector: no execution role store is configured")
+	}
+	rec, err := s.Registry.Get(ctx, job.AccountID, job.IndexID)
+	if err != nil {
+		return nil, fmt.Errorf("read index %s: %w", job.IndexID, err)
+	}
+	if rec == nil {
+		return nil, ErrIndexNotFound
+	}
+	if rec.RoleArn == "" {
+		return nil, fmt.Errorf("index %s has no execution role", job.IndexID)
+	}
+	src := &jobSource{svc: s, account: job.AccountID, roleArn: rec.RoleArn, session: ingestSessionName(job.ID)}
+	if err := src.renew(ctx); err != nil {
+		return nil, err
+	}
+	return src, nil
+}
+
+func (j *jobSource) renew(ctx context.Context) error {
+	store, expires, err := j.svc.StoreFor(ctx, j.account, j.roleArn, j.session)
+	if err != nil {
+		return fmt.Errorf("execution role credentials: %w", err)
+	}
+	if store == nil {
+		return errors.New("execution role credentials: no store")
+	}
+	j.store, j.expires = store, expires
+	return nil
+}
+
+// current is the store to read with, after taking new credentials when fewer
+// than credentialRenewMargin remain.
+func (j *jobSource) current(ctx context.Context) (objectstore.ObjectStore, error) {
+	if j.expires.Sub(j.svc.now()) < credentialRenewMargin {
+		if err := j.renew(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return j.store, nil
+}
+
 // NewIngestService constructs an IngestService over its dependencies.
-func NewIngestService(jobs *JobStore, registry *Registry, backend VectorBackend, store objectstore.ObjectStore, embedder Embedder) *IngestService {
+func NewIngestService(jobs *JobStore, registry *Registry, backend VectorBackend, storeFor StoreFactory, embedder Embedder) *IngestService {
 	return &IngestService{
-		Jobs: jobs, Registry: registry, Backend: backend, Store: store, Embedder: embedder,
+		Jobs: jobs, Registry: registry, Backend: backend, StoreFor: storeFor, Embedder: embedder,
 		cancelFuncs: map[string]context.CancelFunc{},
 	}
 }
@@ -142,13 +247,11 @@ func (s *IngestService) StartIngest(ctx context.Context, accountID, indexID stri
 	return &rec, nil
 }
 
-// ReconcileFromSource enqueues a PENDING ingest job for accountID/indexID
-// from a persisted SourceSpec -- the entry point a startup reconcile pass
-// calls to re-populate an index whose backing table survived only in the
-// registry, not the freshly-provisioned Postgres. StartIngest's own
-// reservation makes a repeat call safe: Sweep/RunJob never double-write.
-func (s *IngestService) ReconcileFromSource(ctx context.Context, accountID, indexID string, source SourceSpec) (*JobRecord, error) {
-	return s.StartIngest(ctx, accountID, indexID, source, "")
+// newJobOwner returns the token that marks one run's claim on a job.
+func newJobOwner() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // RunJob is the synchronous ingestion worker: lists job.Source, and for each
@@ -173,8 +276,19 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 	if job.AccountID == "" {
 		return errors.New("ochrevector: ingest needs the job account to check the source bucket owner")
 	}
-	if err := s.Jobs.SetState(ctx, job.AccountID, job.ID, JobStateRunning); err != nil {
+	owner := newJobOwner()
+	claimed, err := s.Jobs.Claim(ctx, job.AccountID, job.ID, owner, jobStaleAfter)
+	if err != nil {
 		return err
+	}
+	if !claimed {
+		return nil
+	}
+	job.Owner = owner
+	if gone, err := s.dataSourceBeingDeleted(ctx, job); err != nil {
+		return err
+	} else if gone {
+		return s.stopJobRecord(ctx, job, 0, 0, nil)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -184,7 +298,18 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 		cancel()
 	}()
 
-	keys, err := s.listObjectKeys(runCtx, job.AccountID, job.Source)
+	source, err := s.openSource(runCtx, job)
+	if err != nil {
+		if runCtx.Err() != nil {
+			return s.stopJobRecord(ctx, job, 0, 0, nil)
+		}
+		return s.failJob(ctx, job, fmt.Errorf("open source store: %w", err))
+	}
+	listStore, err := source.current(runCtx)
+	if err != nil {
+		return s.failJob(ctx, job, fmt.Errorf("open source store: %w", err))
+	}
+	keys, err := s.listObjectKeys(runCtx, listStore, job.AccountID, job.Source)
 	if err != nil {
 		if runCtx.Err() != nil {
 			return s.stopJobRecord(ctx, job, 0, 0, nil)
@@ -201,8 +326,15 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 			return s.stopJobRecord(ctx, job, done, len(keys), failedDocs)
 		}
 
+		docStore, storeErr := source.current(runCtx)
+		if storeErr != nil {
+			if runCtx.Err() != nil {
+				return s.stopJobRecord(ctx, job, done, len(keys), failedDocs)
+			}
+			return s.failJob(ctx, job, fmt.Errorf("renew source store: %w", storeErr))
+		}
 		docCtx, docCancel := context.WithTimeout(runCtx, ingestPerDocTimeout)
-		docErr := s.ingestObject(docCtx, job.AccountID, job.IndexID, key, job.Source)
+		docErr := s.ingestObject(docCtx, docStore, job.AccountID, job.IndexID, job.DataSourceID, key, job.Source)
 		docCancel()
 
 		if docErr != nil && runCtx.Err() != nil {
@@ -221,11 +353,14 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 			done++
 		}
 
-		if updErr := s.Jobs.Update(ctx, job.AccountID, job.ID, func(rec *JobRecord) {
+		if updErr := s.Jobs.UpdateOwned(ctx, job.AccountID, job.ID, job.Owner, func(rec *JobRecord) {
 			rec.DocumentsTotal = len(keys)
 			rec.DocumentsDone = done
 			rec.FailedDocuments = failedDocs
-		}); updErr != nil {
+		}); errors.Is(updErr, ErrJobSuperseded) {
+			// Another run owns the job now: write nothing more.
+			return updErr
+		} else if updErr != nil {
 			slog.WarnContext(ctx, "ochrevector: persist mid-run ingest progress failed", "job", job.ID, "key", key, "err", updErr)
 		}
 	}
@@ -245,7 +380,7 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 		return s.failJob(ctx, job, fmt.Errorf("record source spec: %w", err))
 	}
 
-	return s.Jobs.Update(ctx, job.AccountID, job.ID, func(rec *JobRecord) {
+	return s.Jobs.UpdateOwned(ctx, job.AccountID, job.ID, job.Owner, func(rec *JobRecord) {
 		rec.State = JobStateReady
 		rec.DocumentsTotal = len(keys)
 		rec.DocumentsDone = done
@@ -257,7 +392,7 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 // stopJobRecord transitions job to JobStateStopped with whatever progress it
 // made before its run was cancelled.
 func (s *IngestService) stopJobRecord(ctx context.Context, job JobRecord, done, total int, failedDocs []FailedDoc) error {
-	return s.Jobs.Update(ctx, job.AccountID, job.ID, func(rec *JobRecord) {
+	return s.Jobs.UpdateOwned(ctx, job.AccountID, job.ID, job.Owner, func(rec *JobRecord) {
 		rec.State = JobStateStopped
 		rec.DocumentsTotal = total
 		rec.DocumentsDone = done
@@ -294,8 +429,21 @@ func (s *IngestService) StopJob(ctx context.Context, accountID, jobID string) (*
 
 // failJob transitions job to FAILED with cause recorded, and returns cause
 // (joined with any error updating the record itself) so the caller sees why.
+// dataSourceBeingDeleted reports whether the job's data source has a pending
+// delete or no longer exists, in which case the job writes nothing.
+func (s *IngestService) dataSourceBeingDeleted(ctx context.Context, job JobRecord) (bool, error) {
+	if s.DataSources == nil || job.DataSourceID == "" {
+		return false, nil
+	}
+	rec, err := s.DataSources.Get(ctx, job.AccountID, job.DataSourceID)
+	if err != nil {
+		return false, fmt.Errorf("ochrevector: read data source %s: %w", job.DataSourceID, err)
+	}
+	return rec == nil || rec.Status == StateDeleting, nil
+}
+
 func (s *IngestService) failJob(ctx context.Context, job JobRecord, cause error) error {
-	if updErr := s.Jobs.Update(ctx, job.AccountID, job.ID, func(rec *JobRecord) {
+	if updErr := s.Jobs.UpdateOwned(ctx, job.AccountID, job.ID, job.Owner, func(rec *JobRecord) {
 		rec.State = JobStateFailed
 		rec.Error = cause.Error()
 	}); updErr != nil {
@@ -322,7 +470,7 @@ func (s *IngestService) Reconcile(ctx context.Context) error {
 		if now.Sub(job.UpdatedAt) < jobStaleAfter {
 			continue
 		}
-		if err := s.RunJob(ctx, job); err != nil {
+		if err := s.RunJob(ctx, job); err != nil && !errors.Is(err, ErrJobSuperseded) {
 			errs = append(errs, fmt.Errorf("ochrevector: reconcile job %s: %w", job.ID, err))
 		}
 	}
@@ -347,7 +495,7 @@ func (s *IngestService) Sweep(ctx context.Context) error {
 		default:
 			continue
 		}
-		if err := s.RunJob(ctx, job); err != nil {
+		if err := s.RunJob(ctx, job); err != nil && !errors.Is(err, ErrJobSuperseded) {
 			errs = append(errs, fmt.Errorf("ochrevector: sweep job %s: %w", job.ID, err))
 		}
 	}
@@ -366,8 +514,8 @@ func (e *ingestDocError) Error() string { return e.err.Error() }
 func (e *ingestDocError) Unwrap() error { return e.err }
 
 // ingestObject reads, chunks, embeds and replaces one source object's rows.
-func (s *IngestService) ingestObject(ctx context.Context, accountID, indexID, key string, source SourceSpec) *ingestDocError {
-	obj, err := s.Store.GetObject(ctx, &s3.GetObjectInput{
+func (s *IngestService) ingestObject(ctx context.Context, store objectstore.ObjectStore, accountID, indexID, dataSourceID, key string, source SourceSpec) *ingestDocError {
+	obj, err := store.GetObject(ctx, &s3.GetObjectInput{
 		Bucket:              aws.String(source.Bucket),
 		Key:                 aws.String(key),
 		ExpectedBucketOwner: aws.String(accountID),
@@ -411,7 +559,7 @@ func (s *IngestService) ingestObject(ctx context.Context, accountID, indexID, ke
 	if len(chunks) == 0 {
 		// An empty/whitespace-only document is not an error, but any
 		// previously-ingested rows for this key must still be cleared.
-		if err := s.Backend.ReplaceDocument(ctx, accountID, indexID, key, nil); err != nil {
+		if err := s.Backend.ReplaceDocument(ctx, accountID, indexID, dataSourceID, key, nil); err != nil {
 			return &ingestDocError{err: fmt.Errorf("replace document: %w", err)}
 		}
 		return nil
@@ -435,7 +583,7 @@ func (s *IngestService) ingestObject(ctx context.Context, accountID, indexID, ke
 		rows[i] = VectorRow{Embedding: vectors[i], Chunk: c.Text, Metadata: rowMetadata(source, key), SourceOffset: c.Offset}
 	}
 
-	if err := s.Backend.ReplaceDocument(ctx, accountID, indexID, key, rows); err != nil {
+	if err := s.Backend.ReplaceDocument(ctx, accountID, indexID, dataSourceID, key, rows); err != nil {
 		return &ingestDocError{err: fmt.Errorf("replace document: %w", err)}
 	}
 	return nil
@@ -481,11 +629,11 @@ func rowMetadata(source SourceSpec, key string) map[string]any {
 // listObjectKeys pages through source's bucket/prefix via ContinuationToken.
 // The platform key can read every bucket, so each page names accountID as
 // the expected owner and the store refuses a bucket of another account.
-func (s *IngestService) listObjectKeys(ctx context.Context, accountID string, source SourceSpec) ([]string, error) {
+func (s *IngestService) listObjectKeys(ctx context.Context, store objectstore.ObjectStore, accountID string, source SourceSpec) ([]string, error) {
 	var keys []string
 	var token *string
 	for {
-		out, err := s.Store.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		out, err := store.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 			Bucket:              aws.String(source.Bucket),
 			Prefix:              aws.String(source.Prefix),
 			MaxKeys:             aws.Int64(ingestListPageSize),

@@ -93,7 +93,7 @@ var classificationRecord = []ClassificationEntry{
 	{Domain: "network", RegisterRows: []string{"L08"},
 		Open: "The OVN and host-network realization has no reaper of its own, and the register records its ownership and inventory as unknown."},
 	{Domain: "ochre", Services: []string{"bedrock", "bedrock-runtime", "bedrock-agent", "bedrock-agent-runtime"},
-		RegisterRows: []string{"L23"}, Open: "Model endpoints are platform-owned and account termination keeps them, but the per-account credentials, guardrails, knowledge bases and vector data have no reaper."},
+		RegisterRows: []string{"L23"}, Open: "Model endpoints are platform-owned and account termination keeps them. A reaper removes the knowledge base, data source, job and index records and never touches the customer's rows, but the per-account credentials, guardrails and provisioned throughput have no reaper."},
 	{Domain: "rds", Services: []string{"rds"}, Class: ClassLegacy, RegisterRows: []string{"L19"},
 		ReaperKinds: []string{"rds-instance", "rds-subnet-group", "rds-parameter-group"}},
 	{Domain: "route53", Services: []string{"route53"}, RegisterRows: []string{"L22"},

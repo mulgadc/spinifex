@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"slices"
 	"sync"
 	"testing"
@@ -523,4 +525,143 @@ func TestCommander_AFullLaneRefusesAtOnceAndNeverRunsTheCommand(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, answers, "a re-published copy of a refused command must be ignored, not answered again")
+}
+
+// A vector command must not wait on an engine command that is still running, or
+// a slow parameter apply would hold up every knowledge base call.
+func TestCommander_AVectorCommandCompletesWhileTheEngineLaneIsBlocked(t *testing.T) {
+	t.Parallel()
+	cp := newFakeControlPlane()
+	cp.pollQueue = [][]rdsinstance.Command{
+		{{CommandID: "cmd-apply", Type: rdsinstance.CommandApplyParams}},
+		{{CommandID: "cmd-vector", Type: "vector-probe", Lane: rdsv1.CommandLaneVector}},
+	}
+	applying, release := make(chan struct{}), make(chan struct{})
+	registry := commandRegistry{rdsinstance.CommandApplyParams: func(ctx context.Context, _ rdsinstance.Command) (string, error) {
+		close(applying)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return "", nil
+	}}
+	c := newCommander(cp, registry, 10*time.Millisecond)
+	c.vectorRegistry = commandRegistry{"vector-probe": func(context.Context, rdsinstance.Command) (string, error) { return "ok", nil }}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { c.Run(ctx); close(done) }()
+
+	<-applying
+	waitFor(t, func() bool { return len(repliesFor(cp, "cmd-vector")) > 0 }, "the vector command to be answered while the apply still runs")
+	assert.Empty(t, repliesFor(cp, "cmd-apply"), "the engine command must still be running")
+	assert.Equal(t, rdsinstance.CommandStatusSucceeded, repliesFor(cp, "cmd-vector")[0].Status)
+	close(release)
+	cancel()
+	<-done
+}
+
+// The vector lane has its own bound: a full one refuses at once and the engine
+// lane keeps its own room.
+func TestCommander_AFullVectorLaneRefusesAtOnceAndLeavesTheEngineLaneOpen(t *testing.T) {
+	t.Parallel()
+	running, release := make(chan struct{}, 1), make(chan struct{})
+	c := newCommander(nil, commandRegistry{"reload-parameters": func(context.Context, rdsinstance.Command) (string, error) { return "", nil }}, time.Second)
+	c.vectorRegistry = commandRegistry{"vector-probe": func(_ context.Context, cmd rdsinstance.Command) (string, error) {
+		if cmd.CommandID == "vec-blocker" {
+			running <- struct{}{}
+			<-release
+		}
+		return "", nil
+	}}
+	ctx := t.Context()
+	go c.serveVector(ctx)
+	go c.serveSerial(ctx)
+	defer close(release)
+
+	vec := func(id string) rdsinstance.Command {
+		return rdsinstance.Command{CommandID: id, Type: "vector-probe", Lane: rdsv1.CommandLaneVector}
+	}
+	c.dispatch(ctx, vec("vec-blocker"))
+	<-running
+	for i := range vectorQueueDepth {
+		c.dispatch(ctx, vec(fmt.Sprintf("vec-queued-%d", i)))
+	}
+	c.dispatch(ctx, vec("vec-overflow"))
+	refused := slices.IndexFunc(c.pendingReplies(), func(r rdsinstance.CommandReply) bool { return r.CommandID == "vec-overflow" })
+	require.GreaterOrEqual(t, refused, 0, "a full vector lane must answer at once")
+	assert.Equal(t, rdsinstance.CommandStatusFailed, c.pendingReplies()[refused].Status)
+	assert.Contains(t, c.pendingReplies()[refused].Message, "busy")
+
+	c.dispatch(ctx, rdsinstance.Command{CommandID: "eng-1", Type: "reload-parameters"})
+	waitFor(t, func() bool {
+		return slices.ContainsFunc(c.pendingReplies(), func(r rdsinstance.CommandReply) bool {
+			return r.CommandID == "eng-1" && r.Status == rdsinstance.CommandStatusSucceeded
+		})
+	}, "an engine command to run while the vector lane is full")
+}
+
+// A command with no lane is an engine command, as it was before lanes existed.
+func TestCommander_ACommandWithNoLaneStillRunsOnTheSerialLane(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var order []string
+	handler := func(_ context.Context, cmd rdsinstance.Command) (string, error) {
+		mu.Lock()
+		order = append(order, cmd.CommandID)
+		mu.Unlock()
+		return "", nil
+	}
+	c := newCommander(nil, commandRegistry{"reload-parameters": handler}, time.Second)
+	c.vectorRegistry = commandRegistry{"reload-parameters": func(context.Context, rdsinstance.Command) (string, error) {
+		t.Error("an engine command ran on the vector lane")
+		return "", nil
+	}}
+	ctx := t.Context()
+	go c.serveSerial(ctx)
+
+	for _, id := range []string{"a", "b", "c"} {
+		c.dispatch(ctx, rdsinstance.Command{CommandID: id, Type: "reload-parameters"})
+	}
+	waitFor(t, func() bool { return len(c.pendingReplies()) == 3 }, "all three to be answered")
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"a", "b", "c"}, order)
+}
+
+// An engine type sent on the vector lane is refused, never run beside the
+// engine lane's serialised work.
+func TestCommander_AnEngineTypeOnTheVectorLaneIsRefused(t *testing.T) {
+	t.Parallel()
+	c := newCommander(nil, commandRegistry{rdsinstance.CommandSetPassword: func(context.Context, rdsinstance.Command) (string, error) {
+		t.Error("an engine handler ran on the vector lane")
+		return "", nil
+	}}, time.Second)
+	ctx := t.Context()
+	go c.serveVector(ctx)
+
+	c.dispatch(ctx, rdsinstance.Command{CommandID: "x", Type: rdsinstance.CommandSetPassword, Lane: rdsv1.CommandLaneVector})
+	waitFor(t, func() bool { return len(c.pendingReplies()) == 1 }, "the refusal")
+	reply := c.pendingReplies()[0]
+	assert.Equal(t, rdsinstance.CommandStatusFailed, reply.Status)
+	assert.Contains(t, reply.Message, "unsupported command type")
+}
+
+func TestCommander_AnUnknownLaneIsRefused(t *testing.T) {
+	t.Parallel()
+	c := newCommander(nil, commandRegistry{}, time.Second)
+	c.dispatch(t.Context(), rdsinstance.Command{CommandID: "x", Type: "anything", Lane: "gpu"})
+	require.Len(t, c.pendingReplies(), 1)
+	assert.Contains(t, c.pendingReplies()[0].Message, "unsupported command lane")
+}
+
+// The lane rides the poll response as an XML element, so the agent must read it
+// back or every vector command would run on the engine lane.
+func TestPollResponse_CarriesTheLaneToTheAgent(t *testing.T) {
+	t.Parallel()
+	var out pollDBCommandsOutput
+	body := `<PollDBCommandsResponse><Commands><member><CommandId>c1</CommandId><Type>probe</Type><Lane>vector</Lane></member></Commands></PollDBCommandsResponse>`
+	require.NoError(t, xml.Unmarshal([]byte(body), &out))
+	require.Len(t, out.Commands, 1)
+	assert.Equal(t, rdsv1.CommandLaneVector, out.Commands[0].Lane)
 }

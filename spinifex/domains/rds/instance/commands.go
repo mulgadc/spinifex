@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 	"uuid"
 
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/nats-io/nats.go"
 )
 
@@ -31,6 +33,20 @@ const (
 	CommandQuiesce   = "quiesce"
 	CommandUnquiesce = "unquiesce"
 )
+
+const (
+	// How long the control plane waits for a vector-lane command, and the most the
+	// agent lets one run.
+	vectorCommandTimeout = 60 * time.Second
+
+	// The largest encoded vector-lane request. A NATS payload is capped at 1 MiB,
+	// so this leaves room for the envelope and for a reply of the same size.
+	MaxVectorRequestBytes = 512 * 1024
+)
+
+// VectorCommandBudget is how long the control plane waits for a vector-lane
+// command. The agent reads it, so it never runs work its issuer has left.
+func VectorCommandBudget() time.Duration { return vectorCommandTimeout }
 
 // Parameter names carried on a command. They are AWS-shaped rather than
 // engine-shaped: the agent maps them onto ALTER ROLE or a config write.
@@ -155,11 +171,57 @@ func (s *Service) unquiesceEngine(ctx context.Context, accountID, dbInstanceIden
 	return err
 }
 
+// CommandFailedError is an agent's refusal of a command, carrying its message so
+// a caller can read a stable reason from it.
+type CommandFailedError struct {
+	CommandType string
+	DBInstance  string
+	Message     string
+}
+
+func (e *CommandFailedError) Error() string {
+	return fmt.Sprintf("rds: %s command failed on %s: %s", e.CommandType, e.DBInstance, e.Message)
+}
+
 // Publishes one directive and blocks until the agent replies to that command
 // ID, the budget expires, or ctx is cancelled. A reply reporting failure is
 // returned as an error carrying the agent's message, so the caller does not
 // have to inspect the status itself.
 func (s *Service) issueCommand(ctx context.Context, accountID, dbInstanceIdentifier, commandType string, timeout time.Duration, params []Parameter) (*CommandReply, error) {
+	return s.issueOnLane(ctx, accountID, dbInstanceIdentifier, "", commandType, timeout, params)
+}
+
+// The vector-lane issue path: its own budget, and a request over
+// MaxVectorRequestBytes fails before anything is published.
+func (s *Service) issueVectorCommand(ctx context.Context, accountID, dbInstanceIdentifier, commandType string, params []Parameter) (*CommandReply, error) {
+	if err := s.requireKnowledgeBaseContract(ctx, accountID, dbInstanceIdentifier); err != nil {
+		return nil, err
+	}
+	return s.issueOnLane(ctx, accountID, dbInstanceIdentifier, rdsv1.CommandLaneVector, commandType, vectorCommandTimeout, params)
+}
+
+// An agent that predates the lane would run a vector command on the engine lane,
+// so none is published unless the agent said at registration that it serves one.
+func (s *Service) requireKnowledgeBaseContract(ctx context.Context, accountID, dbInstanceIdentifier string) error {
+	kv, err := s.bucket(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	var rec DBInstanceRecord
+	found, err := getJSON(ctx, kv, DBInstanceKey(dbInstanceIdentifier), &rec)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errors.New(awserrors.ErrorDBInstanceNotFound)
+	}
+	if rec.Agent.KnowledgeBaseContractVersion < rdsv1.KnowledgeBaseContractVersion {
+		return rdsv1.ErrKnowledgeBaseContractUnsupported
+	}
+	return nil
+}
+
+func (s *Service) issueOnLane(ctx context.Context, accountID, dbInstanceIdentifier, lane, commandType string, timeout time.Duration, params []Parameter) (*CommandReply, error) {
 	if s.nc == nil {
 		return nil, errors.New("rds: nil nats connection")
 	}
@@ -169,6 +231,7 @@ func (s *Service) issueCommand(ctx context.Context, accountID, dbInstanceIdentif
 		Type:       commandType,
 		Parameters: params,
 		IssuedAt:   &issuedAt,
+		Lane:       lane,
 	}
 
 	// Subscribed before the first publish, so a reply cannot land in the gap
@@ -196,6 +259,9 @@ func (s *Service) issueCommand(ctx context.Context, accountID, dbInstanceIdentif
 		if err != nil {
 			return nil, err
 		}
+		if lane == rdsv1.CommandLaneVector && len(data) > MaxVectorRequestBytes {
+			return nil, fmt.Errorf("%w: %d bytes, limit %d", rdsv1.ErrVectorRequestTooLarge, len(data), MaxVectorRequestBytes)
+		}
 		if err := s.nc.Publish(subject, data); err != nil {
 			return nil, fmt.Errorf("rds: publish %s command to %s: %w", commandType, dbInstanceIdentifier, err)
 		}
@@ -208,7 +274,7 @@ func (s *Service) issueCommand(ctx context.Context, accountID, dbInstanceIdentif
 			continue
 		}
 		if reply.Status != CommandStatusSucceeded {
-			return nil, fmt.Errorf("rds: %s command failed on %s: %s", commandType, dbInstanceIdentifier, reply.Message)
+			return nil, &CommandFailedError{CommandType: commandType, DBInstance: dbInstanceIdentifier, Message: reply.Message}
 		}
 		slog.DebugContext(ctx, "rds: agent command completed",
 			"dbInstance", dbInstanceIdentifier, "type", commandType, "commandId", cmd.CommandID)

@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import {
   Controller,
   type DeepPartialSkipArrayKey,
@@ -31,6 +31,7 @@ import {
 import { Textarea } from "@/components/ui/textarea"
 import { useCreateKnowledgeBase } from "@/mutations/bedrock-agent"
 import { foundationModelsQueryOptions } from "@/queries/bedrock"
+import { rdsDBInstancesQueryOptions } from "@/queries/rds"
 import {
   dimensionsForModelArn,
   EMPTY_KB_FORM_DEFAULTS,
@@ -46,6 +47,11 @@ export function KnowledgeBaseFormPage({
 }) {
   const createKnowledgeBase = useCreateKnowledgeBase()
   const { data: modelsData } = useSuspenseQuery(foundationModelsQueryOptions)
+
+  const { data: instancesData } = useQuery(rdsDBInstancesQueryOptions)
+  const dbInstances = (instancesData?.DBInstances ?? []).filter(
+    (instance) => instance.DBInstanceArn,
+  )
 
   const embeddingModels = (modelsData.modelSummaries ?? []).filter((model) =>
     model.outputModalities?.includes("EMBEDDING"),
@@ -172,17 +178,140 @@ export function KnowledgeBaseFormPage({
 
         <Field>
           <FieldTitle>
-            <label htmlFor="kb-role-arn">Role ARN</label>
+            <label htmlFor="kb-role-arn">Execution role ARN</label>
           </FieldTitle>
           <Input
+            aria-invalid={!!errors.roleArn}
             id="kb-role-arn"
-            placeholder="Optional"
+            placeholder="arn:aws:iam::123456789012:role/kb-role"
             {...register("roleArn")}
           />
           <FieldDescription>
-            Stored and echoed back only; leave blank to use a default.
+            The role must trust bedrock.amazonaws.com, and you need iam:PassRole
+            on it. Vectors are stored as a database role with the same name as
+            this role.
           </FieldDescription>
           <FieldError errors={[errors.roleArn]} />
+        </Field>
+
+        {dbInstances.length > 0 && (
+          <Field>
+            <FieldTitle>
+              <label htmlFor="kb-db-instance-pick">Choose a DB instance</label>
+            </FieldTitle>
+            <Select
+              onValueChange={(value) => {
+                setValue("dbInstanceArn", value ?? "", {
+                  shouldValidate: true,
+                })
+              }}
+              value={values.dbInstanceArn ?? ""}
+            >
+              <SelectTrigger className="w-full" id="kb-db-instance-pick">
+                <SelectValue placeholder="Select a DB instance" />
+              </SelectTrigger>
+              <SelectContent>
+                {dbInstances.map((instance) => (
+                  <SelectItem
+                    key={instance.DBInstanceArn}
+                    value={instance.DBInstanceArn ?? ""}
+                  >
+                    {instance.DBInstanceIdentifier}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+        )}
+
+        <Field>
+          <FieldTitle>
+            <label htmlFor="kb-db-instance-arn">DB instance ARN</label>
+          </FieldTitle>
+          <Input
+            aria-invalid={!!errors.dbInstanceArn}
+            id="kb-db-instance-arn"
+            placeholder="arn:aws:rds:us-east-1:123456789012:db:my-db"
+            {...register("dbInstanceArn")}
+          />
+          <FieldError errors={[errors.dbInstanceArn]} />
+        </Field>
+
+        <Field>
+          <FieldTitle>
+            <label htmlFor="kb-database">Database</label>
+          </FieldTitle>
+          <Input
+            aria-invalid={!!errors.databaseName}
+            id="kb-database"
+            {...register("databaseName")}
+          />
+          <FieldError errors={[errors.databaseName]} />
+        </Field>
+
+        <Field>
+          <FieldTitle>
+            <label htmlFor="kb-table">Table</label>
+          </FieldTitle>
+          <Input
+            aria-invalid={!!errors.tableName}
+            id="kb-table"
+            placeholder="schema.table"
+            {...register("tableName")}
+          />
+          <FieldDescription>
+            The table must already exist in the database. Create Knowledge Base
+            checks it and does not create it.
+          </FieldDescription>
+          <FieldError errors={[errors.tableName]} />
+        </Field>
+
+        <Field>
+          <FieldTitle>
+            <label htmlFor="kb-primary-key-field">Primary key field</label>
+          </FieldTitle>
+          <Input
+            aria-invalid={!!errors.primaryKeyField}
+            id="kb-primary-key-field"
+            {...register("primaryKeyField")}
+          />
+          <FieldError errors={[errors.primaryKeyField]} />
+        </Field>
+
+        <Field>
+          <FieldTitle>
+            <label htmlFor="kb-vector-field">Vector field</label>
+          </FieldTitle>
+          <Input
+            aria-invalid={!!errors.vectorField}
+            id="kb-vector-field"
+            {...register("vectorField")}
+          />
+          <FieldError errors={[errors.vectorField]} />
+        </Field>
+
+        <Field>
+          <FieldTitle>
+            <label htmlFor="kb-text-field">Text field</label>
+          </FieldTitle>
+          <Input
+            aria-invalid={!!errors.textField}
+            id="kb-text-field"
+            {...register("textField")}
+          />
+          <FieldError errors={[errors.textField]} />
+        </Field>
+
+        <Field>
+          <FieldTitle>
+            <label htmlFor="kb-metadata-field">Metadata field</label>
+          </FieldTitle>
+          <Input
+            aria-invalid={!!errors.metadataField}
+            id="kb-metadata-field"
+            {...register("metadataField")}
+          />
+          <FieldError errors={[errors.metadataField]} />
         </Field>
 
         <CliCommandPanel commands={buildCreateKnowledgeBaseCommands(values)} />
@@ -204,7 +333,8 @@ export function KnowledgeBaseFormPage({
 }
 
 // The configuration nests too deeply for flags, so the request goes as one
-// JSON document, the same input the console sends.
+// JSON document, the same input the console sends. The CLI requires a secret
+// ARN that Spinifex refuses, so the profile must turn validation off.
 function buildCreateKnowledgeBaseCommands(
   values: DeepPartialSkipArrayKey<KnowledgeBaseFormData>,
 ): CliCommand[] {
@@ -219,6 +349,11 @@ function buildCreateKnowledgeBaseCommands(
     {
       label: "Create knowledge base",
       parts: [
+        {
+          type: "comment",
+          value:
+            "# The AWS CLI profile needs parameter_validation = false, else the CLI\n# refuses this request before it sends it.\n",
+        },
         {
           type: "bin",
           value: "AWS_PROFILE=spinifex aws bedrock-agent create-knowledge-base",

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"log/slog"
 	"net/url"
 	"os"
@@ -25,6 +26,9 @@ type identity struct {
 	DBInstanceIdentifier string
 	AgentVersion         string
 	EngineVersion        string
+	// The knowledge base contract version this build serves, reported separately
+	// from AgentVersion so the platform can tell what the agent can do.
+	KnowledgeBaseContractVersion int
 }
 
 // Every method is a SigV4-signed Query request, so the NATS bus stays
@@ -76,6 +80,9 @@ func (g *gatewayControlPlane) Register(ctx context.Context, id identity) (*rdsin
 	setIfPresent(params, "DBInstanceIdentifier", id.DBInstanceIdentifier)
 	setIfPresent(params, "AgentVersion", id.AgentVersion)
 	setIfPresent(params, "EngineVersion", id.EngineVersion)
+	if id.KnowledgeBaseContractVersion > 0 {
+		params.Set("KnowledgeBaseContractVersion", strconv.Itoa(id.KnowledgeBaseContractVersion))
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
@@ -214,6 +221,8 @@ func newAgent(cfg Config, cp controlPlane, probe *engineProbe) (*Agent, error) {
 		DBInstanceIdentifier: cfg.DBInstanceIdentifier,
 		AgentVersion:         cfg.AgentVersion,
 		EngineVersion:        cfg.EngineVersion,
+
+		KnowledgeBaseContractVersion: rdsv1.KnowledgeBaseContractVersion,
 	}
 	eng, err := newEngine(cfg, execCommandRunner, execSessionRunner, probe)
 	if err != nil {
@@ -239,6 +248,7 @@ func newAgent(cfg Config, cp controlPlane, probe *engineProbe) (*Agent, error) {
 	a.engine = eng
 	a.hb = newHeartbeater(cp, probe, a.engine, rdsinstance.HeartbeatInterval)
 	a.cmd = newCommander(cp, newCommandRegistry(a.engine, newGuestStorage(cfg, execCommandRunner)), cfg.PollWait)
+	a.cmd.vectorRegistry = newVectorRegistry(a.engine)
 	a.guard = newParamGuard(a.engine, probe, cp)
 	return a, nil
 }

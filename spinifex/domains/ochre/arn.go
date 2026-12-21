@@ -97,7 +97,7 @@ func FormatProvisionedModelARN(region, accountID, id string) string {
 }
 
 // ParseProvisionedModelARN parses a PT ARN and validates it belongs to the
-// caller, mirroring rdsinstance.ParseARN.
+// caller, mirroring the RDS ARN parser.
 func ParseProvisionedModelARN(s, region, accountID string) (ParsedProvisionedModelARN, error) {
 	return parseBedrockARN(s, region, accountID, provisionedModelResourceType)
 }

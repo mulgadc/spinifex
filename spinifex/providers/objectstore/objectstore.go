@@ -73,6 +73,12 @@ type ObjectStore interface {
 
 // NewS3ObjectStoreFromConfig creates an S3ObjectStore from Predastore connection parameters.
 func NewS3ObjectStoreFromConfig(host, region, accessKey, secretKey string) *S3ObjectStore {
+	return NewS3ObjectStoreWithSession(host, region, accessKey, secretKey, "")
+}
+
+// NewS3ObjectStoreWithSession is NewS3ObjectStoreFromConfig for temporary
+// credentials: every request carries sessionToken.
+func NewS3ObjectStoreWithSession(host, region, accessKey, secretKey, sessionToken string) *S3ObjectStore {
 	// otelhttp emits a client span per S3 request and injects traceparent,
 	// but only when the request context already carries a span: background
 	// jobs (state sync, cleanup loops) would otherwise root a trace per S3
@@ -86,7 +92,7 @@ func NewS3ObjectStoreFromConfig(host, region, accessKey, secretKey string) *S3Ob
 	sess := session.Must(session.NewSession(&aws.Config{
 		Endpoint:         aws.String(host),
 		Region:           aws.String(region),
-		Credentials:      credentials.NewStaticCredentials(accessKey, secretKey, ""),
+		Credentials:      credentials.NewStaticCredentials(accessKey, secretKey, sessionToken),
 		S3ForcePathStyle: aws.Bool(true),
 		HTTPClient:       client,
 	}))

@@ -416,9 +416,36 @@ if run_ok "initialize"; then
         && pass "initialize: password passed through the environment" || fail "initialize: password not in psql env"
     grep -q 'CREATE DATABASE' "${PSQL_CALLS}" \
         && pass "initialize: initial database created" || fail "initialize: no CREATE DATABASE"
-    grep -q 'CREATE EXTENSION' "${PSQL_CALLS}" \
+    grep -q '^CREATE EXTENSION' "${PSQL_CALLS}" \
         && fail "initialize: a tenant instance installed a platform extension" \
         || pass "initialize: tenant instance installs no platform extension"
+    for _db in template1 postgres; do
+        grep -qx "\\\\connect ${_db}" "${PSQL_CALLS}" \
+            && pass "initialize: extension guard installed in ${_db}" \
+            || fail "initialize: no extension guard in ${_db}"
+    done
+    [ "$(grep -c "^CREATE EVENT TRIGGER rds_create_extension_guard ON ddl_command_end" "${PSQL_CALLS}")" = 2 ] \
+        && pass "initialize: guard checks each created extension in both databases" \
+        || fail "initialize: guard event trigger not created in both databases"
+    grep -q "WHEN TAG IN ('CREATE EXTENSION')" "${PSQL_CALLS}" \
+        && pass "initialize: guard is scoped to CREATE EXTENSION" \
+        || fail "initialize: guard not scoped to CREATE EXTENSION"
+    grep -q "pg_has_role(current_user, 'rds_superuser', 'MEMBER')" "${PSQL_CALLS}" \
+        && pass "initialize: guard admits rds_superuser members" \
+        || fail "initialize: guard does not check rds_superuser membership"
+    # The image trusts these extensions; the guard must refuse each of them.
+    _trusted=$(sed -n 's/^TRUSTED_EXTENSIONS="\(.*\)"$/\1/p' "${SCRIPT_DIR}/setup.sh")
+    [ -n "${_trusted}" ] || fail "initialize: setup.sh names no trusted extensions"
+    for _ext in ${_trusted}; do
+        grep -q "ANY (ARRAY\[.*'${_ext}'.*\])" "${PSQL_CALLS}" \
+            && pass "initialize: guard refuses the image-trusted extension ${_ext}" \
+            || fail "initialize: image trusts ${_ext} but the guard does not refuse it"
+    done
+    _guard_line=$(grep -n '^CREATE EVENT TRIGGER' "${PSQL_CALLS}" | head -1 | cut -d: -f1)
+    _db_line=$(grep -n '^CREATE DATABASE' "${PSQL_CALLS}" | head -1 | cut -d: -f1)
+    [ -n "${_guard_line}" ] && [ -n "${_db_line}" ] && [ "${_guard_line}" -lt "${_db_line}" ] \
+        && pass "initialize: template1 has the guard before the database is copied from it" \
+        || fail "initialize: the initial database is created before template1 has the guard"
     grep -q 'GRANT CREATE ON DATABASE' "${PSQL_CALLS}" \
         && fail "initialize: a tenant instance was granted database CREATE" \
         || pass "initialize: tenant instance gets no platform database grant"
@@ -480,29 +507,6 @@ if run_ok "attach"; then
     grep -q '^ssl = on' "${PGDATA}/conf.d/90-rds-init.conf" \
         && pass "attach: TLS survives a handoff without a new cert" || fail "attach: TLS turned off"
 fi
-
-# --- Case 3b: the Ochre appliance master installs pgvector ---
-# No DBName, as the appliance is launched: create_database is skipped and the
-# gated extension install is the only platform-specific bootstrap step.
-reset_state
-MASTER_USER=ochre_vector_admin
-write_handoff initialize 's3cr3t' ''
-write_parameters
-if run_ok "ochre-appliance"; then
-    grep -q 'CREATE EXTENSION IF NOT EXISTS vector SCHEMA extensions' "${PSQL_CALLS}" \
-        && pass "ochre-appliance: pgvector installed into the extensions schema" \
-        || fail "ochre-appliance: pgvector not installed into the extensions schema"
-    grep -q 'GRANT USAGE ON SCHEMA extensions TO PUBLIC' "${PSQL_CALLS}" \
-        && pass "ochre-appliance: extensions schema readable by account roles" \
-        || fail "ochre-appliance: extensions schema not granted to PUBLIC"
-    grep -q 'GRANT CREATE ON DATABASE postgres TO "ochre_vector_admin"' "${PSQL_CALLS}" \
-        && pass "ochre-appliance: master granted CREATE on the database" \
-        || fail "ochre-appliance: master not granted CREATE on the database"
-    grep -q 'createrole_self_grant' "${PSQL_CALLS}" \
-        && pass "ochre-appliance: master can set into the roles it creates" \
-        || fail "ochre-appliance: master missing createrole_self_grant"
-fi
-unset MASTER_USER
 
 # --- Case 3a: a parameter group cannot log the master password ---
 # The customer's parameters are installed before the master role is applied and

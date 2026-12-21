@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/rest"
 	"log/slog"
 	"math"
@@ -48,7 +49,7 @@ var bedrockAgentRoutes = []bedrockAgentRoute{
 					return nil, errors.New(awserrors.ErrorValidationException)
 				}
 			}
-			return CreateKnowledgeBase(ctx, acct, region, kb, vector, input)
+			return CreateKnowledgeBase(ctx, acct, region, kb, vector, knowledgeBaseStoreFrom(ctx), storeAuthorizerFrom(ctx), input)
 		}},
 	{Method: "POST", Pattern: "/knowledgebases/", Action: "ListKnowledgeBases",
 		Handler: func(ctx context.Context, acct, region string, p []string, b []byte, kb *ochrevector.KBStore, _ *ochrevector.DataSourceStore, _ ochrevector.VectorService) (any, error) {
@@ -64,7 +65,7 @@ var bedrockAgentRoutes = []bedrockAgentRoute{
 		}},
 	{Method: "DELETE", Pattern: "/knowledgebases/{knowledgeBaseId}", Action: "DeleteKnowledgeBase",
 		Handler: func(ctx context.Context, acct, region string, p []string, b []byte, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, vector ochrevector.VectorService) (any, error) {
-			return DeleteKnowledgeBase(ctx, acct, kb, ds, vector, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String(p[0])})
+			return DeleteKnowledgeBase(ctx, acct, kb, &bedrockagent.DeleteKnowledgeBaseInput{KnowledgeBaseId: aws.String(p[0])})
 		}},
 	{Method: "PUT", Pattern: "/knowledgebases/{knowledgeBaseId}/datasources/", Action: "CreateDataSource",
 		Handler: func(ctx context.Context, acct, region string, p []string, b []byte, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, _ ochrevector.VectorService) (any, error) {
@@ -165,7 +166,13 @@ func (d Deps) bedrockAgent(w http.ResponseWriter, inv dispatch.Invocation) error
 		return err
 	}
 
-	output, err := handler(r.Context(), accountID, inv.Region, params, body, d.KB, d.DataSources, d.Vector)
+	if action == "CreateKnowledgeBase" {
+		if err := d.checkKnowledgeBaseRole(inv, body); err != nil {
+			return err
+		}
+	}
+
+	output, err := handler(withKnowledgeBaseStore(r.Context(), d.CustomerStore, d.StoreAuthorizer), accountID, inv.Region, params, body, d.KB, d.DataSources, d.Vector)
 	if err != nil {
 		return err
 	}
@@ -342,11 +349,11 @@ func kbRecordToOutput(region, accountID string, rec ochrevector.KBRecord) (*bedr
 // CreateKnowledgeBase maps CreateKnowledgeBaseInput onto
 // VectorService.CreateIndex (D1: one KB binds exactly one index,
 // embeddingModelArn -> EmbeddingModel+Dimension) and persists a KBRecord.
-// storageConfiguration and roleArn are accepted and stored verbatim for
-// round-trip echo but never honored (D5). A KBStore.Create collision (id
+// roleArn is stored verbatim for round-trip echo but never honored (D5).
+// storageConfiguration must name an RDS instance of the caller's account. A KBStore.Create collision (id
 // reuse) rolls the just-created index back, so no orphan index survives a
 // failed claim.
-func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochrevector.KBStore, vector ochrevector.VectorService, input *bedrockagent.CreateKnowledgeBaseInput) (*bedrockagent.CreateKnowledgeBaseOutput, error) {
+func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochrevector.KBStore, vector ochrevector.VectorService, store KnowledgeBaseStore, authorize ochrevector.Authorizer, input *bedrockagent.CreateKnowledgeBaseInput) (*bedrockagent.CreateKnowledgeBaseOutput, error) {
 	if input == nil || aws.StringValue(input.Name) == "" || aws.StringValue(input.RoleArn) == "" ||
 		input.StorageConfiguration == nil || input.KnowledgeBaseConfiguration == nil {
 		return nil, errors.New(awserrors.ErrorValidationException)
@@ -361,6 +368,10 @@ func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochr
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
 	embeddingModel := embeddingModelIDFromARN(embeddingModelArn)
+	target, err := parseStorageConfiguration(region, accountID, input.StorageConfiguration)
+	if err != nil {
+		return nil, err
+	}
 
 	dimension := 0
 	if vecConfig.EmbeddingModelConfiguration != nil && vecConfig.EmbeddingModelConfiguration.BedrockEmbeddingModelConfiguration != nil {
@@ -371,12 +382,21 @@ func CreateKnowledgeBase(ctx context.Context, accountID, region string, kb *ochr
 			"bedrock-agent: embeddingModelConfiguration.bedrockEmbeddingModelConfiguration.dimensions is required")
 	}
 
+	if err := checkCustomerStore(ctx, accountID, region, store, authorize, aws.StringValue(input.RoleArn), target, dimension); err != nil {
+		return nil, err
+	}
+
 	id := uuid.NewV4().String()
 	indexResp, err := vector.CreateIndex(ctx, &ochrevector.CreateIndexRequest{
 		IndexID:        id,
 		Name:           aws.StringValue(input.Name),
 		Dimension:      dimension,
 		EmbeddingModel: embeddingModel,
+		RoleArn:        aws.StringValue(input.RoleArn),
+		Store: &ochrevector.StoreTarget{
+			Instance: target.instance, Database: target.database, Schema: target.schema, Table: target.table,
+			PrimaryKeyField: target.primaryKey, VectorField: target.vector, TextField: target.text, MetadataField: target.metadata,
+		},
 	}, accountID)
 	if err != nil {
 		return nil, translateVectorErr(err)
@@ -476,14 +496,10 @@ func ListKnowledgeBases(ctx context.Context, accountID string, kb *ochrevector.K
 	return &bedrockagent.ListKnowledgeBasesOutput{KnowledgeBaseSummaries: summaries, NextToken: nonEmptyStringPtr(next)}, nil
 }
 
-// DeleteKnowledgeBase drops id's bound index, cascades to every data source
-// under it (D-arch: the gateway owns bedrock-agent resource metadata, so the
-// cascade lives here rather than in a daemon-side operator), then removes the
-// KB record itself. Not idempotent on a foreign/unknown id (reports
-// ResourceNotFoundException), unlike ochre.DeleteGuardrail's
-// idempotent-delete contract, because AWS's own DeleteKnowledgeBase does the
-// same.
-func DeleteKnowledgeBase(ctx context.Context, accountID string, kb *ochrevector.KBStore, ds *ochrevector.DataSourceStore, vector ochrevector.VectorService, input *bedrockagent.DeleteKnowledgeBaseInput) (*bedrockagent.DeleteKnowledgeBaseOutput, error) {
+// DeleteKnowledgeBase records the intent to delete id and returns. The reaper
+// removes its data sources' rows, its index and its record. Not idempotent on a
+// foreign or unknown id (ResourceNotFoundException), as AWS's own call is not.
+func DeleteKnowledgeBase(ctx context.Context, accountID string, kb *ochrevector.KBStore, input *bedrockagent.DeleteKnowledgeBaseInput) (*bedrockagent.DeleteKnowledgeBaseOutput, error) {
 	if input == nil || aws.StringValue(input.KnowledgeBaseId) == "" {
 		return nil, errors.New(awserrors.ErrorValidationException)
 	}
@@ -496,25 +512,11 @@ func DeleteKnowledgeBase(ctx context.Context, accountID string, kb *ochrevector.
 		return nil, errKBNotFound(id)
 	}
 
-	sources, err := ds.ListByKnowledgeBase(ctx, accountID, id)
-	if err != nil {
-		return nil, err
-	}
-	for _, src := range sources {
-		if err := ds.Delete(ctx, accountID, src.ID); err != nil {
-			return nil, fmt.Errorf("bedrock-agent: delete cascaded data source %s: %w", src.ID, err)
-		}
-	}
-
-	// A missing bound index is treated as already deleted, not a failure:
-	// the KB record must not be left dangling with no way to retry the
-	// delete just because its index is already gone (Delete is idempotent
-	// w.r.t. the index). Any other error still aborts before the record
-	// itself is removed.
-	if _, err := vector.DeleteIndex(ctx, &ochrevector.DeleteIndexRequest{IndexID: rec.IndexID}, accountID); err != nil && !errors.Is(err, ochrevector.ErrIndexNotFound) {
-		return nil, translateVectorErr(err)
-	}
-	if err := kb.Delete(ctx, accountID, id); err != nil {
+	// Only the parent's intent is recorded here. The reaper treats each of its
+	// data sources as deleting, removes their rows by their own deletion policy,
+	// then the index and this record, so the request does not wait for work that
+	// grows with the rows or the account's data sources.
+	if err := kb.MarkDeleting(ctx, accountID, id); err != nil {
 		return nil, err
 	}
 	return &bedrockagent.DeleteKnowledgeBaseOutput{
@@ -540,12 +542,13 @@ func dataSourceRecordToOutput(rec ochrevector.DataSourceRecord) *bedrockagent.Da
 				InclusionPrefixes: inclusionPrefixes,
 			},
 		},
-		DataSourceId:    aws.String(rec.ID),
-		Description:     nonEmptyStringPtr(rec.Description),
-		KnowledgeBaseId: aws.String(rec.KnowledgeBaseID),
-		Name:            aws.String(rec.Name),
-		Status:          aws.String(dataSourceStatusToAWS(rec.Status)),
-		UpdatedAt:       aws.Time(rec.UpdatedAt),
+		DataDeletionPolicy: aws.String(rec.EffectiveDataDeletionPolicy()),
+		DataSourceId:       aws.String(rec.ID),
+		Description:        nonEmptyStringPtr(rec.Description),
+		KnowledgeBaseId:    aws.String(rec.KnowledgeBaseID),
+		Name:               aws.String(rec.Name),
+		Status:             aws.String(dataSourceStatusToAWS(rec.Status)),
+		UpdatedAt:          aws.Time(rec.UpdatedAt),
 	}
 }
 
@@ -571,6 +574,17 @@ func CreateDataSource(ctx context.Context, accountID, region string, kb *ochreve
 	}
 	if kbRec == nil {
 		return nil, errKBNotFound(kbID)
+	}
+	if kbRec.Status == ochrevector.StateDeleting {
+		return nil, errors.New(awserrors.ErrorConflictException)
+	}
+	policy := aws.StringValue(input.DataDeletionPolicy)
+	switch policy {
+	case "":
+		policy = ochrevector.DataDeletionPolicyDelete
+	case ochrevector.DataDeletionPolicyDelete, ochrevector.DataDeletionPolicyRetain:
+	default:
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: dataDeletionPolicy must be DELETE or RETAIN")
 	}
 
 	dsConfig := input.DataSourceConfiguration
@@ -602,11 +616,12 @@ func CreateDataSource(ctx context.Context, accountID, region string, kb *ochreve
 	id := uuid.NewV4().String()
 	now := time.Now().UTC()
 	rec := ochrevector.DataSourceRecord{
-		ID:              id,
-		KnowledgeBaseID: kbID,
-		Name:            aws.StringValue(input.Name),
-		Description:     aws.StringValue(input.Description),
-		Status:          ochrevector.StateReady,
+		ID:                 id,
+		KnowledgeBaseID:    kbID,
+		Name:               aws.StringValue(input.Name),
+		Description:        aws.StringValue(input.Description),
+		Status:             ochrevector.StateReady,
+		DataDeletionPolicy: policy,
 		Source: ochrevector.SourceSpec{
 			Bucket:         bucketNameFromS3ARN(bucketArn),
 			Prefix:         prefix,
@@ -700,7 +715,9 @@ func DeleteDataSource(ctx context.Context, accountID string, ds *ochrevector.Dat
 	if rec == nil || rec.KnowledgeBaseID != aws.StringValue(input.KnowledgeBaseId) {
 		return nil, errDataSourceNotFound(id)
 	}
-	if err := ds.Delete(ctx, accountID, id); err != nil {
+	// Only the intent is recorded here; the reaper removes the rows by the data
+	// source's deletion policy and then the record.
+	if err := ds.MarkDeleting(ctx, accountID, id); err != nil {
 		return nil, err
 	}
 	return &bedrockagent.DeleteDataSourceOutput{
@@ -766,6 +783,9 @@ func StartIngestionJob(ctx context.Context, accountID string, kb *ochrevector.KB
 	}
 	if dsRec == nil || dsRec.KnowledgeBaseID != kbID {
 		return nil, errDataSourceNotFound(dsID)
+	}
+	if dsRec.Status == ochrevector.StateDeleting || kbRec.Status == ochrevector.StateDeleting {
+		return nil, errors.New(awserrors.ErrorConflictException)
 	}
 
 	resp, err := vector.Ingest(ctx, &ochrevector.IngestRequest{IndexID: kbRec.IndexID, Source: dsRec.Source, DataSourceID: dsRec.ID}, accountID)
@@ -947,4 +967,95 @@ func ListIngestionJobs(ctx context.Context, accountID string, kb *ochrevector.KB
 		})
 	}
 	return &bedrockagent.ListIngestionJobsOutput{IngestionJobSummaries: summaries, NextToken: nonEmptyStringPtr(next)}, nil
+}
+
+// customerStore is the validated RDS store of a knowledge base.
+type customerStore struct {
+	instance                           string
+	database, schema, table            string
+	primaryKey, vector, text, metadata string
+}
+
+// parseStorageConfiguration accepts only an RDS store that names a DB
+// instance in the caller's account and region, with the table and field names a
+// PostgreSQL identifier can hold. It reads the request alone and runs before
+// any index or record is created.
+func parseStorageConfiguration(region, accountID string, storage *bedrockagent.StorageConfiguration) (*customerStore, error) {
+	if storageType := aws.StringValue(storage.Type); storageType != bedrockagent.KnowledgeBaseStorageTypeRds {
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: storageConfiguration.type %q is not supported; a knowledge base stores its vectors in an RDS PostgreSQL instance of your account (type RDS)", storageType)
+	}
+	rds := storage.RdsConfiguration
+	if rds == nil {
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: storageConfiguration.rdsConfiguration is required for type RDS")
+	}
+	if aws.StringValue(rds.CredentialsSecretArn) != "" {
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: rdsConfiguration.credentialsSecretArn is not supported because Spinifex has no Secrets Manager yet; omit it")
+	}
+
+	resourceArn := aws.StringValue(rds.ResourceArn)
+	instanceID, err := rdsv1.ParseDBInstanceARN(resourceArn, region, accountID)
+	switch {
+	case strings.Contains(resourceArn, ":cluster:"):
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: rdsConfiguration.resourceArn names a cluster; Spinifex supports RDS PostgreSQL DB instances only, not Aurora clusters")
+	case err != nil:
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: rdsConfiguration.resourceArn must be an RDS DB instance ARN of your account and region (arn:aws:rds:%s:%s:db:<identifier>): %v", region, accountID, err)
+	}
+
+	if err := validateStorageIdentifier("rdsConfiguration.databaseName", aws.StringValue(rds.DatabaseName)); err != nil {
+		return nil, err
+	}
+	// AWS writes the table as schema.table.
+	schema, table, qualified := strings.Cut(aws.StringValue(rds.TableName), ".")
+	if !qualified {
+		schema, table = "public", schema
+	}
+	if err := validateStorageIdentifier("rdsConfiguration.tableName schema", schema); err != nil {
+		return nil, err
+	}
+	if err := validateStorageIdentifier("rdsConfiguration.tableName", table); err != nil {
+		return nil, err
+	}
+	mapping := rds.FieldMapping
+	if mapping == nil {
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: rdsConfiguration.fieldMapping is required")
+	}
+	fields := []struct{ name, value string }{
+		{"fieldMapping.primaryKeyField", aws.StringValue(mapping.PrimaryKeyField)},
+		{"fieldMapping.vectorField", aws.StringValue(mapping.VectorField)},
+		{"fieldMapping.textField", aws.StringValue(mapping.TextField)},
+		{"fieldMapping.metadataField", aws.StringValue(mapping.MetadataField)},
+	}
+	seen := map[string]string{}
+	for _, field := range fields {
+		if err := validateStorageIdentifier("rdsConfiguration."+field.name, field.value); err != nil {
+			return nil, err
+		}
+		if other, dup := seen[field.value]; dup {
+			return nil, awserrors.Errorf(awserrors.ErrorValidationException,
+				"bedrock-agent: rdsConfiguration.%s and rdsConfiguration.%s name the same column %q", other, field.name, field.value)
+		}
+		seen[field.value] = field.name
+	}
+	return &customerStore{
+		instance: instanceID, database: aws.StringValue(rds.DatabaseName), schema: schema, table: table,
+		primaryKey: aws.StringValue(mapping.PrimaryKeyField), vector: aws.StringValue(mapping.VectorField),
+		text: aws.StringValue(mapping.TextField), metadata: aws.StringValue(mapping.MetadataField),
+	}, nil
+}
+
+func validateStorageIdentifier(name, value string) error {
+	switch {
+	case value == "":
+		return awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: %s is required", name)
+	case len(value) > rdsv1.MaxKBIdentifierBytes:
+		return awserrors.Errorf(awserrors.ErrorValidationException,
+			"bedrock-agent: %s is longer than the %d bytes a PostgreSQL identifier holds", name, rdsv1.MaxKBIdentifierBytes)
+	case strings.ContainsRune(value, 0) || strings.Contains(value, "."):
+		return awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: %s holds a character a name cannot hold", name)
+	}
+	return nil
 }

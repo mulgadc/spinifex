@@ -10,10 +10,13 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/corehandlers"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/acm"
 	"github.com/aws/aws-sdk-go/service/bedrock"
+	"github.com/aws/aws-sdk-go/service/bedrockagent"
+	"github.com/aws/aws-sdk-go/service/bedrockagentruntime"
 	"github.com/aws/aws-sdk-go/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/ec2/ec2iface"
@@ -46,6 +49,12 @@ type AWSClient struct {
 	Route53        *route53.Route53
 	Bedrock        *bedrock.Bedrock
 	BedrockRuntime *bedrockruntime.BedrockRuntime
+	// BedrockAgent checks required request members like every SDK client.
+	// BedrockAgentNoValidate does not, for a request that must omit a member the
+	// SDK model marks required (a knowledge base without credentialsSecretArn).
+	BedrockAgent           *bedrockagent.BedrockAgent
+	BedrockAgentNoValidate *bedrockagent.BedrockAgent
+	BedrockAgentRuntime    *bedrockagentruntime.BedrockAgentRuntime
 }
 
 // NewAWSClient builds clients pointed at the spinifex gateway using the
@@ -134,19 +143,24 @@ func newAWSClient(t *testing.T, env *Env, accessKey, secretKey, sessionToken str
 	}
 
 	rawEC2 := ec2.New(sess)
+	agentNoValidate := bedrockagent.New(sess)
+	agentNoValidate.Handlers.Validate.RemoveByName(corehandlers.ValidateParametersHandler.Name)
 	return &AWSClient{
-		EC2:            &capacityRetryEC2{EC2API: rawEC2},
-		EC2Conf:        rawEC2,
-		ELBv2:          elbv2.New(sess),
-		IAM:            iam.New(sess),
-		STS:            sts.New(sess),
-		EKS:            eks.New(sess),
-		ACM:            acm.New(sess),
-		ECR:            ecr.New(sess),
-		ECS:            ecs.New(sess),
-		RDS:            rds.New(sess),
-		Route53:        route53.New(sess),
-		Bedrock:        bedrock.New(sess),
-		BedrockRuntime: bedrockruntime.New(sess),
+		EC2:                    &capacityRetryEC2{EC2API: rawEC2},
+		EC2Conf:                rawEC2,
+		ELBv2:                  elbv2.New(sess),
+		IAM:                    iam.New(sess),
+		STS:                    sts.New(sess),
+		EKS:                    eks.New(sess),
+		ACM:                    acm.New(sess),
+		ECR:                    ecr.New(sess),
+		ECS:                    ecs.New(sess),
+		RDS:                    rds.New(sess),
+		Route53:                route53.New(sess),
+		Bedrock:                bedrock.New(sess),
+		BedrockRuntime:         bedrockruntime.New(sess),
+		BedrockAgent:           bedrockagent.New(sess),
+		BedrockAgentNoValidate: agentNoValidate,
+		BedrockAgentRuntime:    bedrockagentruntime.New(sess),
 	}
 }

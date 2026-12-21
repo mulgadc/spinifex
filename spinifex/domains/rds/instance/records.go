@@ -1,6 +1,10 @@
 package instance
 
-import "time"
+import (
+	"time"
+
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
+)
 
 // DBInstanceRecord is the db-instances/{id} record. Fields are grouped by writer: the AWS API owns the
 // configuration, the reconciler the plumbing, the agent protocol Bootstrap and Agent.
@@ -386,12 +390,8 @@ type RetainedVolumeRecord struct {
 	RetainedAt        time.Time `json:"retainedAt"`
 }
 
-// Parameter is one name/value pair. A member list is used rather than a map because the XML marshaller
-// renders a map as an AWS-foreign <entry> shape in nondeterministic order.
-type Parameter struct {
-	Name  string `json:"name" locationName:"Name"`
-	Value string `json:"value" locationName:"Value"`
-}
+// Parameter is one name/value pair of an agent command.
+type Parameter = rdsv1.Parameter
 
 // EngineHealth is the agent-reported state of the database engine, separate from Status: the reconciler
 // needs both to tell "stopped because we stopped it" from "stopped because it died".
@@ -422,12 +422,14 @@ func ValidEngineHealth(h EngineHealth) bool {
 type AgentState struct {
 	// A report from an instance other than the record's current one is a
 	// superseded VM still running after a replace.
-	InstanceID    string       `json:"instanceId,omitempty"`
-	AgentVersion  string       `json:"agentVersion,omitempty"`
-	EngineVersion string       `json:"engineVersion,omitempty"`
-	EngineHealth  EngineHealth `json:"engineHealth,omitempty"`
-	Message       string       `json:"message,omitempty"`
-	RegisteredAt  *time.Time   `json:"registeredAt,omitempty"`
+	InstanceID    string `json:"instanceId,omitempty"`
+	AgentVersion  string `json:"agentVersion,omitempty"`
+	EngineVersion string `json:"engineVersion,omitempty"`
+	// What the agent said it serves at its last registration; zero is none.
+	KnowledgeBaseContractVersion int          `json:"knowledgeBaseContractVersion,omitempty"`
+	EngineHealth                 EngineHealth `json:"engineHealth,omitempty"`
+	Message                      string       `json:"message,omitempty"`
+	RegisteredAt                 *time.Time   `json:"registeredAt,omitempty"`
 	// When the agent process now reporting registered. Unlike RegisteredAt it
 	// moves on every agent start, so it is what proves a restart happened
 	// rather than that the VM was already up.

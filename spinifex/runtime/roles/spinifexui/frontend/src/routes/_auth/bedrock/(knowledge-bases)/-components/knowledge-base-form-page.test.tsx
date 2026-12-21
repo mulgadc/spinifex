@@ -1,4 +1,5 @@
 import type { ListFoundationModelsCommandOutput } from "@aws-sdk/client-bedrock"
+import { CreateKnowledgeBaseCommand } from "@aws-sdk/client-bedrock-agent"
 import { screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
@@ -42,6 +43,21 @@ const MODELS: ListFoundationModelsCommandOutput = {
       outputModalities: ["TEXT"],
     },
   ],
+}
+
+const ROLE_ARN = "arn:aws:iam::123456789012:role/kb-role"
+const DB_ARN = "arn:aws:rds:us-east-1:123456789012:db:kb-db"
+
+async function fillRequired(user: ReturnType<typeof userEvent.setup>) {
+  await user.type(screen.getByLabelText("Name"), "docs-kb")
+  await user.click(screen.getByLabelText("Embedding model"))
+  await user.click(
+    screen.getByRole("option", { name: "Nomic Embed Text v1.5" }),
+  )
+  await user.type(screen.getByLabelText("Execution role ARN"), ROLE_ARN)
+  await user.type(screen.getByLabelText("DB instance ARN"), DB_ARN)
+  await user.type(screen.getByLabelText("Database"), "kb")
+  await user.type(screen.getByLabelText("Table"), "public.chunks")
 }
 
 function renderCreate(onClose = vi.fn()) {
@@ -88,24 +104,65 @@ describe("KnowledgeBaseFormPage", () => {
     const user = userEvent.setup()
     const onClose = renderCreate()
 
-    await user.type(screen.getByLabelText("Name"), "docs-kb")
-    await user.click(screen.getByLabelText("Embedding model"))
-    await user.click(
-      screen.getByRole("option", { name: "Nomic Embed Text v1.5" }),
-    )
+    await fillRequired(user)
     await user.click(
       screen.getByRole("button", { name: "Create Knowledge Base" }),
     )
 
     await screen.findByRole("button", { name: "Create Knowledge Base" })
     expect(mockSend).toHaveBeenCalled()
-    const input = mockSend.mock.calls[0]?.[0].input
-    expect(input.name).toBe("docs-kb")
+    const sent: unknown[] = mockSend.mock.calls.flat()
+    const command = sent.find(
+      (call): call is CreateKnowledgeBaseCommand =>
+        call instanceof CreateKnowledgeBaseCommand,
+    )
+    const input = command?.input
+    expect(input?.name).toBe("docs-kb")
+    expect(input?.roleArn).toBe(ROLE_ARN)
+    expect(input?.storageConfiguration?.type).toBe("RDS")
+    expect(input?.storageConfiguration?.rdsConfiguration).toMatchObject({
+      resourceArn: DB_ARN,
+      databaseName: "kb",
+      tableName: "public.chunks",
+    })
+    expect(JSON.stringify(input)).not.toContain("credentialsSecretArn")
     expect(
-      input.knowledgeBaseConfiguration.vectorKnowledgeBaseConfiguration
-        .embeddingModelArn,
+      input?.knowledgeBaseConfiguration?.vectorKnowledgeBaseConfiguration
+        ?.embeddingModelArn,
     ).toBe("arn:aws:bedrock:local::foundation-model/nomic-embed-text-v1.5")
     expect(onClose).toHaveBeenCalledWith("kb-new")
+  })
+
+  it("blocks submit while a required field is empty", async () => {
+    const user = userEvent.setup()
+    renderCreate()
+    mockSend.mockClear()
+
+    await fillRequired(user)
+    await user.clear(screen.getByLabelText("Execution role ARN"))
+    await user.click(
+      screen.getByRole("button", { name: "Create Knowledge Base" }),
+    )
+
+    await expect(
+      screen.findByText("Execution role ARN is required"),
+    ).resolves.toBeInTheDocument()
+    expect(mockSend).not.toHaveBeenCalled()
+  })
+
+  it("prefills the AWS default field names", () => {
+    renderCreate()
+    expect(screen.getByLabelText("Primary key field")).toHaveValue("id")
+    expect(screen.getByLabelText("Vector field")).toHaveValue("embedding")
+    expect(screen.getByLabelText("Text field")).toHaveValue("chunks")
+    expect(screen.getByLabelText("Metadata field")).toHaveValue("metadata")
+  })
+
+  it("states the role trust, PassRole and existing-table requirements", () => {
+    renderCreate()
+    expect(screen.getByText(/trust bedrock.amazonaws.com/)).toBeInTheDocument()
+    expect(screen.getByText(/iam:PassRole/)).toBeInTheDocument()
+    expect(screen.getByText(/must already exist/)).toBeInTheDocument()
   })
 
   it("prefills dimensions with the known value for the selected model", async () => {
@@ -118,6 +175,22 @@ describe("KnowledgeBaseFormPage", () => {
     )
 
     expect(screen.getByLabelText("Dimensions")).toHaveValue(768)
+  })
+
+  it("shows an AWS CLI create command built from the RDS fields", async () => {
+    const user = userEvent.setup()
+    renderCreate()
+
+    await fillRequired(user)
+    await user.click(screen.getByRole("button", { name: /AWS CLI/ }))
+
+    const text = screen.getByRole("code").textContent
+    expect(text).toContain("parameter_validation = false")
+    expect(text).toContain("aws bedrock-agent create-knowledge-base")
+    expect(text).toContain("--cli-input-json")
+    expect(text).toContain(DB_ARN)
+    expect(text).toContain('"type":"RDS"')
+    expect(text).not.toContain("credentialsSecretArn")
   })
 
   it("closes the panel on cancel", async () => {

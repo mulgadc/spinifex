@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
@@ -56,7 +57,11 @@ func (b *memoryVectorBackend) IndexExists(context.Context, string, string) (bool
 }
 func (b *memoryVectorBackend) DropIndex(context.Context, string, string) error { return nil }
 
-func (b *memoryVectorBackend) ReplaceDocument(_ context.Context, accountID, indexID, sourceKey string, rows []ochrevector.VectorRow) error {
+func (b *memoryVectorBackend) RemoveDataSource(context.Context, string, string, string, int) (int, bool, error) {
+	return 0, false, nil
+}
+
+func (b *memoryVectorBackend) ReplaceDocument(_ context.Context, accountID, indexID, _, sourceKey string, rows []ochrevector.VectorRow) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	key := accountID + "/" + indexID
@@ -128,12 +133,17 @@ func TestBedrockAgentRequest_IngestionRefusesBucketOfAnotherAccount(t *testing.T
 	jobs := ochrevector.NewJobStore(js)
 	backend := &memoryVectorBackend{rows: map[string]map[string][]ochrevector.VectorRow{}}
 	embedder := constantEmbedder{dimension: 1024}
-	ingest := ochrevector.NewIngestService(jobs, registry, backend, store, embedder)
+	ingest := ochrevector.NewIngestService(jobs, registry, backend, func(context.Context, string, string, string) (objectstore.ObjectStore, time.Time, error) {
+		return store, time.Now().Add(time.Hour), nil
+	}, embedder)
 	gw := &testGateway{Deps: Deps{
 		KB:          ochrevector.NewKBStore(js),
 		DataSources: ochrevector.NewDataSourceStore(js),
 		Vector:      ochrevector.NewVectorService(ochrevector.NewService(registry, backend), ingest, jobs, registry, backend, embedder, nil),
-	}}
+
+		CustomerStore:   &fakeCustomerStore{},
+		StoreAuthorizer: allowEveryStoreAction,
+	}, region: bedrockAgentTestRegion}
 
 	kbID := createTestKnowledgeBase(t, gw)
 	dsBody := `{"name": "other", "dataSourceConfiguration": {"type": "S3", "s3Configuration": {"bucketArn": "arn:aws:s3:::` + bucket + `", "inclusionPrefixes": ["docs/"]}}}`

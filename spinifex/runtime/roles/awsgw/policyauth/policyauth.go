@@ -4,12 +4,16 @@
 package policyauth
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/sts"
 	"github.com/mulgadc/bluebottle/pkg/auth"
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
@@ -155,14 +159,29 @@ func isNATSTransient(err error) bool {
 // real value that matches nothing, and on a Deny that silently widens access instead
 // of narrowing it.
 func RequestConditionKeys(r *http.Request, principal credential.Principal) iampolicy.ConditionKeys {
-	keys := iampolicy.ConditionKeys{
-		iampolicy.KeySecureTransport: strconv.FormatBool(r.TLS != nil),
-	}
+	keys := sessionConditionKeys(principal, r.TLS != nil, time.Now())
 	// aws:username is user-only in AWS. A role session's identity is the
 	// caller-chosen RoleSessionName, so gating authorization on it here would
 	// let any principal that may assume the role satisfy the condition at will.
 	if principal.PrincipalType == stsdomain.PrincipalTypeUser && principal.Identity != "" {
 		keys[iampolicy.KeyUsername] = principal.Identity
+	}
+	// Derived from the request rather than read from the context: the OCI
+	// registry chain never runs SigV4AuthMiddleware, so a context-carried
+	// address would be absent there and every aws:SourceIp condition inert.
+	if ip := ingresshttp.ClientIP(r.RemoteAddr); ip != "" {
+		keys[iampolicy.KeySourceIP] = ip
+	}
+	return keys
+}
+
+// sessionConditionKeys builds the principal and time keys every IAM check carries:
+// the account, the canonical principal type, the user id when known, the request
+// time and whether the transport is secure. Each unknown key is omitted, because an
+// empty value reads as a real one that matches nothing.
+func sessionConditionKeys(principal credential.Principal, secureTransport bool, now time.Time) iampolicy.ConditionKeys {
+	keys := iampolicy.ConditionKeys{
+		iampolicy.KeySecureTransport: strconv.FormatBool(secureTransport),
 	}
 	if principal.AccountID != "" {
 		keys[iampolicy.KeyPrincipalAccount] = principal.AccountID
@@ -172,19 +191,13 @@ func RequestConditionKeys(r *http.Request, principal credential.Principal) iampo
 	if principal.UserID != "" {
 		keys[iampolicy.KeyUserID] = principal.UserID
 	}
-	// Derived from the request rather than read from the context: the OCI
-	// registry chain never runs SigV4AuthMiddleware, so a context-carried
-	// address would be absent there and every aws:SourceIp condition inert.
-	if ip := ingresshttp.ClientIP(r.RemoteAddr); ip != "" {
-		keys[iampolicy.KeySourceIP] = ip
-	}
 	// Resolved from the credential record, never from anything the caller
 	// supplies, so unlike aws:username it is safe for a role session too.
 	if v, ok := principalTypeCondition(principal.PrincipalType); ok {
 		keys[iampolicy.KeyPrincipalType] = v
 	}
 	// The server clock, never a request header, as aws:CurrentTime is in AWS.
-	keys.SetRequestTime(time.Now())
+	keys.SetRequestTime(now)
 	return keys
 }
 
@@ -215,4 +228,73 @@ func (e *Evaluator) RequestConditionKeys(r *http.Request, principal credential.P
 // condition keys the request carries. It returns what Evaluate returns.
 func (e *Evaluator) Authorize(r *http.Request, principal credential.Principal, iamAction string, resources []string) error {
 	return e.Evaluate(principal, iamAction, resources, RequestConditionKeys(r, principal))
+}
+
+// knowledgeBaseSessionName is the fixed session name in the assumed-role ARN of a
+// knowledge base store check; no caller chooses it.
+const knowledgeBaseSessionName = "bedrock-kb"
+
+// RoleAuthorizer checks a role's policies for one action on one resource, as its
+// own assumed-role session. No request exists, so only the session's principal and
+// time keys are set. A denial is an AccessDeniedException.
+func (e *Evaluator) RoleAuthorizer() func(ctx context.Context, accountID, roleArn, action, resourceArn string) error {
+	return func(_ context.Context, accountID, roleArn, action, resourceArn string) error {
+		_, roleName, err := auth.ParseRoleARN(roleArn)
+		if err != nil {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException, "the knowledge base execution role ARN is not valid")
+		}
+		principal := credential.Principal{
+			Identity:          knowledgeBaseSessionName,
+			AccountID:         accountID,
+			PrincipalType:     stsdomain.PrincipalTypeAssumedRole,
+			UnderlyingRoleARN: roleArn,
+			AssumedRoleARN:    fmt.Sprintf("arn:aws:sts::%s:assumed-role/%s/%s", accountID, roleName, knowledgeBaseSessionName),
+		}
+		err = e.Evaluate(principal, action, []string{resourceArn}, sessionConditionKeys(principal, true, time.Now()))
+		if _, ok := errors.AsType[*DenialError](err); ok {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException,
+				"the knowledge base execution role is not authorized to perform %s on %s", action, resourceArn)
+		}
+		return err
+	}
+}
+
+// RoleAssumer issues a Bedrock session on a knowledge base execution role.
+type RoleAssumer interface {
+	AssumeRoleForBedrockKnowledgeBase(ctx context.Context, req stsdomain.BedrockKnowledgeBaseSessionRequest) (*sts.AssumeRoleOutput, error)
+}
+
+var _ RoleAssumer = (*stsdomain.STSServiceImpl)(nil)
+
+// AssumingRoleAuthorizer is RoleAuthorizer for an operation that runs after the
+// knowledge base exists. It first assumes the role, so a role that was deleted,
+// moved to another account or stripped of its Bedrock trust is refused, then
+// checks the policy as the session the assumption returned. A refusal is an
+// AccessDeniedException.
+func (e *Evaluator) AssumingRoleAuthorizer(assumer RoleAssumer) func(ctx context.Context, accountID, roleArn, action, resourceArn string) error {
+	return func(ctx context.Context, accountID, roleArn, action, resourceArn string) error {
+		if assumer == nil {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException, "the knowledge base execution role cannot be assumed")
+		}
+		out, err := assumer.AssumeRoleForBedrockKnowledgeBase(ctx, stsdomain.BedrockKnowledgeBaseSessionRequest{
+			AccountID: accountID, RoleARN: roleArn, SessionID: knowledgeBaseSessionName,
+		})
+		if err != nil || out == nil || out.AssumedRoleUser == nil || aws.StringValue(out.AssumedRoleUser.Arn) == "" {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException, "the knowledge base execution role cannot be assumed by Bedrock")
+		}
+		principal := credential.Principal{
+			Identity:          knowledgeBaseSessionName,
+			AccountID:         accountID,
+			PrincipalType:     stsdomain.PrincipalTypeAssumedRole,
+			UnderlyingRoleARN: roleArn,
+			AssumedRoleARN:    aws.StringValue(out.AssumedRoleUser.Arn),
+			UserID:            aws.StringValue(out.AssumedRoleUser.AssumedRoleId),
+		}
+		err = e.Evaluate(principal, action, []string{resourceArn}, sessionConditionKeys(principal, true, time.Now()))
+		if _, ok := errors.AsType[*DenialError](err); ok {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException,
+				"the knowledge base execution role is not authorized to perform %s on %s", action, resourceArn)
+		}
+		return err
+	}
 }

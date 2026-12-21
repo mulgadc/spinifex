@@ -11,6 +11,7 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 )
 
@@ -57,6 +58,17 @@ type Deps struct {
 	Vector      ochrevector.VectorService
 	// Quota meters runtime requests. Nil meters nothing.
 	Quota Quota
+	// Roles resolves a knowledge base execution role; nil refuses CreateKnowledgeBase.
+	Roles passrole.Resolver
+	// Trusts reports whether the role's trust policy lets Bedrock assume it for
+	// the account; false is a refusal, an error an outage. Nil refuses CreateKnowledgeBase.
+	Trusts func(accountID, roleARN string) (bool, error)
+	// CustomerStore checks a knowledge base's RDS table through the instance's
+	// guest agent; nil refuses CreateKnowledgeBase.
+	CustomerStore KnowledgeBaseStore
+	// StoreAuthorizer checks the execution role's policy before the table check;
+	// nil refuses CreateKnowledgeBase.
+	StoreAuthorizer ochrevector.Authorizer
 }
 
 // NewRegistration returns the Bedrock registration: AWS JSON 1.1 errors, with

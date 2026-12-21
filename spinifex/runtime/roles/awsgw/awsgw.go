@@ -57,6 +57,7 @@ import (
 	ochreawsapi "github.com/mulgadc/spinifex/spinifex/domains/ochre/awsapi"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
+	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	route53awsapi "github.com/mulgadc/spinifex/spinifex/domains/route53/awsapi"
 	sqsworkerapi "github.com/mulgadc/spinifex/spinifex/domains/sqs/awsapi/worker"
 	sqsrelay "github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
@@ -82,6 +83,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	toml "github.com/pelletier/go-toml/v2"
 )
+
+var _ ochreawsapi.KnowledgeBaseStore = (*rdsinstance.Service)(nil)
 
 // startInstanceStatus starts the read-only informer over the live instance
 // record space and pairs it with node liveness. The describe path still serves
@@ -760,6 +763,13 @@ func launchService(config *config.ClusterConfig) error {
 		DataSources: bedrockAgentDataSources,
 		Vector:      bedrockAgentVector,
 		Quota:       quotaSvc,
+		Roles:       iamdomain.NewRoleResolver(iamService),
+		Trusts:      stsdomain.RoleTrusts(iamService, "bedrock.amazonaws.com"),
+		// In process: the checks reach the instance's agent over the same bus
+		// the RDS control plane uses.
+		CustomerStore: rdsinstance.NewService(natsConn, nodeConfig.Region),
+		// The create-time check runs under the execution role's own policy.
+		StoreAuthorizer: policyauth.New(iamService).RoleAuthorizer(),
 	})
 	migrationEnvironment := migrationEnv{
 		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,

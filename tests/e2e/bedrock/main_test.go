@@ -16,6 +16,7 @@
 package bedrock
 
 import (
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -39,7 +40,14 @@ type Fixture struct {
 }
 
 func TestMain(m *testing.M) {
-	os.Exit(m.Run())
+	code := m.Run()
+	if kbHarness != nil {
+		if err := kbHarness.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "e2e teardown: %v\n", err)
+			code = 1
+		}
+	}
+	os.Exit(code)
 }
 
 // requireBedrockFixture returns the package-scoped Fixture, building it on

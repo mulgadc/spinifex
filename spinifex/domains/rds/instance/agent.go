@@ -32,6 +32,8 @@ type RegisterDBInstanceInput struct {
 	InstanceID           string `json:"instanceId"`
 	AgentVersion         string `json:"agentVersion,omitempty"`
 	EngineVersion        string `json:"engineVersion,omitempty"`
+	// The knowledge base contract version the agent serves; zero when it serves none.
+	KnowledgeBaseContractVersion int `json:"knowledgeBaseContractVersion,omitempty"`
 }
 
 // RegisterDBInstanceOutput hands the heartbeat cadence back on registration so the interval stays
@@ -134,13 +136,16 @@ type AcknowledgeDBBootstrapOutput struct {
 // owning phases — password apply, parameter reload, grow, quiesce.
 type Command struct {
 	CommandID  string      `json:"commandId" locationName:"CommandId" xml:"CommandId"`
-	Type       string      `json:"type" locationName:"Type"`
+	Type       string      `json:"type" locationName:"Type" xml:"Type"`
 	Parameters []Parameter `json:"parameters,omitempty" locationName:"Parameters" locationNameList:"member" xml:"Parameters>member"`
-	IssuedAt   *time.Time  `json:"issuedAt,omitempty" locationName:"IssuedAt" type:"timestamp"`
+	IssuedAt   *time.Time  `json:"issuedAt,omitempty" locationName:"IssuedAt" type:"timestamp" xml:"IssuedAt"`
 	// How much of the issuer's budget was left when this copy was published. A
 	// duration rather than a deadline, so the guest needs no clock agreement with
 	// the host; zero means the issuer predates the field.
-	RemainingBudgetMs int64 `json:"remainingBudgetMs,omitempty" locationName:"RemainingBudgetMs"`
+	RemainingBudgetMs int64 `json:"remainingBudgetMs,omitempty" locationName:"RemainingBudgetMs" xml:"RemainingBudgetMs"`
+	// Which of the agent's lanes runs this command. Empty is the engine lane, so a
+	// platform that predates the field keeps working.
+	Lane string `json:"lane,omitempty" locationName:"Lane" xml:"Lane"`
 }
 
 // CommandReply is the agent's result for a command from an earlier poll, carried on the next poll
@@ -191,6 +196,9 @@ func (s *Service) RegisterDBInstance(ctx context.Context, input *RegisterDBInsta
 	}
 	rec.Agent.InstanceID = input.InstanceID
 	rec.Agent.AgentVersion = input.AgentVersion
+	// Replaced, not merged: an agent rolled back to one without the contract must
+	// not keep the claim of the build it replaced.
+	rec.Agent.KnowledgeBaseContractVersion = input.KnowledgeBaseContractVersion
 	if input.EngineVersion != "" {
 		rec.Agent.EngineVersion = input.EngineVersion
 	}

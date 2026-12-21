@@ -22,6 +22,8 @@ type CreateIndexParams struct {
 	Name           string
 	Dimension      int
 	EmbeddingModel string
+	RoleArn        string
+	Store          *StoreTarget
 }
 
 // Service orchestrates the Registry and a VectorBackend into the
@@ -57,6 +59,8 @@ func (s *Service) CreateIndex(ctx context.Context, accountID, indexID string, pa
 		Name:           params.Name,
 		Dimension:      params.Dimension,
 		EmbeddingModel: params.EmbeddingModel,
+		RoleArn:        params.RoleArn,
+		Store:          params.Store,
 		State:          StateCreating,
 		CreatedAt:      now,
 		UpdatedAt:      now,

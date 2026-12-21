@@ -112,32 +112,6 @@ func TestRegistry_Delete(t *testing.T) {
 	require.NoError(t, reg.Delete(ctx, regAccountA, "idx-one"))
 }
 
-// TestRegistry_PurgeAll proves PurgeAll clears every record across every
-// account, not just one -- the appliance-teardown use case it exists for.
-func TestRegistry_PurgeAll(t *testing.T) {
-	t.Parallel()
-	reg := newRegistryTestStore(t)
-	ctx := context.Background()
-
-	now := time.Now().UTC()
-	require.NoError(t, reg.Reserve(ctx, regAccountA, Record{ID: "idx-one", CreatedAt: now, UpdatedAt: now}))
-	require.NoError(t, reg.Reserve(ctx, regAccountB, Record{ID: "idx-two", CreatedAt: now, UpdatedAt: now}))
-
-	require.NoError(t, reg.PurgeAll(ctx))
-
-	all, err := reg.ListAll(ctx)
-	require.NoError(t, err)
-	assert.Empty(t, all)
-}
-
-// TestRegistry_PurgeAllOnEmptyBucketIsANoOp proves PurgeAll succeeds against
-// a registry with no records yet -- a bucket kv.Keys reports as ErrNoKeysFound.
-func TestRegistry_PurgeAllOnEmptyBucketIsANoOp(t *testing.T) {
-	t.Parallel()
-	reg := newRegistryTestStore(t)
-	require.NoError(t, reg.PurgeAll(context.Background()))
-}
-
 func TestRegistry_ListAccountScoped(t *testing.T) {
 	t.Parallel()
 	reg := newRegistryTestStore(t)
@@ -283,4 +257,29 @@ func TestRegistry_ListAll(t *testing.T) {
 	all, err := reg.ListAll(ctx)
 	require.NoError(t, err)
 	assert.Len(t, all, 2)
+}
+
+func TestRegistry_StoreTargetAndRoleRoundTrip(t *testing.T) {
+	t.Parallel()
+	reg := newRegistryTestStore(t)
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	store := &StoreTarget{Instance: "kb-db", Database: "kb", Schema: "public", Table: "chunks",
+		PrimaryKeyField: "id", VectorField: "embedding", TextField: "chunks", MetadataField: "metadata"}
+	rec := Record{ID: "idx-store", Dimension: 8, State: StateCreating, RoleArn: "arn:aws:iam::111111111111:role/kb-role", Store: store, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, reg.Reserve(ctx, regAccountA, rec))
+
+	got, err := reg.Get(ctx, regAccountA, "idx-store")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, rec.RoleArn, got.RoleArn)
+	assert.Equal(t, store, got.Store)
+
+	// A record written before customer stores has neither.
+	require.NoError(t, reg.Reserve(ctx, regAccountA, Record{ID: "idx-old", Dimension: 8, State: StateReady, CreatedAt: now, UpdatedAt: now}))
+	old, err := reg.Get(ctx, regAccountA, "idx-old")
+	require.NoError(t, err)
+	assert.Nil(t, old.Store)
+	assert.Empty(t, old.RoleArn)
 }

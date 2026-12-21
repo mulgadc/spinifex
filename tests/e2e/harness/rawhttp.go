@@ -143,3 +143,40 @@ func parseAWSXMLErrorCode(body []byte) string {
 	}
 	return ""
 }
+
+// PostBedrockAgentRuntimeJSON sends a signed JSON POST to a Bedrock agent runtime
+// path. The SDK's retrieval filter has no members, so a filtered retrieval can
+// only be sent this way. It returns the HTTP status and body.
+func PostBedrockAgentRuntimeJSON(t *testing.T, env *Env, c *AWSClient, path, body string) (status int, respBody []byte) {
+	t.Helper()
+	runtime := c.BedrockAgentRuntime
+	if runtime == nil || runtime.Endpoint == "" {
+		t.Fatalf("PostBedrockAgentRuntimeJSON: bedrock agent runtime endpoint not configured")
+	}
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(runtime.Endpoint, "/")+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("PostBedrockAgentRuntimeJSON: build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if runtime.Config.Credentials == nil {
+		t.Fatalf("PostBedrockAgentRuntimeJSON: no credentials on client")
+	}
+	signer := v4.NewSigner(runtime.Config.Credentials)
+	if _, err := signer.Sign(req, strings.NewReader(body), "bedrock", aws.StringValue(runtime.Config.Region), time.Now()); err != nil {
+		t.Fatalf("PostBedrockAgentRuntimeJSON: sign: %v", err)
+	}
+	httpClient := runtime.Config.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{}}, Timeout: env.DefaultTimeout}
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("PostBedrockAgentRuntimeJSON: %v", err)
+	}
+	defer resp.Body.Close()
+	respBody, err = io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("PostBedrockAgentRuntimeJSON: read body: %v", err)
+	}
+	return resp.StatusCode, respBody
+}

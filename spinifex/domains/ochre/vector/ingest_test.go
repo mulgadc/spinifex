@@ -79,6 +79,15 @@ func (e *stubEmbedder) callCount() int {
 	return e.calls
 }
 
+const testExecutionRoleArn = "arn:aws:iam::111111111111:role/kb-role"
+
+// storeFactoryOf serves store to every job, with credentials that outlive it.
+func storeFactoryOf(store objectstore.ObjectStore) StoreFactory {
+	return func(context.Context, string, string, string) (objectstore.ObjectStore, time.Time, error) {
+		return store, time.Now().Add(time.Hour), nil
+	}
+}
+
 // newIngestTestSetup wires an IngestService over fresh in-memory stores, with
 // accountA already owning a READY index "idx-one".
 func newIngestTestSetup(t *testing.T) (*IngestService, *Registry, *fakeBackend, *objectstore.MemoryObjectStore, *stubEmbedder) {
@@ -88,7 +97,7 @@ func newIngestTestSetup(t *testing.T) (*IngestService, *Registry, *fakeBackend, 
 	registry := NewRegistry(js)
 	now := time.Now().UTC()
 	require.NoError(t, registry.Reserve(context.Background(), ingestAccountA, Record{
-		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, CreatedAt: now, UpdatedAt: now,
+		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, RoleArn: testExecutionRoleArn, CreatedAt: now, UpdatedAt: now,
 	}))
 	require.NoError(t, registry.SetState(context.Background(), ingestAccountA, "idx-one", StateReady))
 
@@ -97,7 +106,7 @@ func newIngestTestSetup(t *testing.T) (*IngestService, *Registry, *fakeBackend, 
 	embedder := &stubEmbedder{}
 	jobs := NewJobStore(js)
 
-	svc := NewIngestService(jobs, registry, backend, store, embedder)
+	svc := NewIngestService(jobs, registry, backend, storeFactoryOf(store), embedder)
 	return svc, registry, backend, store, embedder
 }
 
@@ -182,7 +191,7 @@ func newIngestTestSetupWithEmbedder(t *testing.T, embedder Embedder) (*IngestSer
 	registry := NewRegistry(js)
 	now := time.Now().UTC()
 	require.NoError(t, registry.Reserve(context.Background(), ingestAccountA, Record{
-		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, CreatedAt: now, UpdatedAt: now,
+		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, RoleArn: testExecutionRoleArn, CreatedAt: now, UpdatedAt: now,
 	}))
 	require.NoError(t, registry.SetState(context.Background(), ingestAccountA, "idx-one", StateReady))
 
@@ -190,7 +199,7 @@ func newIngestTestSetupWithEmbedder(t *testing.T, embedder Embedder) (*IngestSer
 	store := objectstore.NewMemoryObjectStore()
 	jobs := NewJobStore(js)
 
-	svc := NewIngestService(jobs, registry, backend, store, embedder)
+	svc := NewIngestService(jobs, registry, backend, storeFactoryOf(store), embedder)
 	return svc, registry, backend, store
 }
 
@@ -259,36 +268,6 @@ func TestStartIngest_StampsDataSourceID(t *testing.T) {
 	assert.Empty(t, noDSJob.DataSourceID)
 }
 
-// TestReconcileFromSource_EnqueuesPendingJobWithNoDataSourceID proves the
-// startup-reconcile entry point enqueues a PENDING job from a bare
-// SourceSpec, tagged with no DataSourceID -- it re-populates the index's
-// table directly from the registry, not through a bedrock-agent DataSource.
-func TestReconcileFromSource_EnqueuesPendingJobWithNoDataSourceID(t *testing.T) {
-	t.Parallel()
-	svc, _, _, _, _ := newIngestTestSetup(t)
-	ctx := context.Background()
-
-	job, err := svc.ReconcileFromSource(ctx, ingestAccountA, "idx-one", testSource())
-	require.NoError(t, err)
-	require.NotNil(t, job)
-	assert.Equal(t, JobStatePending, job.State)
-	assert.Empty(t, job.DataSourceID)
-	assert.Equal(t, testSource(), job.Source)
-}
-
-// TestReconcileFromSource_MissingIndexErrors proves the entry point refuses
-// the same way StartIngest does for an index the registry does not have --
-// a reconcile pass must never enqueue a job against nothing.
-func TestReconcileFromSource_MissingIndexErrors(t *testing.T) {
-	t.Parallel()
-	svc, _, _, _, _ := newIngestTestSetup(t)
-	ctx := context.Background()
-
-	_, err := svc.ReconcileFromSource(ctx, ingestAccountA, "idx-does-not-exist", testSource())
-	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrIndexNotFound)
-}
-
 func TestRunJob_HappyPath(t *testing.T) {
 	t.Parallel()
 	svc, registry, backend, store, embedder := newIngestTestSetup(t)
@@ -348,8 +327,13 @@ func TestRunJob_IdempotentRerun(t *testing.T) {
 	firstRows := backend.documentRows(ingestAccountA, "idx-one", key)
 	require.NotEmpty(t, firstRows)
 
-	// Re-fetch the job (state now READY) and run it again, as Reconcile
-	// would for a stale RUNNING job.
+	// Age the record to a stale RUNNING job, as a crashed worker leaves it, and
+	// run it again as Reconcile would.
+	require.NoError(t, svc.Jobs.store.Mutate(ctx, jobKey(ingestAccountA, job.ID), func(rec *JobRecord) (bool, error) {
+		rec.State = JobStateRunning
+		rec.UpdatedAt = time.Now().Add(-2 * jobStaleAfter)
+		return true, nil
+	}))
 	rerun, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
 	require.NoError(t, err)
 	require.NoError(t, svc.RunJob(ctx, *rerun))
@@ -527,7 +511,7 @@ func TestRunJob_AllDocumentsFailNonEmbedReason_FailsJob(t *testing.T) {
 	registry := NewRegistry(js)
 	now := time.Now().UTC()
 	require.NoError(t, registry.Reserve(ctx, ingestAccountA, Record{
-		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, CreatedAt: now, UpdatedAt: now,
+		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, RoleArn: testExecutionRoleArn, CreatedAt: now, UpdatedAt: now,
 	}))
 	require.NoError(t, registry.SetState(ctx, ingestAccountA, "idx-one", StateReady))
 
@@ -539,7 +523,7 @@ func TestRunJob_AllDocumentsFailNonEmbedReason_FailsJob(t *testing.T) {
 	backend := newFakeBackend()
 	embedder := &stubEmbedder{}
 	jobs := NewJobStore(js)
-	svc := NewIngestService(jobs, registry, backend, store, embedder)
+	svc := NewIngestService(jobs, registry, backend, storeFactoryOf(store), embedder)
 
 	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "")
 	require.NoError(t, err)
@@ -937,4 +921,98 @@ func TestIngestService_StopJob_UnknownJobErrors(t *testing.T) {
 	_, err := svc.StopJob(ctx, ingestAccountA, "job-does-not-exist")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrJobNotFound)
+}
+
+// Two data sources can hold the same object key in different buckets; each
+// keeps its own rows and a re-run replaces only its own.
+func TestRunJob_SameKeyFromTwoDataSourcesKeepsSeparateRows(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, store, _ := newIngestTestSetup(t)
+	ctx := context.Background()
+
+	for bucket, body := range map[string]string{"bucket-a": "alpha body text", "bucket-b": "bravo body text"} {
+		_, err := store.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("kb/doc.txt"), Body: strings.NewReader(body)})
+		require.NoError(t, err)
+	}
+	for _, ds := range []struct{ id, bucket string }{{"ds-a", "bucket-a"}, {"ds-b", "bucket-b"}} {
+		source := testSource()
+		source.Bucket = ds.bucket
+		job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", source, ds.id)
+		require.NoError(t, err)
+		require.NoError(t, svc.RunJob(ctx, *job))
+	}
+
+	rowsA := backend.dataSourceRows(ingestAccountA, "idx-one", "ds-a", "kb/doc.txt")
+	rowsB := backend.dataSourceRows(ingestAccountA, "idx-one", "ds-b", "kb/doc.txt")
+	require.NotEmpty(t, rowsA)
+	require.NotEmpty(t, rowsB)
+	assert.Contains(t, rowsA[0].Chunk, "alpha")
+	assert.Contains(t, rowsB[0].Chunk, "bravo")
+}
+
+// A document whose replace fails is recorded as failed and not counted done; the
+// other documents still land.
+func TestRunJob_AFailedReplaceMarksTheDocumentFailed(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, store, _ := newIngestTestSetup(t)
+	ctx := context.Background()
+
+	putObject(t, store, ingestPrefix+"good.txt", "a document that is written")
+	putObject(t, store, ingestPrefix+"bad.txt", "a document whose second batch fails")
+	backend.failReplaceDocumentFor = map[string]error{ingestAccountA + "/idx-one/" + ingestPrefix + "bad.txt": errors.New("rds: the agent did not answer in time")}
+
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "ds-1")
+	require.NoError(t, err)
+	require.NoError(t, svc.RunJob(ctx, *job))
+
+	got, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.DocumentsDone, "the failed document is not counted done")
+	assert.Equal(t, 2, got.DocumentsTotal)
+	require.Len(t, got.FailedDocuments, 1)
+	assert.Equal(t, ingestPrefix+"bad.txt", got.FailedDocuments[0].SourceKey)
+	assert.Contains(t, got.FailedDocuments[0].Reason, "replace document")
+	assert.NotEmpty(t, backend.dataSourceRows(ingestAccountA, "idx-one", "ds-1", ingestPrefix+"good.txt"))
+}
+
+// A job in which every replace fails does not report success.
+func TestRunJob_EveryReplaceFailingFailsTheJob(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, store, _ := newIngestTestSetup(t)
+	ctx := context.Background()
+
+	putObject(t, store, ingestPrefix+"only.txt", "a document that cannot be written")
+	backend.failReplaceDocument = errors.New("rds: the agent did not answer in time")
+
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "ds-1")
+	require.NoError(t, err)
+	require.Error(t, svc.RunJob(ctx, *job))
+
+	got, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, JobStateFailed, got.State)
+	assert.Zero(t, got.DocumentsDone)
+}
+
+// A refused write leaves the document failed with the reason, and the rows the
+// object had stay.
+func TestRunJob_ACascadeRefusedReplaceMarksTheDocumentFailedWithTheReason(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, store, _ := newIngestTestSetup(t)
+	ctx := context.Background()
+
+	putObject(t, store, ingestPrefix+"good.txt", "a document that is written")
+	putObject(t, store, ingestPrefix+"held.txt", "a document another table depends on")
+	backend.failReplaceDocumentFor = map[string]error{ingestAccountA + "/idx-one/" + ingestPrefix + "held.txt": errors.New("cascade-refused: another table has a foreign key onto the knowledge base table")}
+
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "ds-1")
+	require.NoError(t, err)
+	require.NoError(t, svc.RunJob(ctx, *job))
+
+	got, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.DocumentsDone)
+	require.Len(t, got.FailedDocuments, 1)
+	assert.Equal(t, ingestPrefix+"held.txt", got.FailedDocuments[0].SourceKey)
+	assert.Contains(t, got.FailedDocuments[0].Reason, "cascade-refused")
 }

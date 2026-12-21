@@ -87,8 +87,26 @@ type DataSourceRecord struct {
 	Description     string     `json:"description,omitempty"`
 	Status          string     `json:"status"`
 	Source          SourceSpec `json:"source"`
-	CreatedAt       time.Time  `json:"createdAt"`
-	UpdatedAt       time.Time  `json:"updatedAt"`
+	// DataDeletionPolicy says whether deleting the data source removes its rows
+	// from the store. Empty reads as DELETE, as on AWS.
+	DataDeletionPolicy string    `json:"dataDeletionPolicy,omitempty"`
+	CreatedAt          time.Time `json:"createdAt"`
+	UpdatedAt          time.Time `json:"updatedAt"`
+}
+
+// The values DataDeletionPolicy takes.
+const (
+	DataDeletionPolicyDelete = "DELETE"
+	DataDeletionPolicyRetain = "RETAIN"
+)
+
+// EffectiveDataDeletionPolicy is the stored policy, or DELETE for a record that
+// holds none.
+func (r DataSourceRecord) EffectiveDataDeletionPolicy() string {
+	if r.DataDeletionPolicy == "" {
+		return DataDeletionPolicyDelete
+	}
+	return r.DataDeletionPolicy
 }
 
 // KBStore persists KBRecords in the ochre-kb JetStream KV bucket, mirroring
@@ -150,6 +168,32 @@ func (s *KBStore) List(ctx context.Context, accountID string) ([]KBRecord, error
 	return s.store.List(ctx, accountID+"/")
 }
 
+// ListAll returns every knowledge base across every account, for the deletion
+// reaper.
+func (s *KBStore) ListAll(ctx context.Context) ([]KBRecord, error) {
+	return s.store.List(ctx, "")
+}
+
+// MarkDeleting records the intent to delete accountID's id record: its status
+// reads DELETING until the reaper removes it. Idempotent.
+func (s *KBStore) MarkDeleting(ctx context.Context, accountID, id string) error {
+	err := s.store.Mutate(ctx, kbKey(accountID, id), func(rec *KBRecord) (bool, error) {
+		if rec.Status == StateDeleting {
+			return false, nil
+		}
+		rec.Status = StateDeleting
+		rec.UpdatedAt = time.Now().UTC()
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return ErrKBNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("ochrevector: mark knowledge base %s deleting: %w", id, err)
+	}
+	return nil
+}
+
 // Delete removes accountID's id record. Idempotent: deleting an
 // already-absent record is a no-op success.
 func (s *KBStore) Delete(ctx context.Context, accountID, id string) error {
@@ -157,12 +201,6 @@ func (s *KBStore) Delete(ctx context.Context, accountID, id string) error {
 		return fmt.Errorf("ochrevector: delete knowledge base %s: %w", id, err)
 	}
 	return nil
-}
-
-// PurgeAll deletes every knowledge base record across every account.
-// Idempotent: an empty bucket is a no-op success.
-func (s *KBStore) PurgeAll(ctx context.Context) error {
-	return s.store.DeletePrefix(ctx, "")
 }
 
 // DataSourceStore persists DataSourceRecords in the ochre-kb-datasource
@@ -237,6 +275,32 @@ func (s *DataSourceStore) ListByKnowledgeBase(ctx context.Context, accountID, kn
 	return out, nil
 }
 
+// ListAll returns every data source across every account, for the deletion
+// reaper.
+func (s *DataSourceStore) ListAll(ctx context.Context) ([]DataSourceRecord, error) {
+	return s.store.List(ctx, "")
+}
+
+// MarkDeleting records the intent to delete accountID's id record: its status
+// reads DELETING until the reaper removes it. Idempotent.
+func (s *DataSourceStore) MarkDeleting(ctx context.Context, accountID, id string) error {
+	err := s.store.Mutate(ctx, dataSourceKey(accountID, id), func(rec *DataSourceRecord) (bool, error) {
+		if rec.Status == StateDeleting {
+			return false, nil
+		}
+		rec.Status = StateDeleting
+		rec.UpdatedAt = time.Now().UTC()
+		return true, nil
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return ErrDataSourceNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("ochrevector: mark data source %s deleting: %w", id, err)
+	}
+	return nil
+}
+
 // Delete removes accountID's id record. Idempotent: deleting an
 // already-absent record is a no-op success.
 func (s *DataSourceStore) Delete(ctx context.Context, accountID, id string) error {
@@ -244,10 +308,4 @@ func (s *DataSourceStore) Delete(ctx context.Context, accountID, id string) erro
 		return fmt.Errorf("ochrevector: delete data source %s: %w", id, err)
 	}
 	return nil
-}
-
-// PurgeAll deletes every data source record across every account. Idempotent:
-// an empty bucket is a no-op success.
-func (s *DataSourceStore) PurgeAll(ctx context.Context) error {
-	return s.store.DeletePrefix(ctx, "")
 }

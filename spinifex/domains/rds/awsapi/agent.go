@@ -107,6 +107,8 @@ type RegisterDBInstanceInput struct {
 	DBInstanceIdentifier string `locationName:"DBInstanceIdentifier"`
 	AgentVersion         string `locationName:"AgentVersion"`
 	EngineVersion        string `locationName:"EngineVersion"`
+	// What the agent says it serves; zero when it serves no knowledge base contract.
+	KnowledgeBaseContractVersion int `locationName:"KnowledgeBaseContractVersion"`
 }
 
 // RegisterDBInstance is the internal agent action announcing a DB instance's agent and engine
@@ -121,6 +123,8 @@ func RegisterDBInstance(ctx context.Context, input *RegisterDBInstanceInput, nc 
 		InstanceID:           id.InstanceID,
 		AgentVersion:         input.AgentVersion,
 		EngineVersion:        input.EngineVersion,
+
+		KnowledgeBaseContractVersion: input.KnowledgeBaseContractVersion,
 	}, id.AccountID)
 }
 
@@ -202,8 +206,8 @@ type PollDBCommandsInput struct {
 }
 
 // PollDBCommandsOutput holds at most one command per poll. The agent runs engine commands one at a
-// time in arrival order and answers on a later poll; only unquiesce runs beside them, so it can release
-// a backup hold a queued command is waiting on. A command that outlives its type's budget is not run.
+// time in arrival order and answers on a later poll; only unquiesce and the vector lane run beside them,
+// so a release or vector work is never held behind an engine command. A command that outlives its type's budget is not run.
 type PollDBCommandsOutput struct {
 	Commands []rdsinstance.Command `locationName:"Commands" locationNameList:"member"`
 }

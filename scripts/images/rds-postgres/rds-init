@@ -104,11 +104,6 @@ LISTEN_ADDRESS_TIMEOUT="${RDS_LISTEN_ADDRESS_TIMEOUT:-120}"
 # AWS, so a customer's `GRANT rds_superuser TO ...` works here too.
 MASTER_GROUP_ROLE="rds_superuser"
 
-# The Ochre vector store appliance is the one platform (non-tenant) consumer of
-# this image, provisioned with this fixed master name. Tenant instances take a
-# different master, so the pgvector install below is scoped to the appliance.
-OCHRE_APPLIANCE_MASTER="ochre_vector_admin"
-
 # NAMEDATALEN-1: the server truncates a longer identifier, so the database
 # created would not be the one the customer asked for.
 MAX_DB_NAME_LEN=63
@@ -234,11 +229,6 @@ load_handoff() {
             fail "RDS_MASTER_USERNAME ${RDS_MASTER_USERNAME} is reserved by the platform; the control plane should have rejected it"
             ;;
     esac
-
-    # Scopes the platform pgvector install to the appliance; a tenant master
-    # takes a different name and skips it.
-    RDS_IS_OCHRE_APPLIANCE=0
-    [ "${_master_lower}" = "${OCHRE_APPLIANCE_MASTER}" ] && RDS_IS_OCHRE_APPLIANCE=1
 
     # The same rule the control plane applies, for the same reason the reserved
     # name is re-checked: an unusable name reaches initdb, fails at CREATE
@@ -731,11 +721,11 @@ bootstrap_master() {
 
     _rc=0
     apply_master_role || _rc=$?
+    if [ "${_rc}" -eq 0 ]; then
+        install_extension_guard || _rc=$?
+    fi
     if [ "${_rc}" -eq 0 ] && [ -n "${RDS_DB_NAME}" ]; then
         create_database || _rc=$?
-    fi
-    if [ "${_rc}" -eq 0 ]; then
-        create_platform_extensions || _rc=$?
     fi
 
     # `set -e` is suspended for a function called from an AND-OR list, so the
@@ -859,6 +849,48 @@ GRANT :"grp" TO :"master" WITH ADMIN OPTION;
 SQL
 }
 
+# The image marks platform extensions trusted so a non-superuser can run their
+# scripts; as on RDS, only rds_superuser members may create those. The guard is
+# owned by the bootstrap role and copied into each database made from template1.
+install_extension_guard() {
+    log "installing the CREATE EXTENSION guard"
+    for _guard_db in template1 postgres; do
+        {
+            printf '\\connect %s\n' "${_guard_db}"
+            cat <<'SQL'
+CREATE SCHEMA IF NOT EXISTS rds_guard;
+GRANT USAGE ON SCHEMA rds_guard TO PUBLIC;
+CREATE OR REPLACE FUNCTION rds_guard.create_extension_guard()
+RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $guard$
+DECLARE
+    created record;
+BEGIN
+    IF pg_has_role(current_user, 'rds_superuser', 'MEMBER') THEN
+        RETURN;
+    END IF;
+    FOR created IN
+        SELECT e.extname
+        FROM pg_event_trigger_ddl_commands() AS c
+        JOIN pg_extension AS e ON e.oid = c.objid
+        WHERE c.classid = 'pg_extension'::regclass
+    LOOP
+        IF created.extname = ANY (ARRAY['vector']) THEN
+            RAISE EXCEPTION 'permission denied to create extension "%"', created.extname
+                USING ERRCODE = 'insufficient_privilege',
+                      HINT = 'Must be a member of rds_superuser to create this extension.';
+        END IF;
+    END LOOP;
+END
+$guard$;
+DROP EVENT TRIGGER IF EXISTS rds_create_extension_guard;
+CREATE EVENT TRIGGER rds_create_extension_guard ON ddl_command_end
+    WHEN TAG IN ('CREATE EXTENSION')
+    EXECUTE FUNCTION rds_guard.create_extension_guard();
+SQL
+        } | psql_bootstrap || return $?
+    done
+}
+
 # As on AWS, an instance created without a DBName gets no initial database.
 create_database() {
     log "creating database ${RDS_DB_NAME}"
@@ -869,23 +901,6 @@ SELECT NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'dbname') AS creat
 \if :create_db
 CREATE DATABASE :"dbname" OWNER :"master";
 \endif
-SQL
-}
-
-# pgvector is baked in but left uninstalled so tenant databases stay free of it.
-# The appliance master is NOSUPERUSER, so the bootstrap superuser installs the
-# extension into a read-only extensions schema and grants the master the database
-# and role privileges its daemon needs to create a per-account schema and role.
-# Scoped to the appliance master alone; tenant masters skip this entirely.
-create_platform_extensions() {
-    [ "${RDS_IS_OCHRE_APPLIANCE:-0}" = "1" ] || return 0
-    log "configuring pgvector and platform privileges for the Ochre vector appliance"
-    psql_bootstrap <<SQL
-CREATE SCHEMA IF NOT EXISTS extensions;
-CREATE EXTENSION IF NOT EXISTS vector SCHEMA extensions;
-GRANT USAGE ON SCHEMA extensions TO PUBLIC;
-GRANT CREATE ON DATABASE postgres TO "${OCHRE_APPLIANCE_MASTER}";
-ALTER ROLE "${OCHRE_APPLIANCE_MASTER}" SET createrole_self_grant = 'set, inherit';
 SQL
 }
 

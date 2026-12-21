@@ -225,8 +225,6 @@ type Daemon struct {
 	route53Service     *route53domain.Service
 	route53Verifier    *route53domain.Verifier
 	ochreVectorService ochrevector.VectorService
-	ochreAppliance     *ochrevector.Appliance
-	ochreBackupService *ochrevector.BackupService
 	ecrMetaService     *ecr.MetaServiceImpl
 	lambdaMetaService  *lambdafunction.MetaService
 	routeTableService  *ec2routetable.RouteTableServiceImpl
@@ -1512,8 +1510,7 @@ func (d *Daemon) subscribeAll() error {
 // registerNatsSubs turns each entry in subs into a live NATS subscription and
 // records it in d.natsSubscriptions. Shared by subscribeAll's boot-time table
 // and any subject registered later, off the main boot goroutine (e.g. Ochre's
-// VectorService, whose subjects only exist once its platform appliance has
-// finished launching) — the map write is mutex-guarded because that later
+// VectorService, registered after its service is built) — the map write is mutex-guarded because that later
 // registration can race the shutdown path's unsubscribe-all sweep, unlike
 // subscribeAll's own single-goroutine, boot-time-only writes.
 func (d *Daemon) registerNatsSubs(subs []natsSub) error {
@@ -2773,15 +2770,9 @@ func (d *Daemon) startCluster() error {
 	d.startMigrationCleanup()
 	d.startLambdaTestLink()
 
-	// Ochre vector store platform appliance + VectorService, backgrounded:
-	// launching the appliance can block on a cold RDS VM boot for minutes, and
-	// its own launch request needs the rds.* responders subscribeAll just
-	// registered above, so it cannot run any earlier. Gated on
-	// config.OchreVector.Enabled (default off); any failure along the way is
-	// logged and leaves the feature's subjects unregistered rather than
-	// failing startCluster or blocking daemon boot. Tracked on shutdownWg so
-	// shutdown waits for it to observe d.ctx cancellation and unwind instead
-	// of leaking; d.ctx is what bounds every NATS call it makes.
+	// Ochre vector store VectorService, backgrounded: a failure is logged and
+	// leaves its subjects unregistered rather than failing startCluster. Tracked
+	// on shutdownWg so shutdown waits for it to observe d.ctx cancellation.
 	d.shutdownWg.Go(func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -2790,24 +2781,6 @@ func (d *Daemon) startCluster() error {
 		}()
 		d.startOchreVector()
 	})
-
-	// Remove this node's appliance-VPC host port on shutdown. Same config gate
-	// as startOchreVector, so a disabled daemon spawns nothing. d.ochreAppliance
-	// stays nil until the retry loop succeeds, so early shutdown tears down nothing.
-	if d.config.OchreVector.Enabled {
-		d.shutdownWg.Go(func() {
-			<-d.ctx.Done()
-			d.mu.Lock()
-			appliance := d.ochreAppliance
-			d.mu.Unlock()
-			if appliance == nil {
-				return
-			}
-			if err := appliance.TeardownHostPort(); err != nil {
-				slog.Warn("Ochre vector store: daemon host port teardown failed", "err", err)
-			}
-		})
-	}
 
 	// DNS: rebuild managed records from the live cross-tenant inventory and
 	// converge the zone, on a resource change or the interval. Started on every

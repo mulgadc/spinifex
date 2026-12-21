@@ -62,7 +62,7 @@ func reserveIndex(t *testing.T, registry *Registry, accountID string) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	require.NoError(t, registry.Reserve(ctx, accountID, Record{
-		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, CreatedAt: now, UpdatedAt: now,
+		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, RoleArn: testExecutionRoleArn, CreatedAt: now, UpdatedAt: now,
 	}))
 	require.NoError(t, registry.SetState(ctx, accountID, "idx-one", StateReady))
 }
@@ -73,7 +73,7 @@ func TestRunJob_FixtureRefusesBucketOfAnotherAccount(t *testing.T) {
 	t.Parallel()
 	svc, _, backend, _, embedder := newIngestTestSetup(t)
 	store := fixtureStore(t)
-	svc.Store = store
+	svc.StoreFor = storeFactoryOf(store)
 	require.NotEqual(t, testpredastore.AccountID, ingestAccountA)
 	src := putOwnedSource(t, store, "ochre-owner-other", "CANARY text of another account")
 	ctx := context.Background()
@@ -95,7 +95,7 @@ func TestRunJob_FixtureReadsBucketOfJobAccount(t *testing.T) {
 	t.Parallel()
 	svc, registry, backend, _, _ := newIngestTestSetup(t)
 	store := fixtureStore(t)
-	svc.Store = store
+	svc.StoreFor = storeFactoryOf(store)
 	owner := testpredastore.AccountID
 	reserveIndex(t, registry, owner)
 	src := putOwnedSource(t, store, "ochre-owner-same", "text the job account owns")
@@ -152,7 +152,7 @@ func TestRunJob_SendsJobAccountAsExpectedOwner(t *testing.T) {
 	t.Parallel()
 	svc, _, _, mem, _ := newIngestTestSetup(t)
 	store := &ownerRecordingStore{MemoryObjectStore: mem}
-	svc.Store = store
+	svc.StoreFor = storeFactoryOf(store)
 	putObject(t, mem, ingestPrefix+"doc1.txt", "first document")
 	putObject(t, mem, ingestPrefix+"doc2.txt", "second document")
 	ctx := context.Background()
@@ -173,7 +173,7 @@ func TestRunJob_RefusesJobWithoutAccount(t *testing.T) {
 	t.Parallel()
 	svc, _, _, mem, embedder := newIngestTestSetup(t)
 	store := &ownerRecordingStore{MemoryObjectStore: mem}
-	svc.Store = store
+	svc.StoreFor = storeFactoryOf(store)
 	putObject(t, mem, ingestPrefix+"doc1.txt", "a document")
 
 	err := svc.RunJob(context.Background(), JobRecord{ID: "job-no-account", IndexID: "idx-one", Source: testSource()})

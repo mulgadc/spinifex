@@ -244,6 +244,7 @@ func TestESM_SignedPauseAndResumeThroughTheGateway(t *testing.T) {
 	url := s.createQueue(t, producer, "in")
 	s.start(t)
 	awaitEvent(t, "the startup inventory", &passes.change, passes.inventoried)
+	require.Eventually(t, s.runtime.ready.Load, 60*time.Second, 5*time.Millisecond, "the runtime never became ready for writes")
 
 	created, err := fns.CreateEventSourceMappingWithContext(ctx, &lambda.CreateEventSourceMappingInput{
 		FunctionName: aws.String("f"), EventSourceArn: aws.String(esmQueueARN), BatchSize: aws.Int64(1),
@@ -387,6 +388,7 @@ func TestESM_DeniedReceiptDeleteRedeliversAndPauses(t *testing.T) {
 	sentID := aws.StringValue(sent.MessageId)
 	s.start(t)
 	awaitEvent(t, "the startup inventory", &passes.change, passes.inventoried)
+	require.Eventually(t, s.runtime.ready.Load, 60*time.Second, 5*time.Millisecond, "the runtime never became ready for writes")
 
 	created, err := fns.CreateEventSourceMappingWithContext(ctx, &lambda.CreateEventSourceMappingInput{
 		FunctionName: aws.String("f"), EventSourceArn: aws.String(esmQueueARN), BatchSize: aws.Int64(1),

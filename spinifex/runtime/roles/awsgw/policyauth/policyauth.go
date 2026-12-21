@@ -223,11 +223,9 @@ func (e *Evaluator) Authorize(r *http.Request, principal credential.Principal, i
 // knowledge base store check; no caller chooses it.
 const knowledgeBaseSessionName = "bedrock-kb"
 
-// RoleAuthorizer returns a check of a role's attached policies for one action on
-// one resource, as the assumed-role principal the role's own session would be.
-// It carries no request, so the condition keys that come from one (aws:SourceIp,
-// aws:SecureTransport, aws:CurrentTime, aws:userid and aws:PrincipalType) are
-// absent. A denial is an AccessDeniedException.
+// RoleAuthorizer checks a role's policies for one action on one resource, as its
+// own assumed-role session. No request exists, so only aws:PrincipalAccount is
+// set among the condition keys. A denial is an AccessDeniedException.
 func (e *Evaluator) RoleAuthorizer() func(ctx context.Context, accountID, roleArn, action, resourceArn string) error {
 	return func(_ context.Context, accountID, roleArn, action, resourceArn string) error {
 		_, roleName, err := auth.ParseRoleARN(roleArn)

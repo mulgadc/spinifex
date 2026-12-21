@@ -77,11 +77,10 @@ type IngestService struct {
 	Jobs     *JobStore
 	Registry *Registry
 	Backend  VectorBackend
-	Store    objectstore.ObjectStore
 	Embedder Embedder
 
-	// StoreFor, when set, gives each job a store that reads as the index's
-	// execution role; Store is then unused. Now is the clock for renewing it.
+	// StoreFor gives each job a store that reads as the index's execution role;
+	// a nil StoreFor fails every job. Now is the clock for renewing it.
 	StoreFor StoreFactory
 	Now      func() time.Time
 
@@ -123,13 +122,12 @@ func ingestSessionName(jobID string) string {
 
 // jobSource is the store one job reads from, renewed before its credentials end.
 type jobSource struct {
-	svc      *IngestService
-	account  string
-	roleArn  string
-	session  string
-	store    objectstore.ObjectStore
-	expires  time.Time
-	renewable bool
+	svc     *IngestService
+	account string
+	roleArn string
+	session string
+	store   objectstore.ObjectStore
+	expires time.Time
 }
 
 func (s *IngestService) now() time.Time {
@@ -140,10 +138,10 @@ func (s *IngestService) now() time.Time {
 }
 
 // openSource builds the job's store. With a factory the job reads as the index's
-// execution role and fails when there is none; without one it uses Store.
+// execution role and fails when there is none or no factory.
 func (s *IngestService) openSource(ctx context.Context, job JobRecord) (*jobSource, error) {
 	if s.StoreFor == nil {
-		return &jobSource{store: s.Store}, nil
+		return nil, errors.New("ochrevector: no execution role store is configured")
 	}
 	rec, err := s.Registry.Get(ctx, job.AccountID, job.IndexID)
 	if err != nil {
@@ -155,7 +153,7 @@ func (s *IngestService) openSource(ctx context.Context, job JobRecord) (*jobSour
 	if rec.RoleArn == "" {
 		return nil, fmt.Errorf("index %s has no execution role", job.IndexID)
 	}
-	src := &jobSource{svc: s, account: job.AccountID, roleArn: rec.RoleArn, session: ingestSessionName(job.ID), renewable: true}
+	src := &jobSource{svc: s, account: job.AccountID, roleArn: rec.RoleArn, session: ingestSessionName(job.ID)}
 	if err := src.renew(ctx); err != nil {
 		return nil, err
 	}
@@ -177,7 +175,7 @@ func (j *jobSource) renew(ctx context.Context) error {
 // current is the store to read with, after taking new credentials when fewer
 // than credentialRenewMargin remain.
 func (j *jobSource) current(ctx context.Context) (objectstore.ObjectStore, error) {
-	if j.renewable && j.expires.Sub(j.svc.now()) < credentialRenewMargin {
+	if j.expires.Sub(j.svc.now()) < credentialRenewMargin {
 		if err := j.renew(ctx); err != nil {
 			return nil, err
 		}
@@ -186,9 +184,9 @@ func (j *jobSource) current(ctx context.Context) (objectstore.ObjectStore, error
 }
 
 // NewIngestService constructs an IngestService over its dependencies.
-func NewIngestService(jobs *JobStore, registry *Registry, backend VectorBackend, store objectstore.ObjectStore, embedder Embedder) *IngestService {
+func NewIngestService(jobs *JobStore, registry *Registry, backend VectorBackend, storeFor StoreFactory, embedder Embedder) *IngestService {
 	return &IngestService{
-		Jobs: jobs, Registry: registry, Backend: backend, Store: store, Embedder: embedder,
+		Jobs: jobs, Registry: registry, Backend: backend, StoreFor: storeFor, Embedder: embedder,
 		cancelFuncs: map[string]context.CancelFunc{},
 	}
 }

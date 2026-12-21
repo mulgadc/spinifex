@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	"log/slog"
 	"path/filepath"
 	"time"
@@ -13,8 +12,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/network/host"
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
-	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
-	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
+	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -23,22 +21,44 @@ import (
 // boot plus initdb on the smallest instance class.
 const ochreApplianceLaunchTimeout = 10 * time.Minute
 
-// ochreStartupLogAttempts and ochreStartupLogEvery throttle the connect-retry
-// log: warn on the first few attempts, then only every Nth, so a persistently
-// unreachable appliance leaves a periodic breadcrumb without flooding the log.
-const (
-	ochreStartupLogAttempts = 3
-	ochreStartupLogEvery    = 20
-)
+// ochreServing is what the vector subjects serve from.
+type ochreServing struct {
+	backend ochrevector.VectorBackend
+	ingest  *ochrevector.IngestService
+	service ochrevector.VectorService
+}
 
-// ochreStartupInitialBackoff and ochreStartupMaxBackoff bound the wait
-// between attempts: it doubles from the initial value and is capped so a
-// run of early failures cannot stall an eventually-successful attempt for
-// an unbounded amount of time.
-const (
-	ochreStartupInitialBackoff = 15 * time.Second
-	ochreStartupMaxBackoff     = 3 * time.Minute
-)
+// ochreServingDeps are the parts newOchreServing assembles.
+type ochreServingDeps struct {
+	JS           jetstream.JetStream
+	Registry     *ochrevector.Registry
+	Jobs         *ochrevector.JobStore
+	Agent        ochrevector.KnowledgeBaseAgent
+	Region       string
+	Embedder     ochrevector.Embedder
+	Reranker     ochrevector.Reranker
+	StoreFactory ochrevector.StoreFactory
+	Authorizer   ochrevector.Authorizer
+}
+
+// newOchreServing builds the vector service over the customer-table backend.
+// A nil StoreFactory fails every ingest job and a nil Authorizer denies every
+// store operation.
+func newOchreServing(deps ochreServingDeps) ochreServing {
+	backend := ochrevector.NewAgentBackend(deps.Agent, deps.Registry, deps.Region, deps.Authorizer)
+	ingest := ochrevector.NewIngestService(deps.Jobs, deps.Registry, backend, deps.StoreFactory, deps.Embedder)
+	service := ochrevector.NewVectorService(ochrevector.NewService(deps.Registry, backend), ingest, deps.Jobs, deps.Registry, backend, deps.Embedder, deps.Reranker)
+	return ochreServing{backend: backend, ingest: ingest, service: service}
+}
+
+// ochreKnowledgeBaseAgent is the RDS service that carries the guest agent
+// calls: the daemon's own when it has one, else one over the same bus.
+func (d *Daemon) ochreKnowledgeBaseAgent() ochrevector.KnowledgeBaseAgent {
+	if d.rdsService != nil {
+		return d.rdsService
+	}
+	return rdsinstance.NewService(d.natsConn, d.config.Region)
+}
 
 // startOchreVector wires the Ochre vector store's VectorService when
 // config.OchreVectorConfig.Enabled is set. Disabled (the default) leaves
@@ -105,14 +125,6 @@ func (d *Daemon) startOchreVector() {
 		slog.Error("Ochre vector store: failed to register appliance teardown subject", "err", err)
 	}
 
-	backend, err := d.connectOchreAppliance(appliance)
-	if err != nil {
-		// connectOchreAppliance only returns on daemon shutdown now; there is
-		// no give-up path, so an error here is teardown, not a failure to wire.
-		slog.Info("Ochre vector store: appliance connect abandoned on shutdown", "err", err)
-		return
-	}
-
 	// Embedder/reranker are bundle members: DynamicEndpointResolver resolves
 	// each model id to the co-resident bundle VM's own port, in-process
 	// against d.bedrockService rather than a NATS round trip to itself.
@@ -126,36 +138,27 @@ func (d *Daemon) startOchreVector() {
 		reranker = ochre.NewReranker(endpointResolver, cfg.RerankModel)
 	}
 
-	store := objectstore.NewS3ObjectStoreFromConfig(netaddr.DialTarget(d.config.Predastore.Host),
-		d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey)
-
-	// registry and jobs were already built above (and attached to appliance
-	// via WithStores) before Connect was attempted; reused here, not rebuilt.
-	service := ochrevector.NewService(registry, backend)
-	ingest := ochrevector.NewIngestService(jobs, registry, backend, store, embedder)
+	// The vectors live in each customer's own RDS table, so nothing here waits
+	// for the shared appliance: the backend reaches the customer's instance
+	// through its guest agent, under the execution role's policy.
 	storeFactory, storeAuthorizer := d.ochreRoleGates(d.ctx, js, masterKey)
-	ingest.StoreFor = storeFactory
-	// The customer store backend takes this once it replaces the appliance backend.
-	_ = storeAuthorizer
+	serving := newOchreServing(ochreServingDeps{
+		JS: js, Registry: registry, Jobs: jobs, Agent: d.ochreKnowledgeBaseAgent(),
+		Region: d.config.Region, Embedder: embedder, Reranker: reranker,
+		StoreFactory: storeFactory, Authorizer: storeAuthorizer,
+	})
+	backend, ingest, vectorService := serving.backend, serving.ingest, serving.service
 
-	vectorService := ochrevector.NewVectorService(service, ingest, jobs, registry, backend, embedder, reranker)
-
-	// A shutdown that lands in the gap between Connect succeeding above and
-	// this check does not leave anything to unwind: nothing has been
-	// registered yet, so there are no subjects or map entries to clean up --
-	// this is a best-effort skip of a subscribe attempt that would very
-	// likely fail on a closing NATS connection anyway, not a correctness
-	// requirement.
+	// Nothing is registered yet, so a shutdown here leaves nothing to unwind;
+	// the check only skips a subscribe that would fail on a closing connection.
 	if d.ctx.Err() != nil {
-		slog.Warn("Ochre vector store: daemon shutting down before appliance came up; not registering subjects")
+		slog.Warn("Ochre vector store: daemon shutting down; not registering subjects")
 		return
 	}
 
-	// Registered here rather than in subscribeAll: these subjects only
-	// exist once the appliance above is actually connected, which can be
-	// minutes after subscribeAll already ran. registerNatsSubs is the same
-	// table-driven mechanism subscribeAll itself uses, so a queue-group
-	// registration here is indistinguishable from one made at boot.
+	// Registered here rather than in subscribeAll, after the service exists.
+	// registerNatsSubs is the same mechanism subscribeAll uses, so a queue-group
+	// registration here is the same as one made at boot.
 	subs := []natsSub{
 		{ochrevector.SubjectCreateIndex, handleNATSRequest(d.node, vectorService.CreateIndex), "spinifex-workers"},
 		{ochrevector.SubjectDeleteIndex, handleNATSRequest(d.node, vectorService.DeleteIndex), "spinifex-workers"},
@@ -165,23 +168,6 @@ func (d *Daemon) startOchreVector() {
 		{ochrevector.SubjectQuery, handleNATSRequest(d.node, vectorService.Query), "spinifex-workers"},
 		{ochrevector.SubjectListJobs, handleNATSRequest(d.node, vectorService.ListJobs), "spinifex-workers"},
 		{ochrevector.SubjectStopJob, handleNATSRequest(d.node, vectorService.StopJob), "spinifex-workers"},
-	}
-
-	// backup/restore need RegrantAccount alongside EnsureAccount, which is
-	// not part of VectorBackend itself; every real backend (pgxBackend)
-	// implements it, so this only ever skips registration for a future
-	// VectorBackend that does not.
-	if granter, ok := backend.(ochrevector.AccountGranter); ok {
-		backupSvc := ochrevector.NewBackupService(appliance, granter, store, ochrevector.ExecPgDumper{})
-		d.mu.Lock()
-		d.ochreBackupService = backupSvc
-		d.mu.Unlock()
-		subs = append(subs,
-			natsSub{ochrevector.SubjectBackupAccount, handleNATSRequest(d.node, backupSvc.Backup), "spinifex-workers"},
-			natsSub{ochrevector.SubjectRestoreAccount, handleNATSRequest(d.node, backupSvc.Restore), "spinifex-workers"},
-		)
-	} else {
-		slog.Warn("Ochre vector store: backend does not support account backup/restore; subjects not registered")
 	}
 
 	if err := d.registerNatsSubs(subs); err != nil {
@@ -303,22 +289,6 @@ func (d *Daemon) handleOchreApplianceTeardown(ctx context.Context, req *ochrevec
 	return &ochrevector.TeardownApplianceResponse{}, nil
 }
 
-// connectOchreAppliance drives Ensure-then-Connect until it succeeds or the
-// daemon shuts down, so a torn-down-then-readopted appliance heals on its own
-// rather than disabling the feature permanently after a few early failures.
-func (d *Daemon) connectOchreAppliance(appliance *ochrevector.Appliance) (ochrevector.VectorBackend, error) {
-	return retryUntilContext(d.ctx, ochreStartupInitialBackoff, ochreStartupMaxBackoff,
-		func(attempt int, backoff time.Duration, err error) {
-			if attempt <= ochreStartupLogAttempts || attempt%ochreStartupLogEvery == 0 {
-				slog.Warn("Ochre vector store: appliance not reachable, will keep retrying",
-					"attempt", attempt, "backoff_ms", otelsetup.Millis(backoff), "err", err)
-			}
-		},
-		func() (ochrevector.VectorBackend, error) {
-			return d.ensureAndConnectOchreApplianceOnce(appliance)
-		})
-}
-
 // retryUntilContext calls attempt until it succeeds or ctx is cancelled,
 // sleeping a doubling backoff (capped at maxBackoff) between failures and
 // reporting each to log. No attempt ceiling: ctx cancellation is the only exit.
@@ -346,21 +316,4 @@ func retryUntilContext[T any](ctx context.Context, initialBackoff, maxBackoff ti
 			backoff = maxBackoff
 		}
 	}
-}
-
-// ensureAndConnectOchreApplianceOnce runs a single Ensure-then-Connect
-// attempt, bounding Ensure by ochreApplianceLaunchTimeout the same way the
-// original one-shot call did; Connect is bounded by d.ctx alone, since it
-// does its own network dial rather than a long poll loop.
-func (d *Daemon) ensureAndConnectOchreApplianceOnce(appliance *ochrevector.Appliance) (ochrevector.VectorBackend, error) {
-	ensureCtx, cancel := context.WithTimeout(d.ctx, ochreApplianceLaunchTimeout)
-	defer cancel()
-	if _, err := appliance.Ensure(ensureCtx); err != nil {
-		return nil, fmt.Errorf("ensure platform appliance: %w", err)
-	}
-	backend, err := appliance.Connect(d.ctx)
-	if err != nil {
-		return nil, fmt.Errorf("connect to platform appliance: %w", err)
-	}
-	return backend, nil
 }

@@ -56,13 +56,11 @@ func (c *countingStore) calls() int {
 	return c.lists + c.gets
 }
 
-// roleSetup is an ingest service whose jobs must read as the execution role: the
-// platform store and the role's store each hold the documents, and each counts
-// the calls it receives.
+// roleSetup is an ingest service whose jobs read as the execution role: the
+// role's store holds the documents and counts the calls it receives.
 type roleSetup struct {
 	svc       *IngestService
 	backend   *fakeBackend
-	platform  *countingStore
 	role      *countingStore
 	embedder  *stubEmbedder
 	factory   func(ctx context.Context, accountID, role, session string) (objectstore.ObjectStore, time.Time, error)
@@ -72,19 +70,16 @@ type roleSetup struct {
 
 func newRoleSetup(t *testing.T, documents ...string) *roleSetup {
 	t.Helper()
-	svc, registry, backend, platformMem, embedder := newIngestTestSetup(t)
+	svc, registry, backend, _, embedder := newIngestTestSetup(t)
 	now := time.Now().UTC()
 	require.NoError(t, registry.Reserve(context.Background(), ingestAccountA, Record{
 		ID: roleIndex, Dimension: 2, EmbeddingModel: "stub-embed", State: StateReady, RoleArn: roleArn, CreatedAt: now, UpdatedAt: now,
 	}))
 	roleMem := objectstore.NewMemoryObjectStore()
 	for _, key := range documents {
-		putObject(t, platformMem, key, "platform copy of "+key)
 		putObject(t, roleMem, key, "role copy of "+key)
 	}
-	setup := &roleSetup{svc: svc, backend: backend, embedder: embedder,
-		platform: &countingStore{ObjectStore: platformMem}, role: &countingStore{ObjectStore: roleMem}}
-	svc.Store = setup.platform
+	setup := &roleSetup{svc: svc, backend: backend, embedder: embedder, role: &countingStore{ObjectStore: roleMem}}
 	setup.factory = func(_ context.Context, accountID, role, session string) (objectstore.ObjectStore, time.Time, error) {
 		setup.factories++
 		setup.sessions = append(setup.sessions, session)
@@ -109,7 +104,7 @@ func (r *roleSetup) run(t *testing.T) (*JobRecord, error) {
 	return got, runErr
 }
 
-func TestRunJob_ReadsAsTheExecutionRoleNotThePlatform(t *testing.T) {
+func TestRunJob_ReadsAsTheExecutionRole(t *testing.T) {
 	t.Parallel()
 	key := ingestPrefix + "doc.txt"
 	r := newRoleSetup(t, key)
@@ -120,7 +115,6 @@ func TestRunJob_ReadsAsTheExecutionRoleNotThePlatform(t *testing.T) {
 	assert.Equal(t, JobStateReady, job.State)
 	assert.Positive(t, r.role.lists)
 	assert.Positive(t, r.role.gets)
-	assert.Zero(t, r.platform.calls(), "the platform store is never used")
 	rows := r.backend.dataSourceRows(ingestAccountA, roleIndex, "ds-1", key)
 	require.NotEmpty(t, rows)
 	assert.Contains(t, rows[0].Chunk, "role copy")
@@ -143,7 +137,6 @@ func TestRunJob_ARoleThatCannotReadFailsTheJobWithZeroRows(t *testing.T) {
 		assert.Zero(t, r.backend.replaceDocumentCallCount(ingestAccountA, roleIndex, key), "no rows written for %s", key)
 		assert.Empty(t, r.backend.dataSourceRows(ingestAccountA, roleIndex, "ds-1", key))
 	}
-	assert.Zero(t, r.platform.calls())
 }
 
 func TestRunJob_ARoleThatCannotListFailsTheJobBeforeAnyRead(t *testing.T) {
@@ -199,21 +192,24 @@ func TestRunJob_AFactoryErrorFailsClosedWithoutTheCredentialInTheError(t *testin
 
 	require.Error(t, err)
 	assert.Equal(t, JobStateFailed, job.State)
-	assert.Zero(t, r.platform.calls(), "a failed assume never falls back to the platform store")
 	assert.Zero(t, r.role.calls())
 	assert.Zero(t, r.backend.replaceDocumentCallCount(ingestAccountA, roleIndex, ingestPrefix+"a.txt"))
 }
 
 func TestRunJob_AnIndexWithNoRoleFailsClosed(t *testing.T) {
 	t.Parallel()
-	svc, _, backend, platform, _ := newIngestTestSetup(t)
+	svc, registry, backend, platform, _ := newIngestTestSetup(t)
 	putObject(t, platform, ingestPrefix+"a.txt", "text")
+	now := time.Now().UTC()
+	require.NoError(t, registry.Reserve(context.Background(), ingestAccountA, Record{
+		ID: "idx-norole", Dimension: 2, EmbeddingModel: "stub-embed", State: StateReady, CreatedAt: now, UpdatedAt: now,
+	}))
 	svc.StoreFor = func(context.Context, string, string, string) (objectstore.ObjectStore, time.Time, error) {
 		t.Fatal("no role to assume")
 		return nil, time.Time{}, nil
 	}
 	ctx := context.Background()
-	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "ds-1")
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-norole", testSource(), "ds-1")
 	require.NoError(t, err)
 
 	require.Error(t, svc.RunJob(ctx, *job))
@@ -278,7 +274,6 @@ func TestRunJob_ARenewalFailureFailsTheJobAndSkipsLaterDocuments(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, JobStateFailed, job.State)
 	assert.Equal(t, 1, job.DocumentsDone)
-	assert.Zero(t, r.platform.calls())
 }
 
 func TestIngestSessionName(t *testing.T) {
@@ -292,4 +287,21 @@ func TestIngestSessionName(t *testing.T) {
 		assert.True(t, strings.HasPrefix(name, "ingest-"), "%q became %q", id, name)
 		assert.LessOrEqual(t, len(name), 63)
 	}
+}
+
+func TestRunJob_ANilStoreFactoryFailsTheJobWithZeroRows(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, mem, _ := newIngestTestSetup(t)
+	putObject(t, mem, ingestPrefix+"a.txt", "text")
+	svc.StoreFor = nil
+	ctx := context.Background()
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "ds-1")
+	require.NoError(t, err)
+
+	require.Error(t, svc.RunJob(ctx, *job))
+
+	got, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, JobStateFailed, got.State)
+	assert.Zero(t, backend.replaceDocumentCallCount(ingestAccountA, "idx-one", ingestPrefix+"a.txt"))
 }

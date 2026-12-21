@@ -79,6 +79,15 @@ func (e *stubEmbedder) callCount() int {
 	return e.calls
 }
 
+const testExecutionRoleArn = "arn:aws:iam::111111111111:role/kb-role"
+
+// storeFactoryOf serves store to every job, with credentials that outlive it.
+func storeFactoryOf(store objectstore.ObjectStore) StoreFactory {
+	return func(context.Context, string, string, string) (objectstore.ObjectStore, time.Time, error) {
+		return store, time.Now().Add(time.Hour), nil
+	}
+}
+
 // newIngestTestSetup wires an IngestService over fresh in-memory stores, with
 // accountA already owning a READY index "idx-one".
 func newIngestTestSetup(t *testing.T) (*IngestService, *Registry, *fakeBackend, *objectstore.MemoryObjectStore, *stubEmbedder) {
@@ -88,7 +97,7 @@ func newIngestTestSetup(t *testing.T) (*IngestService, *Registry, *fakeBackend, 
 	registry := NewRegistry(js)
 	now := time.Now().UTC()
 	require.NoError(t, registry.Reserve(context.Background(), ingestAccountA, Record{
-		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, CreatedAt: now, UpdatedAt: now,
+		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, RoleArn: testExecutionRoleArn, CreatedAt: now, UpdatedAt: now,
 	}))
 	require.NoError(t, registry.SetState(context.Background(), ingestAccountA, "idx-one", StateReady))
 
@@ -97,7 +106,7 @@ func newIngestTestSetup(t *testing.T) (*IngestService, *Registry, *fakeBackend, 
 	embedder := &stubEmbedder{}
 	jobs := NewJobStore(js)
 
-	svc := NewIngestService(jobs, registry, backend, store, embedder)
+	svc := NewIngestService(jobs, registry, backend, storeFactoryOf(store), embedder)
 	return svc, registry, backend, store, embedder
 }
 
@@ -182,7 +191,7 @@ func newIngestTestSetupWithEmbedder(t *testing.T, embedder Embedder) (*IngestSer
 	registry := NewRegistry(js)
 	now := time.Now().UTC()
 	require.NoError(t, registry.Reserve(context.Background(), ingestAccountA, Record{
-		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, CreatedAt: now, UpdatedAt: now,
+		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, RoleArn: testExecutionRoleArn, CreatedAt: now, UpdatedAt: now,
 	}))
 	require.NoError(t, registry.SetState(context.Background(), ingestAccountA, "idx-one", StateReady))
 
@@ -190,7 +199,7 @@ func newIngestTestSetupWithEmbedder(t *testing.T, embedder Embedder) (*IngestSer
 	store := objectstore.NewMemoryObjectStore()
 	jobs := NewJobStore(js)
 
-	svc := NewIngestService(jobs, registry, backend, store, embedder)
+	svc := NewIngestService(jobs, registry, backend, storeFactoryOf(store), embedder)
 	return svc, registry, backend, store
 }
 
@@ -527,7 +536,7 @@ func TestRunJob_AllDocumentsFailNonEmbedReason_FailsJob(t *testing.T) {
 	registry := NewRegistry(js)
 	now := time.Now().UTC()
 	require.NoError(t, registry.Reserve(ctx, ingestAccountA, Record{
-		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, CreatedAt: now, UpdatedAt: now,
+		ID: "idx-one", Dimension: 2, EmbeddingModel: "stub-embed", State: StateCreating, RoleArn: testExecutionRoleArn, CreatedAt: now, UpdatedAt: now,
 	}))
 	require.NoError(t, registry.SetState(ctx, ingestAccountA, "idx-one", StateReady))
 
@@ -539,7 +548,7 @@ func TestRunJob_AllDocumentsFailNonEmbedReason_FailsJob(t *testing.T) {
 	backend := newFakeBackend()
 	embedder := &stubEmbedder{}
 	jobs := NewJobStore(js)
-	svc := NewIngestService(jobs, registry, backend, store, embedder)
+	svc := NewIngestService(jobs, registry, backend, storeFactoryOf(store), embedder)
 
 	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "")
 	require.NoError(t, err)

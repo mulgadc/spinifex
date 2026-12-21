@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
@@ -132,13 +133,15 @@ func TestBedrockAgentRequest_IngestionRefusesBucketOfAnotherAccount(t *testing.T
 	jobs := ochrevector.NewJobStore(js)
 	backend := &memoryVectorBackend{rows: map[string]map[string][]ochrevector.VectorRow{}}
 	embedder := constantEmbedder{dimension: 1024}
-	ingest := ochrevector.NewIngestService(jobs, registry, backend, store, embedder)
+	ingest := ochrevector.NewIngestService(jobs, registry, backend, func(context.Context, string, string, string) (objectstore.ObjectStore, time.Time, error) {
+		return store, time.Now().Add(time.Hour), nil
+	}, embedder)
 	gw := &testGateway{Deps: Deps{
 		KB:          ochrevector.NewKBStore(js),
 		DataSources: ochrevector.NewDataSourceStore(js),
 		Vector:      ochrevector.NewVectorService(ochrevector.NewService(registry, backend), ingest, jobs, registry, backend, embedder, nil),
 
-		CustomerStore: &fakeCustomerStore{},
+		CustomerStore:   &fakeCustomerStore{},
 		StoreAuthorizer: allowEveryStoreAction,
 	}, region: bedrockAgentTestRegion}
 

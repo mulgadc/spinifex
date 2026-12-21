@@ -23,7 +23,6 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
-	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -56,19 +55,9 @@ type migrationEnv struct {
 	// Roster is every configured gateway and daemon. Each must prove the
 	// migration capability before this gateway admits a request.
 	Roster capability.Roster
-	// RecordReady checks the account-lifecycle record that new migration
-	// work needs. Nil checks the checked-in record.
-	RecordReady func() error
 	// Roles and Trust check a role that a start passes. Nil refuses each one.
 	Roles passrole.Resolver
 	Trust func(accountID, roleARN string) (string, error)
-}
-
-func (env migrationEnv) recordReady() error {
-	if env.RecordReady != nil {
-		return env.RecordReady()
-	}
-	return accountlifecycle.RecordComplete()
 }
 
 // migrationSetup serves the migration API only on a node that enables it. A
@@ -79,30 +68,20 @@ func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byt
 	}
 	deps := migrationRegistration(ctx, js, masterKey, env)
 	deps.Roles, deps.Trust = env.Roles, env.Trust
-	deps.Ready = migrationReady(env.recordReady, capability.NewProbe(env.NATS, env.Roster).Gate)
+	deps.Ready = migrationReady(capability.NewProbe(env.NATS, env.Roster).Gate)
 	return deps, []dispatch.Registration{migrationawsapi.NewRegistration(deps)}
 }
-
-// newWorkActions start new migration work. Only they wait for a complete
-// account-lifecycle record, so a customer can still read and delete.
-var newWorkActions = map[string]bool{"CreateConnection": true, "StartAssessment": true, "StartMigration": true, "RetryMigration": true}
 
 // localActions need no cluster probe: the handler's admission still checks
 // the account's seal, so a customer can disconnect while a process is down.
 var localActions = map[string]bool{"DeleteConnection": true}
 
 // migrationReady admits a request only while every configured process is
-// ready, and new work only while the account-lifecycle record is complete.
-func migrationReady(record func() error, probe func(context.Context) error) func(context.Context, string) error {
+// ready.
+func migrationReady(probe func(context.Context) error) func(context.Context, string) error {
 	return func(ctx context.Context, action string) error {
 		if localActions[action] {
 			return nil
-		}
-		if newWorkActions[action] {
-			if err := record(); err != nil {
-				slog.WarnContext(ctx, "AWS migration refused: account teardown composition incomplete", "action", action, "err", err)
-				return capability.Refusal()
-			}
 		}
 		return probe(ctx)
 	}
@@ -246,8 +225,7 @@ func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey
 	}
 	if env.NATS != nil && env.NodeID != "" {
 		gate := &accounttermination.Gate{NC: env.NATS, JS: js, KV: kv, Bucket: connect.Bucket,
-			Node: env.NodeID, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleGateway,
-			CreateReady: func(context.Context) error { return env.recordReady() }}
+			Node: env.NodeID, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleGateway}
 		svc.Admissions, svc.Seals = gate, gate
 	}
 	return svc, kv, nil

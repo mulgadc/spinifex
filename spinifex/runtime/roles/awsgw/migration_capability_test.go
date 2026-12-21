@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -48,24 +49,13 @@ type migrationCluster struct {
 	jobs *countingJobs
 }
 
-// completeRecord stands in for a fully bound classification record.
-func completeRecord() error { return nil }
-
 func newMigrationCluster(t *testing.T) *migrationCluster {
-	t.Helper()
-	return newMigrationClusterWith(t, completeRecord)
-}
-
-// newMigrationClusterWith checks the account-lifecycle record with record;
-// nil checks the checked-in one.
-func newMigrationClusterWith(t *testing.T, record func() error) *migrationCluster {
 	t.Helper()
 	_, nc, js := testutil.StartTestJetStream(t)
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
 	require.NoError(t, err)
-	deps, regs := migrationSetup(t.Context(), js, key, true, migrationEnv{NATS: nc, NodeID: "node-1", Roster: migrationTestRoster,
-		RecordReady: record})
+	deps, regs := migrationSetup(t.Context(), js, key, true, migrationEnv{NATS: nc, NodeID: "node-1", Roster: migrationTestRoster})
 	require.NotNil(t, deps.Connections)
 	return &migrationCluster{nc: nc, js: js, deps: deps, app: defaultGateway(t, regs...)}
 }
@@ -347,73 +337,37 @@ func TestMigrationSignedDispatchRefusesJobStartsAtTheGate(t *testing.T) {
 	}
 }
 
-// The checked-in record is not complete, so a signed CreateConnection is
-// refused at the readiness gate even when every process is ready.
-func TestMigrationSignedDispatchRefusesWhileTheRecordIsIncomplete(t *testing.T) {
+// The checked-in account-lifecycle record has gaps, and new migration work
+// is still admitted when every process is ready.
+func TestMigrationSignedDispatchAdmitsWorkWhileTheRecordIsIncomplete(t *testing.T) {
 	t.Parallel()
 	require.ErrorIs(t, accountlifecycle.RecordComplete(), accountlifecycle.ErrRecordIncomplete)
-	c := newMigrationClusterWith(t, nil)
+	c := newMigrationCluster(t)
+	c.installJobs(t)
 	c.serve(t, migrationv1.RoleGateway, "node-1")
 	c.serve(t, migrationv1.RoleDaemon, "node-1")
 	c.serve(t, migrationv1.RoleDaemon, "node-2")
-	c.assertRefusedAtGate(t, 0)
-}
-
-// With real cleanup processes on every roster node and an enabled gateway
-// whose owner wiring and seal are installed, every responder is ready, and a
-// signed CreateConnection is still refused while the checked-in record fails.
-func TestMigrationRecordGapRefusesWithEveryRealResponderReady(t *testing.T) {
-	t.Parallel()
-	require.ErrorIs(t, accountlifecycle.RecordComplete(), accountlifecycle.ErrRecordIncomplete)
-	c := newMigrationClusterWith(t, nil)
-	gate := c.deps.Connections.(*connect.Service).Admissions
-	c.deps.Jobs = &run.Service{Admissions: gate}
-	js, err := jetstream.New(c.nc)
-	require.NoError(t, err)
-	yes := func() bool { return true }
-	for _, p := range []struct{ role, node string }{
-		{migrationv1.RoleGateway, "node-1"}, {migrationv1.RoleDaemon, "node-1"}, {migrationv1.RoleDaemon, "node-2"},
-	} {
-		cl, err := migrationcleanup.Start(t.Context(), migrationcleanup.Config{NC: c.nc, JS: js, Role: p.role, Node: p.node,
-			Roster: migrationTestRoster, Objects: objectstore.NewMemoryObjectStore(), Bucket: "platform", WorkDir: t.TempDir()})
-		require.NoError(t, err)
-		t.Cleanup(cl.Stop)
-		started := func() *migrationcleanup.Cleanup { return cl }
-		wiring := migrationcleanup.Wiring(started, true, yes, yes)
-		if p.role == migrationv1.RoleGateway {
-			wiring = migrationGatewayWiring(true, c.deps, started)
-		}
-		sub, err := capability.Serve(c.nc, p.role, p.node, wiring.For(p.role))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = sub.Unsubscribe() })
+	code, out := c.createConnection(t)
+	require.Equal(t, http.StatusOK, code, out)
+	for action, body := range migrationJobStarts {
+		code, out := c.call(t, action, body)
+		require.Equal(t, http.StatusOK, code, action+": "+out)
 	}
-	require.NoError(t, c.nc.Flush())
-	require.True(t, capability.NewProbe(c.nc, migrationTestRoster).Check(t.Context(), "").Ready, "every responder is ready")
-	c.assertRefusedAtGate(t, 0)
+	assert.Equal(t, 1, c.jobs.migrations)
 }
 
-// A record gap refuses new work before the probe runs; a complete record
-// defers to it. Other actions need only the probe.
-func TestMigrationReadyChecksTheRecordFirst(t *testing.T) {
+// Every action except a connection delete waits for the cluster probe.
+func TestMigrationReadyProbesEveryActionButADelete(t *testing.T) {
 	t.Parallel()
 	probed := 0
-	probe := func(context.Context) error { probed++; return nil }
-	gap := migrationReady(func() error { return accountlifecycle.ErrRecordIncomplete }, probe)
-	for _, action := range []string{"CreateConnection", "StartAssessment", "StartMigration", "RetryMigration"} {
-		err := gap(t.Context(), action)
-		require.Error(t, err, action)
-		assert.Contains(t, err.Error(), capability.ErrNotReady.Error())
+	notReady := errors.New("not ready")
+	ready := migrationReady(func(context.Context) error { probed++; return notReady })
+	for _, action := range []string{"CreateConnection", "StartAssessment", "StartMigration", "RetryMigration", "DescribeMigrations"} {
+		require.ErrorIs(t, ready(t.Context(), action), notReady, action)
 	}
-	assert.Zero(t, probed)
-	for _, action := range []string{"DescribeConnections", "VerifyConnection", "DescribeMigrations"} {
-		require.NoError(t, gap(t.Context(), action), action)
-	}
-	assert.Equal(t, 3, probed)
-	require.NoError(t, gap(t.Context(), "DeleteConnection"))
-	assert.Equal(t, 3, probed, "a connection delete runs without the cluster probe")
-
-	require.NoError(t, migrationReady(completeRecord, probe)(t.Context(), "CreateConnection"))
-	assert.Equal(t, 4, probed)
+	assert.Equal(t, 5, probed)
+	require.NoError(t, ready(t.Context(), "DeleteConnection"))
+	assert.Equal(t, 5, probed, "a connection delete runs without the cluster probe")
 }
 
 // With a daemon that does not answer, a customer can still delete a
@@ -448,27 +402,6 @@ func TestMigrationDeleteConnectionRunsWithAProcessDown(t *testing.T) {
 	assert.Equal(t, connect.StatusPending, rec.Status, "the seal refuses the delete")
 }
 
-// While the checked-in record fails, a customer can still delete a
-// connection made before, and still cannot create one.
-func TestMigrationDeleteConnectionRunsWhileTheRecordIsIncomplete(t *testing.T) {
-	t.Parallel()
-	require.ErrorIs(t, accountlifecycle.RecordComplete(), accountlifecycle.ErrRecordIncomplete)
-	c := newMigrationClusterWith(t, nil)
-	c.serve(t, migrationv1.RoleGateway, "node-1")
-	c.serve(t, migrationv1.RoleDaemon, "node-1")
-	c.serve(t, migrationv1.RoleDaemon, "node-2")
-	svc := c.deps.Connections.(*connect.Service)
-	require.NoError(t, svc.Store.Create(t.Context(), connect.Record{ConnectionID: "conn-0123456789ab", AccountID: migrationTestAccount,
-		Name: "aws-account", Status: connect.StatusPending, CreatedAt: time.Now().UnixMilli()}))
-
-	code, body := c.call(t, "DeleteConnection", `{"ConnectionId":"conn-0123456789ab"}`)
-	require.Equal(t, http.StatusOK, code, body)
-	rec, _, err := svc.Store.Get(t.Context(), migrationTestAccount, "conn-0123456789ab")
-	require.NoError(t, err)
-	assert.Equal(t, connect.StatusDeleted, rec.Status)
-	c.assertRefusedAtGate(t, c.connections(t))
-}
-
 type noSessions struct{}
 
 func (noSessions) ContinueSession(string, string, string, string) (*v1sts.Credentials, error) {
@@ -488,8 +421,7 @@ func TestMigrationJobsHaveTheirSealProofBeforeTheCleanupStarts(t *testing.T) {
 	caPath := filepath.Join(t.TempDir(), "ca.pem")
 	require.NoError(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
 	env := migrationEnv{NATS: nc, STS: noSessions{}, NodeID: "node-1", GatewayURL: srv.URL, S3URL: srv.URL, CAPath: caPath,
-		WorkDir: t.TempDir(), Objects: objectstore.NewMemoryObjectStore(), Bucket: "platform", Roster: migrationTestRoster,
-		RecordReady: completeRecord}
+		WorkDir: t.TempDir(), Objects: objectstore.NewMemoryObjectStore(), Bucket: "platform", Roster: migrationTestRoster}
 
 	deps := migrationRegistration(t.Context(), js, key, env)
 	jobs, ok := deps.Jobs.(*run.Service)

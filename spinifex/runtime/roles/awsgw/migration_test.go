@@ -26,7 +26,7 @@ func TestMigrationRegistration(t *testing.T) {
 	_, err := rand.Read(key)
 	require.NoError(t, err)
 
-	deps := migrationRegistration(t.Context(), js, key, migrationEnv{NATS: nc, NodeID: "node-1", RecordReady: completeRecord})
+	deps := migrationRegistration(t.Context(), js, key, migrationEnv{NATS: nc, NodeID: "node-1"})
 	require.NotNil(t, deps.Connections)
 	// Without the cluster endpoints the jobs stay off.
 	assert.Nil(t, deps.Jobs)

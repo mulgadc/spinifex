@@ -110,9 +110,6 @@ type Gate struct {
 	Every time.Duration
 	// Now is the presence clock.
 	Now func() time.Time
-	// CreateReady, when set, must pass before an action that starts new
-	// work. Actions that end or converge work do not read it.
-	CreateReady func(context.Context) error
 
 	mu      sync.Mutex
 	held    map[string]struct{}
@@ -126,12 +123,6 @@ type Gate struct {
 
 var _ Admitter = (*Gate)(nil)
 
-// creationActions are the requests that start new migration work. A claim
-// of a copy or apply continues work that a request already started.
-var creationActions = map[string]bool{
-	"create-connection": true, "start-assessment": true, "start-migration": true, "retry-migration": true,
-}
-
 // Admit stores this writer's admission conditioned on the seal being absent,
 // then reads it back at the leader. A refusal for the seal is ErrSealed; any
 // other failure, or an admission not proven stored, is ErrUnknown.
@@ -144,11 +135,6 @@ func (g *Gate) Admit(ctx context.Context, accountID, action string) (Release, er
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnknown, err)
-	}
-	if g.CreateReady != nil && creationActions[action] {
-		if err := g.CreateReady(ctx); err != nil {
-			return nil, fmt.Errorf("%w: new work is not ready: %w", ErrUnknown, err)
-		}
 	}
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)

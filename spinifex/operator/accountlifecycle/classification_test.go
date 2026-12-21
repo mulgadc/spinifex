@@ -379,8 +379,8 @@ func TestImportBoundaryViolationsReportsBothDirections(t *testing.T) {
 	}, importBoundaryViolations(deps, lifecycle, []string{"alpha", "beta"}))
 }
 
-// The checked-in record holds migration creation; a complete record does not.
-func TestRecordCompleteHoldsCreationUntilTheRecordPasses(t *testing.T) {
+// The checked-in record has gaps; a complete fixture record has none.
+func TestRecordCompleteReportsTheGaps(t *testing.T) {
 	require.ErrorIs(t, RecordComplete(), ErrRecordIncomplete)
 
 	record, _ := boundFixture()

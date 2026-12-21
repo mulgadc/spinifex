@@ -146,9 +146,9 @@ func newRestartFixture(t *testing.T) *restartFixture {
 		env: awsgw.MigrationEnv{NATS: nc, STS: staticSessions{}, NodeID: restartNode, Region: gwfix.Region,
 			GatewayURL: "https://127.0.0.1:1", S3URL: "https://127.0.0.1:2", CAPath: writeTestCA(t),
 			WorkDir: t.TempDir(), Objects: objs, Bucket: "spinifex-platform",
-			Roster:      capability.Roster{Gateways: []string{restartNode}, Daemons: []string{restartNode}},
-			RecordReady: func() error { return nil }, Roles: restartRoles{},
-			Trust: func(_, _ string) (string, error) { return restartRoleID, nil }}}
+			Roster: capability.Roster{Gateways: []string{restartNode}, Daemons: []string{restartNode}},
+			Roles:  restartRoles{},
+			Trust:  func(_, _ string) (string, error) { return restartRoleID, nil }}}
 	// Every roster process stays ready across the gateway restart.
 	for _, role := range []string{migrationv1.RoleGateway, migrationv1.RoleDaemon} {
 		sub, err := capability.Serve(nc, role, restartNode, func() []string { return nil })

@@ -2781,7 +2781,6 @@ func (d *Daemon) startCluster() error {
 	}
 	_ = d.startMigrationCopy()
 	d.startMigrationCleanup()
-	d.startMigrationWorkerCleanup()
 	d.startLambdaTestLink()
 
 	// Ochre vector store platform appliance + VectorService, backgrounded:

@@ -87,9 +87,13 @@ func (d *Daemon) closeNATS() {
 	}
 }
 
-// runMigrationCopy builds the executor until it succeeds, the daemon stops,
-// or an input is missing that a retry does not supply, and then runs it.
+// runMigrationCopy stops the left-over worker units, builds the executor until
+// it succeeds, the daemon stops, or an input is missing that a retry does not
+// supply, and then runs it.
 func (d *Daemon) runMigrationCopy(build func(context.Context) (*run.Executor, error), backoff time.Duration) {
+	if !d.cleanMigrationWorkers(backoff) {
+		return
+	}
 	var ex *run.Executor
 	for {
 		var err error

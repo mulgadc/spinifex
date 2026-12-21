@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"log/slog"
+	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationworker"
 )
@@ -15,16 +16,21 @@ func (d *Daemon) migrationWorkers() *migrationworker.Launcher {
 	return &migrationworker.Launcher{Host: h}
 }
 
-// startMigrationWorkerCleanup stops the worker units that a daemon which
-// ended without stopping them left, so none runs for a run this daemon lost.
-func (d *Daemon) startMigrationWorkerCleanup() {
-	if d.config == nil || !d.config.Migration.Enabled {
-		return
-	}
+// cleanMigrationWorkers stops the worker units that a daemon which ended
+// without stopping them left. It tries again until it succeeds, so no worker
+// of this daemon starts while a left-over unit or run directory remains.
+func (d *Daemon) cleanMigrationWorkers(backoff time.Duration) bool {
 	l := d.migrationWorkers()
-	d.shutdownWg.Go(func() {
-		if err := l.Cleanup(d.ctx); err != nil {
-			slog.Warn("migration worker cleanup failed", "err", err)
+	for {
+		err := l.Cleanup(d.ctx)
+		if err == nil {
+			return true
 		}
-	})
+		slog.WarnContext(d.ctx, "migration worker cleanup failed; trying again", "err", err)
+		select {
+		case <-d.ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+	}
 }

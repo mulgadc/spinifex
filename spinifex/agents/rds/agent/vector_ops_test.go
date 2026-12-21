@@ -176,3 +176,23 @@ func TestVectorRegistry_RepliesWithTheReasonCode(t *testing.T) {
 	})
 	assert.Equal(t, rdsinstance.CommandStatusFailed, reply.Status)
 }
+
+// TestS7_NoKnowledgeBaseScriptDropsOrDeletesCustomerData holds every agent
+// script to row-level statements: no statement removes a table, schema,
+// database or index, and no script alters one.
+//
+// Verifies: ADR-0003:S7
+func TestS7_NoKnowledgeBaseScriptDropsOrDeletesCustomerData(t *testing.T) {
+	t.Parallel()
+	const clause = `ADR-0003:S7 "Automatic failure handling never destroys an instance that has run or its data"`
+	destructive := regexp.MustCompile(`(?i)\b(drop|truncate|alter)\s+(table|schema|database|index|role|user)\b|\btruncate\b`)
+	scripts := map[string]string{
+		"postgresKBCheckSchemaScript": postgresKBCheckSchemaScript,
+		"postgresKBWriteChunksScript": postgresKBWriteChunksScript,
+		"postgresKBRemoveSourceScript": postgresKBRemoveSourceScript,
+		"postgresKBQueryScript":        postgresKBQueryScript,
+	}
+	for name, script := range scripts {
+		assert.Falsef(t, destructive.MatchString(script), "%s: %s contains a statement that drops or alters customer data. Fix: keep the script to SELECT, INSERT and a bounded DELETE of one data source's rows.", clause, name)
+	}
+}

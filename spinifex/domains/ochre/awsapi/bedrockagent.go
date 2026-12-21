@@ -165,6 +165,12 @@ func (d Deps) bedrockAgent(w http.ResponseWriter, inv dispatch.Invocation) error
 		return err
 	}
 
+	if action == "CreateKnowledgeBase" {
+		if err := d.checkKnowledgeBaseRole(inv, body); err != nil {
+			return err
+		}
+	}
+
 	output, err := handler(r.Context(), accountID, inv.Region, params, body, d.KB, d.DataSources, d.Vector)
 	if err != nil {
 		return err

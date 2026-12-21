@@ -760,6 +760,8 @@ func launchService(config *config.ClusterConfig) error {
 		DataSources: bedrockAgentDataSources,
 		Vector:      bedrockAgentVector,
 		Quota:       quotaSvc,
+		Roles:       iamdomain.NewRoleResolver(iamService),
+		Trusts:      stsdomain.RoleTrusts(iamService, "bedrock.amazonaws.com"),
 	})
 	migrationEnvironment := migrationEnv{
 		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,

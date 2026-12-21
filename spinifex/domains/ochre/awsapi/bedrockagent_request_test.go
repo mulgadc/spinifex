@@ -9,15 +9,18 @@ package awsapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/service/bedrockagent"
+	"github.com/mulgadc/bluebottle/pkg/iampolicy"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -421,4 +424,88 @@ func TestBedrockAgentRequest_CreateKnowledgeBase_RefusesNonCustomerStores(t *tes
 			assert.Nil(t, vector.createIndexReq, "a refused create must not create an index")
 		})
 	}
+}
+
+type stubRoles struct{ err error }
+
+func (s stubRoles) ResolveRole(_, roleARN string) (passrole.Role, error) {
+	if s.err != nil {
+		return passrole.Role{}, s.err
+	}
+	return passrole.Role{ARN: roleARN, Name: "kb-role"}, nil
+}
+
+func createKnowledgeBaseForRole(t *testing.T, gw *testGateway) error {
+	t.Helper()
+	req := bedrockAgentRequestWithAccount(http.MethodPut, "/knowledgebases/", createKnowledgeBaseRequestBody)
+	return gw.BedrockAgent_Request(httptest.NewRecorder(), req)
+}
+
+func TestBedrockAgentRequest_CreateKnowledgeBase_ChecksPassRoleForBedrock(t *testing.T) {
+	vector := &fakeBedrockAgentVectorService{}
+	gw := newBedrockAgentRequestGateway(t, vector)
+	var passed []iampolicy.ConditionKeys
+	var resources [][]string
+	gw.authorize = func(service, action string, res []string, keys iampolicy.ConditionKeys) error {
+		if service == "iam" && action == "PassRole" {
+			passed = append(passed, keys)
+			resources = append(resources, res)
+		}
+		return nil
+	}
+
+	require.NoError(t, createKnowledgeBaseForRole(t, gw))
+	require.Len(t, passed, 1)
+	assert.Equal(t, "bedrock.amazonaws.com", passed[0][iampolicy.KeyPassedToService])
+	assert.Equal(t, [][]string{{"arn:aws:iam::111111111111:role/kb-role"}}, resources)
+	assert.NotNil(t, vector.createIndexReq)
+}
+
+func TestBedrockAgentRequest_CreateKnowledgeBase_CallerWithoutPassRoleIsDenied(t *testing.T) {
+	vector := &fakeBedrockAgentVectorService{}
+	gw := newBedrockAgentRequestGateway(t, vector)
+	gw.authorize = func(service, action string, _ []string, _ iampolicy.ConditionKeys) error {
+		if service == "iam" && action == "PassRole" {
+			return awserrors.Errorf(awserrors.ErrorAccessDenied, "not allowed to pass the role")
+		}
+		return nil
+	}
+
+	err := createKnowledgeBaseForRole(t, gw)
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorAccessDenied), "got %v", err)
+	assert.Nil(t, vector.createIndexReq, "a refused create must not create an index")
+}
+
+func TestBedrockAgentRequest_CreateKnowledgeBase_RoleBedrockCannotAssumeIsRefused(t *testing.T) {
+	cases := map[string]struct {
+		roles  passrole.Resolver
+		trusts func(string, string) (bool, error)
+	}{
+		"the trust policy does not admit Bedrock": {permissiveRoles{}, func(_, _ string) (bool, error) { return false, nil }},
+		"the role does not exist":                 {stubRoles{err: passrole.ErrNotFound}, func(_, _ string) (bool, error) { return true, nil }},
+		"the role is in another account":          {stubRoles{err: passrole.ErrForeignAccount}, func(_, _ string) (bool, error) { return true, nil }},
+		"the role reference is malformed":         {stubRoles{err: passrole.ErrMalformed}, func(_, _ string) (bool, error) { return true, nil }},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			vector := &fakeBedrockAgentVectorService{}
+			gw := newBedrockAgentRequestGateway(t, vector)
+			gw.Roles, gw.Trusts = tc.roles, tc.trusts
+
+			err := createKnowledgeBaseForRole(t, gw)
+			require.Error(t, err)
+			assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationException), "got %v", err)
+			assert.Nil(t, vector.createIndexReq, "a refused create must not create an index")
+		})
+	}
+}
+
+func TestBedrockAgentRequest_CreateKnowledgeBase_RoleOutageIsNotARefusal(t *testing.T) {
+	gw := newBedrockAgentRequestGateway(t, &fakeBedrockAgentVectorService{})
+	gw.Roles = stubRoles{err: fmt.Errorf("iam unavailable")}
+
+	err := createKnowledgeBaseForRole(t, gw)
+	require.Error(t, err)
+	assert.False(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationException), "an outage must not read as a caller fault: %v", err)
 }

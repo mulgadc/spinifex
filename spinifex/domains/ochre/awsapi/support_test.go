@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 )
 
@@ -21,16 +22,37 @@ type testGateway struct {
 	Deps
 
 	region string
+	// authorize replaces the permit-everything policy check when set.
+	authorize func(service, action string, resources []string, keys iampolicy.ConditionKeys) error
+}
+
+// permissiveRoles resolves every role ARN to itself, so a test that is not about
+// the execution role passes the PassRole check and the trust check.
+type permissiveRoles struct{}
+
+func (permissiveRoles) ResolveRole(_, roleARN string) (passrole.Role, error) {
+	return passrole.Role{ARN: roleARN, Name: roleARN[strings.LastIndex(roleARN, "/")+1:]}, nil
 }
 
 func (g *testGateway) serve(service string, w http.ResponseWriter, r *http.Request) error {
 	account, _ := r.Context().Value(accountKey{}).(string)
-	return g.dispatch(w, dispatch.Invocation{
+	authorize := g.authorize
+	if authorize == nil {
+		authorize = func(_, _ string, _ []string, _ iampolicy.ConditionKeys) error { return nil }
+	}
+	deps := g.Deps
+	if deps.Roles == nil {
+		deps.Roles = permissiveRoles{}
+	}
+	if deps.Trusts == nil {
+		deps.Trusts = func(_, _ string) (bool, error) { return true, nil }
+	}
+	return deps.dispatch(w, dispatch.Invocation{
 		Request:   r,
 		AccountID: account,
 		Service:   service,
 		Region:    g.region,
-		Authorize: func(_, _ string, _ []string, _ iampolicy.ConditionKeys) error { return nil },
+		Authorize: authorize,
 	})
 }
 

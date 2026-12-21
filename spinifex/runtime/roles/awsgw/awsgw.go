@@ -57,6 +57,7 @@ import (
 	ochreawsapi "github.com/mulgadc/spinifex/spinifex/domains/ochre/awsapi"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
+	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	route53awsapi "github.com/mulgadc/spinifex/spinifex/domains/route53/awsapi"
 	sqsworkerapi "github.com/mulgadc/spinifex/spinifex/domains/sqs/awsapi/worker"
 	sqsrelay "github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
@@ -762,6 +763,9 @@ func launchService(config *config.ClusterConfig) error {
 		Quota:       quotaSvc,
 		Roles:       iamdomain.NewRoleResolver(iamService),
 		Trusts:      stsdomain.RoleTrusts(iamService, "bedrock.amazonaws.com"),
+		// In process: the checks reach the instance's agent over the same bus
+		// the RDS control plane uses.
+		CustomerStore: rdsinstance.NewService(natsConn, nodeConfig.Region),
 	})
 	migrationEnvironment := migrationEnv{
 		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,

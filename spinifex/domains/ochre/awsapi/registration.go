@@ -63,6 +63,9 @@ type Deps struct {
 	// Trusts reports whether the role's trust policy lets Bedrock assume it for
 	// the account; false is a refusal, an error an outage. Nil refuses CreateKnowledgeBase.
 	Trusts func(accountID, roleARN string) (bool, error)
+	// CustomerStore checks a knowledge base's RDS table through the instance's
+	// guest agent; nil refuses CreateKnowledgeBase.
+	CustomerStore KnowledgeBaseStore
 }
 
 // NewRegistration returns the Bedrock registration: AWS JSON 1.1 errors, with

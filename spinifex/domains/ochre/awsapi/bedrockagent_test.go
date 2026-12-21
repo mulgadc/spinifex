@@ -253,7 +253,7 @@ func TestCreateKnowledgeBase_MapsEmbeddingModelAndDimension(t *testing.T) {
 	vector := &fakeBedrockAgentVectorService{}
 	ctx := context.Background()
 
-	out, err := CreateKnowledgeBase(ctx, bedrockAgentTestAccount, "us-east-1", kb, vector, validCreateKBInput())
+	out, err := CreateKnowledgeBase(ctx, bedrockAgentTestAccount, "us-east-1", kb, vector, &fakeCustomerStore{}, validCreateKBInput())
 	require.NoError(t, err)
 
 	require.NotNil(t, vector.createIndexReq)
@@ -273,7 +273,7 @@ func TestCreateKnowledgeBase_MissingDimensionsIsValidationException(t *testing.T
 	input := validCreateKBInput()
 	input.KnowledgeBaseConfiguration.VectorKnowledgeBaseConfiguration.EmbeddingModelConfiguration = nil
 
-	_, err := CreateKnowledgeBase(context.Background(), bedrockAgentTestAccount, "us-east-1", kb, vector, input)
+	_, err := CreateKnowledgeBase(context.Background(), bedrockAgentTestAccount, "us-east-1", kb, vector, &fakeCustomerStore{}, input)
 	require.Error(t, err)
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationException))
 }
@@ -295,7 +295,7 @@ func TestCreateKnowledgeBase_RollbackFailureIsLoggedNotSwallowed(t *testing.T) {
 	kb := ochrevector.NewKBStore(nil)
 	vector := &fakeBedrockAgentVectorService{deleteIndexErr: errors.New("rollback backend unavailable")}
 
-	_, err := CreateKnowledgeBase(context.Background(), bedrockAgentTestAccount, "us-east-1", kb, vector, validCreateKBInput())
+	_, err := CreateKnowledgeBase(context.Background(), bedrockAgentTestAccount, "us-east-1", kb, vector, &fakeCustomerStore{}, validCreateKBInput())
 	require.Error(t, err)
 	// The caller-visible error is kb.Create's own failure, not the rollback's.
 	assert.Contains(t, err.Error(), "knowledge base store has no JetStream client configured")

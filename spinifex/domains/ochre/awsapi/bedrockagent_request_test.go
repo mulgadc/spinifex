@@ -39,6 +39,8 @@ func newBedrockAgentRequestGateway(t *testing.T, vector ochrevector.VectorServic
 		KB:          ochrevector.NewKBStore(js),
 		DataSources: ochrevector.NewDataSourceStore(js),
 		Vector:      vector,
+
+		CustomerStore: &fakeCustomerStore{},
 	}, region: bedrockAgentTestRegion}
 }
 

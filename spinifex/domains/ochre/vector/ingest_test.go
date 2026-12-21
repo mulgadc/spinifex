@@ -965,3 +965,47 @@ func TestRunJob_SameKeyFromTwoDataSourcesKeepsSeparateRows(t *testing.T) {
 	assert.Contains(t, rowsA[0].Chunk, "alpha")
 	assert.Contains(t, rowsB[0].Chunk, "bravo")
 }
+
+// A document whose replace fails is recorded as failed and not counted done; the
+// other documents still land.
+func TestRunJob_AFailedReplaceMarksTheDocumentFailed(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, store, _ := newIngestTestSetup(t)
+	ctx := context.Background()
+
+	putObject(t, store, ingestPrefix+"good.txt", "a document that is written")
+	putObject(t, store, ingestPrefix+"bad.txt", "a document whose second batch fails")
+	backend.failReplaceDocumentFor = map[string]error{ingestAccountA + "/idx-one/" + ingestPrefix + "bad.txt": errors.New("rds: the agent did not answer in time")}
+
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "ds-1")
+	require.NoError(t, err)
+	require.NoError(t, svc.RunJob(ctx, *job))
+
+	got, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.DocumentsDone, "the failed document is not counted done")
+	assert.Equal(t, 2, got.DocumentsTotal)
+	require.Len(t, got.FailedDocuments, 1)
+	assert.Equal(t, ingestPrefix+"bad.txt", got.FailedDocuments[0].SourceKey)
+	assert.Contains(t, got.FailedDocuments[0].Reason, "replace document")
+	assert.NotEmpty(t, backend.dataSourceRows(ingestAccountA, "idx-one", "ds-1", ingestPrefix+"good.txt"))
+}
+
+// A job in which every replace fails does not report success.
+func TestRunJob_EveryReplaceFailingFailsTheJob(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, store, _ := newIngestTestSetup(t)
+	ctx := context.Background()
+
+	putObject(t, store, ingestPrefix+"only.txt", "a document that cannot be written")
+	backend.failReplaceDocument = errors.New("rds: the agent did not answer in time")
+
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "ds-1")
+	require.NoError(t, err)
+	require.Error(t, svc.RunJob(ctx, *job))
+
+	got, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, JobStateFailed, got.State)
+	assert.Zero(t, got.DocumentsDone)
+}

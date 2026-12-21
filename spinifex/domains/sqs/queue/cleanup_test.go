@@ -518,6 +518,27 @@ func (p stallingPurger) DeleteNamespace(ctx context.Context, _ message.Namespace
 	return ctx.Err()
 }
 
+// A failed write of the retained reason leaves the cleanup error as the one
+// returned, and records nothing.
+func TestCleanerReturnsTheCleanupErrorWhenTheRetainWriteFails(t *testing.T) {
+	f := newCleanupFixture(t)
+	q, _ := f.deletingQueue(t, "orders")
+	f.now = f.now.Add(ReservationPeriod)
+	cause := errors.New("stream unavailable")
+	writeErr := errors.New("record write refused")
+	f.fault.mu.Lock()
+	f.fault.onUpdate = func(key string, _ []byte, _ uint64) (uint64, error, bool) {
+		return 0, writeErr, key == recordKey(acct, q.QueueID)
+	}
+	f.fault.mu.Unlock()
+
+	_, err := f.cleaner(failingPurger{Store: f.msgs, err: cause}).clean(context.Background(), acct, q.QueueID)
+	require.ErrorIs(t, err, cause)
+	assert.NotErrorIs(t, err, writeErr)
+	r, _ := f.record(t, q.QueueID)
+	assert.Empty(t, r.Deletion.RetainedReason)
+}
+
 // An attempt that runs out of time still records why the queue is retained,
 // on a budget of its own; a stopped worker records nothing.
 func TestCleanerRecordsATimedOutAttempt(t *testing.T) {
@@ -526,9 +547,11 @@ func TestCleanerRecordsATimedOutAttempt(t *testing.T) {
 		t0 := f.now
 		q, _ := f.deletingQueue(t, "orders")
 		f.now = t0.Add(ReservationPeriod)
-		c := f.cleaner(stallingPurger{Store: f.msgs})
-		c.AttemptLimit = 50 * time.Millisecond
+		var stalled atomic.Bool
+		c := f.cleaner(stallingPurger{Store: f.msgs, entered: func() { stalled.Store(true) }})
+		c.AttemptLimit = 500 * time.Millisecond
 		pass(t, c)
+		require.True(t, stalled.Load(), "the attempt reached the purge before its limit")
 		r, _ := f.record(t, q.QueueID)
 		assert.Equal(t, StateDeleting, r.State)
 		assert.Equal(t, RetainedStoreUnavailable, r.Deletion.RetainedReason)

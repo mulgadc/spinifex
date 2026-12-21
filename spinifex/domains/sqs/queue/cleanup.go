@@ -192,8 +192,11 @@ func (c *Cleaner) retain(ctx context.Context, r *Record, rev uint64, reason stri
 		if err == nil {
 			_, err = c.Queues.kv.update(ctx, recordKey(r.Account, r.QueueID), enc, rev)
 		}
-		if err != nil && cause == nil {
-			return fmt.Errorf("%w: record cleanup of queue %s: %w", ErrUnavailable, r.QueueID, err)
+		if err != nil {
+			slog.WarnContext(ctx, "SQS cleanup: could not record why a queue is retained", "sqs.queue_id", r.QueueID, "cloud.account.id", r.Account, "reason", reason, "err", err)
+			if cause == nil {
+				return fmt.Errorf("%w: record cleanup of queue %s: %w", ErrUnavailable, r.QueueID, err)
+			}
 		}
 	}
 	return cause

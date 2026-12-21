@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -223,6 +224,19 @@ func waitFor(t *testing.T, cond func() bool, what string) {
 	}
 }
 
+// renewals waits until the cleanup lease has been rewritten n more times, so
+// a lease TTL has passed several times over without a fixed sleep.
+func renewals(t *testing.T, js jetstream.JetStream, n uint64) {
+	t.Helper()
+	bucket := kvstore.OpenSyncBucket(js)
+	_, base, err := bucket.Load(context.Background(), cleanupLeaseKey)
+	require.NoError(t, err)
+	waitFor(t, func() bool {
+		_, rev, err := bucket.Load(context.Background(), cleanupLeaseKey)
+		return err == nil && rev >= base+n
+	}, "lease renewals")
+}
+
 // joinWithin waits for wg, failing the test rather than hanging past d.
 func joinWithin(t *testing.T, wg *sync.WaitGroup, d time.Duration) {
 	t.Helper()
@@ -268,10 +282,11 @@ func TestLead_OnlyTheHolderCleansAndLossStopsIt(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("no worker started cleanup")
 	}
+	renewals(t, js, 3)
 	select {
 	case <-started:
 		t.Fatal("a second worker started cleanup while the lease was held")
-	case <-time.After(3 * ttl):
+	default:
 	}
 
 	steal := kvstore.OpenSyncBucket(js)
@@ -420,10 +435,11 @@ func TestLead_ShutdownJoinsCleanupBeforeReleasingTheLease(t *testing.T) {
 	})
 
 	stopA()
+	renewals(t, js, 4)
 	select {
 	case <-startedB:
 		t.Fatal("worker B started while A's attempt was still running")
-	case <-time.After(4 * ttl):
+	default:
 	}
 	releaseA()
 	select {

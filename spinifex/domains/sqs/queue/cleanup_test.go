@@ -251,8 +251,9 @@ func TestS7_OwnerWritesLeaveADeletingRecordAlone(t *testing.T) {
 			_, err := f.store.Untag(ctx, acct, region, "orders", []string{"env"})
 			return err
 		},
-		"DeleteQueue again": func(*testing.T) error {
+		"DeleteQueue again": func(t *testing.T) error {
 			_, err := markDeleting(f.fixture, "orders")
+			require.NoError(t, err)
 			return err
 		},
 		"CreateQueue during the reservation": func(t *testing.T) error {

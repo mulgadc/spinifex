@@ -124,5 +124,5 @@ func TestSDK_DeleteQueueLifecycle(t *testing.T) {
 	var recent *sqstypes.QueueDeletedRecently
 	assert.ErrorAs(t, err, &recent, "the name stays reserved")
 	_, err = c.DeleteQueue(ctx, &sqs.DeleteQueueInput{QueueUrl: u})
-	assert.ErrorAs(t, err, &missing, "a second delete finds no queue")
+	assert.NoError(t, err, "a repeat delete inside the window succeeds")
 }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -253,15 +254,12 @@ func TestDeleteQueue_SettledAfterCleanupReservedTheName(t *testing.T) {
 	_, _, js := testutil.StartTestJetStream(t)
 	ctx := callCtx(t)
 	lose := &atomic.Bool{}
-	var reserved atomic.Bool
+	var ran atomic.Bool
+	var passErr atomic.Pointer[error]
 	hook := func() {
-		qs, err := queue.Open(ctx, js, 1, 1)
-		require.NoError(t, err)
-		msgs, err := sqsjs.New(ctx, js, sqsjs.DefaultConfig(1))
-		require.NoError(t, err)
-		_, err = (&queue.Cleaner{Queues: qs, Messages: msgs}).Pass(ctx)
-		require.NoError(t, err)
-		reserved.Store(true)
+		err := cleanerPass(ctx, js)
+		passErr.Store(&err)
+		ran.Store(true)
 	}
 	r := &relay.Relay{}
 	runWorker(t, r, execute(ownersOn(t, lossyJS{JetStream: js, lose: lose, onLose: hook})))
@@ -272,10 +270,124 @@ func TestDeleteQueue_SettledAfterCleanupReservedTheName(t *testing.T) {
 	w, err := dispatchDelete(ctx, t, r, "orders")
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.True(t, reserved.Load(), "the cleaner pass ran inside the lost reply")
+	require.True(t, ran.Load(), "the cleaner pass ran inside the lost reply")
+	assert.NoError(t, *passErr.Load())
 	assert.Equal(t, queue.StateDeleting, storedRecord(t, js, rec.QueueID).State)
 	_, err = r.Create(ctx, queue.CreateRequest{Account: acct, Region: region, Name: "orders"})
 	assert.ErrorIs(t, err, queue.ErrQueueDeletedRecently, "the name is reserved")
+}
+
+// cleanerPass runs one real cleanup pass over js, which reserves the name of
+// every deleting queue and purges none inside the reservation.
+func cleanerPass(ctx context.Context, js jetstream.JetStream) error {
+	qs, err := queue.Open(ctx, js, 1, 1)
+	if err != nil {
+		return err
+	}
+	msgs, err := sqsjs.New(ctx, js, sqsjs.DefaultConfig(1))
+	if err != nil {
+		return err
+	}
+	_, err = (&queue.Cleaner{Queues: qs, Messages: msgs}).Pass(ctx)
+	return err
+}
+
+// A caller that retries DeleteQueue gets 200 whether the first call's reply
+// was lost, a second call raced it, or cleanup has reserved the name since.
+func TestDeleteQueue_RepeatAnswersOK(t *testing.T) {
+	t.Run("retry after a lost relay reply", func(t *testing.T) {
+		_, _, js := testutil.StartTestJetStream(t)
+		run := execute(ownersOn(t, js))
+		var first atomic.Bool
+		first.Store(true)
+		committed := make(chan struct{}, 1)
+		gone := make(chan struct{})
+		t.Cleanup(func() { close(gone) })
+		r := &relay.Relay{}
+		runWorker(t, r, func(ctx context.Context, w relay.Work) relay.Result {
+			res := run(ctx, w)
+			if w.Op == relay.OpDeleteQueue && first.CompareAndSwap(true, false) {
+				committed <- struct{}{}
+				<-gone
+			}
+			return res
+		})
+		runWorker(t, r, run) // answers the retry while the first worker is held
+		ctx := callCtx(t)
+		_, err := r.Create(ctx, queue.CreateRequest{Account: acct, Region: region, Name: "orders"})
+		require.NoError(t, err)
+
+		callerCtx, leave := context.WithCancel(ctx)
+		defer leave()
+		replied := make(chan error, 1)
+		go func() {
+			_, err := dispatchDelete(callerCtx, t, r, "orders")
+			replied <- err
+		}()
+		select {
+		case <-committed:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the worker never executed DeleteQueue")
+		}
+		leave()
+		assert.Equal(t, awserrors.ErrorServiceUnavailableException, errorCode(t, <-replied))
+
+		w, err := dispatchDelete(ctx, t, r, "orders")
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, w.Code)
+	})
+
+	t.Run("two concurrent calls", func(t *testing.T) {
+		_, _, js := testutil.StartTestJetStream(t)
+		r := &relay.Relay{}
+		run := execute(ownersOn(t, js))
+		runWorker(t, r, run)
+		runWorker(t, r, run)
+		ctx := callCtx(t)
+		_, err := r.Create(ctx, queue.CreateRequest{Account: acct, Region: region, Name: "orders"})
+		require.NoError(t, err)
+
+		codes := make([]int, 2)
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i := range codes {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				w, err := dispatchDelete(ctx, t, r, "orders")
+				errs[i] = err
+				if w != nil {
+					codes[i] = w.Code
+				}
+			}()
+		}
+		wg.Wait()
+		for i := range codes {
+			assert.NoError(t, errs[i])
+			assert.Equal(t, http.StatusOK, codes[i])
+		}
+	})
+
+	t.Run("after cleanup reserved the name", func(t *testing.T) {
+		_, _, js := testutil.StartTestJetStream(t)
+		r := &relay.Relay{}
+		runWorker(t, r, execute(ownersOn(t, js)))
+		ctx := callCtx(t)
+		rec, err := r.Create(ctx, queue.CreateRequest{Account: acct, Region: region, Name: "orders"})
+		require.NoError(t, err)
+		w, err := dispatchDelete(ctx, t, r, "orders")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, w.Code)
+		before := storedRecord(t, js, rec.QueueID)
+		require.NoError(t, cleanerPass(ctx, js))
+
+		w, err = dispatchDelete(ctx, t, r, "orders")
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, w.Code)
+		after := storedRecord(t, js, rec.QueueID)
+		assert.Equal(t, before.Generation, after.Generation)
+		assert.True(t, before.Deletion.RequestedAt.Equal(after.Deletion.RequestedAt))
+	})
 }
 
 // A worker that commits the intent but whose completion misses the caller

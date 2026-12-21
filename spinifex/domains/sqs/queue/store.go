@@ -319,6 +319,12 @@ func (s *Store) Resolve(ctx context.Context, account, region, name string) (Reco
 // resolve returns the record a bound name names, in any state, with its
 // revision.
 func (s *Store) resolve(ctx context.Context, account, region, name string) (Record, uint64, error) {
+	return s.resolveBinding(ctx, account, region, name, false)
+}
+
+// resolveBinding is resolve; withReserved also follows a reserved binding,
+// which names a deleting queue until the name is reused.
+func (s *Store) resolveBinding(ctx context.Context, account, region, name string, withReserved bool) (Record, uint64, error) {
 	if err := validIdentity(account, region); err != nil {
 		return Record{}, 0, err
 	}
@@ -331,7 +337,7 @@ func (s *Store) resolve(ctx context.Context, account, region, name string) (Reco
 		return Record{}, 0, ErrQueueDoesNotExist
 	case err != nil:
 		return Record{}, 0, err
-	case b.State != BindingBound:
+	case b.State != BindingBound && !(withReserved && b.State == BindingReserved):
 		return Record{}, 0, ErrQueueDoesNotExist
 	}
 	r, rev, err := s.readRecord(ctx, account, b.QueueID)

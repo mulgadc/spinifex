@@ -62,7 +62,7 @@ func TestMarkDeletingNotActive(t *testing.T) {
 	require.NoError(t, err)
 	_, before := f.record(t, q.QueueID)
 	_, err = markDeleting(f, "orders")
-	assert.ErrorIs(t, err, ErrQueueDoesNotExist, "a deleting queue is already absent")
+	assert.NoError(t, err, "a repeat on a deleting queue succeeds")
 	_, after := f.record(t, q.QueueID)
 	assert.Equal(t, before, after)
 
@@ -84,8 +84,8 @@ func TestMarkDeletingNotActive(t *testing.T) {
 	}
 }
 
-// Of concurrent deletes exactly one writes the intent; the rest find the
-// queue already absent.
+// Of concurrent deletes exactly one writes the intent; the rest find it
+// recorded and succeed.
 func TestMarkDeletingConcurrent(t *testing.T) {
 	f := newFixture(t)
 	q, err := create(f, "orders", nil)
@@ -97,15 +97,9 @@ func TestMarkDeletingConcurrent(t *testing.T) {
 		wg.Go(func() { _, errs[i] = markDeleting(f, "orders") })
 	}
 	wg.Wait()
-	ok := 0
 	for _, err := range errs {
-		if err == nil {
-			ok++
-			continue
-		}
-		assert.ErrorIs(t, err, ErrQueueDoesNotExist)
+		assert.NoError(t, err)
 	}
-	assert.Equal(t, 1, ok)
 	stored, _ := f.record(t, q.QueueID)
 	assert.Equal(t, uint64(2), stored.Generation)
 	assert.Equal(t, uint64(2), stored.Deletion.Generation)
@@ -226,4 +220,39 @@ func TestMarkDeletingReplyLostWithTheRecordGoneIsUnknown(t *testing.T) {
 	_, err = markDeleting(f, "orders")
 	assert.ErrorIs(t, err, ErrUnavailable)
 	assert.NotErrorIs(t, err, ErrQueueDoesNotExist)
+}
+
+// A repeat DeleteQueue on a queue already deleting under its current intent
+// returns that record without a write, before and after cleanup reserved the
+// name; once the record is removed the queue is gone.
+func TestMarkDeletingRepeatWritesNothing(t *testing.T) {
+	f := newCleanupFixture(t)
+	t0 := f.now
+	q, _ := f.deletingQueue(t, "orders")
+	before, rev := f.record(t, q.QueueID)
+	c := f.cleaner(nil)
+
+	same := func(t *testing.T) {
+		t.Helper()
+		got, err := markDeleting(f.fixture, "orders")
+		require.NoError(t, err)
+		assert.Equal(t, q.QueueID, got.QueueID)
+		assert.Equal(t, StateDeleting, got.State)
+		assert.Equal(t, before.Generation, got.Generation)
+		assert.True(t, before.Deletion.RequestedAt.Equal(got.Deletion.RequestedAt))
+		_, after := f.record(t, q.QueueID)
+		assert.Equal(t, rev, after, "the repeat wrote nothing")
+	}
+	f.now = t0.Add(time.Second)
+	t.Run("before the name is reserved", same)
+	pass(t, c)
+	b, _ := f.binding(t, "orders")
+	require.Equal(t, BindingReserved, b.State)
+	t.Run("after the name is reserved", same)
+
+	f.now = t0.Add(ReservationPeriod)
+	pass(t, c)
+	f.requireRemoved(t, q.QueueID)
+	_, err := markDeleting(f.fixture, "orders")
+	assert.ErrorIs(t, err, ErrQueueDoesNotExist)
 }

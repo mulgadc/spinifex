@@ -14,15 +14,21 @@ func (s *Store) DeleteQueue(ctx context.Context, account, region, name string) e
 
 // MarkDeleting records DeleteQueue's durable intent: one compare-and-swap of
 // the pinned active queue to deleting with requestedAt and generation + 1.
-// It removes nothing; reservation, purge and removal follow separately.
+// A queue already deleting under its current intent is returned unwritten.
 func (s *Store) MarkDeleting(ctx context.Context, account, region, name string) (Record, error) {
 	var pinned string
 	for range updateAttempts {
-		r, rev, err := s.resolvePinned(ctx, account, region, name, pinned)
+		r, rev, err := s.resolveBinding(ctx, account, region, name, true)
 		if err != nil {
 			return Record{}, err
 		}
+		if pinned != "" && r.QueueID != pinned {
+			return Record{}, ErrQueueDoesNotExist
+		}
 		pinned = r.QueueID
+		if r.State == StateDeleting && r.Deletion != nil && r.Deletion.Generation == r.Generation {
+			return r, nil
+		}
 		if err := settable(&r); err != nil {
 			return Record{}, err
 		}

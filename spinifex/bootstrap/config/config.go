@@ -585,24 +585,12 @@ type SQSConfig struct {
 // control-plane supernets.
 const SQSDefaultSystemVPCSupernet = "10.240.0.0/14"
 
-// OchreVectorConfig gates the Ochre vector store's platform Postgres
-// appliance and VectorService NATS surface. Disabled by default: an unset
-// section constructs nothing and registers no ochre.vector.* subjects, so an
-// existing deployment is unaffected until an operator opts in.
+// OchreVectorConfig holds the knowledge base vector service's options. The
+// service itself always runs: its vectors live in each customer's own RDS table.
 type OchreVectorConfig struct {
-	Enabled bool `json:"Enabled" mapstructure:"enabled"`
-	// EmbeddingModel documents this deployment's served embedding model id;
-	// each index still pins its own model id at CreateIndex time. Any
-	// self-host model id resolves via ochre.DynamicEndpointResolver.
-	EmbeddingModel string `json:"EmbeddingModel" mapstructure:"embedding_model"`
-	// RerankModel is the served cross-encoder rerank model id, resolved the
-	// same way EmbeddingModel is. Empty disables reranking entirely: Query
-	// falls back to plain KNN top-k rather than resolving a default.
+	// RerankModel is the served cross-encoder rerank model id. Empty disables
+	// reranking: Query falls back to plain KNN top-k.
 	RerankModel string `json:"RerankModel" mapstructure:"rerank_model"`
-	// PostgresImage names the appliance's Postgres image. Currently
-	// informational only: RDS's CreateDBInstanceInput has no image-selection
-	// field, so this is not yet threaded into the appliance launch.
-	PostgresImage string `json:"PostgresImage" mapstructure:"postgres_image"`
 }
 
 // ACMConfig holds the operator-level ACM certificate-issuance configuration.

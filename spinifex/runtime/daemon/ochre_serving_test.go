@@ -142,16 +142,15 @@ func TestNewOchreServing_AFactoryErrorFailsTheIngestJobClosed(t *testing.T) {
 	assert.Equal(t, ochrevector.JobStateFailed, got.State)
 }
 
-// With the shared appliance unreachable and never launched, start-up still
-// registers every vector subject: a knowledge base operation does not wait on it.
-func TestStartOchreVector_RegistersTheVectorSubjectsWithNoApplianceReachable(t *testing.T) {
+// Start-up registers every vector subject; a knowledge base operation does
+// not wait on any platform store.
+func TestStartOchreVector_RegistersTheVectorSubjects(t *testing.T) {
 	_, nc, _ := testutil.StartTestJetStream(t)
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "master.key"), make([]byte, 32), 0o600))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	cfg := &config.Config{}
-	cfg.OchreVector.Enabled = true
 	cfg.Region = "us-east-1"
 	d := &Daemon{
 		config: cfg, configPath: filepath.Join(dir, "spinifex.toml"), natsConn: nc, ctx: ctx, node: "node-1",
@@ -166,7 +165,7 @@ func TestStartOchreVector_RegistersTheVectorSubjectsWithNoApplianceReachable(t *
 	select {
 	case <-done:
 	case <-time.After(30 * time.Second):
-		t.Fatal("start-up is waiting on the appliance")
+		t.Fatal("start-up is blocked")
 	}
 
 	d.mu.Lock()
@@ -177,8 +176,6 @@ func TestStartOchreVector_RegistersTheVectorSubjectsWithNoApplianceReachable(t *
 	} {
 		assert.Contains(t, d.natsSubscriptions, subject)
 	}
-	assert.NotContains(t, d.natsSubscriptions, ochrevector.SubjectBackupAccount)
-	assert.NotContains(t, d.natsSubscriptions, ochrevector.SubjectRestoreAccount)
 	assert.NotNil(t, d.ochreVectorService)
 }
 

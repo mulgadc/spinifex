@@ -203,12 +203,6 @@ func (s *KBStore) Delete(ctx context.Context, accountID, id string) error {
 	return nil
 }
 
-// PurgeAll deletes every knowledge base record across every account.
-// Idempotent: an empty bucket is a no-op success.
-func (s *KBStore) PurgeAll(ctx context.Context) error {
-	return s.store.DeletePrefix(ctx, "")
-}
-
 // DataSourceStore persists DataSourceRecords in the ochre-kb-datasource
 // JetStream KV bucket, mirroring KBStore.
 type DataSourceStore struct {
@@ -314,10 +308,4 @@ func (s *DataSourceStore) Delete(ctx context.Context, accountID, id string) erro
 		return fmt.Errorf("ochrevector: delete data source %s: %w", id, err)
 	}
 	return nil
-}
-
-// PurgeAll deletes every data source record across every account. Idempotent:
-// an empty bucket is a no-op success.
-func (s *DataSourceStore) PurgeAll(ctx context.Context) error {
-	return s.store.DeletePrefix(ctx, "")
 }

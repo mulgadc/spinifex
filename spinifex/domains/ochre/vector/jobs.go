@@ -154,13 +154,6 @@ func (s *JobStore) SetState(ctx context.Context, accountID, jobID, state string)
 	})
 }
 
-// PurgeAll deletes every job record across every account, so a rebuilt
-// appliance's job history never references data that no longer exists.
-// Idempotent: an empty bucket is a no-op success.
-func (s *JobStore) PurgeAll(ctx context.Context) error {
-	return s.store.DeletePrefix(ctx, "")
-}
-
 // Delete removes accountID's jobID record. Idempotent: deleting an
 // already-absent record is a no-op success.
 func (s *JobStore) Delete(ctx context.Context, accountID, jobID string) error {

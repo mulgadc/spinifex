@@ -17,11 +17,6 @@ import (
 
 const customerDataClause = `ADR-0003:S7 "Automatic failure handling never destroys an instance that has run or its data"`
 
-// Shared-appliance files are excluded until they are removed.
-var applianceFiles = map[string]bool{
-	"rds_launcher.go": true, "appliance.go": true, "backup.go": true, "pgx_backend.go": true, "hostport.go": true,
-}
-
 // customerStorePath is every non-test source file of the vector and awsapi
 // packages, plus the two daemon files that wire the store.
 func customerStorePath(t *testing.T) []string {
@@ -31,7 +26,7 @@ func customerStorePath(t *testing.T) []string {
 		found, err := filepath.Glob(filepath.Join(dir, "*.go"))
 		require.NoError(t, err)
 		for _, f := range found {
-			if !strings.HasSuffix(f, "_test.go") && !applianceFiles[filepath.Base(f)] {
+			if !strings.HasSuffix(f, "_test.go") {
 				files = append(files, f)
 			}
 		}

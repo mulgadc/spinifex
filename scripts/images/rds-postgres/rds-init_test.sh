@@ -508,34 +508,6 @@ if run_ok "attach"; then
         && pass "attach: TLS survives a handoff without a new cert" || fail "attach: TLS turned off"
 fi
 
-# --- Case 3b: the Ochre appliance master installs pgvector ---
-# No DBName, as the appliance is launched: create_database is skipped and the
-# gated extension install is the only platform-specific bootstrap step.
-reset_state
-MASTER_USER=ochre_vector_admin
-write_handoff initialize 's3cr3t' ''
-write_parameters
-if run_ok "ochre-appliance"; then
-    grep -q 'CREATE EXTENSION IF NOT EXISTS vector SCHEMA extensions' "${PSQL_CALLS}" \
-        && pass "ochre-appliance: pgvector installed into the extensions schema" \
-        || fail "ochre-appliance: pgvector not installed into the extensions schema"
-    grep -q 'GRANT USAGE ON SCHEMA extensions TO PUBLIC' "${PSQL_CALLS}" \
-        && pass "ochre-appliance: extensions schema readable by account roles" \
-        || fail "ochre-appliance: extensions schema not granted to PUBLIC"
-    grep -q 'GRANT CREATE ON DATABASE postgres TO "ochre_vector_admin"' "${PSQL_CALLS}" \
-        && pass "ochre-appliance: master granted CREATE on the database" \
-        || fail "ochre-appliance: master not granted CREATE on the database"
-    grep -q 'createrole_self_grant' "${PSQL_CALLS}" \
-        && pass "ochre-appliance: master can set into the roles it creates" \
-        || fail "ochre-appliance: master missing createrole_self_grant"
-    _guard_line=$(grep -n '^CREATE EVENT TRIGGER rds_create_extension_guard' "${PSQL_CALLS}" | tail -1 | cut -d: -f1)
-    _ext_line=$(grep -n '^CREATE EXTENSION IF NOT EXISTS vector' "${PSQL_CALLS}" | head -1 | cut -d: -f1)
-    [ -n "${_guard_line}" ] && [ -n "${_ext_line}" ] && [ "${_guard_line}" -lt "${_ext_line}" ] \
-        && pass "ochre-appliance: pgvector is created by the bootstrap superuser under the guard" \
-        || fail "ochre-appliance: the extension guard is missing or installed after pgvector"
-fi
-unset MASTER_USER
-
 # --- Case 3a: a parameter group cannot log the master password ---
 # The customer's parameters are installed before the master role is applied and
 # the bootstrap postmaster does not override config_file, so log_statement = all

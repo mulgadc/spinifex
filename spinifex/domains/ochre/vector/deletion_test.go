@@ -230,3 +230,21 @@ func TestDeletionReaper_ADeleteFinishesWhenTheStoreInstanceIsGone(t *testing.T) 
 	require.NoError(t, err)
 	assert.Nil(t, kb)
 }
+
+// An account termination removes the data source record while a job is
+// pending; the job stops without reading or writing anything.
+func TestIngest_AJobWhoseDataSourceRecordIsGoneStopsWithoutWriting(t *testing.T) {
+	t.Parallel()
+	f := newDeletionFixture(t, map[string]string{"ds-1": DataDeletionPolicyDelete})
+	ctx := context.Background()
+	job, err := f.ingest.StartIngest(ctx, deleteAccount, deleteIndexID, testSource(), "ds-1")
+	require.NoError(t, err)
+	require.NoError(t, f.sources.Delete(ctx, deleteAccount, "ds-1"))
+
+	require.NoError(t, f.ingest.Sweep(ctx))
+	got, err := f.jobs.Get(ctx, deleteAccount, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, JobStateStopped, got.State)
+	assert.Zero(t, f.embedder.callCount())
+	assert.Zero(t, f.backend.replaceDocumentCallCount(deleteAccount, deleteIndexID, ingestPrefix+"a.txt"))
+}

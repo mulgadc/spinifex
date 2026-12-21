@@ -65,10 +65,12 @@ func NewClusterEngine(
 	// Managed services first: their teardown stops the tasks and releases the
 	// ENIs riding on instances the EC2 reaper is about to terminate, and their
 	// compute does not always belong to the tenant, so the instance reaper
-	// cannot see it. Model endpoints are platform-owned and have no reaper.
+	// cannot see it. Model endpoints are platform-owned and have no reaper;
+	// knowledge base records are removed without touching the customer's rows.
 	reapers := ECSReapers(nc)
 	reapers = append(reapers, EKSReapers(nc)...)
 	reapers = append(reapers, RDSReapers(nc)...)
+	reapers = append(reapers, OchreReapers(js)...)
 
 	// Before EC2, and the order matters within each stage because the sort that
 	// groups reapers by stage is stable. An endpoint service holds its gateway

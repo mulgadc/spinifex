@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,19 @@ func (h *harness) keys(filter string) []string {
 	var out []string
 	for k := range lister.Keys() {
 		out = append(out, k)
+	}
+	return out
+}
+
+// copyAdmissions lists the copy admissions of testAccount. A results write
+// takes its own short admission, which a check of the copy leaves out.
+func (h *harness) copyAdmissions() []string {
+	h.t.Helper()
+	var out []string
+	for _, k := range h.keys(accounttermination.AdmissionFilter(testAccount)) {
+		if strings.Contains(k, ".copy-") {
+			out = append(out, k)
+		}
 	}
 	return out
 }
@@ -162,7 +176,7 @@ func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
 	<-stall.entered
 
 	require.NoError(t, h.seal("op-1", 3))
-	held := h.keys(accounttermination.AdmissionFilter(testAccount))
+	held := h.copyAdmissions()
 	require.Len(t, held, 1, "the stalled copy is accounted after the seal")
 	assert.Regexp(t, `^sadm\.000000000001\.node-a\.inst-node-a\.copy-[0-9a-f]{16}$`, held[0])
 
@@ -173,7 +187,7 @@ func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
 	close(stall.release)
 	<-done
 	assert.Equal(t, CopyCopied, h.record().CopyState)
-	assert.Empty(t, h.keys(accounttermination.AdmissionFilter(testAccount)))
+	assert.Empty(t, h.copyAdmissions())
 }
 
 // A cancelled request takes no admission and writes nothing.

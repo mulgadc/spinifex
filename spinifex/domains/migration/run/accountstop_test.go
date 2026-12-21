@@ -236,7 +236,7 @@ func (x pauseExports) Unpublish(ctx context.Context, acct, volumeID, node string
 }
 
 // recordAtRelease keeps the record as it was when the copy released its
-// admission.
+// admission. The admissions of the results writes pass through.
 type recordAtRelease struct {
 	*accounttermination.Gate
 
@@ -246,8 +246,8 @@ type recordAtRelease struct {
 
 func (r recordAtRelease) Admit(ctx context.Context, acct, action string) (accounttermination.Release, error) {
 	release, err := r.Gate.Admit(ctx, acct, action)
-	if err != nil {
-		return nil, err
+	if err != nil || action != "copy" {
+		return release, err
 	}
 	return func() {
 		m, gerr := r.h.store.GetMigration(context.Background(), acct, testMigID)
@@ -292,7 +292,7 @@ func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
 				return nil
 			})
 			require.NoError(t, err)
-			assert.Len(t, h.keys(accounttermination.AdmissionFilter(testAccount)), 1, "the copy holds its admission during the close")
+			assert.Len(t, h.copyAdmissions(), 1, "the copy holds its admission during the close")
 			close(px.release)
 			select {
 			case <-done:
@@ -318,7 +318,7 @@ func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
 			default:
 				t.Fatal("the copy did not release its admission")
 			}
-			assert.Empty(t, h.keys(accounttermination.AdmissionFilter(testAccount)))
+			assert.Empty(t, h.copyAdmissions())
 		})
 	}
 }

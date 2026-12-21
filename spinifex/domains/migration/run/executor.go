@@ -163,7 +163,7 @@ type Executor struct {
 	slots      chan struct{}
 	applySlots chan struct{}
 	applies    sync.WaitGroup
-	// results writes the results snapshots of the applies of this daemon.
+	// results writes the results snapshots of the copies and applies of this daemon.
 	resultsOnce  sync.Once
 	results      *resultsWriter
 	resultsEvery time.Duration
@@ -181,7 +181,7 @@ func (e *Executor) now() time.Time {
 }
 
 // resultsFor returns the one results writer of this executor. Its writes
-// stop with the ctx of the first apply.
+// stop with the ctx of the first copy or apply.
 func (e *Executor) resultsFor(ctx context.Context) *resultsWriter {
 	e.resultsOnce.Do(func() {
 		admit := func(ctx context.Context, accountID, action string) (accounttermination.Release, error) {
@@ -534,7 +534,7 @@ func (t *task) write(stopping, adopt bool, fn func(cur, snap *Migration) error) 
 	defer t.wmu.Unlock()
 	started := t.e.now()
 	snap := t.snapshot()
-	got, err := t.e.Store.UpdateMigration(t.base, t.accountID, t.id, func(cur *Migration) error {
+	got, rev, err := t.e.Store.updateRevised(t.base, t.accountID, t.id, func(cur *Migration) error {
 		if !cur.holds(t.node, t.epoch) {
 			return errLostClaim
 		}
@@ -557,6 +557,7 @@ func (t *task) write(stopping, adopt bool, fn func(cur, snap *Migration) error) 
 		return nil, err
 	}
 	t.lastOK.Store(ms(started))
+	t.e.resultsFor(t.base).note(got, rev)
 	if adopt {
 		t.mu.Lock()
 		t.m = got.clone()

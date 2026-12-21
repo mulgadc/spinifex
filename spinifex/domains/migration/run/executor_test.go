@@ -225,6 +225,37 @@ func TestResumeRetainsVolumeWhenOldNodeDoesNotConfirmClose(t *testing.T) {
 	assert.Equal(t, 0, h.exp.publishes(), "nothing is published on the new node")
 }
 
+// A copy that fails publishes its results, so GetMigrationResults names the
+// retained volume and the copy error.
+func TestAFailedCopyPublishesTheRetainedVolumeAndItsError(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.vols.add("vol-old", "creating", ownerTags("aws_ebs_volume.data"))
+	h.aws.snaps["snap-old"] = true
+	h.exp.failNode["node-old"] = errors.New("node unreachable")
+	h.resumed(h.volumeCopy("aws_ebs_volume.data", "vol-src2", false, func(v *VolumeCopy) {
+		v.Step, v.SourceSnapshotID, v.TargetVolumeID, v.ExportNode = StepWriting, "snap-old", "vol-old", "node-old"
+		v.ExportOpen, v.PublishDone = true, true
+	}))
+	h.executor("node-b").Scan(t.Context())
+
+	m := h.record()
+	require.Equal(t, CopyFailed, m.CopyState)
+	rev, _ := h.revisions()
+	require.Eventually(t, func() bool {
+		st, err := h.store.GetMigrationStatus(t.Context(), testAccount, testMigID)
+		return err == nil && st.ResultsRevision == rev
+	}, 5*time.Second, 5*time.Millisecond, "the failed record is published")
+	page, err := h.store.GetResultsPage(t.Context(), testAccount, testMigID, "")
+	require.NoError(t, err)
+	require.Len(t, page.Volumes, 1)
+	v := page.Volumes[0]
+	assert.Equal(t, "vol-old", v.TargetVolumeID)
+	assert.Equal(t, StatusFailed, v.Status)
+	assert.Equal(t, StepRetained, v.Step)
+	assert.Contains(t, v.Error, "did not confirm that it closed the export")
+}
+
 func TestResumeRetainsVolumeWithoutCreatorTags(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)

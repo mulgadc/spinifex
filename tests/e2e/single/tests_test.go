@@ -205,6 +205,13 @@ func TestEBSLoadRestoresClobberedVolume(t *testing.T) {
 	runEBSLoadRestoresClobberedVolume(t, requireSingleNodeFixture(t))
 }
 
+// TestEBSDumpOfAnAttachedVolume dumps a volume while the guest writes to it,
+// loads the dump back, and requires the guest to read the data it synced
+// before the dump. Verifies: Q-41.
+func TestEBSDumpOfAnAttachedVolume(t *testing.T) {
+	runEBSDumpOfAnAttachedVolume(t, requireSingleNodeFixture(t))
+}
+
 // TestAttachedENISurvivesTerminate terminates a test-owned guest with an
 // attached interface and requires the interface to survive. Sequential: it
 // consumes node capacity for its own guest.

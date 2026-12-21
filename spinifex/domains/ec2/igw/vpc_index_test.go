@@ -1,8 +1,12 @@
 package igw
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
@@ -10,6 +14,7 @@ import (
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/stretchr/testify/assert"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 )
 
@@ -90,4 +95,43 @@ func TestAttachedToVPC_BackfillsGatewaysAttachedBeforeTheIndex(t *testing.T) {
 	keys, err := svc.vpcIdxKV.Keys(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, []string{kvstore.AccountKey(testAccountID, "vpc-test123")}, keys, "a detached gateway gets no entry")
+}
+
+// A failed backfill does not stop the service. Until a retry completes the
+// index, AttachedToVPC still sees a gateway attached before the index existed.
+func TestAttachedToVPC_FailedBackfillRetriesAndScansMeanwhile(t *testing.T) {
+	t.Parallel()
+	_, nc, js := testutil.StartTestJetStream(t)
+	data, err := json.Marshal(IGWRecord{InternetGatewayId: "igw-old", VpcId: "vpc-test123", State: "available", AttachState: attachStateAttached})
+	require.NoError(t, err)
+	testutil.SeedKV(t, js, KVBucketIGW, map[string][]byte{kvstore.AccountKey(testAccountID, "igw-old"): data})
+
+	var calls atomic.Int32
+	release := make(chan struct{})
+	backfill := func(ctx context.Context, igwKV, idxKV jetstream.KeyValue) error {
+		if calls.Add(1) == 1 {
+			return errors.New("injected backfill failure")
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return backfillVPCIndex(ctx, igwKV, idxKV)
+	}
+	svc, err := newIGWService(t.Context(), nil, nc, backfill, 10*time.Millisecond)
+	require.NoError(t, err, "a failed backfill must not stop the service")
+	require.False(t, svc.indexed.Load())
+
+	requireAttached(t, svc, "vpc-test123", true)
+	requireAttached(t, svc, "vpc-other", false)
+	_, err = svc.vpcIdxKV.Get(t.Context(), kvstore.AccountKey(testAccountID, "vpc-test123"))
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound, "the answer above came from the scan")
+
+	close(release)
+	require.Eventually(t, svc.indexed.Load, 5*time.Second, 10*time.Millisecond)
+	entry, err := svc.vpcIdxKV.Get(t.Context(), kvstore.AccountKey(testAccountID, "vpc-test123"))
+	require.NoError(t, err)
+	assert.Equal(t, "igw-old", string(entry.Value()))
+	requireAttached(t, svc, "vpc-test123", true)
 }

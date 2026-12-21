@@ -7,14 +7,54 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 // KVBucketIGWByVPC maps an account's VPC to the gateway attached to it, so a
 // request can find the gateway with one read instead of a bucket scan.
 const KVBucketIGWByVPC = "spinifex-igw-by-vpc"
+
+// backfillRetryInterval is the wait between two backfill attempts after one fails.
+const backfillRetryInterval = 30 * time.Second
+
+type backfillFunc func(ctx context.Context, igwKV, idxKV jetstream.KeyValue) error
+
+// startBackfill indexes the gateways attached before the index existed. A
+// failure does not stop the service: it retries in the background, and
+// AttachedToVPC scans the records until the index is complete.
+func (s *IGWServiceImpl) startBackfill(ctx context.Context, backfill backfillFunc, every time.Duration) {
+	err := backfill(ctx, s.igwKV, s.vpcIdxKV)
+	if err == nil {
+		s.indexed.Store(true)
+		return
+	}
+	slog.WarnContext(ctx, "IGW index backfill failed, retrying in the background",
+		"bucket", KVBucketIGWByVPC, "retry_ms", otelsetup.Millis(every), "err", err)
+	go s.retryBackfill(ctx, backfill, every)
+}
+
+func (s *IGWServiceImpl) retryBackfill(ctx context.Context, backfill backfillFunc, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if err := backfill(ctx, s.igwKV, s.vpcIdxKV); err != nil {
+			slog.WarnContext(ctx, "IGW index backfill failed again", "bucket", KVBucketIGWByVPC, "err", err)
+			continue
+		}
+		s.indexed.Store(true)
+		slog.InfoContext(ctx, "IGW index backfill complete", "bucket", KVBucketIGWByVPC)
+		return
+	}
+}
 
 // indexAttach names igwID as the gateway of vpcID. It runs before the record
 // write, so no attached record is missing from the index. A stale entry is
@@ -47,7 +87,15 @@ func (s *IGWServiceImpl) indexDetach(ctx context.Context, accountID, vpcID, igwI
 
 // AttachedToVPC reports whether a gateway record names vpcID. A requested
 // attachment that vpcd has not confirmed counts, as in AttachmentIntent.
+// Until the backfill is complete, it scans the records.
 func (s *IGWServiceImpl) AttachedToVPC(ctx context.Context, accountID, vpcID string) (bool, error) {
+	if !s.indexed.Load() {
+		igw, err := s.AttachmentIntent(ctx, accountID, vpcID)
+		if err != nil {
+			return false, fmt.Errorf("scan IGWs for %s: %w", vpcID, err)
+		}
+		return igw != nil, nil
+	}
 	entry, err := s.vpcIdxKV.Get(ctx, kvstore.AccountKey(accountID, vpcID))
 	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {
 		return false, nil

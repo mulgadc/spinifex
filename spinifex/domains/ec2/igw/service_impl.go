@@ -8,6 +8,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/tagmirror"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -79,6 +80,8 @@ type IGWServiceImpl struct {
 	eipKV         jetstream.KeyValue
 	natsConn      *nats.Conn
 	gatePublisher GatePublisher
+	// indexed is set once every gateway attached before the index is in it.
+	indexed       atomic.Bool
 }
 
 // SetGatePublisher installs the cross-handler fan-out hook. Called by the
@@ -89,6 +92,10 @@ func (s *IGWServiceImpl) SetGatePublisher(p GatePublisher) {
 
 // NewIGWServiceImplWithNATS creates an Internet Gateway service with NATS JetStream for persistence.
 func NewIGWServiceImplWithNATS(ctx context.Context, cfg *config.Config, natsConn *nats.Conn) (*IGWServiceImpl, error) {
+	return newIGWService(ctx, cfg, natsConn, backfillVPCIndex, backfillRetryInterval)
+}
+
+func newIGWService(ctx context.Context, cfg *config.Config, natsConn *nats.Conn, backfill backfillFunc, retryEvery time.Duration) (*IGWServiceImpl, error) {
 	js, err := jetstream.New(natsConn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get JetStream context: %w", err)
@@ -106,10 +113,6 @@ func NewIGWServiceImplWithNATS(ctx context.Context, cfg *config.Config, natsConn
 	if err != nil {
 		return nil, fmt.Errorf("failed to create KV bucket %s: %w", KVBucketIGWByVPC, err)
 	}
-	if err := backfillVPCIndex(ctx, igwKV, vpcIdxKV); err != nil {
-		return nil, fmt.Errorf("backfill %s: %w", KVBucketIGWByVPC, err)
-	}
-
 	// Get or create VPC KV bucket for cross-resource ownership validation
 	vpcKV, err := kvstore.GetOrCreateBucket(ctx, js, ec2vpc.KVBucketVPCs, 10)
 	if err != nil {
@@ -124,14 +127,16 @@ func NewIGWServiceImplWithNATS(ctx context.Context, cfg *config.Config, natsConn
 
 	slog.Info("IGW service initialized with JetStream KV", "bucket", KVBucketIGW)
 
-	return &IGWServiceImpl{
+	svc := &IGWServiceImpl{
 		config:   cfg,
 		igwKV:    igwKV,
 		vpcIdxKV: vpcIdxKV,
 		vpcKV:    vpcKV,
 		eipKV:    eipKV,
 		natsConn: natsConn,
-	}, nil
+	}
+	svc.startBackfill(ctx, backfill, retryEvery)
+	return svc, nil
 }
 
 // CreateInternetGateway creates a new Internet Gateway (initially detached).

@@ -35,6 +35,20 @@ var nlbOpsHook func([]ovsdb.Operation)
 // NLBGroupName is the name of the load balancer group of one VPC.
 func NLBGroupName(vpcID string) string { return "nlb-" + vpcID }
 
+// NLBGatewayGroupName is the name of the load balancer group that the VPC
+// router holds. Only public rows are in it, and no switch holds it.
+func NLBGatewayGroupName(vpcID string) string { return "nlb-" + vpcID + "-gw" }
+
+// The topology package owns these names and imports this package, so they
+// are kept here too. A test holds them equal.
+const externalSwitchShared = "ext-shared"
+
+func vpcRouterName(vpcID string) string { return "vpc-" + vpcID }
+
+// neighborResponderAll makes the router answer ARP for a public VIP that is
+// in no router subnet.
+var neighborResponderAll = map[string]string{"neighbor_responder": "all"}
+
 // NLBRowName is the name of a load balancer row of one NLB. A sticky row
 // carries the listeners that keep a client on one target by source address.
 func NLBRowName(lbID, protocol string, sticky bool) string {
@@ -44,6 +58,12 @@ func NLBRowName(lbID, protocol string, sticky bool) string {
 	return "nlb-" + lbID + "-" + protocol
 }
 
+// NLBPublicRowName is the name of the router row that serves the public VIP of
+// the listeners of a row.
+func NLBPublicRowName(lbID, protocol string, sticky bool) string {
+	return NLBRowName(lbID, protocol, sticky) + "-pub"
+}
+
 type nlbRow struct {
 	name       string
 	lbID       string
@@ -51,6 +71,9 @@ type nlbRow struct {
 	vips       map[string]string
 	selection  []string
 	externalID map[string]string
+	options    map[string]string
+	// public marks a row of the gateway group. It serves the public VIPs.
+	public bool
 	// monitor marks a row that only holds native health checks. It serves
 	// nothing and is no member of the load balancer group.
 	monitor bool
@@ -68,13 +91,20 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 	if err := c.client.List(ctx, &rows); err != nil {
 		return res, fmt.Errorf("list load balancers: %w", err)
 	}
-	var groups []nbdb.LoadBalancerGroup
+	var groups, gwGroups []nbdb.LoadBalancerGroup
 	if err := c.client.WhereCache(func(g *nbdb.LoadBalancerGroup) bool { return g.Name == NLBGroupName(vpcID) }).List(ctx, &groups); err != nil {
+		return res, fmt.Errorf("list load balancer groups: %w", err)
+	}
+	if err := c.client.WhereCache(func(g *nbdb.LoadBalancerGroup) bool { return g.Name == NLBGatewayGroupName(vpcID) }).List(ctx, &gwGroups); err != nil {
 		return res, fmt.Errorf("list load balancer groups: %w", err)
 	}
 	var switches []nbdb.LogicalSwitch
 	if err := c.client.List(ctx, &switches); err != nil {
 		return res, fmt.Errorf("list logical switches: %w", err)
+	}
+	var routers []nbdb.LogicalRouter
+	if err := c.client.List(ctx, &routers); err != nil {
+		return res, fmt.Errorf("list logical routers: %w", err)
 	}
 	subnetPorts, err := c.subnetRouterPorts(ctx, vpcID, switches)
 	if err != nil {
@@ -101,6 +131,16 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 	var inserts, updates []ovsdb.Operation
 	keep := make(map[string]bool) // UUIDs of rows that stay
 	var members []string          // group members, as UUIDs or named UUIDs
+	var gwMembers []string        // gateway group members, the same way
+	addMember := func(w *nlbRow, uuid string) {
+		switch {
+		case w.monitor:
+		case w.public:
+			gwMembers = append(gwMembers, uuid)
+		default:
+			members = append(members, uuid)
+		}
+	}
 
 	for _, name := range slices.Sorted(maps.Keys(want)) {
 		w := want[name]
@@ -120,6 +160,7 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 				Vips:            w.vips,
 				SelectionFields: w.selection,
 				ExternalIDs:     w.externalID,
+				Options:         w.options,
 				HealthCheck:     hcRefs,
 				IPPortMappings:  w.ipPorts,
 			}
@@ -129,9 +170,7 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 			}
 			inserts = append(inserts, hcOps...)
 			inserts = append(inserts, op...)
-			if !w.monitor {
-				members = append(members, row.UUID)
-			}
+			addMember(w, row.UUID)
 			res.Created++
 			continue
 		}
@@ -140,14 +179,12 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 			return res, fmt.Errorf("load balancer %s exists and is not owned by NLB %s of VPC %s", name, w.lbID, vpcID)
 		}
 		keep[cur.UUID] = true
-		if !w.monitor {
-			members = append(members, cur.UUID)
-		}
+		addMember(w, cur.UUID)
 		if sameNLBRow(cur, w, hcs) {
 			continue
 		}
-		upd := nbdb.LoadBalancer{UUID: cur.UUID, Protocol: &w.protocol, Vips: w.vips, SelectionFields: w.selection, ExternalIDs: w.externalID}
-		fields := []any{&upd.Protocol, &upd.Vips, &upd.SelectionFields, &upd.ExternalIDs}
+		upd := nbdb.LoadBalancer{UUID: cur.UUID, Protocol: &w.protocol, Vips: w.vips, SelectionFields: w.selection, ExternalIDs: w.externalID, Options: w.options}
+		fields := []any{&upd.Protocol, &upd.Vips, &upd.SelectionFields, &upd.ExternalIDs, &upd.Options}
 		if w.monitor {
 			var hcOps []ovsdb.Operation
 			if upd.HealthCheck, hcOps, err = c.healthInserts(w); err != nil {
@@ -183,26 +220,26 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 		res.Pruned++
 	}
 
-	// A member that this VPC does not own means the group is not ours.
-	var group *nbdb.LoadBalancerGroup
+	var group, gwGroup *nbdb.LoadBalancerGroup
 	if len(groups) > 0 {
 		group = &groups[0]
-		owned := make(map[string]bool, len(rows))
-		for i := range rows {
-			if rows[i].ExternalIDs[ExternalIDNLBID] != "" && rows[i].ExternalIDs[ExternalIDVPCID] == vpcID {
-				owned[rows[i].UUID] = true
-			}
-		}
-		for _, m := range group.LoadBalancer {
-			if !owned[m] && slices.ContainsFunc(rows, func(r nbdb.LoadBalancer) bool { return r.UUID == m }) {
-				return res, fmt.Errorf("load balancer group %s holds a row that VPC %s does not own", group.Name, vpcID)
-			}
+	}
+	if len(gwGroups) > 0 {
+		gwGroup = &gwGroups[0]
+	}
+	for _, g := range []*nbdb.LoadBalancerGroup{group, gwGroup} {
+		if err := groupOwned(g, rows, vpcID); err != nil {
+			return res, err
 		}
 	}
 
-	serving := 0
+	serving, public := 0, 0
 	for _, w := range want {
-		if !w.monitor {
+		switch {
+		case w.monitor:
+		case w.public:
+			public++
+		default:
 			serving++
 		}
 	}
@@ -268,6 +305,14 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 			res.Switches++
 		}
 	}
+
+	gwOps, routerOps, gwDeleteOps, err := c.gatewayGroupOps(vpcID, gwGroup, gwMembers, public > 0, routers, switches, &res)
+	if err != nil {
+		return res, err
+	}
+	groupOps = append(groupOps, gwOps...)
+	switchOps = append(switchOps, routerOps...)
+	groupDeleteOps = append(groupDeleteOps, gwDeleteOps...)
 
 	arpOps, arpChanged, err := arpProxyOps(c, subnetPorts, nlbARPAnswers(vpcID, intents))
 	if err != nil {
@@ -416,6 +461,94 @@ func arpProxyOps(c *LiveClient, ports map[string]*nbdb.LogicalSwitchPort, answer
 	return ops, changed, nil
 }
 
+// groupOwned fails when the group holds a row that this VPC does not own: then
+// the group is not ours.
+func groupOwned(g *nbdb.LoadBalancerGroup, rows []nbdb.LoadBalancer, vpcID string) error {
+	if g == nil {
+		return nil
+	}
+	for _, m := range g.LoadBalancer {
+		i := slices.IndexFunc(rows, func(r nbdb.LoadBalancer) bool { return r.UUID == m })
+		if i >= 0 && (rows[i].ExternalIDs[ExternalIDNLBID] == "" || rows[i].ExternalIDs[ExternalIDVPCID] != vpcID) {
+			return fmt.Errorf("load balancer group %s holds a row that VPC %s does not own", g.Name, vpcID)
+		}
+	}
+	return nil
+}
+
+// gatewayGroupOps makes the gateway group hold the public rows and makes the
+// VPC router the only holder of the group. With no public row, the group is
+// detached and deleted. A switch never holds the group.
+func (c *LiveClient) gatewayGroupOps(vpcID string, group *nbdb.LoadBalancerGroup, members []string, wanted bool, routers []nbdb.LogicalRouter, switches []nbdb.LogicalSwitch, res *NLBApplyResult) (groupOps, attachOps, deleteOps []ovsdb.Operation, err error) {
+	if !wanted && group == nil {
+		return nil, nil, nil, nil
+	}
+	groupUUID := ""
+	switch {
+	case !wanted:
+		groupUUID = group.UUID
+		op, err := c.client.Where(group).Delete()
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("delete load balancer group ops: %w", err)
+		}
+		deleteOps = op
+	case group == nil:
+		g := nbdb.LoadBalancerGroup{UUID: namedUUID("nlbgw_", vpcID), Name: NLBGatewayGroupName(vpcID), LoadBalancer: members}
+		op, err := c.client.Create(&g)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("create load balancer group ops: %w", err)
+		}
+		groupOps = op
+		groupUUID = g.UUID
+	default:
+		groupUUID = group.UUID
+		if !sameSet(group.LoadBalancer, members) {
+			upd := nbdb.LoadBalancerGroup{UUID: group.UUID, LoadBalancer: members}
+			op, err := c.client.Where(&upd).Update(&upd, &upd.LoadBalancer)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("update load balancer group ops: %w", err)
+			}
+			groupOps = op
+		}
+	}
+	found := false
+	for i := range routers {
+		lr := &routers[i]
+		has := slices.Contains(lr.LoadBalancerGroup, groupUUID)
+		mine := wanted && lr.Name == vpcRouterName(vpcID)
+		found = found || mine
+		var mutator ovsdb.Mutator
+		switch {
+		case mine && !has:
+			mutator = ovsdb.MutateOperationInsert
+		case !mine && has:
+			mutator = ovsdb.MutateOperationDelete
+		default:
+			continue
+		}
+		op, err := c.client.Where(lr).Mutate(lr, model.Mutation{Field: &lr.LoadBalancerGroup, Mutator: mutator, Value: []string{groupUUID}})
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("mutate load balancer group of router %s ops: %w", lr.Name, err)
+		}
+		attachOps = append(attachOps, op...)
+	}
+	if wanted && !found {
+		return nil, nil, nil, fmt.Errorf("router %s of the public VIPs is not found", vpcRouterName(vpcID))
+	}
+	for i := range switches {
+		if !slices.Contains(switches[i].LoadBalancerGroup, groupUUID) {
+			continue
+		}
+		op, err := c.groupMutation(&switches[i], groupUUID, ovsdb.MutateOperationDelete)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		attachOps = append(attachOps, op...)
+		res.Switches++
+	}
+	return groupOps, attachOps, deleteOps, nil
+}
+
 func (c *LiveClient) groupMutation(ls *nbdb.LogicalSwitch, groupUUID string, mutator ovsdb.Mutator) ([]ovsdb.Operation, error) {
 	ops, err := c.client.Where(ls).Mutate(ls, model.Mutation{
 		Field:   &ls.LoadBalancerGroup,
@@ -439,6 +572,7 @@ func sameNLBRow(cur *nbdb.LoadBalancer, w *nlbRow, hcs map[string]*nbdb.LoadBala
 		maps.Equal(cur.Vips, w.vips) &&
 		slices.Equal(cur.SelectionFields, w.selection) &&
 		maps.Equal(cur.ExternalIDs, w.externalID) &&
+		maps.Equal(cur.Options, w.options) &&
 		maps.Equal(cur.IPPortMappings, w.ipPorts) &&
 		sameHealth(cur, hcs, w)
 }
@@ -485,32 +619,29 @@ func buildNLBRows(vpcID string, intents []networkv1.NLBIntent, ports nlbPortInde
 					continue
 				}
 				sticky := l.Stickiness.SourceIP()
-				name := NLBRowName(in.LoadBalancerID, l.Protocol, sticky)
-				row := want[name]
-				if row == nil {
-					row = &nlbRow{
-						name:       name,
-						lbID:       in.LoadBalancerID,
-						protocol:   l.Protocol,
-						vips:       make(map[string]string),
-						externalID: nlbExternalIDs(in, vpcID),
-					}
-					if sticky {
-						row.selection = []string{nbdb.LoadBalancerSelectionFieldsIPSrc}
-					}
-					want[name] = row
-				}
-				key := net.JoinHostPort(m.PrivateVIP, strconv.Itoa(l.Port))
-				if _, dup := row.vips[key]; dup {
-					errs = append(errs, fmt.Errorf("NLB %s serves %s %s twice", in.LoadBalancerID, l.Protocol, key))
-					continue
-				}
 				backends := make([]string, 0, len(l.Backends))
 				for _, b := range l.Backends {
 					backends = append(backends, net.JoinHostPort(b.IP, strconv.Itoa(b.Port)))
 				}
 				slices.Sort(backends)
-				row.vips[key] = strings.Join(slices.Compact(backends), ",")
+				value := strings.Join(slices.Compact(backends), ",")
+				port := strconv.Itoa(l.Port)
+				row := nlbRowFor(want, in, vpcID, l.Protocol, sticky, false)
+				keys := []string{net.JoinHostPort(m.PrivateVIP, port)}
+				if m.PublicVIP != "" {
+					keys = append(keys, net.JoinHostPort(m.PublicVIP, port))
+				}
+				for _, key := range keys {
+					if _, dup := row.vips[key]; dup {
+						errs = append(errs, fmt.Errorf("NLB %s serves %s %s twice", in.LoadBalancerID, l.Protocol, key))
+						continue
+					}
+					row.vips[key] = value
+				}
+				if m.PublicVIP != "" {
+					pub := nlbRowFor(want, in, vpcID, l.Protocol, sticky, true)
+					pub.vips[keys[1]] = value
+				}
 			}
 		}
 		if err := addMonitorRows(want, vpcID, in, ports); err != nil {
@@ -521,6 +652,34 @@ func buildNLBRows(vpcID string, intents []networkv1.NLBIntent, ports nlbPortInde
 		return nil, err
 	}
 	return want, nil
+}
+
+// nlbRowFor returns the wanted row of the listener kind, and adds it first if
+// it is not there. A public row answers ARP for its VIPs on the router.
+func nlbRowFor(want map[string]*nlbRow, in networkv1.NLBIntent, vpcID, protocol string, sticky, public bool) *nlbRow {
+	name := NLBRowName(in.LoadBalancerID, protocol, sticky)
+	if public {
+		name = NLBPublicRowName(in.LoadBalancerID, protocol, sticky)
+	}
+	if row := want[name]; row != nil {
+		return row
+	}
+	row := &nlbRow{
+		name:       name,
+		lbID:       in.LoadBalancerID,
+		protocol:   protocol,
+		vips:       make(map[string]string),
+		externalID: nlbExternalIDs(in, vpcID),
+		public:     public,
+	}
+	if sticky {
+		row.selection = []string{nbdb.LoadBalancerSelectionFieldsIPSrc}
+	}
+	if public {
+		row.options = maps.Clone(neighborResponderAll)
+	}
+	want[name] = row
+	return row
 }
 
 // NLBOwnersByVPC lists the network load balancers that own rows in OVN, as the
@@ -595,10 +754,18 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 		return nil, err
 	}
 	probeWant := buildProbePorts(vpcID, intents, switches, c.nlbNames, pgs, c.nlbProbeChassis)
+	var gwGroups []nbdb.LoadBalancerGroup
+	if err := c.client.WhereCache(func(g *nbdb.LoadBalancerGroup) bool { return g.Name == NLBGatewayGroupName(vpcID) }).List(ctx, &gwGroups); err != nil {
+		return nil, fmt.Errorf("list load balancer groups: %w", err)
+	}
+	var routers []nbdb.LogicalRouter
+	if err := c.client.WhereCache(func(r *nbdb.LogicalRouter) bool { return r.Name == vpcRouterName(vpcID) }).List(ctx, &routers); err != nil {
+		return nil, fmt.Errorf("list logical routers: %w", err)
+	}
 	out := make(map[string]uint64, len(intents))
 	for _, in := range intents {
 		ok := arpAnswersVIPs(subnetPorts, in) && filtersApplied(in.LoadBalancerID, vpcID, switches, byUUID, filters) &&
-			probesApplied(in.LoadBalancerID, vpcID, probes, probeWant)
+			probesApplied(in.LoadBalancerID, vpcID, probes, probeWant) && routerServes(in.LoadBalancerID, want, byName, gwGroups, routers)
 		expected := 0
 		for name, w := range want {
 			if !ok {
@@ -620,6 +787,22 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 	return out, nil
 }
 
+// routerServes reports whether each public row of the load balancer is in the
+// gateway group and the VPC router holds that group.
+func routerServes(lbID string, want map[string]*nlbRow, byName map[string]*nbdb.LoadBalancer, gwGroups []nbdb.LoadBalancerGroup, routers []nbdb.LogicalRouter) bool {
+	for name, w := range want {
+		if !w.public || w.lbID != lbID {
+			continue
+		}
+		cur := byName[name]
+		if cur == nil || len(gwGroups) != 1 || len(routers) != 1 ||
+			!slices.Contains(gwGroups[0].LoadBalancer, cur.UUID) || !slices.Contains(routers[0].LoadBalancerGroup, gwGroups[0].UUID) {
+			return false
+		}
+	}
+	return true
+}
+
 // arpAnswersVIPs reports whether each mapped VIP of the intent is in the
 // arp_proxy option of its subnet router port.
 func arpAnswersVIPs(ports map[string]*nbdb.LogicalSwitchPort, in networkv1.NLBIntent) bool {
@@ -637,7 +820,8 @@ func arpAnswersVIPs(ports map[string]*nbdb.LogicalSwitchPort, in networkv1.NLBIn
 
 // ReadNLBAbsent reads the client cache and reports, for each deleting intent,
 // whether no OVN state of its load balancer remains in the VPC: no load
-// balancer row, no VIP filter ACL on a subnet switch, no probe port, and no VIP
+// balancer row, no VIP filter ACL on a subnet switch or the shared external
+// switch, no probe port, and no VIP
 // of the intent in the arp_proxy option of a subnet router port.
 func (c *LiveClient) ReadNLBAbsent(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]bool, error) {
 	var rows []nbdb.LoadBalancer
@@ -672,7 +856,7 @@ func nlbStateAbsent(in networkv1.NLBIntent, rows []nbdb.LoadBalancer, switches [
 		return false
 	}
 	for i := range switches {
-		if !isVPCSubnetSwitch(&switches[i], in.VpcID) {
+		if _, ok := switchFilters(&switches[i], in.VpcID, nil); !ok {
 			continue
 		}
 		for k := range ownedFilterACLs(&switches[i], acls, in.VpcID) {

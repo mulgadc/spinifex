@@ -52,6 +52,9 @@ var setNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 type nlbFilter struct {
 	lbID  string
 	match string
+	// public marks a filter of a public VIP. The shared external switch
+	// holds it too.
+	public bool
 }
 
 // nlbACLKey identifies an owned ACL by what it does.
@@ -125,10 +128,10 @@ func (n NLBSetNames) sourceTerms(lbID string, rules []networkv1.NLBRule, pgs, se
 	return slices.Sorted(maps.Keys(terms))
 }
 
-// buildNLBFilters computes the drop ACLs the intents ask for. Each mapped VIP
-// gets a drop for the ports no listener takes. A VIP and port with no backend
-// gets a drop for every source, so a client times out. For a
-// served VIP and port, a load balancer with no security group gets none, a
+// buildNLBFilters computes the drop ACLs the intents ask for. Each mapped VIP,
+// private or public, gets a drop for the ports no listener takes. A VIP and
+// port with no backend gets a drop for every source, so a client times out.
+// For a served VIP and port, a load balancer with no security group gets none, a
 // rule that opens the port to every address gives none, and otherwise one drop
 // covers all sources that no admitting rule names.
 func buildNLBFilters(vpcID string, intents []networkv1.NLBIntent, names NLBSetNames, pgs, sets map[string]bool) []nlbFilter {
@@ -138,49 +141,21 @@ func buildNLBFilters(vpcID string, intents []networkv1.NLBIntent, names NLBSetNa
 			continue
 		}
 		seen := make(map[string]bool)
-		add := func(match string) {
-			if !seen[match] {
-				seen[match] = true
-				out = append(out, nlbFilter{lbID: in.LoadBalancerID, match: match})
-			}
-		}
 		for _, m := range in.Mappings {
 			if m.PrivateVIP == "" {
 				continue
 			}
-			add(unlistenedMatch(m))
-			for _, l := range m.Listeners {
-				if l.Protocol != "tcp" && l.Protocol != "udp" {
-					continue
-				}
-				target := "ip4.dst == " + m.PrivateVIP + " && " + l.Protocol + ".dst == " + strconv.Itoa(l.Port)
-				if len(l.Backends) == 0 {
-					add(target)
-					continue
-				}
-				if len(in.SecurityGroupIDs) == 0 {
-					continue
-				}
-				var admitting []networkv1.NLBRule
-				open := false
-				for _, r := range in.InboundRules {
-					if !ruleCovers(r, l.Protocol, l.Port) {
-						continue
+			vips := []string{m.PrivateVIP}
+			if m.PublicVIP != "" {
+				vips = append(vips, m.PublicVIP)
+			}
+			for i, vip := range vips {
+				for _, match := range vipFilterMatches(in, m, vip, names, pgs, sets) {
+					if !seen[match] {
+						seen[match] = true
+						out = append(out, nlbFilter{lbID: in.LoadBalancerID, match: match, public: i > 0})
 					}
-					if ruleIsOpen(r) {
-						open = true
-						break
-					}
-					admitting = append(admitting, r)
 				}
-				if open {
-					continue
-				}
-				match := target
-				if terms := names.sourceTerms(in.LoadBalancerID, admitting, pgs, sets); len(terms) > 0 {
-					match += " && !(" + strings.Join(terms, " || ") + ")"
-				}
-				add(match)
 			}
 		}
 	}
@@ -190,12 +165,51 @@ func buildNLBFilters(vpcID string, intents []networkv1.NLBIntent, names NLBSetNa
 	return out
 }
 
-// unlistenedMatch matches the traffic to the VIP of the mapping that no
-// listener takes, so a probe of another port or protocol is dropped.
-func unlistenedMatch(m networkv1.NLBMapping) string {
-	match := "ip4.dst == " + m.PrivateVIP
-	var ports []string
+// vipFilterMatches returns the matches of the drops of one VIP of the mapping.
+func vipFilterMatches(in networkv1.NLBIntent, m networkv1.NLBMapping, vip string, names NLBSetNames, pgs, sets map[string]bool) []string {
+	out := []string{unlistenedMatch(vip, m.Listeners)}
 	for _, l := range m.Listeners {
+		if l.Protocol != "tcp" && l.Protocol != "udp" {
+			continue
+		}
+		target := "ip4.dst == " + vip + " && " + l.Protocol + ".dst == " + strconv.Itoa(l.Port)
+		if len(l.Backends) == 0 {
+			out = append(out, target)
+			continue
+		}
+		if len(in.SecurityGroupIDs) == 0 {
+			continue
+		}
+		var admitting []networkv1.NLBRule
+		open := false
+		for _, r := range in.InboundRules {
+			if !ruleCovers(r, l.Protocol, l.Port) {
+				continue
+			}
+			if ruleIsOpen(r) {
+				open = true
+				break
+			}
+			admitting = append(admitting, r)
+		}
+		if open {
+			continue
+		}
+		match := target
+		if terms := names.sourceTerms(in.LoadBalancerID, admitting, pgs, sets); len(terms) > 0 {
+			match += " && !(" + strings.Join(terms, " || ") + ")"
+		}
+		out = append(out, match)
+	}
+	return out
+}
+
+// unlistenedMatch matches the traffic to the VIP that no listener takes, so a
+// probe of another port or protocol is dropped.
+func unlistenedMatch(vip string, listeners []networkv1.NLBListener) string {
+	match := "ip4.dst == " + vip
+	var ports []string
+	for _, l := range listeners {
 		if l.Protocol == "tcp" || l.Protocol == "udp" {
 			ports = append(ports, l.Protocol+".dst == "+strconv.Itoa(l.Port))
 		}
@@ -254,23 +268,37 @@ func (c *LiveClient) listACLs(ctx context.Context) (map[string]*nbdb.ACL, error)
 	return out, nil
 }
 
+// switchFilters returns the filters that the switch holds: all of them on a
+// subnet switch of the VPC, and the public ones on the shared external switch.
+// It is false for any other switch.
+func switchFilters(ls *nbdb.LogicalSwitch, vpcID string, want []nlbFilter) ([]nlbFilter, bool) {
+	switch {
+	case isVPCSubnetSwitch(ls, vpcID):
+		return want, true
+	case ls.Name == externalSwitchShared:
+		return slices.DeleteFunc(slices.Clone(want), func(f nlbFilter) bool { return !f.public }), true
+	}
+	return nil, false
+}
+
 // nlbFilterOps returns the operations that make the owned VIP filters of every
-// subnet switch of the VPC equal to want: the ones that add and attach filters,
-// and the ones that detach filters that are no longer wanted. A detached ACL
-// row is deleted by the database.
-func (c *LiveClient) nlbFilterOps(ctx context.Context, vpcID string, switches []nbdb.LogicalSwitch, want []nlbFilter) (add, remove []ovsdb.Operation, changed int, err error) {
+// switch that holds filters of the VPC equal to want: the ones that add and
+// attach filters, and the ones that detach filters that are no longer wanted.
+// A detached ACL row is deleted by the database.
+func (c *LiveClient) nlbFilterOps(ctx context.Context, vpcID string, switches []nbdb.LogicalSwitch, allWant []nlbFilter) (add, remove []ovsdb.Operation, changed int, err error) {
 	byUUID, err := c.listACLs(ctx)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	wantKeys := make(map[nlbACLKey]nlbFilter, len(want))
-	for _, f := range want {
-		wantKeys[filterKey(f)] = f
-	}
 	for i := range switches {
 		ls := &switches[i]
-		if !isVPCSubnetSwitch(ls, vpcID) {
+		want, ok := switchFilters(ls, vpcID, allWant)
+		if !ok {
 			continue
+		}
+		wantKeys := make(map[nlbACLKey]bool, len(want))
+		for _, f := range want {
+			wantKeys[filterKey(f)] = true
 		}
 		have := ownedFilterACLs(ls, byUUID, vpcID)
 		var attach, detach []string
@@ -317,18 +345,20 @@ func (c *LiveClient) nlbFilterOps(ctx context.Context, vpcID string, switches []
 	return add, remove, changed, nil
 }
 
-// filtersApplied reports whether every subnet switch of the VPC holds exactly
-// the wanted filters of the load balancer and no other filter of it.
-func filtersApplied(lbID, vpcID string, switches []nbdb.LogicalSwitch, byUUID map[string]*nbdb.ACL, want []nlbFilter) bool {
-	wantKeys := make(map[nlbACLKey]bool)
-	for _, f := range want {
-		if f.lbID == lbID {
-			wantKeys[filterKey(f)] = true
-		}
-	}
+// filtersApplied reports whether every switch that holds filters of the VPC
+// holds exactly the wanted filters of the load balancer and no other filter of
+// it.
+func filtersApplied(lbID, vpcID string, switches []nbdb.LogicalSwitch, byUUID map[string]*nbdb.ACL, allWant []nlbFilter) bool {
 	for i := range switches {
-		if !isVPCSubnetSwitch(&switches[i], vpcID) {
+		want, ok := switchFilters(&switches[i], vpcID, allWant)
+		if !ok {
 			continue
+		}
+		wantKeys := make(map[nlbACLKey]bool)
+		for _, f := range want {
+			if f.lbID == lbID {
+				wantKeys[filterKey(f)] = true
+			}
 		}
 		have := make(map[nlbACLKey]int)
 		for k, u := range ownedFilterACLs(&switches[i], byUUID, vpcID) {

@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query"
-import { createContext, use } from "react"
+import { createContext, use, useRef } from "react"
 
 import type { MigrationClient } from "./client"
 import type {
@@ -199,16 +199,34 @@ export function useMigrations() {
   return useQuery(migrationsQueryOptions(useMigrationClient()))
 }
 
+// The server binds a token to the assessment and the role, so the token
+// stays the same for a repeat of one request and changes with either value.
 export function useStartMigration() {
   const client = useMigrationClient()
   const invalidate = useInvalidate()
+  const sent = useRef<{ key: string; token: string }>(undefined)
 
   return useMutation({
-    mutationFn: async (assessmentId: string) =>
-      await client.StartMigration({
+    mutationFn: async ({
+      assessmentId,
+      serviceRoleArn,
+    }: {
+      assessmentId: string
+      serviceRoleArn?: string
+    }) => {
+      const arn = serviceRoleArn?.trim() ?? ""
+      const key = `${assessmentId}\n${arn}`
+
+      if (sent.current?.key !== key) {
+        sent.current = { key, token: crypto.randomUUID() }
+      }
+
+      return await client.StartMigration({
         AssessmentId: assessmentId,
-        ClientToken: crypto.randomUUID(),
-      }),
+        ClientToken: sent.current.token,
+        ...(arn !== "" && { ServiceRoleArn: arn }),
+      })
+    },
     onSuccess: invalidate,
   })
 }

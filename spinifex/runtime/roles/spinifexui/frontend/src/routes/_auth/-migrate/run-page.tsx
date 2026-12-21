@@ -11,6 +11,7 @@ import {
 import { useState, type ReactNode } from "react"
 
 import { ErrorBanner } from "@/components/error-banner"
+import { FieldLabel } from "@/components/form-fields"
 import { StatusBadge } from "@/components/state-badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -20,6 +21,8 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { Field, FieldDescription } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
 import type { MigrationFlow } from "@/lib/migration/flow"
 import {
@@ -389,7 +392,7 @@ function Failed({ run }: { run: MigrationRun }) {
             if (copied) {
               retry.mutate(run.MigrationId)
             } else {
-              start.mutate(run.AssessmentId)
+              start.mutate({ assessmentId: run.AssessmentId })
             }
           }}
           variant="outline"
@@ -505,6 +508,7 @@ function Running({ run }: { run: MigrationRun }) {
 function StartCard({ assessment }: { assessment: Assessment }) {
   const results = useAssessmentResults(assessment)
   const start = useStartMigration()
+  const [roleArn, setRoleArn] = useState("")
   const resources = results.data?.resources ?? []
 
   const count = (kind: string) =>
@@ -531,12 +535,29 @@ function StartCard({ assessment }: { assessment: Assessment }) {
               msg="Could not start the migration"
             />
           )}
+          <Field>
+            <FieldLabel id="service-role-arn" label="Service role ARN" />
+            <Input
+              id="service-role-arn"
+              onChange={(e) => {
+                setRoleArn(e.target.value)
+              }}
+              placeholder="arn:aws:iam::123456789012:role/migration"
+              value={roleArn}
+            />
+            <FieldDescription>
+              The IAM role that the migration uses to create resources.
+            </FieldDescription>
+          </Field>
           <div>
             <Button
               data-testid="start-migration"
               disabled={start.isPending}
               onClick={() => {
-                start.mutate(assessment.AssessmentId)
+                start.mutate({
+                  assessmentId: assessment.AssessmentId,
+                  serviceRoleArn: roleArn,
+                })
               }}
             >
               Migrate

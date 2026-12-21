@@ -13,9 +13,6 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/mulgadc/spinifex/spinifex/domains/migration/capability"
-	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 // recordingKV records each key-value operation as op key.
@@ -503,30 +500,3 @@ func TestARetryOfAPlanThatCreatesARestoredAddressIsRefusedAgain(t *testing.T) {
 	assert.Zero(t, tofu.count(), "the gateway runs no command")
 }
 
-// A gateway that admits no role jobs refuses the retry of one, with a permit
-// or without, and writes nothing.
-func TestARoleRetryIsRefusedWhileRoleStartsAreOff(t *testing.T) {
-	for name, permit := range map[string]bool{"with a permit": true, "without a permit": false} {
-		t.Run(name, func(t *testing.T) {
-			h := newHarness(t)
-			failedRoleJob(h, 1, 1)
-			if permit {
-				h.putPermit(RetryPermit{Gen: 1, State: PermitReady, FailedEpoch: 1})
-			}
-			svc, tofu := newService(t, h, "gw-1")
-			svc.RoleStarts = func() bool { return false }
-			rec, st := h.revisions()
-			err := svc.RetryMigration(t.Context(), principal, testMigID, sameRole)
-			code, msg, ok := awserrors.ResolveErrorDetail(err)
-			require.True(t, ok, "unresolved error %v", err)
-			assert.Equal(t, awserrors.ErrorServiceUnavailable, code)
-			assert.Equal(t, capability.ErrNotReady.Error(), msg)
-			gotRec, gotSt := h.revisions()
-			assert.Equal(t, []uint64{rec, st}, []uint64{gotRec, gotSt})
-			if permit {
-				assert.Equal(t, PermitReady, h.permit().State)
-			}
-			assert.Zero(t, tofu.count())
-		})
-	}
-}

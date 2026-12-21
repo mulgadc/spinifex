@@ -24,7 +24,6 @@ type Jobs interface {
 	GetMapPage(ctx context.Context, accountID, id string, n int) (*run.MapPage, error)
 	GetAssessmentStatus(ctx context.Context, accountID, id string) (*run.AssessmentStatus, error)
 	PageAssessments(ctx context.Context, accountID, after string, limit int) ([]run.AssessmentStatus, string, error)
-	StartMigration(ctx context.Context, p run.Principal, assessmentID, clientToken string) (string, error)
 	StartMigrationWithRole(ctx context.Context, p run.Principal, assessmentID, clientToken, roleARN string, delegate run.RoleDelegate) (string, error)
 	RetryMigration(ctx context.Context, p run.Principal, migrationID string, delegate run.RoleDelegate) error
 	GetMigrations(ctx context.Context, accountID string, ids []string) ([]run.MigrationStatus, error)
@@ -361,21 +360,17 @@ func startMigration(ctx context.Context, d Deps, accountID string, body []byte) 
 	if err := required("AssessmentId", in.AssessmentId); err != nil {
 		return nil, err
 	}
-	if in.ServiceRoleArn != "" {
-		if err := validServiceRole(accountID, in.ServiceRoleArn); err != nil {
-			return nil, err
-		}
+	if in.ServiceRoleArn == "" {
+		return nil, run.ErrRoleRequired
+	}
+	if err := validServiceRole(accountID, in.ServiceRoleArn); err != nil {
+		return nil, err
 	}
 	p, err := principal(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
-	var id string
-	if in.ServiceRoleArn == "" {
-		id, err = d.Jobs.StartMigration(ctx, p, in.AssessmentId, in.ClientToken)
-	} else {
-		id, err = d.Jobs.StartMigrationWithRole(ctx, p, in.AssessmentId, in.ClientToken, in.ServiceRoleArn, d.roleDelegate(ctx, accountID))
-	}
+	id, err := d.Jobs.StartMigrationWithRole(ctx, p, in.AssessmentId, in.ClientToken, in.ServiceRoleArn, d.roleDelegate(ctx, accountID))
 	if err != nil {
 		return nil, err
 	}

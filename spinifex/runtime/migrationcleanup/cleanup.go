@@ -44,9 +44,6 @@ type Config struct {
 	// on the daemon routes as is, so the executor's directory lock is shared.
 	// Nil Seals is the cleanup's seal proof.
 	DaemonWorkDirs *run.DaemonWorkDirs
-	// DaemonApply asks each daemon of the roster about its apply work
-	// directory. While false, a daemon that does not answer holds nothing.
-	DaemonApply bool
 	// SweepInterval is the time between a daemon's obligation sweeps; zero is
 	// run.SweepInterval.
 	SweepInterval time.Duration
@@ -132,13 +129,9 @@ func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 	return c, nil
 }
 
-// workDirOwners asks the daemons of the roster only when daemons run applies.
+// workDirOwners asks every gateway and daemon of the roster.
 func workDirOwners(cfg Config) *participant.WorkDirs {
-	w := &participant.WorkDirs{NC: cfg.NC, Gateways: cfg.Roster.Gateways}
-	if cfg.DaemonApply {
-		w.Daemons = cfg.Roster.Daemons
-	}
-	return w
+	return &participant.WorkDirs{NC: cfg.NC, Gateways: cfg.Roster.Gateways, Daemons: cfg.Roster.Daemons}
 }
 
 // Routes is true while the participant routes are served.

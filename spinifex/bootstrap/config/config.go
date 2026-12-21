@@ -560,14 +560,7 @@ type MigrationConfig struct {
 	// ConnectTemplateURL is the https URL of the hosted connection template.
 	// Empty hides the quick-create link in the console.
 	ConnectTemplateURL string `json:"ConnectTemplateURL" mapstructure:"connect_template_url"`
-	// DaemonApply moves the apply of jobs that pass a service role to the
-	// daemons. It is off by default and acts only while Enabled is also on.
-	DaemonApply bool `json:"DaemonApply" mapstructure:"daemon_apply"`
 }
-
-// DaemonApplyOn is true when the node serves migration and runs the apply of
-// role jobs on the daemons. Both settings must be on.
-func (m MigrationConfig) DaemonApplyOn() bool { return m.Enabled && m.DaemonApply }
 
 // SQSConfig is a node's [sqs] section. The SQS worker and store VMs share one
 // private system VPC per region, with no internet or NAT gateway.

@@ -239,23 +239,11 @@ func retireHost(t *testing.T, c *cluster) (Config, string) {
 	return cfg, dir
 }
 
-// With daemon apply off, a daemon of an earlier build that serves no daemon
-// route does not hold the retirement of the gateway directories.
-func TestAnOldDaemonDoesNotHoldARetirementWhileDaemonApplyIsOff(t *testing.T) {
+// A daemon that does not answer holds the retirement, and a started daemon
+// cleans its run state before its directory goes.
+func TestAMissingDaemonHoldsARetirement(t *testing.T) {
 	c := newCluster(t)
 	cfg, dir := retireHost(t, c)
-	w := workDirOwners(cfg)
-	assert.Nil(t, w.Daemons)
-	require.NoError(t, w.RetireWorkDir(t.Context(), testAccount, "op-1", 1))
-	assert.NoDirExists(t, filepath.Join(dir, testAccount))
-}
-
-// With daemon apply on, a daemon that does not answer holds the retirement,
-// and a started daemon cleans its run state before its directory goes.
-func TestAMissingDaemonHoldsARetirementWhileDaemonApplyIsOn(t *testing.T) {
-	c := newCluster(t)
-	cfg, dir := retireHost(t, c)
-	cfg.DaemonApply = true
 	err := workDirOwners(cfg).RetireWorkDir(t.Context(), testAccount, "op-1", 1)
 	require.ErrorIs(t, err, participant.ErrWorkDirUnanswered)
 	assert.Contains(t, err.Error(), "daemon old-1")

@@ -1025,8 +1025,6 @@ func migrationNodeEnv(cfg *config.ClusterConfig) migrationEnv {
 		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
 		Bucket:             nodeConfig.Predastore.Bucket,
 		Roster:             capability.Roster{Gateways: cfg.NodesRunning("awsgw"), Daemons: cfg.NodesRunning("daemon")},
-		// Off unless both migration settings are on, so the gateway keeps the legacy path.
-		DaemonApply: nodeConfig.Migration.DaemonApplyOn(),
 	}
 }
 

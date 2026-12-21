@@ -7,7 +7,6 @@ import (
 
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
-	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -40,12 +39,4 @@ func MigrationSetupForTest(ctx context.Context, js jetstream.JetStream, masterKe
 // DrainMigrationsForTest runs the migration part of the gateway stop path.
 func DrainMigrationsForTest(deps migrationawsapi.Deps, limit time.Duration) {
 	drainMigrations(deps, limit)
-}
-
-// MigrationNodeEnvForTest is the migration wiring that a cluster config decides.
-var MigrationNodeEnvForTest = migrationNodeEnv
-
-// GatewayCleanupConfigForTest is the cleanup that a gateway with env starts.
-func GatewayCleanupConfigForTest(deps migrationawsapi.Deps, env MigrationEnv) migrationcleanup.Config {
-	return gatewayCleanupConfig(nil, deps, env)
 }

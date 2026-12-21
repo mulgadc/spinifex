@@ -36,17 +36,8 @@ func (d *Daemon) migrationApplyDirs() *run.DaemonWorkDirs {
 	return d.migrationDirs
 }
 
-// daemonApplyOn is true when this node runs the apply of jobs with a role.
-func (d *Daemon) daemonApplyOn() bool {
-	return d.config != nil && d.config.Migration.DaemonApplyOn()
-}
-
-// wireDaemonApply gives the executor the apply of jobs with a role when the
-// node turns daemon apply on. Otherwise the executor only copies.
+// wireDaemonApply gives the executor the apply of jobs with a role.
 func (d *Daemon) wireDaemonApply(ex *run.Executor, masterKey, caPEM []byte, cfg run.Config) error {
-	if !d.daemonApplyOn() {
-		return nil
-	}
 	seal, err := run.SealFromMasterKey(masterKey)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errMigrationCopyUnavailable, err)

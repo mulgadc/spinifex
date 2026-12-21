@@ -28,9 +28,6 @@ func (s *Service) retryByPermit(ctx context.Context, accountID, id string, deleg
 	if err != nil {
 		return true, err
 	}
-	if !s.roleStarts() {
-		return true, capability.Refusal()
-	}
 	if p.State != PermitReady {
 		return true, refused("migration %s is not ready to retry", id)
 	}

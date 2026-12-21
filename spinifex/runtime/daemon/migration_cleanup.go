@@ -39,7 +39,7 @@ func (d *Daemon) startMigrationCleanup() {
 }
 
 // migrationCleanupConfig is this daemon's cleanup. It serves the executor's
-// work root and asks every daemon only when daemon apply is on.
+// work root and asks every gateway and daemon.
 func (d *Daemon) migrationCleanupConfig(js jetstream.JetStream) migrationcleanup.Config {
 	return migrationcleanup.Config{
 		NC: d.natsConn, JS: js, Role: migrationv1.RoleDaemon, Node: d.node,
@@ -48,6 +48,5 @@ func (d *Daemon) migrationCleanupConfig(js jetstream.JetStream) migrationcleanup
 			d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey),
 		Bucket:         d.config.Predastore.Bucket,
 		DaemonWorkDirs: d.migrationApplyDirs(),
-		DaemonApply:    d.daemonApplyOn(),
 	}
 }

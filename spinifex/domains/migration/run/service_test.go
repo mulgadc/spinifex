@@ -7,8 +7,6 @@ import (
 	"testing"
 	"time"
 
-	awsv1 "github.com/aws/aws-sdk-go/aws"
-	v1sts "github.com/aws/aws-sdk-go/service/sts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -54,16 +52,14 @@ func newService(t *testing.T, h *harness, node string) (*Service, *recordingTofu
 	tofu := &recordingTofu{}
 	return &Service{Store: h.store, Connections: connectionStore{}, Local: fakeSessions{}, Tofu: tofu, NodeID: node,
 		Background: t.Context(), Now: h.clock.Now, Config: Config{Region: "ap-southeast-2", WorkDir: t.TempDir()},
-		Admissions: h.gate(node), RoleStarts: func() bool { return true }}, tofu
+		Admissions: h.gate(node)}, tofu
 }
 
-// legacyService is a gateway with daemon apply off: it admits the legacy
-// start and no job that passes a role.
-func legacyService(t *testing.T, h *harness, node string) (*Service, *recordingTofu) {
-	t.Helper()
-	svc, tofu := newService(t, h, node)
-	svc.RoleStarts = nil
-	return svc, tofu
+// roleStart starts a migration that passes testRole.
+func roleStart(ctx context.Context, svc *Service, p Principal, assessmentID, token string) (string, error) {
+	return svc.StartMigrationWithRole(ctx, p, assessmentID, token, testRole.RoleARN, func(context.Context, string) (RoleBinding, error) {
+		return testRole, nil
+	})
 }
 
 var principal = Principal{AccountID: testAccount, PrincipalType: "user", UserName: "u"}
@@ -78,46 +74,20 @@ func completeAssessment(t *testing.T, h *harness) {
 func TestADR0003S8_StartMigrationReturnsBeforeCopy(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := legacyService(t, h, "gw-1")
+	svc, _ := newService(t, h, "gw-1")
 
-	id, err := svc.StartMigration(t.Context(), principal, "asmt-1", "")
+	id, err := roleStart(t.Context(), svc, principal, "asmt-1", "")
 	require.NoError(t, err)
 
 	m, err := h.store.GetMigration(t.Context(), testAccount, id)
 	require.NoError(t, err)
 	assert.Equal(t, CopyRequested, m.CopyState)
-	assert.Equal(t, "gw-1", m.ApplyNode)
-	require.NotNil(t, m.Principal)
-	assert.Equal(t, "u", m.Principal.UserName)
+	require.NotNil(t, m.Role)
+	assert.Equal(t, testRole.RoleARN, m.Role.RoleARN)
 	assert.Empty(t, m.Volumes, "the project is not generated in the request")
 	assert.Equal(t, 0, h.vols.createdCount())
 	_, err = h.store.ReadProjectFile(t.Context(), testAccount, id, archiveName, "")
 	require.ErrorIs(t, err, ErrNotFound)
-}
-
-func TestStartMigrationClientTokenGivesOneRecord(t *testing.T) {
-	h := newHarness(t)
-	completeAssessment(t, h)
-	svc, _ := legacyService(t, h, "gw-1")
-
-	// An earlier request bound the token and stopped before it wrote the record.
-	bound, err := h.store.ClaimToken(t.Context(), testAccount, "tok", "mig-bound")
-	require.NoError(t, err)
-	require.Equal(t, "mig-bound", bound)
-
-	id, err := svc.StartMigration(t.Context(), principal, "asmt-1", "tok")
-	require.NoError(t, err)
-	assert.Equal(t, "mig-bound", id)
-	m, err := h.store.GetMigration(t.Context(), testAccount, id)
-	require.NoError(t, err)
-	assert.Equal(t, CopyRequested, m.CopyState)
-
-	again, err := svc.StartMigration(t.Context(), principal, "asmt-1", "tok")
-	require.NoError(t, err)
-	assert.Equal(t, id, again)
-	all, err := h.store.ListMigrations(t.Context(), testAccount)
-	require.NoError(t, err)
-	assert.Len(t, all, 1)
 }
 
 func TestGetMigrationShowsExecutorProgressFromTheRecord(t *testing.T) {
@@ -271,70 +241,6 @@ func TestApplyFailureShowsTheError(t *testing.T) {
 	assert.NotZero(t, m.FinishedAt)
 }
 
-// keyedSessions returns a session whose key is the user name.
-type keyedSessions struct{}
-
-func (keyedSessions) ContinueSession(_, _, userName, _ string) (*v1sts.Credentials, error) {
-	return &v1sts.Credentials{AccessKeyId: awsv1.String(userName), SecretAccessKey: awsv1.String("s"), SessionToken: awsv1.String("t"),
-		Expiration: awsv1.Time(time.Now().Add(time.Hour))}, nil
-}
-
-func TestRepeatedStartKeepsTheApplySessionOfTheFirstCaller(t *testing.T) {
-	h := newHarness(t)
-	completeAssessment(t, h)
-	svc, _ := legacyService(t, h, "gw-1")
-	svc.Local = keyedSessions{}
-
-	first := principal
-	first.UserName = "first"
-	other := principal
-	other.UserName = "other"
-	id, err := svc.StartMigration(t.Context(), first, "asmt-1", "tok")
-	require.NoError(t, err)
-	again, err := svc.StartMigration(t.Context(), other, "asmt-1", "tok")
-	require.NoError(t, err)
-	require.Equal(t, id, again)
-
-	m, err := h.store.GetMigration(t.Context(), testAccount, id)
-	require.NoError(t, err)
-	lc, ok := svc.take(testAccount, id, m.ApplyToken)
-	require.True(t, ok)
-	assert.Equal(t, "first", lc.cred.AccessKeyID)
-	assert.Equal(t, "first", m.Principal.UserName)
-}
-
-func TestOverlappingStartsBindTheSessionOfTheRecordWinner(t *testing.T) {
-	for range 20 {
-		h := newHarness(t)
-		completeAssessment(t, h)
-		svc, _ := legacyService(t, h, "gw-1")
-		svc.Local = keyedSessions{}
-		var wg sync.WaitGroup
-		ids := make([]string, 4)
-		for i := range ids {
-			p := principal
-			p.UserName = "user" + string(rune('a'+i))
-			wg.Go(func() {
-				id, err := svc.StartMigration(t.Context(), p, "asmt-1", "tok")
-				require.NoError(t, err)
-				ids[i] = id
-			})
-		}
-		wg.Wait()
-		for _, id := range ids {
-			require.Equal(t, ids[0], id)
-		}
-		m, err := h.store.GetMigration(t.Context(), testAccount, ids[0])
-		require.NoError(t, err)
-		lc, ok := svc.take(testAccount, ids[0], m.ApplyToken)
-		require.True(t, ok, "the winner's session is held")
-		assert.Equal(t, m.Principal.UserName, lc.cred.AccessKeyID, "the apply runs as the caller of the stored record")
-		svc.mu.Lock()
-		assert.Empty(t, svc.held, "a losing request leaves no session behind")
-		svc.mu.Unlock()
-	}
-}
-
 func TestRetryRefusesAFailedRecordWhoseCopyNeverFinished(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
@@ -438,11 +344,11 @@ func TestADR0003S8_StartReturnsWhileTheExecutorGenerates(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the executor did not start to generate")
 	}
-	svc, _ := legacyService(t, h, "gw-1")
+	svc, _ := newService(t, h, "gw-1")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	id, err := svc.StartMigration(ctx, principal, "asmt-1", "")
+	id, err := roleStart(ctx, svc, principal, "asmt-1", "")
 	close(release)
 	<-done
 
@@ -454,9 +360,9 @@ func TestStartRefusesAnAssessmentWithoutAnAdmissionRecord(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
 	require.NoError(t, h.store.KV.Delete(t.Context(), admissionKey(testAccount, "asmt-1")))
-	svc, _ := legacyService(t, h, "gw-1")
+	svc, _ := newService(t, h, "gw-1")
 
-	_, err := svc.StartMigration(t.Context(), principal, "asmt-1", "")
+	_, err := roleStart(t.Context(), svc, principal, "asmt-1", "")
 
 	require.ErrorIs(t, err, ErrRefused)
 	assert.Contains(t, err.Error(), "run a new assessment")
@@ -472,9 +378,9 @@ func TestStartAdmissionDoesNotReadTheResourceMap(t *testing.T) {
 	assert.Less(t, len(raw.Value()), 256, "the admission record has a fixed size")
 	// The full record is gone: admission still answers from its own record.
 	require.NoError(t, h.store.KV.Delete(t.Context(), assessmentKey(testAccount, "asmt-big")))
-	svc, _ := legacyService(t, h, "gw-1")
+	svc, _ := newService(t, h, "gw-1")
 
-	_, err = svc.StartMigration(t.Context(), principal, "asmt-big", "")
+	_, err = roleStart(t.Context(), svc, principal, "asmt-big", "")
 	require.ErrorIs(t, err, ErrRefused)
 	assert.Contains(t, err.Error(), "cannot create")
 }
@@ -489,7 +395,7 @@ func TestS8_StartRefusesAWildcardAllowBeforeCopyOrApply(t *testing.T) {
 		Status: StatusSucceeded, Map: m, Summary: &sum}))
 	svc, _ := newService(t, h, "gw-1")
 
-	_, err := svc.StartMigration(t.Context(), principal, "asmt-star", "")
+	_, err := roleStart(t.Context(), svc, principal, "asmt-star", "")
 
 	require.ErrorIs(t, err, ErrRefused, "ADR-0021:S8: an Allow of a Spinifex-only action is not-supported")
 	all, err := h.store.ListAllMigrations(t.Context())
@@ -507,7 +413,7 @@ func TestStartRefusesARoleWithAPermissionsBoundaryBeforeCopyOrApply(t *testing.T
 		Status: StatusSucceeded, Map: m, Summary: &sum}))
 	svc, _ := newService(t, h, "gw-1")
 
-	_, err := svc.StartMigration(t.Context(), principal, "asmt-pb", "")
+	_, err := roleStart(t.Context(), svc, principal, "asmt-pb", "")
 
 	require.ErrorIs(t, err, ErrRefused)
 	all, err := h.store.ListAllMigrations(t.Context())

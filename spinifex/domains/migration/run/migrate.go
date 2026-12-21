@@ -68,62 +68,6 @@ func (s *Service) localZones(ctx context.Context, lc localCredentials) ([]string
 	return azs, nil
 }
 
-// StartMigration records the copy obligation and returns. The daemon executor
-// copies the data, and the apply watcher then applies the project. While the
-// daemons apply, a start must pass a role.
-func (s *Service) StartMigration(ctx context.Context, p Principal, assessmentID, clientToken string) (string, error) {
-	if s.roleStarts() {
-		return "", ErrRoleRequired
-	}
-	release, err := s.admit(ctx, p.AccountID, "start-migration")
-	if err != nil {
-		return "", err
-	}
-	defer release()
-	rec, err := s.startable(ctx, p.AccountID, assessmentID)
-	if err != nil {
-		return "", err
-	}
-	id, err := newID("mig")
-	if err != nil {
-		return "", err
-	}
-	if clientToken != "" {
-		bound, err := s.Store.ClaimToken(ctx, p.AccountID, clientToken, id)
-		if err != nil {
-			return "", err
-		}
-		if bound != id {
-			// A repeated request names the migration of the first one and leaves its apply session alone.
-			if _, err := s.Store.GetMigration(ctx, p.AccountID, bound); !errors.Is(err, ErrNotFound) {
-				return bound, err
-			}
-			id = bound
-		}
-	}
-	lc, err := s.mintLocal(p)
-	if err != nil {
-		return "", err
-	}
-	token, err := newID("sess")
-	if err != nil {
-		return "", err
-	}
-	s.hold(p.AccountID, id, token, lc)
-	m := &Migration{MigrationID: id, AccountID: p.AccountID, AssessmentID: assessmentID, ConnectionID: rec.ConnectionID,
-		Status: StatusRunning, Phase: PhaseCopy, StatusMessage: "Waiting for a node to copy the data", CreatedAt: s.now().UnixMilli(),
-		Applied: []AppliedResource{}, CopyState: CopyRequested, Principal: &p, ApplyNode: s.NodeID, ApplyToken: token}
-	if err := s.Store.CreateMigration(ctx, m); err != nil {
-		// The session of this request is dropped. The record keeps the session of the request that made it.
-		s.take(p.AccountID, id, token)
-		if errors.Is(err, ErrExists) {
-			return id, nil
-		}
-		return "", err
-	}
-	return id, nil
-}
-
 // startable checks that an assessment can start a migration and returns
 // its connection.
 func (s *Service) startable(ctx context.Context, accountID, assessmentID string) (connect.Record, error) {
@@ -158,11 +102,8 @@ func (s *Service) startable(ctx context.Context, accountID, assessmentID string)
 	return rec, nil
 }
 
-// ErrRoleRequired refuses a start with no role while the daemons apply.
+// ErrRoleRequired refuses a start with no role.
 var ErrRoleRequired = fmt.Errorf("%w: ServiceRoleArn is required", ErrRefused)
-
-// roleStarts is true while this gateway admits the jobs that pass a role.
-func (s *Service) roleStarts() bool { return s.RoleStarts != nil && s.RoleStarts() }
 
 // ErrStartMismatch means the client token is bound to another start.
 var ErrStartMismatch = fmt.Errorf("%w: the client token is bound to another start", ErrRefused)
@@ -177,9 +118,6 @@ type RoleDelegate func(ctx context.Context, roleARN string) (RoleBinding, error)
 // bound job, reads no role and writes nothing; any other start under the
 // token is a mismatch. Only a new start calls delegate.
 func (s *Service) StartMigrationWithRole(ctx context.Context, p Principal, assessmentID, clientToken, roleARN string, delegate RoleDelegate) (string, error) {
-	if !s.roleStarts() {
-		return "", capability.Refusal()
-	}
 	release, err := s.admit(ctx, p.AccountID, "start-migration")
 	if err != nil {
 		return "", err
@@ -321,7 +259,7 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 	if err != nil {
 		return err
 	}
-	authorized, err := retryRole(ctx, m, s.roleStarts(), delegate)
+	authorized, err := retryRole(ctx, m, delegate)
 	if err != nil {
 		return err
 	}
@@ -364,13 +302,12 @@ func (s *Service) RetryMigration(ctx context.Context, p Principal, migrationID s
 }
 
 // retryRole checks the role of a job through delegate and returns the binding
-// that it authorized. A job without a role needs no check; a job with one is
-// refused while this gateway admits no role jobs.
-func retryRole(ctx context.Context, m *Migration, roleStarts bool, delegate RoleDelegate) (*RoleBinding, error) {
+// that it authorized. A job without a role needs no check.
+func retryRole(ctx context.Context, m *Migration, delegate RoleDelegate) (*RoleBinding, error) {
 	if m.Role == nil {
 		return nil, nil
 	}
-	if !roleStarts || delegate == nil {
+	if delegate == nil {
 		return nil, capability.Refusal()
 	}
 	role, err := delegate(ctx, m.Role.RoleARN)

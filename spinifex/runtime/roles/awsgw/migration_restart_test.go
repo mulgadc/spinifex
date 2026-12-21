@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -38,7 +37,6 @@ import (
 	migrationv1 "github.com/mulgadc/spinifex/contracts/migration/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
-	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/accounttermination"
 	migrationawsapi "github.com/mulgadc/spinifex/spinifex/domains/migration/awsapi"
@@ -149,7 +147,7 @@ func newRestartFixture(t *testing.T) *restartFixture {
 			GatewayURL: "https://127.0.0.1:1", S3URL: "https://127.0.0.1:2", CAPath: writeTestCA(t),
 			WorkDir: t.TempDir(), Objects: objs, Bucket: "spinifex-platform",
 			Roster:      capability.Roster{Gateways: []string{restartNode}, Daemons: []string{restartNode}},
-			RecordReady: func() error { return nil }, DaemonApply: true, Roles: restartRoles{},
+			RecordReady: func() error { return nil }, Roles: restartRoles{},
 			Trust: func(_, _ string) (string, error) { return restartRoleID, nil }}}
 	// Every roster process stays ready across the gateway restart.
 	for _, role := range []string{migrationv1.RoleGateway, migrationv1.RoleDaemon} {
@@ -492,47 +490,6 @@ func TestMigrationGatewayRestartLeavesTheDaemonApplyInFlight(t *testing.T) {
 	}
 }
 
-// A gateway admits the starts and retries of role jobs, and its cleanup asks
-// every daemon, only when daemon apply is on.
-func TestTheGatewayAdmitsRoleJobsOnlyWithDaemonApply(t *testing.T) {
-	f := newRestartFixture(t)
-	js, err := jetstream.New(f.env.NATS)
-	require.NoError(t, err)
-	for _, on := range []bool{false, true} {
-		env := f.env
-		env.DaemonApply = on
-		deps, _ := awsgw.MigrationSetupForTest(t.Context(), js, f.key, env)
-		jobs, ok := deps.Jobs.(*run.Service)
-		require.True(t, ok)
-		require.NotNil(t, jobs.RoleStarts)
-		assert.Equal(t, on, jobs.RoleStarts(), "role starts with daemon apply %v", on)
-		assert.Equal(t, on, awsgw.GatewayCleanupConfigForTest(deps, env).DaemonApply)
-	}
-}
-
-// The gateway takes daemon apply from its node config: on only when both
-// migration settings are on.
-func TestTheGatewayTakesDaemonApplyFromItsNodeConfig(t *testing.T) {
-	f := newRestartFixture(t)
-	js, err := jetstream.New(f.env.NATS)
-	require.NoError(t, err)
-	for _, tc := range []struct{ enabled, daemonApply, want bool }{
-		{false, false, false}, {false, true, false}, {true, false, false}, {true, true, true},
-	} {
-		cfg := &config.ClusterConfig{Node: "n1", Nodes: map[string]config.Config{"n1": {
-			Migration: config.MigrationConfig{Enabled: tc.enabled, DaemonApply: tc.daemonApply}}}}
-		node := awsgw.MigrationNodeEnvForTest(cfg)
-		assert.Equal(t, tc.want, node.DaemonApply, "enabled %v, daemon_apply %v", tc.enabled, tc.daemonApply)
-
-		env := f.env
-		env.DaemonApply = node.DaemonApply
-		deps, _ := awsgw.MigrationSetupForTest(t.Context(), js, f.key, env)
-		jobs, ok := deps.Jobs.(*run.Service)
-		require.True(t, ok)
-		assert.Equal(t, tc.want, jobs.RoleStarts(), "enabled %v, daemon_apply %v", tc.enabled, tc.daemonApply)
-	}
-}
-
 // countingSessions is staticSessions that counts each session it continues.
 type countingSessions struct{ n *atomic.Int32 }
 
@@ -543,24 +500,19 @@ func (c countingSessions) ContinueSession(a, b, d, e string) (*v1sts.Credentials
 	return staticSessions{}.ContinueSession(a, b, d, e)
 }
 
-// A signed StartAssessment starts a job with the caller's session whether
-// daemon apply is on or off.
-func TestASignedAssessmentStartsWithEitherDaemonApplySetting(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprintf("daemon apply %v", on), func(t *testing.T) {
-			f := newRestartFixture(t)
-			var continued atomic.Int32
-			f.env.DaemonApply, f.env.STS = on, countingSessions{n: &continued}
-			g := f.start()
+// A signed StartAssessment starts a job with the caller's session.
+func TestASignedAssessmentStartsWithTheCallersSession(t *testing.T) {
+	f := newRestartFixture(t)
+	var continued atomic.Int32
+	f.env.STS = countingSessions{n: &continued}
+	g := f.start()
 
-			code, out := g.call(t, "StartAssessment", map[string]any{"ConnectionId": restartConnection, "ClientToken": "assess-1"})
-			require.Equal(t, http.StatusOK, code, "StartAssessment: %v", out)
-			id, _ := out["AssessmentId"].(string)
-			require.True(t, strings.HasPrefix(id, "asmt-"), "assessment ID %q", id)
-			a, err := f.store.GetAssessment(t.Context(), restartAccount, id)
-			require.NoError(t, err)
-			assert.Equal(t, restartConnection, a.ConnectionID)
-			assert.Equal(t, int32(1), continued.Load(), "the assessment runs with the caller's continued session")
-		})
-	}
+	code, out := g.call(t, "StartAssessment", map[string]any{"ConnectionId": restartConnection, "ClientToken": "assess-1"})
+	require.Equal(t, http.StatusOK, code, "StartAssessment: %v", out)
+	id, _ := out["AssessmentId"].(string)
+	require.True(t, strings.HasPrefix(id, "asmt-"), "assessment ID %q", id)
+	a, err := f.store.GetAssessment(t.Context(), restartAccount, id)
+	require.NoError(t, err)
+	assert.Equal(t, restartConnection, a.ConnectionID)
+	assert.Equal(t, int32(1), continued.Load(), "the assessment runs with the caller's continued session")
 }

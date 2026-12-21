@@ -62,9 +62,6 @@ type migrationEnv struct {
 	// Roles and Trust check a role that a start passes. Nil refuses each one.
 	Roles passrole.Resolver
 	Trust func(accountID, roleARN string) (string, error)
-	// DaemonApply admits the starts and retries of jobs that pass a role,
-	// and a start must pass one. The cleanup then asks every daemon.
-	DaemonApply bool
 }
 
 func (env migrationEnv) recordReady() error {
@@ -136,13 +133,12 @@ func startMigrationCleanup(ctx context.Context, js jetstream.JetStream, deps mig
 	return started.Load
 }
 
-// gatewayCleanupConfig is this gateway's cleanup. It asks every daemon about
-// its apply work directory only when daemon apply is on.
+// gatewayCleanupConfig is this gateway's cleanup. It asks every gateway and
+// daemon about its work directory.
 func gatewayCleanupConfig(js jetstream.JetStream, deps migrationawsapi.Deps, env migrationEnv) migrationcleanup.Config {
 	jobs, _ := deps.Jobs.(*run.Service)
 	return migrationcleanup.Config{NC: env.NATS, JS: js, Role: migrationv1.RoleGateway, Node: env.NodeID,
-		Roster: env.Roster, Objects: env.Objects, Bucket: env.Bucket, WorkDir: env.WorkDir, WorkDirOwner: jobs,
-		DaemonApply: env.DaemonApply}
+		Roster: env.Roster, Objects: env.Objects, Bucket: env.Bucket, WorkDir: env.WorkDir, WorkDirOwner: jobs}
 }
 
 // admissionsInstalled is true when both migration services admit each write
@@ -286,7 +282,6 @@ func migrationJobs(ctx context.Context, js jetstream.JetStream, svc *connect.Ser
 		NodeID:      env.NodeID,
 		Tofu:        &run.ExecRunner{},
 		Background:  ctx,
-		RoleStarts:  func() bool { return env.DaemonApply },
 		Config: run.Config{
 			Region: env.Region,
 			Endpoints: generate.Endpoints{EC2: env.GatewayURL, ELBv2: env.GatewayURL, IAM: env.GatewayURL,

@@ -268,7 +268,7 @@ func (j *countingJobs) StartAssessment(context.Context, run.Principal, string, s
 	return "asmt-1", nil
 }
 
-func (j *countingJobs) StartMigration(context.Context, run.Principal, string, string) (string, error) {
+func (j *countingJobs) StartMigrationWithRole(context.Context, run.Principal, string, string, string, run.RoleDelegate) (string, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.migrations++
@@ -292,7 +292,7 @@ func (c *migrationCluster) installJobs(t *testing.T) {
 
 var migrationJobStarts = map[string]string{
 	"StartAssessment": `{"ConnectionId":"conn-1"}`,
-	"StartMigration":  `{"AssessmentId":"asmt-1"}`,
+	"StartMigration":  `{"AssessmentId":"asmt-1","ServiceRoleArn":"arn:aws:iam::` + migrationTestAccount + `:role/migrate"}`,
 }
 
 // With jobs installed and every process ready, each job start is admitted.

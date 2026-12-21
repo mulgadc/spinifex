@@ -2,7 +2,6 @@ package run
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -147,12 +146,11 @@ func TestAChangedStartReplayIsAMismatch(t *testing.T) {
 	t.Run("token without a role", func(t *testing.T) {
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, _ := legacyService(t, h, "gw-1")
-		_, err := svc.StartMigration(t.Context(), principal, "asmt-1", "tok")
+		svc, _ := newService(t, h, "gw-1")
+		_, err := h.store.ClaimToken(t.Context(), testAccount, "tok", "mig-1")
 		require.NoError(t, err)
 		before := h.jobKeys()
 
-		svc.RoleStarts = func() bool { return true }
 		_, err = startWithRole(t, svc, "asmt-1", "tok", testRole)
 		require.ErrorIs(t, err, ErrStartMismatch)
 		assert.Equal(t, before, h.jobKeys())
@@ -274,23 +272,6 @@ func TestMaterialiseOnASealedAccountWritesNothing(t *testing.T) {
 	require.ErrorIs(t, svc.MaterialiseStart(t.Context(), b), accounttermination.ErrSealed)
 	assert.Equal(t, before, h.jobKeys())
 	assert.Empty(t, h.keys("mig.>"))
-}
-
-// Until the release proof passes, a production start writes the current
-// shapes: a bare job ID under the token and a record without a role.
-func TestAProductionStartKeepsTheCurrentShapes(t *testing.T) {
-	h := newHarness(t)
-	completeAssessment(t, h)
-	svc, _ := legacyService(t, h, "gw-1")
-
-	id, err := svc.StartMigration(t.Context(), principal, "asmt-1", "tok")
-	require.NoError(t, err)
-	assert.Equal(t, id, string(h.tokenValue("tok")))
-	e, err := h.kv.Get(t.Context(), migrationKey(testAccount, id))
-	require.NoError(t, err)
-	var fields map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(e.Value(), &fields))
-	assert.NotContains(t, fields, "role")
 }
 
 // A token read returns the job ID of either token shape.

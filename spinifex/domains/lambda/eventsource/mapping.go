@@ -70,13 +70,14 @@ type Store struct {
 	kv jetstream.KeyValue
 }
 
-// Open returns the store, creating its bucket on first use.
+// Open returns the store, creating its bucket on first use. Reads are
+// answered by the stream leader.
 func Open(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	kv, err := kvstore.GetOrCreateBucket(ctx, js, KVBucket, 1)
 	if err != nil {
 		return nil, fmt.Errorf("eventsource: open bucket: %w", err)
 	}
-	return &Store{js: js, kv: kv}, nil
+	return &Store{js: js, kv: kvstore.LeaderKV(js, kv)}, nil
 }
 
 func key(uuid string) string { return "esm." + uuid }

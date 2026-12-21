@@ -1,10 +1,13 @@
 package eventsource_test
 
 import (
+	"strings"
+	"sync"
 	"testing"
 
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/eventsource"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -99,4 +102,42 @@ func TestStore_ReadsBothFormatsAndRefusesOthers(t *testing.T) {
 	require.ErrorContains(t, err, "record format 3")
 	_, err = s.List(t.Context())
 	require.ErrorContains(t, err, "record format 3", "a list never returns a record it cannot read")
+}
+
+// Get and List read through the stream leader, never a direct get that a
+// lagging replica may answer.
+func TestStore_ReadsGoToTheStreamLeader(t *testing.T) {
+	_, nc, js := testutil.StartTestJetStream(t)
+	s, err := eventsource.Open(t.Context(), js)
+	require.NoError(t, err)
+	m := eventsource.Mapping{FormatVersion: eventsource.FormatVersion, UUID: "u1", State: eventsource.StateEnabled}
+	require.NoError(t, s.Create(t.Context(), m))
+
+	var mu sync.Mutex
+	var subjects []string
+	sub, err := nc.Subscribe("$JS.API.>", func(msg *nats.Msg) {
+		mu.Lock()
+		subjects = append(subjects, msg.Subject)
+		mu.Unlock()
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+
+	_, _, err = s.Get(t.Context(), "u1")
+	require.NoError(t, err)
+	entries, err := s.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.NoError(t, nc.Flush())
+
+	mu.Lock()
+	defer mu.Unlock()
+	leaderGets := 0
+	for _, subj := range subjects {
+		assert.False(t, strings.HasPrefix(subj, "$JS.API.DIRECT.GET."), "mapping read used a direct get: %s", subj)
+		if subj == "$JS.API.STREAM.MSG.GET.KV_"+eventsource.KVBucket {
+			leaderGets++
+		}
+	}
+	assert.Equal(t, 2, leaderGets, "Get and List each read the mapping from the leader")
 }

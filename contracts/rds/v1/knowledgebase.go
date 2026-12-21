@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -71,6 +72,7 @@ const (
 	CommandParamKBObjectKey     = "KBObjectKey"
 	CommandParamKBReplace       = "KBReplace"
 	CommandParamKBRows          = "KBRows"
+	CommandParamKBKeepKeys      = "KBKeepKeys"
 	CommandParamKBBatchLimit    = "KBBatchLimit"
 	CommandParamKBQueryVector   = "KBQueryVector"
 	CommandParamKBResults       = "KBResults"
@@ -249,6 +251,10 @@ type KnowledgeBaseRow struct {
 // KnowledgeBaseWriteRequest writes Rows for one object of one data source. With
 // Replace set, the rows already stored for that data source and object go first,
 // in the same transaction.
+//
+// A request with KeepKeys and no rows ends a write that took several requests:
+// the agent removes the object's rows whose key is not in KeepKeys, and removes
+// nothing unless every key in KeepKeys is stored for the object.
 type KnowledgeBaseWriteRequest struct {
 	KnowledgeBaseSchemaRequest
 
@@ -256,6 +262,7 @@ type KnowledgeBaseWriteRequest struct {
 	ObjectKey    string
 	Replace      bool
 	Rows         []KnowledgeBaseRow
+	KeepKeys     []string
 }
 
 // MaxKBWriteRows bounds one request's rows, so a request of tiny rows cannot
@@ -269,8 +276,14 @@ func (r KnowledgeBaseWriteRequest) Validate() error {
 	if r.DataSourceID == "" || r.ObjectKey == "" {
 		return errors.New("rds: a knowledge base write needs a data source and an object key")
 	}
-	if len(r.Rows) == 0 && !r.Replace {
+	if len(r.Rows) == 0 && !r.Replace && len(r.KeepKeys) == 0 {
 		return errors.New("rds: a knowledge base write has no rows and does not replace")
+	}
+	if len(r.KeepKeys) > 0 && (len(r.Rows) > 0 || r.Replace) {
+		return errors.New("rds: a knowledge base write with a keep list carries no rows and does not replace")
+	}
+	if slices.Contains(r.KeepKeys, "") {
+		return errors.New("rds: a knowledge base keep list has an empty key")
 	}
 	if len(r.Rows) > MaxKBWriteRows {
 		return fmt.Errorf("rds: a knowledge base write holds %d rows, limit %d", len(r.Rows), MaxKBWriteRows)
@@ -300,11 +313,20 @@ func (r KnowledgeBaseWriteRequest) Parameters() ([]Parameter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("rds: encode knowledge base rows: %w", err)
 	}
+	keep := r.KeepKeys
+	if keep == nil {
+		keep = []string{}
+	}
+	encodedKeep, err := json.Marshal(keep)
+	if err != nil {
+		return nil, fmt.Errorf("rds: encode knowledge base keep list: %w", err)
+	}
 	return append(r.KnowledgeBaseSchemaRequest.Parameters(),
 		Parameter{Name: CommandParamKBDataSourceID, Value: r.DataSourceID},
 		Parameter{Name: CommandParamKBObjectKey, Value: r.ObjectKey},
 		Parameter{Name: CommandParamKBReplace, Value: strconv.FormatBool(r.Replace)},
 		Parameter{Name: CommandParamKBRows, Value: string(encoded)},
+		Parameter{Name: CommandParamKBKeepKeys, Value: string(encodedKeep)},
 	), nil
 }
 
@@ -327,6 +349,17 @@ func KnowledgeBaseWriteRequestFrom(params map[string]string) (KnowledgeBaseWrite
 	}
 	if err := json.Unmarshal([]byte(params[CommandParamKBRows]), &req.Rows); err != nil {
 		return KnowledgeBaseWriteRequest{}, fmt.Errorf("rds: decode knowledge base rows: %w", err)
+	}
+	if len(req.Rows) == 0 {
+		req.Rows = nil
+	}
+	if raw := params[CommandParamKBKeepKeys]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &req.KeepKeys); err != nil {
+			return KnowledgeBaseWriteRequest{}, fmt.Errorf("rds: decode knowledge base keep list: %w", err)
+		}
+		if len(req.KeepKeys) == 0 {
+			req.KeepKeys = nil
+		}
 	}
 	return req, req.Validate()
 }

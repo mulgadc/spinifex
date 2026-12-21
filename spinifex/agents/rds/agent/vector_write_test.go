@@ -101,28 +101,66 @@ func TestPostgresEngine_WriteKnowledgeBaseChunks_CarriesTheReplaceFlag(t *testin
 	}
 }
 
-// The delete is the only statement that removes rows. It sits inside the replace
-// test and matches on the data source and the object together, never on one.
-func TestPostgresKBWriteScript_DeletesOnlyInsideReplaceAndOnBothKeys(t *testing.T) {
+// Two statements remove rows, each inside its own test and matching on the data
+// source and the object together, never on one: the replace delete, and the keep
+// delete that runs only once every keep key is stored for the object.
+func TestPostgresKBWriteScript_DeletesOnlyInsideReplaceAndKeepOnBothKeys(t *testing.T) {
 	t.Parallel()
 	script := postgresKBWriteChunksScript
-	assert.Equal(t, 1, strings.Count(script, "DELETE"))
+	assert.Equal(t, 2, strings.Count(script, "DELETE"))
 	assert.NotContains(t, script, "TRUNCATE")
 	assert.NotContains(t, script, "DROP")
 
-	start := strings.Index(script, `\if :rep`)
-	end := strings.Index(script, `\endif`)
-	require.True(t, start >= 0 && end > start)
-	guarded := script[start:end]
-	assert.Contains(t, guarded, "DELETE")
-	assert.Contains(t, guarded, rdsv1.KBMetadataDataSourceID)
-	assert.Contains(t, guarded, rdsv1.KBMetadataSourceKey)
-	assert.Contains(t, guarded, "AND")
+	block := func(open string) string {
+		start := strings.Index(script, open)
+		require.GreaterOrEqual(t, start, 0, open)
+		end := strings.Index(script[start:], `\endif`)
+		require.Positive(t, end, open)
+		return script[start : start+end]
+	}
+	for name, guarded := range map[string]string{"replace": block(`\if :rep`), "keep": block(`\if :complete`)} {
+		assert.Contains(t, guarded, "DELETE", name)
+		assert.Contains(t, guarded, rdsv1.KBMetadataDataSourceID, name)
+		assert.Contains(t, guarded, rdsv1.KBMetadataSourceKey, name)
+		assert.Contains(t, guarded, "AND", name)
+	}
+	assert.Contains(t, block(`\if :complete`), "NOT IN", "the keep delete removes only rows outside the keep list")
+	assert.Less(t, strings.Index(script, `\if :complete`), strings.Index(script, "NOT IN"))
 
 	assert.Contains(t, script, "BEGIN;")
 	assert.Contains(t, script, "COMMIT;")
 	assert.NotContains(t, script, "default_transaction_read_only", "a write must not run read-only")
 	assert.Less(t, strings.Index(script, "SET ROLE"), strings.Index(script, "BEGIN;"))
+}
+
+func TestPostgresEngine_WriteKnowledgeBaseChunks_AKeepRequestStagesTheKeysAndSetsTheKeepFlag(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{out: "ok: 0\n"}
+	req := kbWriteRequest(false)
+	req.Rows = nil
+	req.KeepKeys = []string{"pk-1", "pk-2"}
+
+	written, err := newScriptedTestEngine(t, runner.run).WriteKnowledgeBaseChunks(context.Background(), req)
+	require.NoError(t, err)
+	assert.Zero(t, written)
+	keep, ok := envValue(runner.calls[0].Env, "KB_KEEP")
+	require.True(t, ok)
+	assert.Equal(t, "true", keep)
+	replace, _ := envValue(runner.calls[0].Env, "KB_REPLACE")
+	assert.Equal(t, "false", replace)
+}
+
+func TestPostgresEngine_WriteKnowledgeBaseChunks_ASupersededWriteIsAnError(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{out: "write-superseded: a key of this write is no longer stored for the object\n"}
+	req := kbWriteRequest(false)
+	req.Rows = nil
+	req.KeepKeys = []string{"pk-1"}
+
+	_, err := newScriptedTestEngine(t, runner.run).WriteKnowledgeBaseChunks(context.Background(), req)
+	var reason *rdsv1.KnowledgeBaseReasonError
+	require.ErrorAs(t, err, &reason)
+	assert.Equal(t, "write-superseded", reason.Code)
 }
 
 func TestPostgresEngine_WriteKnowledgeBaseChunks_RefusesReservedRolesBeforeStagingAnything(t *testing.T) {
@@ -174,4 +212,18 @@ func TestVectorRegistry_WriteChunksRepliesWithTheRowCount(t *testing.T) {
 		Parameters: []rdsinstance.Parameter{{Name: rdsv1.CommandParamKBRows, Value: "not json"}},
 	})
 	assert.Equal(t, rdsinstance.CommandStatusFailed, reply.Status)
+}
+
+func TestKnowledgeBaseRowsDocument_AKeepRequestStagesTheKeyListAndRowsStageRows(t *testing.T) {
+	t.Parallel()
+	keep := kbWriteRequest(false)
+	keep.Rows = nil
+	keep.KeepKeys = []string{"pk-1", "pk-2"}
+	document, err := knowledgeBaseRowsDocument(keep)
+	require.NoError(t, err)
+	assert.JSONEq(t, `["pk-1","pk-2"]`, string(document))
+
+	document, err = knowledgeBaseRowsDocument(kbWriteRequest(true))
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(string(document), "[{"), "rows stay one object per row")
 }

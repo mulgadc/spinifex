@@ -178,14 +178,38 @@ func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsv1
 // the customer's own table, so the values are data from the file to the column
 // and the script is the same text for every request. The delete and the insert
 // share one transaction, as the switched role and not read-only.
+//
+// A keep request carries the keys of one write in that file instead of rows. It
+// deletes the object's other rows only when every one of those keys is stored,
+// so a write that another write of the object has overtaken deletes nothing.
 const postgresKBWriteChunksScript = postgresKBRolePrelude + `\getenv dsid KB_DATA_SOURCE_ID
 \getenv objkey KB_OBJECT_KEY
 \getenv replace KB_REPLACE
-SELECT :'replace' = 'true' AS rep \gset
+\getenv keep KB_KEEP
+SELECT :'replace' = 'true' AS rep, :'keep' = 'true' AS kp \gset
 \if :pass
 SET ROLE :"role";
 \set rows ` + "`cat \"$KB_ROWS_FILE\"`" + `
 BEGIN;
+\if :kp
+SELECT count(*) = jsonb_array_length(:'rows'::jsonb) AS complete
+  FROM :"schema".:"tbl"
+  WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'
+    AND (:"meta"::jsonb ->> '` + rdsv1.KBMetadataSourceKey + `') = :'objkey'
+    AND :"pk"::text IN (SELECT jsonb_array_elements_text(:'rows'::jsonb)) \gset
+\if :complete
+WITH gone AS (
+  DELETE FROM :"schema".:"tbl"
+    WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'
+      AND (:"meta"::jsonb ->> '` + rdsv1.KBMetadataSourceKey + `') = :'objkey'
+      AND :"pk"::text NOT IN (SELECT jsonb_array_elements_text(:'rows'::jsonb))
+  RETURNING 1
+)
+SELECT 'ok: 0' AS verdict \gset
+\else
+\set verdict 'write-superseded: a key of this write is no longer stored for the object'
+\endif
+\else
 \if :rep
 DELETE FROM :"schema".:"tbl"
   WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'
@@ -198,6 +222,7 @@ WITH ins AS (
   RETURNING 1
 )
 SELECT 'ok: ' || count(*) AS verdict FROM ins \gset
+\endif
 COMMIT;
 \endif
 \echo :verdict
@@ -239,6 +264,7 @@ func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsv1
 			"KB_DATA_SOURCE_ID=" + req.DataSourceID,
 			"KB_OBJECT_KEY=" + req.ObjectKey,
 			"KB_REPLACE=" + strconv.FormatBool(req.Replace),
+			"KB_KEEP=" + strconv.FormatBool(len(req.KeepKeys) > 0),
 			"KB_ROWS_FILE=" + path,
 		},
 		Stdin: postgresKBWriteChunksScript,
@@ -276,6 +302,9 @@ func knowledgeBaseVectorText(vector []float32) string {
 // form. The two keys that identify the data source and object are set last, so a
 // caller's own metadata cannot name another source.
 func knowledgeBaseRowsDocument(req rdsv1.KnowledgeBaseWriteRequest) ([]byte, error) {
+	if len(req.KeepKeys) > 0 {
+		return json.Marshal(req.KeepKeys)
+	}
 	rows := make([]map[string]any, 0, len(req.Rows))
 	for _, row := range req.Rows {
 		metadata := make(map[string]any, len(row.Metadata)+2)

@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
+	"maps"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -305,16 +309,243 @@ func TestWriteKnowledgeBaseChunks_ALargeWriteGoesInBatchesAndEveryRowIsStoredOnc
 
 	assert.Equal(t, 300, written)
 	issued := h.agent.received()
-	require.Greater(t, len(issued), 1, "a write over the command limit is sent in more than one command")
-	replaces := 0
-	for _, cmd := range issued {
-		for _, p := range cmd.Parameters {
-			if p.Name == rdsv1.CommandParamKBReplace && p.Value == "true" {
-				replaces++
-			}
+	require.Greater(t, len(issued), 2, "a write over the command limit is sent in more than one command, then a last one")
+	for i, cmd := range issued {
+		replace, keep := kbWriteParams(cmd)
+		assert.Equal(t, "false", replace, "request %d: a multi-request write removes nothing until its last request", i)
+		if i < len(issued)-1 {
+			assert.Equal(t, "[]", keep, "request %d", i)
 		}
 	}
-	assert.Equal(t, 1, replaces, "only the first batch removes the object's earlier rows")
+	_, keep := kbWriteParams(issued[len(issued)-1])
+	var keys []string
+	require.NoError(t, json.Unmarshal([]byte(keep), &keys))
+	require.Len(t, keys, 300)
+	assert.Equal(t, rows[0].PK, keys[0])
+	assert.Equal(t, rows[299].PK, keys[299])
+}
+
+func kbWriteParams(cmd Command) (replace, keep string) {
+	for _, p := range cmd.Parameters {
+		switch p.Name {
+		case rdsv1.CommandParamKBReplace:
+			replace = p.Value
+		case rdsv1.CommandParamKBKeepKeys:
+			keep = p.Value
+		}
+	}
+	return replace, keep
+}
+
+// A write that needs one command still deletes and inserts in that command.
+func TestWriteKnowledgeBaseChunks_ASmallReplacingWriteIsOneRequestThatReplaces(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, rdsv1.KnowledgeBaseContractVersion)
+	h.agent.echoRowCounts()
+
+	_, err := h.svc.WriteKnowledgeBaseChunks(t.Context(), testAccountID, testDBID, kbWriteRequestOf(kbWriteRows(3, 4, 10), 4, true))
+	require.NoError(t, err)
+
+	issued := h.agent.received()
+	require.Len(t, issued, 1)
+	replace, keep := kbWriteParams(issued[0])
+	assert.Equal(t, "true", replace)
+	assert.Equal(t, "[]", keep)
+}
+
+// kbTable models what the agent's write script does to the customer's table.
+type kbTable struct {
+	mu       sync.Mutex
+	rows     map[string]bool
+	failOn   int
+	commands int
+}
+
+func newKBTable(keys ...string) *kbTable {
+	t := &kbTable{rows: map[string]bool{}}
+	for _, k := range keys {
+		t.rows[k] = true
+	}
+	return t
+}
+
+func (t *kbTable) keys() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Sorted(maps.Keys(t.rows))
+}
+
+func (t *kbTable) apply(cmd Command) (string, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.commands++
+	if t.failOn > 0 && t.commands == t.failOn {
+		return "", "the engine did not answer"
+	}
+	var rows []struct {
+		PK string `json:"pk"`
+	}
+	var keep []string
+	var replace bool
+	for _, p := range cmd.Parameters {
+		switch p.Name {
+		case rdsv1.CommandParamKBRows:
+			_ = json.Unmarshal([]byte(p.Value), &rows)
+		case rdsv1.CommandParamKBKeepKeys:
+			_ = json.Unmarshal([]byte(p.Value), &keep)
+		case rdsv1.CommandParamKBReplace:
+			replace = p.Value == "true"
+		}
+	}
+	if len(keep) > 0 {
+		for _, k := range keep {
+			if !t.rows[k] {
+				return "", "write-superseded: a key of this write is no longer stored for the object"
+			}
+		}
+		for k := range t.rows {
+			if !slices.Contains(keep, k) {
+				delete(t.rows, k)
+			}
+		}
+		return "0", ""
+	}
+	if replace {
+		clear(t.rows)
+	}
+	for _, r := range rows {
+		t.rows[r.PK] = true
+	}
+	return strconv.Itoa(len(rows)), ""
+}
+
+func kbRowsNamed(prefix string, n int) []rdsv1.KnowledgeBaseRow {
+	rows := kbWriteRows(n, 1024, 1150)
+	for i := range rows {
+		rows[i].PK = fmt.Sprintf("%s-%05d", prefix, i)
+	}
+	return rows
+}
+
+func kbPKs(rows []rdsv1.KnowledgeBaseRow) []string {
+	keys := make([]string, len(rows))
+	for i, r := range rows {
+		keys[i] = r.PK
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// A successful several-request write leaves the new rows and nothing else.
+func TestWriteKnowledgeBaseChunks_ASuccessfulLargeWriteLeavesExactlyTheNewRows(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, rdsv1.KnowledgeBaseContractVersion)
+	table := newKBTable("old-1", "old-2")
+	h.agent.modelWrites(table.apply)
+	rows := kbRowsNamed("new", 300)
+
+	_, err := h.svc.WriteKnowledgeBaseChunks(t.Context(), testAccountID, testDBID, kbWriteRequestOf(rows, 1024, true))
+	require.NoError(t, err)
+
+	assert.Equal(t, kbPKs(rows), table.keys())
+}
+
+// A later batch that fails must not have removed the rows of the earlier sync.
+func TestWriteKnowledgeBaseChunks_ALaterBatchFailureLeavesTheEarlierRowsStored(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, rdsv1.KnowledgeBaseContractVersion)
+	table := newKBTable("old-1", "old-2")
+	table.failOn = 2
+	h.agent.modelWrites(table.apply)
+
+	_, err := h.svc.WriteKnowledgeBaseChunks(t.Context(), testAccountID, testDBID, kbWriteRequestOf(kbRowsNamed("new", 300), 1024, true))
+	require.Error(t, err)
+
+	assert.Subset(t, table.keys(), []string{"old-1", "old-2"})
+}
+
+// Two writes of one object that both stage their rows: the first to finish
+// removes the other's rows, and the second then fails instead of removing the
+// first's.
+func TestWriteKnowledgeBaseChunks_TwoStagedWritesOfOneObjectLeaveTheFirstFinishedWritesRows(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, rdsv1.KnowledgeBaseContractVersion)
+	table := newKBTable()
+	h.agent.modelWrites(table.apply)
+	rowsA, rowsB := kbRowsNamed("a", 300), kbRowsNamed("b", 300)
+
+	stage := func(rows []rdsv1.KnowledgeBaseRow) (batches []rdsv1.KnowledgeBaseWriteRequest) {
+		req := kbWriteRequestOf(rows, 1024, true)
+		batches, err := splitKnowledgeBaseWrite(req)
+		require.NoError(t, err)
+		batches[0].Replace = false
+		last, err := knowledgeBaseKeepRequest(req)
+		require.NoError(t, err)
+		return append(batches, last)
+	}
+	send := func(req rdsv1.KnowledgeBaseWriteRequest) error {
+		_, err := h.svc.writeKnowledgeBaseBatch(t.Context(), testAccountID, testDBID, req)
+		return err
+	}
+	a, b := stage(rowsA), stage(rowsB)
+	for _, req := range a[:len(a)-1] {
+		require.NoError(t, send(req))
+	}
+	for _, req := range b[:len(b)-1] {
+		require.NoError(t, send(req))
+	}
+
+	require.NoError(t, send(a[len(a)-1]))
+	require.Error(t, send(b[len(b)-1]))
+
+	assert.Equal(t, kbPKs(rowsA), table.keys())
+}
+
+// A keep list that cannot ride in one command fails before any batch goes out.
+func TestWriteKnowledgeBaseChunks_AKeepListOverTheBudgetSendsNothing(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, rdsv1.KnowledgeBaseContractVersion)
+	rows := kbWriteRows(300, 4, 600)
+	for i := range rows {
+		rows[i].PK = fmt.Sprintf("%05d-%s", i, strings.Repeat("k", 2000))
+	}
+
+	_, err := h.svc.WriteKnowledgeBaseChunks(t.Context(), testAccountID, testDBID, kbWriteRequestOf(rows, 4, true))
+
+	require.ErrorIs(t, err, rdsv1.ErrVectorRequestTooLarge)
+	assert.Empty(t, h.agent.received())
+}
+
+func TestKnowledgeBaseWriteRequest_AKeepListCarriesNoRowsAndNoReplace(t *testing.T) {
+	t.Parallel()
+	keep := kbWriteRequestOf(nil, 4, false)
+	keep.KeepKeys = []string{"row-00001"}
+	require.NoError(t, keep.Validate())
+
+	params, err := keep.Parameters()
+	require.NoError(t, err)
+	values := map[string]string{}
+	for _, p := range params {
+		values[p.Name] = p.Value
+	}
+	got, err := rdsv1.KnowledgeBaseWriteRequestFrom(values)
+	require.NoError(t, err)
+	assert.Equal(t, keep, got)
+
+	withRows := kbWriteRequestOf(kbWriteRows(1, 4, 10), 4, false)
+	withRows.KeepKeys = []string{"row-00001"}
+	require.Error(t, withRows.Validate())
+	replacing := keep
+	replacing.Replace = true
+	require.Error(t, replacing.Validate())
+	empty := keep
+	empty.KeepKeys = []string{""}
+	require.Error(t, empty.Validate())
 }
 
 func TestWriteKnowledgeBaseChunks_TheFirstFailedBatchEndsTheWrite(t *testing.T) {

@@ -34,14 +34,24 @@ func mapKnowledgeBaseReason(err error) error {
 }
 
 // WriteKnowledgeBaseChunks has the agent store all rows of one document and
-// returns how many it stored. The rows go in batches that each fit one command,
-// and the first batch removes the object's earlier rows when Replace is set. The
-// first failed batch ends the write with its error, so the caller retries the
-// whole object. Refusals map to the ErrKB sentinels as for the schema check.
+// returns how many it stored. A write that fits one command removes the object's
+// earlier rows in the same transaction as the insert. A larger write sends its
+// batches without Replace, then one last request naming every key it stored, and
+// the agent removes the object's other rows only then. A failed batch ends the
+// write and leaves the earlier rows in place; the caller retries the whole
+// object. Refusals map to the ErrKB sentinels as for the schema check.
 func (s *Service) WriteKnowledgeBaseChunks(ctx context.Context, accountID, dbInstanceIdentifier string, req rdsv1.KnowledgeBaseWriteRequest) (int, error) {
 	batches, err := splitKnowledgeBaseWrite(req)
 	if err != nil {
 		return 0, err
+	}
+	if len(batches) > 1 && req.Replace {
+		batches[0].Replace = false
+		last, err := knowledgeBaseKeepRequest(req)
+		if err != nil {
+			return 0, err
+		}
+		batches = append(batches, last)
 	}
 	total := 0
 	for _, batch := range batches {
@@ -52,6 +62,31 @@ func (s *Service) WriteKnowledgeBaseChunks(ctx context.Context, accountID, dbIns
 		}
 	}
 	return total, nil
+}
+
+// The last request of a replacing write that took several: no rows, and the key
+// of every row the write stored. It must fit one command, and the caller checks
+// that before the first batch is sent.
+func knowledgeBaseKeepRequest(req rdsv1.KnowledgeBaseWriteRequest) (rdsv1.KnowledgeBaseWriteRequest, error) {
+	last := req
+	last.Replace = false
+	last.Rows = nil
+	last.KeepKeys = make([]string, len(req.Rows))
+	for i, row := range req.Rows {
+		last.KeepKeys[i] = row.PK
+	}
+	params, err := last.Parameters()
+	if err != nil {
+		return rdsv1.KnowledgeBaseWriteRequest{}, err
+	}
+	size, err := encodedCommandSize(params)
+	if err != nil {
+		return rdsv1.KnowledgeBaseWriteRequest{}, err
+	}
+	if size > MaxVectorRequestBytes-64 {
+		return rdsv1.KnowledgeBaseWriteRequest{}, fmt.Errorf("%w: the keep list of %d keys needs %d bytes", rdsv1.ErrVectorRequestTooLarge, len(last.KeepKeys), size)
+	}
+	return last, last.Validate()
 }
 
 // writeKnowledgeBaseBatch sends one request that fits one command.

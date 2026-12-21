@@ -236,6 +236,15 @@ type stubAgent struct {
 	failMessage string
 	// When set, a vector write is answered with the number of rows it carried.
 	echoRows bool
+	// When set, a vector write is answered by this model of the agent's table:
+	// it returns the reply message, or a refusal message.
+	write func(Command) (message, refusal string)
+}
+
+func (a *stubAgent) modelWrites(model func(Command) (string, string)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.write = model
 }
 
 func (a *stubAgent) echoRowCounts() {
@@ -298,6 +307,13 @@ func newStubAgent(t *testing.T, nc *nats.Conn, accountID, dbID string, fail bool
 				}
 			}
 			reply.Message = strconv.Itoa(len(rows))
+		}
+		if agent.write != nil && cmd.Type == rdsv1.CommandKBWriteChunks {
+			message, refusal := agent.write(cmd)
+			reply.Message = message
+			if refusal != "" {
+				reply = CommandReply{CommandID: cmd.CommandID, Status: CommandStatusFailed, Message: refusal}
+			}
 		}
 		if agent.fail {
 			reply = CommandReply{CommandID: cmd.CommandID, Status: CommandStatusFailed, Message: "the engine did not stop"}

@@ -116,8 +116,8 @@ func TestPostgresEngine_CheckKnowledgeBaseSchema_RequestValuesNeverReachTheScrip
 func TestPostgresKBScripts_QuoteEveryVariableTheyRead(t *testing.T) {
 	t.Parallel()
 	// Set by the script itself, not read from a request: the verdict and the two
-	// flags are tested with \if, and rows is the staged file.
-	bare := map[string]bool{"pass": true, "rep": true}
+	// flags are tested with \if (the keep flag and whether the keep keys are all stored), and rows is the staged file.
+	bare := map[string]bool{"pass": true, "rep": true, "kp": true, "complete": true}
 	generated := map[string]bool{"verdict": true, "rows": true, "removed": true, "qvec": true, "filtered": true}
 	for name, script := range kbScripts() {
 		defined := map[string]bool{}

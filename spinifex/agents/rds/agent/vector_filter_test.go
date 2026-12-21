@@ -24,7 +24,7 @@ func TestCompileKBFilter_OnePredicatePerOperator(t *testing.T) {
 		{"equals string", leaf("equals", "lang", "en"), `$."lang" == "en"`},
 		{"equals number", leaf("equals", "page", 3.0), `$."page" == 3`},
 		{"equals bool", leaf("equals", "draft", true), `$."draft" == true`},
-		{"notEquals", leaf("notEquals", "lang", "en"), `$."lang" != "en"`},
+		{"notEquals", leaf("notEquals", "lang", "en"), `(!exists($."lang") || $."lang" != "en")`},
 		{"greaterThan", leaf("greaterThan", "page", 2.5), `$."page" > 2.5`},
 		{"greaterThanOrEquals", leaf("greaterThanOrEquals", "page", -1.0), `$."page" >= -1`},
 		{"lessThan", leaf("lessThan", "page", 10.0), `$."page" < 10`},

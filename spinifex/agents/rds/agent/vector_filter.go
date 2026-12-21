@@ -47,11 +47,11 @@ func compileKBFilterNode(f *rdsv1.KnowledgeBaseFilter) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		op := " == "
 		if f.Op == rdsv1.KBFilterNotEquals {
-			op = " != "
+			// A document without the key matches, as in a Bedrock retrieval filter.
+			return "(!exists(" + key + ") || " + key + " != " + value + ")", nil
 		}
-		return key + op + value, nil
+		return key + " == " + value, nil
 	case rdsv1.KBFilterGreaterThan, rdsv1.KBFilterGreaterThanOrEqual,
 		rdsv1.KBFilterLessThan, rdsv1.KBFilterLessThanOrEqual:
 		number, _ := rdsv1.KnowledgeBaseFilterNumber(f.Value)

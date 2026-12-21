@@ -400,14 +400,20 @@ func (e *postgresEngine) RemoveKnowledgeBaseSource(ctx context.Context, req rdsi
 // staged in a file for the same reason as the written rows. The result is one
 // JSON array built by the engine, so no value is spliced into text here.
 const postgresKBQueryScript = postgresKBRolePrelude + `\getenv lim KB_RESULTS
+\getenv jp KB_FILTER
+SELECT :'jp' <> '' AS filtered \gset
 \if :pass
 SET ROLE :"role";
 \set qvec ` + "`cat \"$KB_QUERY_FILE\"`" + `
 BEGIN READ ONLY;
+\if :filtered
+SET LOCAL hnsw.iterative_scan = 'relaxed_order';
+\endif
 WITH hits AS (
   SELECT :"txt" AS chunk, CAST(:"meta" AS jsonb) AS metadata,
          1 - (:"vec" <=> CAST(:'qvec' AS vector)) AS score
   FROM :"schema".:"tbl"
+  WHERE CASE WHEN :'jp' = '' THEN true ELSE CAST(:"meta" AS jsonb) @@ CAST(:'jp' AS jsonpath) END
   ORDER BY :"vec" <=> CAST(:'qvec' AS vector)
   LIMIT CAST(:'lim' AS integer)
 )
@@ -426,6 +432,10 @@ func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsinstance
 		return "", err
 	}
 	if err := e.refuseReservedRole(req.RoleName); err != nil {
+		return "", err
+	}
+	predicate, err := compileKBFilter(req.Filter)
+	if err != nil {
 		return "", err
 	}
 	path, err := e.stageFile([]byte(knowledgeBaseVectorText(req.Vector)))
@@ -448,6 +458,7 @@ func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsinstance
 			"KB_TEXT_FIELD=" + req.TextField,
 			"KB_METADATA_FIELD=" + req.MetadataField,
 			"KB_RESULTS=" + strconv.Itoa(req.NumberOfResults),
+			"KB_FILTER=" + predicate,
 			"KB_QUERY_FILE=" + path,
 		},
 		Stdin: postgresKBQueryScript,

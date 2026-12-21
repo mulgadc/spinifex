@@ -52,6 +52,7 @@ const (
 	CommandParamKBBatchLimit    = "KBBatchLimit"
 	CommandParamKBQueryVector   = "KBQueryVector"
 	CommandParamKBResults       = "KBResults"
+	CommandParamKBFilter        = "KBFilter"
 )
 
 // The stable reasons an agent gives for refusing a knowledge base operation. The
@@ -534,6 +535,7 @@ type KnowledgeBaseQueryRequest struct {
 	KnowledgeBaseSchemaRequest
 	Vector          []float32
 	NumberOfResults int
+	Filter          *KnowledgeBaseFilter
 }
 
 func (r KnowledgeBaseQueryRequest) Validate() error {
@@ -542,6 +544,9 @@ func (r KnowledgeBaseQueryRequest) Validate() error {
 	}
 	if r.NumberOfResults < 1 || r.NumberOfResults > MaxKBQueryResults {
 		return fmt.Errorf("rds: knowledge base query asks for %d results, allowed 1..%d", r.NumberOfResults, MaxKBQueryResults)
+	}
+	if err := r.Filter.Validate(); err != nil {
+		return err
 	}
 	if len(r.Vector) != r.Dimension {
 		return fmt.Errorf("rds: knowledge base query vector has %d dimensions, want %d", len(r.Vector), r.Dimension)
@@ -559,10 +564,18 @@ func (r KnowledgeBaseQueryRequest) Parameters() ([]Parameter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("rds: encode knowledge base query vector: %w", err)
 	}
-	return append(r.KnowledgeBaseSchemaRequest.Parameters(),
+	params := append(r.KnowledgeBaseSchemaRequest.Parameters(),
 		Parameter{Name: CommandParamKBQueryVector, Value: string(encoded)},
 		Parameter{Name: CommandParamKBResults, Value: strconv.Itoa(r.NumberOfResults)},
-	), nil
+	)
+	if r.Filter != nil {
+		filter, err := json.Marshal(r.Filter)
+		if err != nil {
+			return nil, fmt.Errorf("rds: encode knowledge base filter: %w", err)
+		}
+		params = append(params, Parameter{Name: CommandParamKBFilter, Value: string(filter)})
+	}
+	return params, nil
 }
 
 // KnowledgeBaseQueryRequestFrom reads the command form back on the agent and
@@ -579,6 +592,11 @@ func KnowledgeBaseQueryRequestFrom(params map[string]string) (KnowledgeBaseQuery
 	req := KnowledgeBaseQueryRequest{KnowledgeBaseSchemaRequest: schema, NumberOfResults: count}
 	if err := json.Unmarshal([]byte(params[CommandParamKBQueryVector]), &req.Vector); err != nil {
 		return KnowledgeBaseQueryRequest{}, fmt.Errorf("rds: decode knowledge base query vector: %w", err)
+	}
+	if raw := params[CommandParamKBFilter]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &req.Filter); err != nil {
+			return KnowledgeBaseQueryRequest{}, fmt.Errorf("rds: decode knowledge base filter: %w", err)
+		}
 	}
 	return req, req.Validate()
 }

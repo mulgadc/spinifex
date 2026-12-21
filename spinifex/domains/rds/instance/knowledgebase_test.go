@@ -465,3 +465,33 @@ func TestQueryKnowledgeBase_NeedsTheContract(t *testing.T) {
 	_, err := h.svc.QueryKnowledgeBase(t.Context(), testAccountID, testDBID, kbQueryRequestOf(5))
 	require.ErrorIs(t, err, ErrKnowledgeBaseContractUnsupported)
 }
+
+func TestKnowledgeBaseQueryRequest_FilterRoundTripsAndNoFilterSendsNoParameter(t *testing.T) {
+	t.Parallel()
+	toValues := func(req KnowledgeBaseQueryRequest) map[string]string {
+		params, err := req.Parameters()
+		require.NoError(t, err)
+		values := map[string]string{}
+		for _, p := range params {
+			values[p.Name] = p.Value
+		}
+		return values
+	}
+	assert.NotContains(t, toValues(kbQueryRequestOf(5)), CommandParamKBFilter)
+
+	req := kbQueryRequestOf(5)
+	req.Filter = &KnowledgeBaseFilter{Op: KBFilterAndAll, Children: []*KnowledgeBaseFilter{
+		{Op: KBFilterEquals, Key: "lang", Value: "en"},
+		{Op: KBFilterIn, Key: "k", Value: []any{"a", float64(2)}},
+	}}
+	got, err := KnowledgeBaseQueryRequestFrom(toValues(req))
+	require.NoError(t, err)
+	assert.Equal(t, req, got)
+}
+
+func TestKnowledgeBaseQueryRequest_RefusesAnInvalidFilter(t *testing.T) {
+	t.Parallel()
+	req := kbQueryRequestOf(5)
+	req.Filter = &KnowledgeBaseFilter{Op: "matches", Key: "k", Value: "v"}
+	assert.Error(t, req.Validate())
+}

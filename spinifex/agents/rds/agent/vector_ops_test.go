@@ -117,7 +117,7 @@ func TestPostgresKBScripts_QuoteEveryVariableTheyRead(t *testing.T) {
 	// Set by the script itself, not read from a request: the verdict and the two
 	// flags are tested with \if, and rows is the staged file.
 	bare := map[string]bool{"pass": true, "rep": true}
-	generated := map[string]bool{"verdict": true, "rows": true, "removed": true, "qvec": true}
+	generated := map[string]bool{"verdict": true, "rows": true, "removed": true, "qvec": true, "filtered": true}
 	for name, script := range kbScripts() {
 		defined := map[string]bool{}
 		for _, m := range regexp.MustCompile(`\\getenv (\w+) KB_`).FindAllStringSubmatch(script, -1) {

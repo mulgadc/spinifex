@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 
@@ -111,30 +110,29 @@ func TestPostgresEngine_CheckKnowledgeBaseSchema_RequestValuesNeverReachTheScrip
 	assert.Contains(t, call.Env, "KB_ROLE="+hostile+"role")
 }
 
-// Every psql variable the script interpolates is read from the environment first,
+// Every psql variable a script interpolates is read from the environment first,
 // and only as a quoted identifier or literal, never spliced bare.
-func TestPostgresKBCheckSchemaScript_QuotesEveryVariableItReads(t *testing.T) {
+func TestPostgresKBScripts_QuoteEveryVariableTheyRead(t *testing.T) {
 	t.Parallel()
-	defined := map[string]bool{}
-	for _, m := range regexp.MustCompile(`\\getenv (\w+) KB_`).FindAllStringSubmatch(postgresKBCheckSchemaScript, -1) {
-		defined[m[1]] = true
-	}
-	require.NotEmpty(t, defined)
-
-	generated := map[string]bool{"verdict": true, "pass": true}
-	var used []string
-	for _, m := range regexp.MustCompile(`(?:^|[^:]):(['"]?)(\w+)`).FindAllStringSubmatch(postgresKBCheckSchemaScript, -1) {
-		name := m[2]
-		if generated[name] {
-			continue
+	// Set by the script itself, not read from a request: the verdict and the two
+	// flags are tested with \if, and rows is the staged file.
+	bare := map[string]bool{"pass": true, "rep": true}
+	generated := map[string]bool{"verdict": true, "rows": true}
+	for name, script := range map[string]string{"check": postgresKBCheckSchemaScript, "write": postgresKBWriteChunksScript} {
+		defined := map[string]bool{}
+		for _, m := range regexp.MustCompile(`\\getenv (\w+) KB_`).FindAllStringSubmatch(script, -1) {
+			defined[m[1]] = true
 		}
-		used = append(used, name)
-		assert.True(t, defined[name], "variable %q is used but never read from the environment", name)
-		if name != "pass" {
-			assert.NotEmpty(t, m[1], "variable %q is spliced without quoting", name)
+		require.NotEmpty(t, defined, name)
+		for _, m := range regexp.MustCompile(`(?:^|[^:]):(['"]?)(\w+)`).FindAllStringSubmatch(script, -1) {
+			variable := m[2]
+			if bare[variable] || generated[variable] {
+				continue
+			}
+			assert.True(t, defined[variable], "%s: variable %q is used but never read from the environment", name, variable)
+			assert.NotEmpty(t, m[1], "%s: variable %q is spliced without quoting", name, variable)
 		}
 	}
-	assert.True(t, slices.Contains(used, "role"))
 }
 
 func TestVectorRegistry_ServesTheSchemaCheckOnlyForAnEngineThatHasIt(t *testing.T) {

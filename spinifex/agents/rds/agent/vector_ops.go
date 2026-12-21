@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"encoding/json"
+	"os"
 	"fmt"
 	"strconv"
 	"context"
@@ -14,6 +16,7 @@ import (
 // answered as unsupported.
 type vectorOps interface {
 	CheckKnowledgeBaseSchema(ctx context.Context, req rdsinstance.KnowledgeBaseSchemaRequest) error
+	WriteKnowledgeBaseChunks(ctx context.Context, req rdsinstance.KnowledgeBaseWriteRequest) (int, error)
 }
 
 func newVectorRegistry(e any) commandRegistry {
@@ -25,6 +28,17 @@ func newVectorRegistry(e any) commandRegistry {
 				return "", err
 			}
 			return "", ops.CheckKnowledgeBaseSchema(ctx, req)
+		}
+		registry[rdsinstance.CommandKBWriteChunks] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
+			req, err := rdsinstance.KnowledgeBaseWriteRequestFrom(commandParams(cmd))
+			if err != nil {
+				return "", err
+			}
+			written, err := ops.WriteKnowledgeBaseChunks(ctx, req)
+			if err != nil {
+				return "", err
+			}
+			return strconv.Itoa(written), nil
 		}
 	}
 	return registry
@@ -47,14 +61,13 @@ func (e *postgresEngine) refuseReservedRole(role string) error {
 // identifier (:"x") or a literal (:'x'), so the script is the same text for any
 // request and none of the request is SQL. The role switch happens only when the
 // role passes the catalog checks, as the connection's superuser.
-const postgresKBCheckSchemaScript = `\getenv role KB_ROLE
+const postgresKBRolePrelude = `\getenv role KB_ROLE
 \getenv schema KB_SCHEMA
 \getenv tbl KB_TABLE
 \getenv pk KB_PRIMARY_KEY
 \getenv vec KB_VECTOR_FIELD
 \getenv txt KB_TEXT_FIELD
 \getenv meta KB_METADATA_FIELD
-\getenv dim KB_DIMENSION
 SELECT CASE
   WHEN r.oid IS NULL THEN 'role-missing'
   WHEN r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls OR r.rolreplication THEN 'role-refused: the role has a privileged attribute'
@@ -62,6 +75,9 @@ SELECT CASE
   ELSE 'ok' END AS verdict
 FROM (SELECT 1) AS one LEFT JOIN pg_roles AS r ON r.rolname = :'role' \gset
 SELECT :'verdict' = 'ok' AS pass \gset
+`
+
+const postgresKBCheckSchemaScript = postgresKBRolePrelude + `\getenv dim KB_DIMENSION
 \if :pass
 SET default_transaction_read_only = on;
 SET ROLE :"role";
@@ -130,4 +146,155 @@ func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsin
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
 	return &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
+}
+
+// The rows arrive as one JSON document in a file only the engine's OS user can
+// read, because a request is too large for an environment variable. psql reads
+// the file into a variable, and jsonb_populate_recordset turns it into rows of
+// the customer's own table, so the values are data from the file to the column
+// and the script is the same text for every request. The delete and the insert
+// share one transaction, as the switched role and not read-only.
+const postgresKBWriteChunksScript = postgresKBRolePrelude + `\getenv dsid KB_DATA_SOURCE_ID
+\getenv objkey KB_OBJECT_KEY
+\getenv replace KB_REPLACE
+SELECT :'replace' = 'true' AS rep \gset
+\if :pass
+SET ROLE :"role";
+\set rows ` + "`cat \"$KB_ROWS_FILE\"`" + `
+BEGIN;
+\if :rep
+DELETE FROM :"schema".:"tbl"
+  WHERE (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataDataSourceID + `') = :'dsid'
+    AND (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataSourceKey + `') = :'objkey';
+\endif
+WITH ins AS (
+  INSERT INTO :"schema".:"tbl" (:"pk", :"vec", :"txt", :"meta")
+  SELECT r.:"pk", r.:"vec", r.:"txt", r.:"meta"
+  FROM jsonb_populate_recordset(CAST(NULL AS :"schema".:"tbl"), :'rows'::jsonb) AS r
+  RETURNING 1
+)
+SELECT 'ok: ' || count(*) AS verdict FROM ins \gset
+COMMIT;
+\endif
+\echo :verdict
+`
+
+// Stores req's rows in the customer's table as the execution role's database
+// role and returns how many were stored. With Replace, the rows of the same data
+// source and object are removed first, in the same transaction.
+func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsinstance.KnowledgeBaseWriteRequest) (int, error) {
+	if err := req.Validate(); err != nil {
+		return 0, err
+	}
+	if err := e.refuseReservedRole(req.RoleName); err != nil {
+		return 0, err
+	}
+	document, err := knowledgeBaseRowsDocument(req)
+	if err != nil {
+		return 0, err
+	}
+	path, err := e.writeRowsFile(document)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	out, err := e.run(ctx, command{
+		Name: e.psql,
+		Args: append(e.psqlBaseArgs(), "-f", "-"),
+		Env: []string{
+			"PATH=" + defaultGuestPath,
+			"PGDATABASE=" + req.Database,
+			"KB_ROLE=" + req.RoleName,
+			"KB_SCHEMA=" + req.Schema,
+			"KB_TABLE=" + req.Table,
+			"KB_PRIMARY_KEY=" + req.PrimaryKeyField,
+			"KB_VECTOR_FIELD=" + req.VectorField,
+			"KB_TEXT_FIELD=" + req.TextField,
+			"KB_METADATA_FIELD=" + req.MetadataField,
+			"KB_DATA_SOURCE_ID=" + req.DataSourceID,
+			"KB_OBJECT_KEY=" + req.ObjectKey,
+			"KB_REPLACE=" + strconv.FormatBool(req.Replace),
+			"KB_ROWS_FILE=" + path,
+		},
+		Stdin: postgresKBWriteChunksScript,
+		User:  e.osUser,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
+			return 0, &rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonDatabaseMissing}
+		}
+		return 0, fmt.Errorf("write the knowledge base chunks: %w", err)
+	}
+	verdict := strings.TrimSpace(out)
+	if count, ok := strings.CutPrefix(verdict, "ok: "); ok {
+		written, err := strconv.Atoi(count)
+		if err != nil {
+			return 0, fmt.Errorf("write the knowledge base chunks: unreadable row count %q", count)
+		}
+		return written, nil
+	}
+	code, detail, _ := strings.Cut(verdict, ": ")
+	return 0, &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
+}
+
+// One JSON object per row, keyed by the customer's column names, so the engine
+// maps each value onto its column by name. The vector goes as pgvector's text
+// form. The two keys that identify the data source and object are set last, so a
+// caller's own metadata cannot name another source.
+func knowledgeBaseRowsDocument(req rdsinstance.KnowledgeBaseWriteRequest) ([]byte, error) {
+	rows := make([]map[string]any, 0, len(req.Rows))
+	for _, row := range req.Rows {
+		metadata := make(map[string]any, len(row.Metadata)+2)
+		for k, v := range row.Metadata {
+			metadata[k] = v
+		}
+		metadata[rdsinstance.KBMetadataDataSourceID] = req.DataSourceID
+		metadata[rdsinstance.KBMetadataSourceKey] = req.ObjectKey
+
+		components := make([]string, len(row.Vector))
+		for i, v := range row.Vector {
+			components[i] = strconv.FormatFloat(float64(v), 'g', -1, 32)
+		}
+		rows = append(rows, map[string]any{
+			req.PrimaryKeyField: row.PK,
+			req.TextField:       row.Text,
+			req.VectorField:     "[" + strings.Join(components, ",") + "]",
+			req.MetadataField:   metadata,
+		})
+	}
+	return json.Marshal(rows)
+}
+
+// Owner-only and owned by the engine's OS user, which is who psql runs as. The
+// caller removes it as soon as psql has returned.
+func (e *postgresEngine) writeRowsFile(document []byte) (string, error) {
+	file, err := os.CreateTemp("", "rds-kb-rows-*.json")
+	if err != nil {
+		return "", fmt.Errorf("stage the knowledge base rows: %w", err)
+	}
+	path := file.Name()
+	cleanup := func(cause error) (string, error) {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("stage the knowledge base rows: %w", cause)
+	}
+	if err := file.Chmod(0o600); err != nil {
+		return cleanup(err)
+	}
+	credential, err := lookupCredential(e.osUser)
+	if err != nil {
+		return cleanup(err)
+	}
+	if err := file.Chown(int(credential.Uid), int(credential.Gid)); err != nil {
+		return cleanup(err)
+	}
+	if _, err := file.Write(document); err != nil {
+		return cleanup(err)
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("stage the knowledge base rows: %w", err)
+	}
+	return path, nil
 }

@@ -1,8 +1,12 @@
 package instance
 
 import (
+	"encoding/json"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -110,5 +114,192 @@ func TestCheckKnowledgeBaseSchema_RefusedWithoutTheContract(t *testing.T) {
 
 	err := h.svc.CheckKnowledgeBaseSchema(t.Context(), testAccountID, testDBID, kbSchemaRequest())
 	require.ErrorIs(t, err, ErrKnowledgeBaseContractUnsupported)
+	assert.Empty(t, h.agent.received())
+}
+
+func kbWriteRows(n, dims, textBytes int) []KnowledgeBaseRow {
+	rows := make([]KnowledgeBaseRow, n)
+	for i := range rows {
+		vector := make([]float32, dims)
+		for d := range vector {
+			vector[d] = float32(i+d) / 7
+		}
+		rows[i] = KnowledgeBaseRow{
+			PK: fmt.Sprintf("row-%05d", i), Text: strings.Repeat("t\"", textBytes/2), Vector: vector,
+			Metadata: map[string]any{"page": float64(i)},
+		}
+	}
+	return rows
+}
+
+func kbWriteRequestOf(rows []KnowledgeBaseRow, dims int, replace bool) KnowledgeBaseWriteRequest {
+	req := kbSchemaRequest()
+	req.Dimension = dims
+	req.Schema = "public"
+	return KnowledgeBaseWriteRequest{
+		KnowledgeBaseSchemaRequest: req, DataSourceID: "ds-1", ObjectKey: "docs/a.txt", Replace: replace, Rows: rows,
+	}
+}
+
+// What the bus would carry for one request, measured the way the issuer encodes it.
+func encodedWriteSize(t *testing.T, req KnowledgeBaseWriteRequest) int {
+	t.Helper()
+	params, err := req.Parameters()
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	data, err := json.Marshal(Command{
+		CommandID: "00000000-0000-0000-0000-000000000000", Type: CommandKBWriteChunks, Parameters: params,
+		IssuedAt: &now, RemainingBudgetMs: 60000, Lane: CommandLaneVector,
+	})
+	require.NoError(t, err)
+	return len(data)
+}
+
+func TestSplitKnowledgeBaseWrite_KeepsEveryRequestUnderTheLimitAndEveryRowOnce(t *testing.T) {
+	t.Parallel()
+	rows := kbWriteRows(300, 1024, 1150)
+	parts, err := SplitKnowledgeBaseWrite(kbWriteRequestOf(rows, 1024, true))
+	require.NoError(t, err)
+
+	require.Greater(t, len(parts), 1, "300 rows of this size cannot fit one request")
+	var joined []KnowledgeBaseRow
+	for i, part := range parts {
+		assert.LessOrEqual(t, encodedWriteSize(t, part), MaxVectorRequestBytes, "request %d", i)
+		assert.NotEmpty(t, part.Rows)
+		joined = append(joined, part.Rows...)
+	}
+	assert.Equal(t, rows, joined, "rows must stay in order, none dropped or repeated")
+}
+
+// A later request adds to what the first wrote, so only the first may remove the
+// object's rows.
+func TestSplitKnowledgeBaseWrite_OnlyTheFirstRequestReplaces(t *testing.T) {
+	t.Parallel()
+	parts, err := SplitKnowledgeBaseWrite(kbWriteRequestOf(kbWriteRows(300, 1024, 1150), 1024, true))
+	require.NoError(t, err)
+	require.Greater(t, len(parts), 1)
+	assert.True(t, parts[0].Replace)
+	for _, part := range parts[1:] {
+		assert.False(t, part.Replace)
+	}
+
+	parts, err = SplitKnowledgeBaseWrite(kbWriteRequestOf(kbWriteRows(300, 1024, 1150), 1024, false))
+	require.NoError(t, err)
+	for _, part := range parts {
+		assert.False(t, part.Replace, "a request that did not ask to replace must never delete")
+	}
+}
+
+func TestSplitKnowledgeBaseWrite_SmallWriteIsOneRequest(t *testing.T) {
+	t.Parallel()
+	parts, err := SplitKnowledgeBaseWrite(kbWriteRequestOf(kbWriteRows(3, 4, 10), 4, true))
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	assert.True(t, parts[0].Replace)
+	assert.Len(t, parts[0].Rows, 3)
+}
+
+// An object that now has no chunks still has its old rows removed.
+func TestSplitKnowledgeBaseWrite_AReplaceWithNoRowsIsOneRequest(t *testing.T) {
+	t.Parallel()
+	parts, err := SplitKnowledgeBaseWrite(kbWriteRequestOf(nil, 4, true))
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	assert.True(t, parts[0].Replace)
+	assert.Empty(t, parts[0].Rows)
+}
+
+func TestSplitKnowledgeBaseWrite_ARowOverTheLimitFails(t *testing.T) {
+	t.Parallel()
+	rows := kbWriteRows(2, 4, 10)
+	rows[1].Text = strings.Repeat("x", MaxVectorRequestBytes)
+
+	_, err := SplitKnowledgeBaseWrite(kbWriteRequestOf(rows, 4, true))
+	require.ErrorIs(t, err, ErrVectorRequestTooLarge)
+	assert.Contains(t, err.Error(), rows[1].PK)
+}
+
+func TestKnowledgeBaseWriteRequest_RefusesWhatTheAgentCouldNotWriteFaithfully(t *testing.T) {
+	t.Parallel()
+	for name, mutate := range map[string]func(*KnowledgeBaseWriteRequest){
+		"no data source":         func(r *KnowledgeBaseWriteRequest) { r.DataSourceID = "" },
+		"no object key":          func(r *KnowledgeBaseWriteRequest) { r.ObjectKey = "" },
+		"no rows, no replace":    func(r *KnowledgeBaseWriteRequest) { r.Rows, r.Replace = nil, false },
+		"wrong dimension":        func(r *KnowledgeBaseWriteRequest) { r.Rows[0].Vector = r.Rows[0].Vector[:2] },
+		"not a number":           func(r *KnowledgeBaseWriteRequest) { r.Rows[0].Vector[0] = float32(math.NaN()) },
+		"no row key":             func(r *KnowledgeBaseWriteRequest) { r.Rows[0].PK = "" },
+		"two fields one column":  func(r *KnowledgeBaseWriteRequest) { r.TextField = r.MetadataField },
+		"too many rows in a one": func(r *KnowledgeBaseWriteRequest) { r.Rows = kbWriteRows(MaxKBWriteRows+1, 4, 2) },
+	} {
+		req := kbWriteRequestOf(kbWriteRows(2, 4, 10), 4, true)
+		mutate(&req)
+		assert.Error(t, req.Validate(), name)
+	}
+}
+
+func TestKnowledgeBaseWriteRequest_RoundTripsThroughTheCommandParameters(t *testing.T) {
+	t.Parallel()
+	req := kbWriteRequestOf(kbWriteRows(3, 4, 10), 4, true)
+	params, err := req.Parameters()
+	require.NoError(t, err)
+	values := map[string]string{}
+	for _, p := range params {
+		values[p.Name] = p.Value
+	}
+
+	got, err := KnowledgeBaseWriteRequestFrom(values)
+	require.NoError(t, err)
+	assert.Equal(t, req, got)
+}
+
+func TestWriteKnowledgeBaseChunks_SendsOneRequestOnTheVectorLaneAndReturnsTheCount(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
+	h.agent.replyWith("3")
+
+	written, err := h.svc.WriteKnowledgeBaseChunks(t.Context(), testAccountID, testDBID, kbWriteRequestOf(kbWriteRows(3, 4, 10), 4, true))
+	require.NoError(t, err)
+	assert.Equal(t, 3, written)
+
+	issued := h.agent.received()
+	require.Len(t, issued, 1)
+	assert.Equal(t, CommandKBWriteChunks, issued[0].Type)
+	assert.Equal(t, CommandLaneVector, issued[0].Lane)
+}
+
+func TestWriteKnowledgeBaseChunks_ACountThatDoesNotMatchIsAnError(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
+	h.agent.replyWith("2")
+
+	_, err := h.svc.WriteKnowledgeBaseChunks(t.Context(), testAccountID, testDBID, kbWriteRequestOf(kbWriteRows(3, 4, 10), 4, true))
+	require.Error(t, err)
+
+	h.agent.replyWith("many")
+	_, err = h.svc.WriteKnowledgeBaseChunks(t.Context(), testAccountID, testDBID, kbWriteRequestOf(kbWriteRows(3, 4, 10), 4, true))
+	require.Error(t, err)
+}
+
+func TestWriteKnowledgeBaseChunks_MapsTheAgentsReason(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
+	h.agent.refuseWith(KBReasonRoleRefused + ": the role is a member of rds_superuser")
+
+	_, err := h.svc.WriteKnowledgeBaseChunks(t.Context(), testAccountID, testDBID, kbWriteRequestOf(kbWriteRows(1, 4, 10), 4, false))
+	require.ErrorIs(t, err, ErrKBRoleRefused)
+}
+
+func TestWriteKnowledgeBaseChunks_AnOversizeRequestIsNotPublished(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
+	rows := kbWriteRows(1, 4, 10)
+	rows[0].Text = strings.Repeat("x", MaxVectorRequestBytes)
+
+	_, err := h.svc.WriteKnowledgeBaseChunks(t.Context(), testAccountID, testDBID, kbWriteRequestOf(rows, 4, false))
+	require.ErrorIs(t, err, ErrVectorRequestTooLarge)
 	assert.Empty(t, h.agent.received())
 }

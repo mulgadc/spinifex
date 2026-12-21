@@ -63,7 +63,7 @@ func compileFor(t *testing.T, lb *LoadBalancerRecord, ls []*ListenerRecord, tgs 
 	for _, tg := range tgs {
 		byArn[tg.TargetGroupArn] = tg
 	}
-	out, err := compileNLBIntent(lb, ls, byArn, intentSubnets)
+	out, err := compileNLBIntent(lb, ls, byArn, intentSubnets, nlbHealthInputs{})
 	require.NoError(t, err)
 	return out
 }
@@ -166,7 +166,7 @@ func TestCompileNLBIntent_FiltersTargetsListenersAndGroups(t *testing.T) {
 		intentListener("l2", ProtocolTLS, 8443, intentTGArn),
 	}, tg, orphan)
 
-	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}, {IP: "10.0.1.7", Port: 80}}, backendsOf(t, in, "subnet-a", "tcp", 443))
+	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}}, backendsOf(t, in, "subnet-a", "tcp", 443), "an unhealthy target is not served while a healthy one is")
 	for _, m := range in.Mappings {
 		assert.Len(t, m.Listeners, 1, "TLS listener and the unattached group add nothing")
 	}
@@ -183,7 +183,7 @@ func TestCompileNLBIntent_IsDeterministic(t *testing.T) {
 }
 
 func TestCompileNLBIntent_BadSubnetCIDRFails(t *testing.T) {
-	_, err := compileNLBIntent(intentLB(nil), nil, nil, []nlbSubnet{{ID: "subnet-a", CIDR: "nope", AZ: "az-a"}})
+	_, err := compileNLBIntent(intentLB(nil), nil, nil, []nlbSubnet{{ID: "subnet-a", CIDR: "nope", AZ: "az-a"}}, nlbHealthInputs{})
 	require.Error(t, err)
 }
 
@@ -502,6 +502,64 @@ func (f *fakeVIPs) ReserveVIPAt(_ context.Context, subnetID, cidr, token, reques
 	return requested, nil
 }
 
+func (f *fakeVIPs) ReserveHealthSource(_ context.Context, subnetID, cidr, token string) (string, error) {
+	f.calls = append(f.calls, "health "+token+"@"+subnetID+" "+cidr)
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.byToken == nil {
+		f.byToken = map[string]string{}
+	}
+	if ip, ok := f.byToken[token]; ok {
+		return ip, nil
+	}
+	f.next++
+	f.byToken[token] = cidr[:len(cidr)-len("0/24")] + strconv.Itoa(100+f.next)
+	return f.byToken[token], nil
+}
+
+func (f *fakeVIPs) LookupHealthSource(_ context.Context, subnetID, _, token string) (string, error) {
+	f.others = append(f.others, "LookupHealthSource "+token+"@"+subnetID)
+	return f.byToken[token], f.err
+}
+
+func (f *fakeVIPs) ReleaseHealthSource(_ context.Context, subnetID, ip, token string) error {
+	f.others = append(f.others, "ReleaseHealthSource "+token+"@"+subnetID+" "+ip)
+	if f.err == nil && f.byToken[token] == ip {
+		delete(f.byToken, token)
+	}
+	return f.err
+}
+
+func (f *fakeVIPs) ReserveProbeSource(_ context.Context, subnetID, cidr, token string) (string, error) {
+	f.calls = append(f.calls, "probe "+token+"@"+subnetID+" "+cidr)
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.byToken == nil {
+		f.byToken = map[string]string{}
+	}
+	if ip, ok := f.byToken[token]; ok {
+		return ip, nil
+	}
+	f.next++
+	f.byToken[token] = cidr[:len(cidr)-len("0/24")] + strconv.Itoa(200+f.next)
+	return f.byToken[token], nil
+}
+
+func (f *fakeVIPs) LookupProbeSource(_ context.Context, subnetID, _, token string) (string, error) {
+	f.others = append(f.others, "LookupProbeSource "+token+"@"+subnetID)
+	return f.byToken[token], f.err
+}
+
+func (f *fakeVIPs) ReleaseProbeSource(_ context.Context, subnetID, ip, token string) error {
+	f.others = append(f.others, "ReleaseProbeSource "+token+"@"+subnetID+" "+ip)
+	if f.err == nil && f.byToken[token] == ip {
+		delete(f.byToken, token)
+	}
+	return f.err
+}
+
 // Verifies: ADR-0020:S7
 // The intent pass gives each mapping one private address, and a second pass keeps it.
 func TestADR0020S7_IntentPassReservesOneVIPPerMapping(t *testing.T) {
@@ -515,7 +573,8 @@ func TestADR0020S7_IntentPassReservesOneVIPPerMapping(t *testing.T) {
 	require.Len(t, first.Mappings, 2)
 	assert.Equal(t, "10.0.1.4", first.Mappings[0].PrivateVIP)
 	assert.Equal(t, "10.0.2.5", first.Mappings[1].PrivateVIP)
-	assert.Equal(t, []string{"lb1/subnet-a@subnet-a 10.0.1.0/24", "lb1/subnet-b@subnet-b 10.0.2.0/24"}, vips.calls)
+	// The fixture gives no health inputs, so its targets go to the prober.
+	assert.Equal(t, []string{"lb1/subnet-a@subnet-a 10.0.1.0/24", "lb1/subnet-b@subnet-b 10.0.2.0/24", "probe lb1/subnet-a/probe@subnet-a 10.0.1.0/24"}, vips.calls)
 
 	e.rec.pass(ctx)
 	second, rev2, _ := e.stored(t)
@@ -573,7 +632,12 @@ func TestDescribeLoadBalancers_OVNReportsVIPAndDNSName(t *testing.T) {
 
 type fakeRules struct {
 	byGroup map[string][]ec2vpc.SGRule
+	egress  map[string][]ec2vpc.SGRule
 	err     error
+}
+
+func (f *fakeRules) SecurityGroupEgressRules(_ context.Context, _, groupID string) ([]ec2vpc.SGRule, error) {
+	return f.egress[groupID], f.err
 }
 
 func (f *fakeRules) SecurityGroupIngressRules(_ context.Context, _, groupID string) ([]ec2vpc.SGRule, error) {

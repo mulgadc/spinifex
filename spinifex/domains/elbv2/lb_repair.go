@@ -89,8 +89,8 @@ func NewDataPathLease(store kvsync.KVStore, holder string) *kvsync.Lease {
 }
 
 // StartDataPathReconciler contends for lease and, while holding it, runs the
-// repair pass and the OVN intent pass every 30 seconds until ctx or the service
-// is cancelled. The repair pass needs an InstanceLauncher; the intent pass does
+// repair pass every 30 seconds, and the OVN intent pass every 30 seconds and at
+// each watched change, until ctx or the service is cancelled. The repair pass needs an InstanceLauncher; the intent pass does
 // not. Both share the one election.
 func (s *ELBv2ServiceImpl) StartDataPathReconciler(ctx context.Context, lease *kvsync.Lease) {
 	if s.store == nil || lease == nil {

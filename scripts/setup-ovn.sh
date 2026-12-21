@@ -380,7 +380,7 @@ nm_release_nic() {
 # owns unmanaged, then has NetworkManager and udev reread them. The host uplink
 # (a Linux bridge such as br-wan, and its NIC) stays NetworkManager's.
 write_nm_unmanaged() {
-    local names=(br-int "$WAN_BRIDGE" 'veth-wan-*' 'spx-nat-*' 'tap*' 'ime-*' 'imi-*' 'vhp-*' br-imds 'genev_sys_*')
+    local names=(br-int "$WAN_BRIDGE" 'veth-wan-*' 'spx-nat-*' 'tap*' 'ime-*' 'imi-*' 'vhp-*' 'nlbp-*' 'nlbv-*' br-imds 'genev_sys_*')
     local list="" name
     if [ "$MGMT_BRIDGE_ENABLED" = true ]; then
         names+=("$MGMT_BRIDGE" "$MGMT_IFACE")

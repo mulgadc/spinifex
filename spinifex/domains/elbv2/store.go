@@ -72,6 +72,11 @@ type Store struct {
 	appliedKV  jetstream.KeyValue
 	appliedGet leaderGet
 
+	// healthKV holds the target status that vpcd records for each OVN network
+	// load balancer. healthGet reads one from the stream leader.
+	healthKV  jetstream.KeyValue
+	healthGet leaderGet
+
 	// now and claimTTL back ClaimLBName's pending-vs-orphan check. Both are
 	// overridden in tests (same package) so the crash-orphan reclaim path never
 	// needs a real sleep past the TTL.
@@ -126,11 +131,17 @@ func NewStore(ctx context.Context, nc *nats.Conn) (*Store, error) {
 		return nil, fmt.Errorf("failed to create KV bucket %s: %w", networkv1.NLBAppliedBucket, err)
 	}
 
+	healthKV, err := kvstore.GetOrCreateBucket(ctx, js, networkv1.NLBHealthBucket, nlbHealthHistory)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create KV bucket %s: %w", networkv1.NLBHealthBucket, err)
+	}
+
 	slog.Info("ELBv2 store initialized", "bucket", KVBucketELBv2)
 	return &Store{
 		kv: kv, js: js, pointGet: kvstore.LeaderKV(js, kv).Get,
 		intentKV: intentKV, intentGet: kvstore.LeaderKV(js, intentKV).Get,
-		appliedKV: appliedKV, appliedGet: kvstore.LeaderKV(js, appliedKV).Get, now: time.Now, claimTTL: lbNameClaimTTL,
+		appliedKV: appliedKV, appliedGet: kvstore.LeaderKV(js, appliedKV).Get,
+		healthKV: healthKV, healthGet: kvstore.LeaderKV(js, healthKV).Get, now: time.Now, claimTTL: lbNameClaimTTL,
 	}, nil
 }
 

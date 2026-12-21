@@ -6,6 +6,7 @@ import (
 
 	"github.com/mulgadc/spinifex/internal/testkit"
 	lbagent "github.com/mulgadc/spinifex/spinifex/agents/elbv2"
+	"github.com/mulgadc/spinifex/spinifex/domains/elbv2/healthrule"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -15,7 +16,7 @@ import (
 func TestEvaluateHealth_InitialToHealthy(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultHealthCheck()
-	ctr := &targetCounter{consecutiveHealthy: 1}
+	ctr := &healthrule.Counter{Healthy: 1}
 
 	state, desc := evaluateHealth(TargetHealthInitial, ctr, cfg)
 	assert.Equal(t, TargetHealthHealthy, state)
@@ -25,7 +26,7 @@ func TestEvaluateHealth_InitialToHealthy(t *testing.T) {
 func TestEvaluateHealth_InitialToUnhealthy(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultHealthCheck()
-	ctr := &targetCounter{consecutiveUnhealthy: cfg.UnhealthyThreshold}
+	ctr := &healthrule.Counter{Unhealthy: cfg.UnhealthyThreshold}
 
 	state, _ := evaluateHealth(TargetHealthInitial, ctr, cfg)
 	assert.Equal(t, TargetHealthUnhealthy, state)
@@ -34,7 +35,7 @@ func TestEvaluateHealth_InitialToUnhealthy(t *testing.T) {
 func TestEvaluateHealth_InitialStaysInitial(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultHealthCheck()
-	ctr := &targetCounter{consecutiveUnhealthy: 1} // below threshold
+	ctr := &healthrule.Counter{Unhealthy: 1} // below threshold
 
 	state, _ := evaluateHealth(TargetHealthInitial, ctr, cfg)
 	assert.Equal(t, TargetHealthInitial, state)
@@ -43,7 +44,7 @@ func TestEvaluateHealth_InitialStaysInitial(t *testing.T) {
 func TestEvaluateHealth_HealthyToUnhealthy(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultHealthCheck()
-	ctr := &targetCounter{consecutiveUnhealthy: cfg.UnhealthyThreshold}
+	ctr := &healthrule.Counter{Unhealthy: cfg.UnhealthyThreshold}
 
 	state, _ := evaluateHealth(TargetHealthHealthy, ctr, cfg)
 	assert.Equal(t, TargetHealthUnhealthy, state)
@@ -52,7 +53,7 @@ func TestEvaluateHealth_HealthyToUnhealthy(t *testing.T) {
 func TestEvaluateHealth_HealthyStaysHealthy(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultHealthCheck()
-	ctr := &targetCounter{consecutiveUnhealthy: 1} // below threshold
+	ctr := &healthrule.Counter{Unhealthy: 1} // below threshold
 
 	state, _ := evaluateHealth(TargetHealthHealthy, ctr, cfg)
 	assert.Equal(t, TargetHealthHealthy, state)
@@ -61,7 +62,7 @@ func TestEvaluateHealth_HealthyStaysHealthy(t *testing.T) {
 func TestEvaluateHealth_UnhealthyToHealthy(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultHealthCheck()
-	ctr := &targetCounter{consecutiveHealthy: cfg.HealthyThreshold}
+	ctr := &healthrule.Counter{Healthy: cfg.HealthyThreshold}
 
 	state, _ := evaluateHealth(TargetHealthUnhealthy, ctr, cfg)
 	assert.Equal(t, TargetHealthHealthy, state)
@@ -70,7 +71,7 @@ func TestEvaluateHealth_UnhealthyToHealthy(t *testing.T) {
 func TestEvaluateHealth_UnhealthyStaysUnhealthy(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultHealthCheck()
-	ctr := &targetCounter{consecutiveHealthy: cfg.HealthyThreshold - 1}
+	ctr := &healthrule.Counter{Healthy: cfg.HealthyThreshold - 1}
 
 	state, _ := evaluateHealth(TargetHealthUnhealthy, ctr, cfg)
 	assert.Equal(t, TargetHealthUnhealthy, state)
@@ -79,7 +80,7 @@ func TestEvaluateHealth_UnhealthyStaysUnhealthy(t *testing.T) {
 func TestEvaluateHealth_DrainingUnchanged(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultHealthCheck()
-	ctr := &targetCounter{consecutiveHealthy: 100}
+	ctr := &healthrule.Counter{Healthy: 100}
 
 	state, _ := evaluateHealth(TargetHealthDraining, ctr, cfg)
 	assert.Equal(t, TargetHealthDraining, state)
@@ -224,7 +225,7 @@ func TestRemoveTarget(t *testing.T) {
 	hc := newHealthChecker(nil)
 
 	hc.mu.Lock()
-	hc.counters["tg-1:i-aaa:80"] = &targetCounter{consecutiveHealthy: 5}
+	hc.counters["tg-1:i-aaa:80"] = &healthrule.Counter{Healthy: 5}
 	hc.mu.Unlock()
 
 	hc.removeTarget("tg-1", "i-aaa", 80)
@@ -386,12 +387,12 @@ func TestEvaluateHealth_ZeroThresholdsUsesDefaults(t *testing.T) {
 	cfg := HealthCheckConfig{} // all zeros
 
 	// Unhealthy→healthy should require DefaultHealthyThreshold consecutive healthy
-	ctr := &targetCounter{consecutiveHealthy: DefaultHealthyThreshold}
+	ctr := &healthrule.Counter{Healthy: DefaultHealthyThreshold}
 	state, _ := evaluateHealth(TargetHealthUnhealthy, ctr, cfg)
 	assert.Equal(t, TargetHealthHealthy, state)
 
 	// Healthy→unhealthy should require DefaultUnhealthyThreshold consecutive unhealthy
-	ctr2 := &targetCounter{consecutiveUnhealthy: DefaultUnhealthyThreshold}
+	ctr2 := &healthrule.Counter{Unhealthy: DefaultUnhealthyThreshold}
 	state2, _ := evaluateHealth(TargetHealthHealthy, ctr2, cfg)
 	assert.Equal(t, TargetHealthUnhealthy, state2)
 }

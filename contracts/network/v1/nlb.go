@@ -3,6 +3,7 @@ package networkv1
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 const (
@@ -36,6 +37,36 @@ type NLBIntent struct {
 	SecurityGroupIDs []string     `json:"security_group_ids"`
 	InboundRules     []NLBRule    `json:"inbound_rules"`
 	Mappings         []NLBMapping `json:"mappings"`
+	// HealthSources are sorted by SubnetID and HealthTargets by target group,
+	// IP and port. Both stay absent when no target needs a health check.
+	HealthSources []NLBHealthSource `json:"health_sources,omitempty"`
+	HealthTargets []NLBHealthTarget `json:"health_targets,omitempty"`
+	// ProbeSources are the addresses of the probe ports, one in each subnet
+	// with a prober target, sorted by SubnetID. Absent when no target needs one.
+	ProbeSources []NLBHealthSource `json:"probe_sources,omitempty"`
+}
+
+// NLBHealthSource is the address the NLB owns in one subnet as the source of
+// its native health checks. It is never a VIP.
+type NLBHealthSource struct {
+	SubnetID string `json:"subnet_id"`
+	IP       string `json:"ip"`
+}
+
+// NLBHealthTarget is one registered target of one target group, at its health
+// check port.
+type NLBHealthTarget struct {
+	TargetGroupID string `json:"target_group_id"`
+	IP            string `json:"ip"`
+	// Port is the health check port, with traffic-port resolved.
+	Port int `json:"port"`
+	// SubnetID is the VPC subnet that holds IP. It is empty outside the VPC.
+	SubnetID string `json:"subnet_id,omitempty"`
+	// Prober is true when the prober checks the target and OVN does not.
+	Prober bool `json:"prober,omitempty"`
+	// RegisteredAt is when the target was registered. A status observed before
+	// it does not describe this registration. Zero means unknown.
+	RegisteredAt time.Time `json:"registered_at,omitzero"`
 }
 
 // NLBRule is one inbound rule of the security groups of the load balancer, with
@@ -92,10 +123,12 @@ type NLBBackend struct {
 // NLBHealthCheck holds the health check settings of the target group. Port is
 // a port number or "traffic-port".
 type NLBHealthCheck struct {
-	Enabled            bool   `json:"enabled"`
-	Protocol           string `json:"protocol"`
-	Port               string `json:"port"`
-	Path               string `json:"path,omitempty"`
+	Enabled  bool   `json:"enabled"`
+	Protocol string `json:"protocol"`
+	Port     string `json:"port"`
+	Path     string `json:"path,omitempty"`
+	// Matcher is the HTTP success code list of an HTTP or HTTPS check.
+	Matcher            string `json:"matcher,omitempty"`
 	IntervalSeconds    int    `json:"interval_seconds"`
 	TimeoutSeconds     int    `json:"timeout_seconds"`
 	HealthyThreshold   int    `json:"healthy_threshold"`
@@ -125,6 +158,10 @@ type NLBApplied struct {
 	// Absent means vpcd read back that no OVN state of the load balancer
 	// remains at this generation.
 	Absent bool `json:"absent,omitempty"`
+	// NbCfg is the NB_Global.nb_cfg value set after the rows of this generation
+	// were committed. A chassis that reports this value or a later one has
+	// installed them.
+	NbCfg int64 `json:"nb_cfg,omitempty"`
 }
 
 // DecodeNLBApplied parses a stored applied record. It refuses a format version

@@ -136,6 +136,19 @@ func TestPostgresKBScripts_QuoteEveryVariableTheyRead(t *testing.T) {
 	}
 }
 
+// The agent logs in as the bootstrap user, so the database CONNECT grant of the
+// mapped role is checked in the shared prelude before SET ROLE. No live
+// PostgreSQL harness exists here, so the test asserts the arm in each script.
+func TestPostgresKBScripts_RefuseARoleWithoutConnectOnTheDatabase(t *testing.T) {
+	t.Parallel()
+	arm := `WHEN NOT has_database_privilege(r.oid, current_database(), 'CONNECT') THEN 'role-refused:`
+	assert.Contains(t, postgresKBRolePrelude, arm)
+	for name, script := range kbScripts() {
+		assert.Contains(t, script, arm, name)
+		assert.Less(t, strings.Index(script, arm), strings.Index(script, "SET ROLE"), "%s: the CONNECT check must come before the role switch", name)
+	}
+}
+
 func kbScripts() map[string]string {
 	return map[string]string{
 		"check": postgresKBCheckSchemaScript, "write": postgresKBWriteChunksScript, "remove": postgresKBRemoveSourceScript, "query": postgresKBQueryScript,

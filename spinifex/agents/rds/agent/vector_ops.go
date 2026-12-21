@@ -95,6 +95,7 @@ SELECT CASE
   WHEN r.oid IS NULL THEN 'role-missing'
   WHEN r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls OR r.rolreplication THEN 'role-refused: the role has a privileged attribute'
   WHEN pg_has_role(r.oid, to_regrole('rds_superuser'), 'MEMBER') THEN 'role-refused: the role is a member of rds_superuser'
+  WHEN NOT has_database_privilege(r.oid, current_database(), 'CONNECT') THEN 'role-refused: the role cannot connect to the database'
   ELSE 'ok' END AS verdict
 FROM (SELECT 1) AS one LEFT JOIN pg_roles AS r ON r.rolname = :'role' \gset
 SELECT :'verdict' = 'ok' AS pass \gset

@@ -31,11 +31,9 @@ type BedrockKnowledgeBaseSessionRequest struct {
 	SessionID string
 }
 
-// AssumeRoleForBedrockKnowledgeBase issues a customer execution-role session for
-// bedrock.amazonaws.com, for one knowledge base or ingest job. The session lasts
-// the shortest lifetime STS issues. In-process only: it is not on STSService,
-// NATS or HTTPS, it does not authenticate its caller, and it serves Bedrock
-// knowledge bases alone.
+// AssumeRoleForBedrockKnowledgeBase issues a bedrock.amazonaws.com session on a
+// customer execution role, for the shortest lifetime STS issues. In-process
+// only, and for Bedrock knowledge bases alone.
 func (s *STSServiceImpl) AssumeRoleForBedrockKnowledgeBase(ctx context.Context, req BedrockKnowledgeBaseSessionRequest) (*sts.AssumeRoleOutput, error) {
 	if req.AccountID == "" || req.RoleARN == "" || req.SessionID == "" {
 		return nil, errors.New(awserrors.ErrorMissingParameter)

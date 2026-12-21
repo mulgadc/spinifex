@@ -599,10 +599,10 @@ func runLBSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture, kind lbKin
 		vips := lbPublicVIP(t, c, lb.ARN)
 		require.Lenf(t, vips, 1, "%s: DescribeLoadBalancers must report one public address", label)
 		assertNoLBSystemVM(t, c, lb, label)
-		assertLBDNSResolves(t, lb.DNSName, vips[0], label)
 		if private {
 			onPrivateTargetFailure(t, c, f, peer, vips[0])
 		}
+		assertLBDNSResolves(t, lb.DNSName, vips[0], label)
 		remote := runInternetFacingTrafficSingle(t, kind, ssh, peer, vips[0])
 		if private {
 			checkPrivateTarget(t, c, f, peer, vips[0], label, remote)
@@ -620,10 +620,10 @@ func runLBSuite(t *testing.T, c *harness.AWSClient, f *sharedFixture, kind lbKin
 	if scheme == "internet-facing" {
 		ip := publicIP(eni)
 		require.NotEmpty(t, ip, label+" needs public IP")
-		assertLBDNSResolves(t, lb.DNSName, ip, label)
 		if private {
 			onPrivateTargetFailure(t, c, f, peer, ip)
 		}
+		assertLBDNSResolves(t, lb.DNSName, ip, label)
 		remote := runInternetFacingTrafficSingle(t, kind, ssh, peer, ip)
 		if private {
 			checkPrivateTarget(t, c, f, peer, ip, label, remote)

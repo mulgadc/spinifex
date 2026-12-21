@@ -481,6 +481,47 @@ func TestADR0020S10_DNSNameResolvesOnlyWhileActive(t *testing.T) {
 	assert.Equal(t, map[string][]string{vm.DNSName: {"10.0.0.12"}}, names(), "active with no VIP: no record")
 }
 
+// Verifies: ADR-0020:S10
+// An internet-facing name resolves to the public VIPs and an internal name to
+// the private VIPs. A mapping with no VIP of the scheme adds no address.
+func TestADR0020S10_DNSNameResolvesToTheVIPsOfTheScheme(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	e.svc.dnsBaseDomain = "spx3.net"
+	e.setState(t, StateProvisioning)
+	e.rec.pass(ctx)
+
+	in, _, _ := e.stored(t)
+	require.Len(t, in.Mappings, 2)
+	in.Mappings[0].PrivateVIP, in.Mappings[0].PublicVIP = "10.0.1.10", "198.51.100.10"
+	in.Mappings[1].PrivateVIP = "10.0.2.10"
+	data, err := json.Marshal(in)
+	require.NoError(t, err)
+	_, err = e.svc.store.intentKV.Put(ctx, "lb1", data)
+	require.NoError(t, err)
+
+	e.putApplied(t, 1)
+	lb, err := e.svc.store.GetLoadBalancer(ctx, "lb1")
+	require.NoError(t, err)
+	require.NoError(t, e.rec.activate(ctx, lb, 1))
+	require.Equal(t, StateActive, e.state(t))
+
+	values := func(scheme string) []string {
+		lb, err := e.svc.store.GetLoadBalancer(ctx, "lb1")
+		require.NoError(t, err)
+		lb.Scheme = scheme
+		require.NoError(t, e.svc.store.PutLoadBalancer(ctx, lb))
+		changes, ok := e.svc.DesiredDNSChanges()
+		require.True(t, ok)
+		require.Len(t, changes, 1)
+		assert.Equal(t, dns.ActionUpsertSet, changes[0].Action)
+		assert.Equal(t, "nlb-lb1.us-east-1.elb.spx3.net", changes[0].Name)
+		return changes[0].Values
+	}
+	assert.Equal(t, []string{"198.51.100.10"}, values(SchemeInternetFacing), "internet-facing: public VIPs only")
+	assert.Equal(t, []string{"10.0.1.10", "10.0.2.10"}, values(SchemeInternal), "internal: private VIPs")
+}
+
 type fakeVIPs struct {
 	byToken map[string]string
 	next    int

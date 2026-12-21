@@ -1931,9 +1931,10 @@ func (s *ELBv2ServiceImpl) DesiredDNSChanges() (changes []dns.Change, ok bool) {
 }
 
 // ovnDNSChanges returns the record of an OVN-realized load balancer. The name
-// resolves only while the load balancer is active and then to the private VIP
-// of each mapping. ok is false when the stored intent cannot be read, so the
-// caller does not prune on a partial view.
+// resolves only while the load balancer is active, to the public VIP of each
+// mapping when internet-facing and to the private VIP when internal. ok is
+// false when the stored intent cannot be read, so the caller does not prune on
+// a partial view.
 func (s *ELBv2ServiceImpl) ovnDNSChanges(lb *LoadBalancerRecord) (changes []dns.Change, ok bool) {
 	if lb.State != StateActive || lb.DNSName == "" {
 		return nil, true
@@ -1946,10 +1947,15 @@ func (s *ELBv2ServiceImpl) ovnDNSChanges(lb *LoadBalancerRecord) (changes []dns.
 	if err != nil {
 		return nil, false
 	}
+	public := lb.Scheme == SchemeInternetFacing
 	var vips []string
 	for _, m := range intent.Mappings {
-		if m.PrivateVIP != "" {
-			vips = append(vips, m.PrivateVIP)
+		vip := m.PrivateVIP
+		if public {
+			vip = m.PublicVIP
+		}
+		if vip != "" {
+			vips = append(vips, vip)
 		}
 	}
 	if len(vips) == 0 || s.dnsBaseDomain == "" {

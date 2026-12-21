@@ -81,16 +81,9 @@ type VectorBackend interface {
 	// Idempotent: dropping an already-absent index is a no-op success.
 	DropIndex(ctx context.Context, accountID, indexID string) error
 
-	// ReplaceDocument replaces every row stored for dataSourceID and sourceKey
-	// under indexID with rows: delete-by-key, then reinsert. Rows are keyed by
-	// data source and source key, so two data sources can hold the same key, and
-	// a re-ingest replaces rather than duplicates its chunks (D7). An empty rows
-	// deletes the key's existing rows and inserts nothing.
-	//
-	// A replace that fits one batch is atomic. A larger one commits batch by
-	// batch, so a failed batch returns its error with the document partly new.
-	// The caller records the document as failed, and the next sync of that
-	// source replaces it whole.
+	// Replaces the rows for dataSourceID and sourceKey; empty rows only deletes.
+	// One batch is atomic; a larger replace commits per batch, so on error the
+	// document is partly new and the caller marks it failed.
 	ReplaceDocument(ctx context.Context, accountID, indexID, dataSourceID, sourceKey string, rows []VectorRow) error
 
 	// RemoveDataSource removes up to batch rows that belong to dataSourceID

@@ -886,3 +886,21 @@ func TestAcknowledgeBootstrap_DoesNotReportAnAbsentReceiptAsAFailure(t *testing.
 		t.Error("a receipt naming another instance must be reported")
 	}
 }
+
+// The platform sends no vector command to an agent that has not said it serves
+// the contract, and AgentVersion says nothing of that.
+func TestRun_RegistersTheKnowledgeBaseContractVersion(t *testing.T) {
+	cp := newFakeControlPlane()
+	password := "s3cret"
+	cp.bootstrapOut = bootstrapOutput(&password)
+	a := newTestAgent(t, testConfig(t), cp, staticProbe(0))
+	if err := runAgent(t, a); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(cp.registerReqs) != 1 {
+		t.Fatalf("registered %d times, want 1", len(cp.registerReqs))
+	}
+	if got := cp.registerReqs[0].KnowledgeBaseContractVersion; got != rdsinstance.KnowledgeBaseContractVersion {
+		t.Errorf("registered contract version %d, want %d", got, rdsinstance.KnowledgeBaseContractVersion)
+	}
+}

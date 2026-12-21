@@ -425,6 +425,8 @@ type AgentState struct {
 	InstanceID    string       `json:"instanceId,omitempty"`
 	AgentVersion  string       `json:"agentVersion,omitempty"`
 	EngineVersion string       `json:"engineVersion,omitempty"`
+	// What the agent said it serves at its last registration; zero is none.
+	KnowledgeBaseContractVersion int `json:"knowledgeBaseContractVersion,omitempty"`
 	EngineHealth  EngineHealth `json:"engineHealth,omitempty"`
 	Message       string       `json:"message,omitempty"`
 	RegisteredAt  *time.Time   `json:"registeredAt,omitempty"`

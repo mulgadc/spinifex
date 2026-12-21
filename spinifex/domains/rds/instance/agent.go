@@ -32,6 +32,8 @@ type RegisterDBInstanceInput struct {
 	InstanceID           string `json:"instanceId"`
 	AgentVersion         string `json:"agentVersion,omitempty"`
 	EngineVersion        string `json:"engineVersion,omitempty"`
+	// The knowledge base contract version the agent serves; zero when it serves none.
+	KnowledgeBaseContractVersion int `json:"knowledgeBaseContractVersion,omitempty"`
 }
 
 // RegisterDBInstanceOutput hands the heartbeat cadence back on registration so the interval stays
@@ -194,6 +196,9 @@ func (s *Service) RegisterDBInstance(ctx context.Context, input *RegisterDBInsta
 	}
 	rec.Agent.InstanceID = input.InstanceID
 	rec.Agent.AgentVersion = input.AgentVersion
+	// Replaced, not merged: an agent rolled back to one without the contract must
+	// not keep the claim of the build it replaced.
+	rec.Agent.KnowledgeBaseContractVersion = input.KnowledgeBaseContractVersion
 	if input.EngineVersion != "" {
 		rec.Agent.EngineVersion = input.EngineVersion
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/nats-io/nats.go"
 )
 
@@ -50,6 +51,15 @@ const (
 // VectorCommandBudget is how long the control plane waits for a vector-lane
 // command. The agent reads it, so it never runs work its issuer has left.
 func VectorCommandBudget() time.Duration { return vectorCommandTimeout }
+
+// KnowledgeBaseContractVersion is the version of the vector-operation contract
+// the platform speaks. An agent serving a lower one, or none, is sent no vector
+// command.
+const KnowledgeBaseContractVersion = 1
+
+// ErrKnowledgeBaseContractUnsupported means the instance's agent has not
+// recorded a knowledge base contract version the platform speaks.
+var ErrKnowledgeBaseContractUnsupported = errors.New("rds: the instance's agent does not serve the knowledge base contract")
 
 // ErrVectorRequestTooLarge means a vector-lane request would exceed
 // MaxVectorRequestBytes once encoded. Nothing was published.
@@ -189,7 +199,31 @@ func (s *Service) issueCommand(ctx context.Context, accountID, dbInstanceIdentif
 // The vector-lane issue path: its own budget, and a request over
 // MaxVectorRequestBytes fails before anything is published.
 func (s *Service) issueVectorCommand(ctx context.Context, accountID, dbInstanceIdentifier, commandType string, params []Parameter) (*CommandReply, error) {
+	if err := s.requireKnowledgeBaseContract(ctx, accountID, dbInstanceIdentifier); err != nil {
+		return nil, err
+	}
 	return s.issueOnLane(ctx, accountID, dbInstanceIdentifier, CommandLaneVector, commandType, vectorCommandTimeout, params)
+}
+
+// An agent that predates the lane would run a vector command on the engine lane,
+// so none is published unless the agent said at registration that it serves one.
+func (s *Service) requireKnowledgeBaseContract(ctx context.Context, accountID, dbInstanceIdentifier string) error {
+	kv, err := s.bucket(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	var rec DBInstanceRecord
+	found, err := getJSON(ctx, kv, DBInstanceKey(dbInstanceIdentifier), &rec)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errors.New(awserrors.ErrorDBInstanceNotFound)
+	}
+	if rec.Agent.KnowledgeBaseContractVersion < KnowledgeBaseContractVersion {
+		return ErrKnowledgeBaseContractUnsupported
+	}
+	return nil
 }
 
 func (s *Service) issueOnLane(ctx context.Context, accountID, dbInstanceIdentifier, lane, commandType string, timeout time.Duration, params []Parameter) (*CommandReply, error) {

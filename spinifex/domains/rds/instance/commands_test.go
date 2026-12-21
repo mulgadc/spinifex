@@ -116,6 +116,7 @@ func TestIssueCommand_StampsEachCopyWithTheBudgetLeft(t *testing.T) {
 func TestIssueVectorCommand_AnOversizeRequestFailsBeforePublish(t *testing.T) {
 	t.Parallel()
 	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
 
 	big := strings.Repeat("x", MaxVectorRequestBytes)
 	_, err := h.svc.issueVectorCommand(t.Context(), testAccountID, testDBID, "vector-probe", []Parameter{{Name: "Rows", Value: big}})
@@ -128,6 +129,7 @@ func TestIssueVectorCommand_AnOversizeRequestFailsBeforePublish(t *testing.T) {
 func TestIssueVectorCommand_PublishesOnTheVectorLane(t *testing.T) {
 	t.Parallel()
 	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
 
 	_, err := h.svc.issueVectorCommand(t.Context(), testAccountID, testDBID, "vector-probe", nil)
 	require.NoError(t, err)
@@ -145,4 +147,54 @@ func TestIssueCommand_CarriesNoLane(t *testing.T) {
 
 	require.NoError(t, h.svc.setMasterPassword(t.Context(), testAccountID, testDBID, "postgres", "n3w-pw"))
 	assert.Empty(t, h.agent.received()[0].Lane)
+}
+
+func (h *lifecycleHarness) registerAgent(t *testing.T, contractVersion int) {
+	t.Helper()
+	seedInstance(t, h.svc, defaultRecord())
+	_, err := h.svc.RegisterDBInstance(t.Context(), &RegisterDBInstanceInput{
+		DBInstanceIdentifier: testDBID, InstanceID: testInstance, KnowledgeBaseContractVersion: contractVersion,
+	}, testAccountID)
+	require.NoError(t, err)
+}
+
+// An agent that never reported the contract could run a vector command on its
+// engine lane, so nothing is published to it.
+func TestIssueVectorCommand_RefusedWithNoRecordedContractVersion(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, 0)
+
+	_, err := h.svc.issueVectorCommand(t.Context(), testAccountID, testDBID, "vector-probe", nil)
+	require.ErrorIs(t, err, ErrKnowledgeBaseContractUnsupported)
+	require.NoError(t, h.nc.Flush())
+	assert.Empty(t, h.agent.received(), "a vector command was published to an agent with no contract")
+}
+
+func TestIssueVectorCommand_RefusedForAnInstanceThatNeverRegistered(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	seedInstance(t, h.svc, defaultRecord())
+
+	_, err := h.svc.issueVectorCommand(t.Context(), testAccountID, testDBID, "vector-probe", nil)
+	require.ErrorIs(t, err, ErrKnowledgeBaseContractUnsupported)
+	assert.Empty(t, h.agent.received())
+}
+
+// A rolled-back agent must not keep the claim of the build it replaced.
+func TestIssueVectorCommand_RefusedAfterReRegisteringWithoutTheVersion(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
+	rec, _ := readRecord(t, h.svc)
+	require.Equal(t, KnowledgeBaseContractVersion, rec.Agent.KnowledgeBaseContractVersion, "registration stores the version")
+
+	_, err := h.svc.RegisterDBInstance(t.Context(), &RegisterDBInstanceInput{DBInstanceIdentifier: testDBID, InstanceID: testInstance}, testAccountID)
+	require.NoError(t, err)
+	rec, _ = readRecord(t, h.svc)
+	assert.Zero(t, rec.Agent.KnowledgeBaseContractVersion)
+
+	_, err = h.svc.issueVectorCommand(t.Context(), testAccountID, testDBID, "vector-probe", nil)
+	require.ErrorIs(t, err, ErrKnowledgeBaseContractUnsupported)
+	assert.Empty(t, h.agent.received())
 }

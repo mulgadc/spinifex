@@ -107,6 +107,8 @@ type RegisterDBInstanceInput struct {
 	DBInstanceIdentifier string `locationName:"DBInstanceIdentifier"`
 	AgentVersion         string `locationName:"AgentVersion"`
 	EngineVersion        string `locationName:"EngineVersion"`
+	// What the agent says it serves; zero when it serves no knowledge base contract.
+	KnowledgeBaseContractVersion int `locationName:"KnowledgeBaseContractVersion"`
 }
 
 // RegisterDBInstance is the internal agent action announcing a DB instance's agent and engine
@@ -121,6 +123,8 @@ func RegisterDBInstance(ctx context.Context, input *RegisterDBInstanceInput, nc 
 		InstanceID:           id.InstanceID,
 		AgentVersion:         input.AgentVersion,
 		EngineVersion:        input.EngineVersion,
+
+		KnowledgeBaseContractVersion: input.KnowledgeBaseContractVersion,
 	}, id.AccountID)
 }
 

@@ -23,9 +23,19 @@ const backfillRetryInterval = 30 * time.Second
 
 type backfillFunc func(ctx context.Context, igwKV, idxKV jetstream.KeyValue) error
 
+// ErrIndexNotReady is returned by AttachedToVPC until the backfill is complete.
+var ErrIndexNotReady error = indexNotReadyError{}
+
+type indexNotReadyError struct{}
+
+func (indexNotReadyError) Error() string { return "IGW index is not complete" }
+
+// IndexNotReady lets a consumer find the refusal without this package.
+func (indexNotReadyError) IndexNotReady() bool { return true }
+
 // startBackfill indexes the gateways attached before the index existed. A
 // failure does not stop the service: it retries in the background, and
-// AttachedToVPC scans the records until the index is complete.
+// AttachedToVPC refuses with ErrIndexNotReady until the index is complete.
 func (s *IGWServiceImpl) startBackfill(ctx context.Context, backfill backfillFunc, every time.Duration) {
 	err := backfill(ctx, s.igwKV, s.vpcIdxKV)
 	if err == nil {
@@ -87,14 +97,10 @@ func (s *IGWServiceImpl) indexDetach(ctx context.Context, accountID, vpcID, igwI
 
 // AttachedToVPC reports whether a gateway record names vpcID. A requested
 // attachment that vpcd has not confirmed counts, as in AttachmentIntent.
-// Until the backfill is complete, it scans the records.
+// Until the backfill is complete, it refuses with ErrIndexNotReady.
 func (s *IGWServiceImpl) AttachedToVPC(ctx context.Context, accountID, vpcID string) (bool, error) {
 	if !s.indexed.Load() {
-		igw, err := s.AttachmentIntent(ctx, accountID, vpcID)
-		if err != nil {
-			return false, fmt.Errorf("scan IGWs for %s: %w", vpcID, err)
-		}
-		return igw != nil, nil
+		return false, ErrIndexNotReady
 	}
 	entry, err := s.vpcIdxKV.Get(ctx, kvstore.AccountKey(accountID, vpcID))
 	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrInvalidKey) {

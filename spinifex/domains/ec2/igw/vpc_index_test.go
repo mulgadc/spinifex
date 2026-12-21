@@ -98,8 +98,9 @@ func TestAttachedToVPC_BackfillsGatewaysAttachedBeforeTheIndex(t *testing.T) {
 }
 
 // A failed backfill does not stop the service. Until a retry completes the
-// index, AttachedToVPC still sees a gateway attached before the index existed.
-func TestAttachedToVPC_FailedBackfillRetriesAndScansMeanwhile(t *testing.T) {
+// index, AttachedToVPC refuses instead of scanning the records; after it, the
+// gateway attached before the index existed is seen.
+func TestAttachedToVPC_FailedBackfillRetriesAndRefusesMeanwhile(t *testing.T) {
 	t.Parallel()
 	_, nc, js := testutil.StartTestJetStream(t)
 	data, err := json.Marshal(IGWRecord{InternetGatewayId: "igw-old", VpcId: "vpc-test123", State: "available", AttachState: attachStateAttached})
@@ -123,10 +124,10 @@ func TestAttachedToVPC_FailedBackfillRetriesAndScansMeanwhile(t *testing.T) {
 	require.NoError(t, err, "a failed backfill must not stop the service")
 	require.False(t, svc.indexed.Load())
 
-	requireAttached(t, svc, "vpc-test123", true)
-	requireAttached(t, svc, "vpc-other", false)
-	_, err = svc.vpcIdxKV.Get(t.Context(), kvstore.AccountKey(testAccountID, "vpc-test123"))
-	require.ErrorIs(t, err, jetstream.ErrKeyNotFound, "the answer above came from the scan")
+	for _, vpc := range []string{"vpc-test123", "vpc-other"} {
+		_, err = svc.AttachedToVPC(t.Context(), testAccountID, vpc)
+		require.ErrorIs(t, err, ErrIndexNotReady, "no scan answers while the index is not complete")
+	}
 
 	close(release)
 	require.Eventually(t, svc.indexed.Load, 5*time.Second, 10*time.Millisecond)
@@ -134,4 +135,5 @@ func TestAttachedToVPC_FailedBackfillRetriesAndScansMeanwhile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "igw-old", string(entry.Value()))
 	requireAttached(t, svc, "vpc-test123", true)
+	requireAttached(t, svc, "vpc-other", false)
 }

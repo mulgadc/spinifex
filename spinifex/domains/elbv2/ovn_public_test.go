@@ -2,6 +2,7 @@ package elbv2
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -396,5 +397,33 @@ func TestCreateLoadBalancer_InternetFacingWithoutAnOwnedPoolStaysOnTheVMPath(t *
 }
 
 type noOwnedPool struct{ *ec2vpc.ExternalIPAM }
+
+type indexNotReadyIGWs struct{}
+
+func (indexNotReadyIGWs) AttachedToVPC(context.Context, string, string) (bool, error) {
+	return false, fmt.Errorf("wrapped: %w", ec2igw.ErrIndexNotReady)
+}
+
+// While the gateway index cannot answer, an internet-facing create is refused
+// as retryable before it takes an Elastic IP, a pool address or a record.
+func TestCreateLoadBalancer_GatewayIndexNotReadyIsRetryableAndHoldsNothing(t *testing.T) {
+	t.Parallel()
+	e := newPublicEnv(t)
+	e.attachIGW(t)
+	allocID, _ := e.allocate(t)
+	e.svc.SetPublicAddressSources(indexNotReadyIGWs{}, e.eips, e.ipam)
+
+	_, err := e.createNLB("eip-not-ready", allocID)
+	code, status := awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorServiceUnavailable, code)
+	assert.Equal(t, 503, status)
+	assert.Empty(t, aws.StringValue(e.address(t, allocID).AssociationId), "no hold is taken")
+
+	_, err = e.createNLB("pool-not-ready", "")
+	code, _ = awsErrCode(t, err)
+	assert.Equal(t, awserrors.ErrorServiceUnavailable, code)
+	assert.Equal(t, 0, e.lbCount(t))
+	assert.Empty(t, e.launcher.launchCalls, "the create does not fall back to the VM path")
+}
 
 func (noOwnedPool) OwnedPool(string, string) (string, bool) { return "", false }

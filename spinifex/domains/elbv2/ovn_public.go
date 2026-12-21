@@ -15,6 +15,8 @@ import (
 )
 
 // IGWAttachment reports whether a VPC has an internet gateway, with one read.
+// While it cannot answer with one read, it returns an error with
+// IndexNotReady() true.
 type IGWAttachment interface {
 	AttachedToVPC(ctx context.Context, accountID, vpcID string) (bool, error)
 }
@@ -37,6 +39,12 @@ type PublicPool interface {
 }
 
 var _ PublicPool = (*ec2vpc.ExternalIPAM)(nil)
+
+// indexNotReady reports whether err says the gateway index cannot answer yet.
+func indexNotReady(err error) bool {
+	var n interface{ IndexNotReady() bool }
+	return errors.As(err, &n) && n.IndexNotReady()
+}
 
 // addressHeld reports whether err is a claim that another holder blocks.
 func addressHeld(err error) bool {
@@ -113,6 +121,9 @@ func (s *ELBv2ServiceImpl) planOVNPublic(ctx context.Context, plan *ovnCreatePla
 		seen[alloc] = true
 	}
 	attached, err := s.igws.AttachedToVPC(ctx, accountID, plan.vpcID)
+	if indexNotReady(err) {
+		return awserrors.Errorf(awserrors.ErrorServiceUnavailable, "The service is unavailable. Try again later.")
+	}
 	if err != nil {
 		slog.ErrorContext(ctx, "CreateLoadBalancer: failed to read the internet gateway of the VPC", "vpcId", plan.vpcID, "err", err)
 		return errors.New(awserrors.ErrorServerInternal)

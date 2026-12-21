@@ -50,7 +50,7 @@ const (
 // accepts; every other member is refused rather than ignored.
 var mappingCreateFields = map[string]bool{
 	"FunctionName": true, "EventSourceArn": true, "BatchSize": true, "Enabled": true,
-	"MaximumBatchingWindowInSeconds": true,
+	"MaximumBatchingWindowInSeconds": true, "FunctionResponseTypes": true,
 }
 
 var mappingUUIDRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -68,8 +68,9 @@ func mappingARN(region, accountID, uuid string) string {
 }
 
 type mappingCreate struct {
-	FunctionName, QueueARN string
-	BatchSize              int64
+	FunctionName, QueueARN  string
+	BatchSize               int64
+	ReportBatchItemFailures bool
 }
 
 // decodeMappingCreate reads the body strictly and refuses every option this
@@ -86,11 +87,12 @@ func decodeMappingCreate(body []byte) (*mappingCreate, error) {
 		}
 	}
 	var in struct {
-		FunctionName                   *string `json:"FunctionName"`
-		EventSourceArn                 *string `json:"EventSourceArn"`
-		BatchSize                      *int64  `json:"BatchSize"`
-		Enabled                        *bool   `json:"Enabled"`
-		MaximumBatchingWindowInSeconds *int64  `json:"MaximumBatchingWindowInSeconds"`
+		FunctionName                   *string   `json:"FunctionName"`
+		EventSourceArn                 *string   `json:"EventSourceArn"`
+		BatchSize                      *int64    `json:"BatchSize"`
+		Enabled                        *bool     `json:"Enabled"`
+		MaximumBatchingWindowInSeconds *int64    `json:"MaximumBatchingWindowInSeconds"`
+		FunctionResponseTypes          []*string `json:"FunctionResponseTypes"`
 	}
 	if err := json.Unmarshal(body, &in); err != nil {
 		return nil, invalid("The request body could not be parsed as JSON.")
@@ -108,6 +110,15 @@ func decodeMappingCreate(body []byte) (*mappingCreate, error) {
 		return nil, unsupported("MaximumBatchingWindowInSeconds")
 	}
 	m := &mappingCreate{FunctionName: *in.FunctionName, QueueARN: *in.EventSourceArn, BatchSize: defaultBatchSize}
+	switch {
+	case len(in.FunctionResponseTypes) > 1:
+		return nil, invalid("FunctionResponseTypes must have at most one value.")
+	case len(in.FunctionResponseTypes) == 1:
+		if aws.StringValue(in.FunctionResponseTypes[0]) != lambda.FunctionResponseTypeReportBatchItemFailures {
+			return nil, invalid("FunctionResponseTypes must be %s.", lambda.FunctionResponseTypeReportBatchItemFailures)
+		}
+		m.ReportBatchItemFailures = true
+	}
 	if in.BatchSize != nil {
 		if *in.BatchSize < 1 || *in.BatchSize > maxBatchSize {
 			return nil, invalid("BatchSize must be between 1 and %d for an SQS queue without a batching window.", maxBatchSize)
@@ -149,7 +160,7 @@ func mappingUUID(accountID, region, function, queueARN string) string {
 }
 
 func mappingShape(m eventsource.Mapping, state string) *lambda.EventSourceMappingConfiguration {
-	return &lambda.EventSourceMappingConfiguration{
+	out := &lambda.EventSourceMappingConfiguration{
 		UUID:                           aws.String(m.UUID),
 		BatchSize:                      aws.Int64(m.BatchSize),
 		MaximumBatchingWindowInSeconds: aws.Int64(0),
@@ -159,6 +170,10 @@ func mappingShape(m eventsource.Mapping, state string) *lambda.EventSourceMappin
 		State:                          aws.String(state),
 		StateTransitionReason:          aws.String(m.StateTransitionReason),
 	}
+	if m.ReportsBatchItemFailures() {
+		out.FunctionResponseTypes = aws.StringSlice([]string{lambda.FunctionResponseTypeReportBatchItemFailures})
+	}
+	return out
 }
 
 func (d Deps) mappings(ctx context.Context) (MappingStore, error) {
@@ -207,8 +222,12 @@ func (d Deps) createEventSourceMapping(ctx context.Context, c *call) (reply, err
 		return reply{}, err
 	}
 	uuid := mappingUUID(c.AccountID, c.Region, name, in.QueueARN)
+	format := eventsource.FormatVersion
+	if in.ReportBatchItemFailures {
+		format = eventsource.FormatPartialBatch
+	}
 	m := eventsource.Mapping{
-		FormatVersion: eventsource.FormatVersion, UUID: uuid, AccountID: c.AccountID, Region: c.Region,
+		FormatVersion: format, UUID: uuid, AccountID: c.AccountID, Region: c.Region,
 		FunctionName: name, FunctionARN: arn.FormatLambdaFunction(c.Region, c.AccountID, name),
 		EventSourceARN: in.QueueARN, BatchSize: in.BatchSize, State: eventsource.StateEnabled,
 		StateTransitionReason: eventsource.ReasonUserInitiated, LastModified: time.Now().UTC().Truncate(time.Millisecond),

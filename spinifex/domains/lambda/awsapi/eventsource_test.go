@@ -142,8 +142,9 @@ func TestEventSourceMapping_ConcurrentDuplicateCreatesYieldOneMapping(t *testing
 
 type mappingPage struct {
 	EventSourceMappings []struct {
-		FunctionArn    string `json:"FunctionArn"`
-		EventSourceArn string `json:"EventSourceArn"`
+		FunctionArn           string   `json:"FunctionArn"`
+		EventSourceArn        string   `json:"EventSourceArn"`
+		FunctionResponseTypes []string `json:"FunctionResponseTypes"`
 	} `json:"EventSourceMappings"`
 	NextMarker string `json:"NextMarker"`
 }
@@ -361,4 +362,88 @@ func TestEventSourceMapping_GetAndDeleteAuthorizeAgainstTheMappingARN(t *testing
 	m, _, err := store.Get(t.Context(), uuid)
 	require.NoError(t, err)
 	assert.Equal(t, eventsource.StateEnabled, m.State)
+}
+
+func TestEventSourceMapping_CreateWithReportBatchItemFailures(t *testing.T) {
+	t.Parallel()
+	e, store, _ := newMappingEnv(t)
+	partial := []any{"ReportBatchItemFailures"}
+
+	rec, err := e.do(http.MethodPost, mappingsPath, mappingBody(nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+	plain := decodeMapping(t, rec.Body.Bytes())
+	assert.NotContains(t, plain, "FunctionResponseTypes", "a mapping without the setting reports none")
+
+	rec, err = e.do(http.MethodPost, mappingsPath, mappingBody(func(b map[string]any) {
+		b["EventSourceArn"] = queueARN + "-empty"
+		b["FunctionResponseTypes"] = []any{}
+	}))
+	require.NoError(t, err)
+	empty := decodeMapping(t, rec.Body.Bytes())
+	assert.NotContains(t, empty, "FunctionResponseTypes", "an empty setting keeps whole-event acknowledgement")
+
+	rec, err = e.do(http.MethodPost, mappingsPath, mappingBody(func(b map[string]any) {
+		b["EventSourceArn"] = queueARN + "-partial"
+		b["FunctionResponseTypes"] = partial
+	}))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+	created := decodeMapping(t, rec.Body.Bytes())
+	assert.Equal(t, partial, created["FunctionResponseTypes"])
+	uuid, _ := created["UUID"].(string)
+
+	for id, want := range map[string]int{plain["UUID"].(string): eventsource.FormatVersion, empty["UUID"].(string): eventsource.FormatVersion, uuid: eventsource.FormatPartialBatch} {
+		stored, _, err := store.Get(t.Context(), id)
+		require.NoError(t, err)
+		assert.Equal(t, want, stored.FormatVersion)
+	}
+
+	rec, err = e.do(http.MethodGet, mappingsPath+uuid, nil)
+	require.NoError(t, err)
+	assert.Equal(t, partial, decodeMapping(t, rec.Body.Bytes())["FunctionResponseTypes"])
+
+	page, err := listMappings(t, e, "")
+	require.NoError(t, err)
+	byQueue := map[string][]string{}
+	for _, m := range page.EventSourceMappings {
+		byQueue[m.EventSourceArn] = m.FunctionResponseTypes
+	}
+	assert.Equal(t, map[string][]string{queueARN: nil, queueARN + "-empty": nil, queueARN + "-partial": {"ReportBatchItemFailures"}}, byQueue)
+
+	for range 2 {
+		rec, err = e.do(http.MethodDelete, mappingsPath+uuid, nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusAccepted, rec.Code)
+		deleted := decodeMapping(t, rec.Body.Bytes())
+		assert.Equal(t, "Deleting", deleted["State"])
+		assert.Equal(t, partial, deleted["FunctionResponseTypes"])
+	}
+	rec, err = e.do(http.MethodGet, mappingsPath+uuid, nil)
+	require.NoError(t, err)
+	got := decodeMapping(t, rec.Body.Bytes())
+	assert.Equal(t, "Deleting", got["State"])
+	assert.Equal(t, partial, got["FunctionResponseTypes"], "a deleting mapping keeps its setting until the poller removes it")
+}
+
+func TestEventSourceMapping_RefusesInvalidFunctionResponseTypes(t *testing.T) {
+	e, store, _ := newMappingEnv(t)
+	cases := map[string]any{
+		"lower case":   []any{"reportbatchitemfailures"},
+		"unknown":      []any{"ReportBatchFailures"},
+		"repeated":     []any{"ReportBatchItemFailures", "ReportBatchItemFailures"},
+		"null element": []any{nil},
+		"empty string": []any{""},
+		"not a list":   "ReportBatchItemFailures",
+		"number":       []any{1},
+	}
+	for name, value := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := e.do(http.MethodPost, mappingsPath, mappingBody(func(b map[string]any) { b["FunctionResponseTypes"] = value }))
+			testutil.RequireAWSCode(t, err, awserrors.ErrorInvalidParameterValueException)
+		})
+	}
+	entries, err := store.List(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, entries, "a refused setting creates no mapping")
 }

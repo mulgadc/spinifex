@@ -1,7 +1,9 @@
-# spinifex-unit-version: 1
+# spinifex-unit-version: 2
 [Unit]
 Description=Spinifex migration worker %i
 BindsTo=spinifex-daemon.service
+# A daemon stop stops the worker first, so it can report its exit and state
+After=spinifex-daemon.service
 
 [Service]
 Type=exec

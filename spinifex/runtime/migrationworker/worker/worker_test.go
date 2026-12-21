@@ -104,6 +104,7 @@ type fakeTofu struct {
 	ctxErr    error
 	err       error
 	block     bool
+	started   chan struct{}
 	ran       bool
 	write     map[string][]byte
 }
@@ -116,6 +117,9 @@ func (f *fakeTofu) Run(ctx context.Context, dir string, env []string, line func(
 		}
 	}
 	line(`{"@message":"OpenTofu has been initialized"}`)
+	if f.started != nil {
+		close(f.started)
+	}
 	if f.block {
 		<-ctx.Done()
 		f.ctxErr = ctx.Err()
@@ -252,6 +256,36 @@ func TestRunStopsWhenTheDaemonGoes(t *testing.T) {
 	_ = worker.Run(t.Context(), testRunID, o)
 
 	assert.ErrorIs(t, f.ctxErr, context.Canceled)
+}
+
+// A worker stopped during an apply stops OpenTofu, then still reports the
+// state, the lock and the exit while the daemon listens.
+func TestRunReportsTheStateWhenItIsStopped(t *testing.T) {
+	dir := mountDir(t)
+	f := &fakeTofu{write: map[string][]byte{mw.PlanFile: []byte("plan-1")}}
+	o, _ := options(t, dir, f)
+	runOnce(t, dir, o, mw.Request{Version: mw.CtlVersion, Args: planArgs, Region: "r"})
+	f.block, f.started, f.err = true, make(chan struct{}), errors.New("interrupted")
+	f.write = map[string][]byte{mw.StateFile: []byte("{}"), mw.LockFile: []byte("lock")}
+	d := serveCtl(t, dir, mw.Request{Version: mw.CtlVersion, Args: applyArgs, Region: "r", PlanDigest: hexSum([]byte("plan-1"))}, false)
+	ctx, stop := context.WithCancel(t.Context())
+	go func() {
+		<-f.started
+		stop()
+	}()
+
+	require.NoError(t, worker.Run(ctx, testRunID, o))
+
+	assert.ErrorIs(t, f.ctxErr, context.Canceled)
+	_, events := d.result()
+	require.GreaterOrEqual(t, len(events), 2)
+	end := events[len(events)-2].StateEnd
+	require.NotNil(t, end, "the stopped run returns its state")
+	assert.Equal(t, []byte("lock"), end.Lock)
+	last := events[len(events)-1]
+	require.NotNil(t, last.Exit)
+	assert.Equal(t, 1, *last.Exit)
+	assert.Contains(t, last.Error, "interrupted")
 }
 
 // A worker with no run in the daemon exits before it starts OpenTofu.

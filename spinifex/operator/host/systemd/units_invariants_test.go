@@ -440,7 +440,7 @@ var unitBodyHashes = map[string]map[int]string{
 		1: "4a110daac63b652aef49e358f22ac8a27a7797261b231d5b1184e171cccb8f87",
 		2: "13fd4231bb850198616ba31f25dfc2ec0aa9edb2c3f170320aa6f7cc6142ba77",
 	},
-	"spinifex-migration-worker@.service": {1: "5ae46558b198509065597304bffc9ca6de64b69a1fc9a32398332b7dc10a56f0"},
+	"spinifex-migration-worker@.service": {1: "5ae46558b198509065597304bffc9ca6de64b69a1fc9a32398332b7dc10a56f0", 2: "dc9a6edc650cb58832fd2926cb7a03a35e95e78e55c26a73afaaf69c45081eb7"},
 	"spinifex-nats-watchdog.service": {
 		1: "b778e398da37c4cb3c170781f074c76555cb6a137a7f96f8dc692457b12aa9b8",
 		2: "c31eb4fa964060e1681113a3de4f8f3ee4336aee96469380aac5fc77480c964a",
@@ -665,6 +665,7 @@ func TestMigrationWorkerUnitConfinement(t *testing.T) {
 		"MemoryDenyWriteExecute=yes",
 		"KillMode=mixed",
 		"BindsTo=spinifex-daemon.service",
+		"After=spinifex-daemon.service",
 		"BindReadOnlyPaths=/run/spinifex/migration-worker/%i:/run/spinifex-migration-worker",
 	} {
 		if !hasDirective(u, want) {

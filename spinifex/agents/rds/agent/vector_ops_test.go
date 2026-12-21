@@ -1,0 +1,164 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func kbRequest() rdsinstance.KnowledgeBaseSchemaRequest {
+	return rdsinstance.KnowledgeBaseSchemaRequest{
+		RoleName: "kb-exec-role", Database: "orders", Schema: "public", Table: "chunks",
+		PrimaryKeyField: "id", VectorField: "embedding", TextField: "chunks", MetadataField: "metadata", Dimension: 1024,
+	}
+}
+
+func reasonOf(t *testing.T, err error) *rdsinstance.KnowledgeBaseReason {
+	t.Helper()
+	var reason *rdsinstance.KnowledgeBaseReason
+	require.ErrorAs(t, err, &reason)
+	return reason
+}
+
+// A role the engine reserves is refused before psql runs, so the connection's
+// superuser is never switched into it.
+func TestPostgresEngine_CheckKnowledgeBaseSchema_RefusesReservedRolesWithoutRunningSQL(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{}
+	engine := newScriptedTestEngine(t, runner.run)
+
+	for _, role := range []string{engine.osUser, strings.ToUpper(engine.osUser), "postgres", "rdsadmin", "rds_superuser", "pg_monitor", "pg_execute_server_program"} {
+		req := kbRequest()
+		req.RoleName = role
+		err := engine.CheckKnowledgeBaseSchema(context.Background(), req)
+		assert.Equal(t, rdsinstance.KBReasonRoleRefused, reasonOf(t, err).Code, role)
+	}
+	assert.Empty(t, runner.calls, "a reserved role reached the engine")
+}
+
+// What the script prints for each outcome becomes the reason code. The script's
+// own SQL is not run here, since no PostgreSQL is available to the unit tests.
+func TestPostgresEngine_CheckKnowledgeBaseSchema_MapsEachVerdict(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		verdict string
+		want    rdsinstance.KnowledgeBaseReason
+	}{
+		{"role-missing", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonRoleMissing}},
+		{"role-refused: has CREATEROLE", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonRoleRefused, Detail: "has CREATEROLE"}},
+		{"table-missing", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonTableMissing}},
+		{"column-missing: embedding", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonColumnMissing, Detail: "embedding"}},
+		{"dimension-mismatch: vector(512)", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonDimensionMismatch, Detail: "vector(512)"}},
+		{"type-mismatch: metadata", rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonTypeMismatch, Detail: "metadata"}},
+	} {
+		verdict, want := tc.verdict, tc.want
+		runner := &recordingRunner{out: verdict + "\n"}
+		err := newScriptedTestEngine(t, runner.run).CheckKnowledgeBaseSchema(context.Background(), kbRequest())
+		assert.Equal(t, want, *reasonOf(t, err), verdict)
+	}
+
+	runner := &recordingRunner{out: "ok\n"}
+	require.NoError(t, newScriptedTestEngine(t, runner.run).CheckKnowledgeBaseSchema(context.Background(), kbRequest()))
+}
+
+func TestPostgresEngine_CheckKnowledgeBaseSchema_AMissingDatabaseIsAReason(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{err: errors.New(`psql: FATAL:  database "orders" does not exist`)}
+	err := newScriptedTestEngine(t, runner.run).CheckKnowledgeBaseSchema(context.Background(), kbRequest())
+	assert.Equal(t, rdsinstance.KBReasonDatabaseMissing, reasonOf(t, err).Code)
+}
+
+func TestPostgresEngine_CheckKnowledgeBaseSchema_OtherFailuresAreNotReasons(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{err: errors.New("psql: connection refused")}
+	err := newScriptedTestEngine(t, runner.run).CheckKnowledgeBaseSchema(context.Background(), kbRequest())
+	require.Error(t, err)
+	var reason *rdsinstance.KnowledgeBaseReason
+	assert.False(t, errors.As(err, &reason))
+}
+
+// No part of the request is SQL: every value rides the environment, the script
+// is the same text whatever the request holds, and the database name never
+// reaches argv, where a name with an equals sign would be read as a connection
+// string.
+func TestPostgresEngine_CheckKnowledgeBaseSchema_RequestValuesNeverReachTheScriptOrArgv(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{out: "ok\n"}
+	engine := newScriptedTestEngine(t, runner.run)
+
+	hostile := `x"; DROP TABLE chunks; --`
+	req := kbRequest()
+	req.RoleName, req.Table, req.Schema = hostile+"role", hostile+"table", hostile+"schema"
+	req.VectorField, req.Database = hostile+"vec", "host=evil dbname=orders"
+	require.NoError(t, engine.CheckKnowledgeBaseSchema(context.Background(), req))
+
+	require.Len(t, runner.calls, 1)
+	call := runner.calls[0]
+	assert.Equal(t, postgresKBCheckSchemaScript, call.Stdin)
+	assert.NotContains(t, call.Stdin, "DROP TABLE")
+	assert.NotContains(t, strings.Join(call.Args, " "), "DROP TABLE")
+	assert.NotContains(t, strings.Join(call.Args, " "), "evil", "the database name must not be an argument")
+	assert.NotContains(t, call.Args, "-d")
+	assert.Contains(t, call.Env, "PGDATABASE=host=evil dbname=orders")
+	assert.Contains(t, call.Env, "KB_TABLE="+hostile+"table")
+	assert.Contains(t, call.Env, "KB_ROLE="+hostile+"role")
+}
+
+// Every psql variable the script interpolates is read from the environment first,
+// and only as a quoted identifier or literal, never spliced bare.
+func TestPostgresKBCheckSchemaScript_QuotesEveryVariableItReads(t *testing.T) {
+	t.Parallel()
+	defined := map[string]bool{}
+	for _, m := range regexp.MustCompile(`\\getenv (\w+) KB_`).FindAllStringSubmatch(postgresKBCheckSchemaScript, -1) {
+		defined[m[1]] = true
+	}
+	require.NotEmpty(t, defined)
+
+	generated := map[string]bool{"verdict": true, "pass": true}
+	var used []string
+	for _, m := range regexp.MustCompile(`(?:^|[^:]):(['"]?)(\w+)`).FindAllStringSubmatch(postgresKBCheckSchemaScript, -1) {
+		name := m[2]
+		if generated[name] {
+			continue
+		}
+		used = append(used, name)
+		assert.True(t, defined[name], "variable %q is used but never read from the environment", name)
+		if name != "pass" {
+			assert.NotEmpty(t, m[1], "variable %q is spliced without quoting", name)
+		}
+	}
+	assert.True(t, slices.Contains(used, "role"))
+}
+
+func TestVectorRegistry_ServesTheSchemaCheckOnlyForAnEngineThatHasIt(t *testing.T) {
+	t.Parallel()
+	assert.Contains(t, newVectorRegistry(newScriptedTestEngine(t, (&recordingRunner{}).run)), rdsinstance.CommandKBCheckSchema)
+	assert.Empty(t, newVectorRegistry(&fakeEngine{}))
+}
+
+func TestVectorRegistry_RepliesWithTheReasonCode(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{out: "column-missing: embedding\n"}
+	c := newCommander(nil, commandRegistry{}, 0)
+	c.vectorRegistry = newVectorRegistry(newScriptedTestEngine(t, runner.run))
+
+	reply := c.execute(context.Background(), rdsinstance.Command{
+		CommandID: "c1", Type: rdsinstance.CommandKBCheckSchema, Lane: rdsinstance.CommandLaneVector,
+		Parameters: kbRequest().Parameters(),
+	})
+	assert.Equal(t, rdsinstance.CommandStatusFailed, reply.Status)
+	assert.Equal(t, "column-missing: embedding", reply.Message)
+
+	reply = c.execute(context.Background(), rdsinstance.Command{
+		CommandID: "c2", Type: rdsinstance.CommandKBCheckSchema, Lane: rdsinstance.CommandLaneVector,
+		Parameters: []rdsinstance.Parameter{{Name: rdsinstance.CommandParamKBDimension, Value: "many"}},
+	})
+	assert.Equal(t, rdsinstance.CommandStatusFailed, reply.Status)
+}

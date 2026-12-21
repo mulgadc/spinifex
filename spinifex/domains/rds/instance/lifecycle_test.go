@@ -230,6 +230,14 @@ type stubAgent struct {
 	// Commands of this type are recorded but never answered, which is how an
 	// unreachable agent is modelled without waiting out its real budget.
 	silence string
+	// When set, every command is refused with this message.
+	failMessage string
+}
+
+func (a *stubAgent) refuseWith(message string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.failMessage = message
 }
 
 // Set before any command is issued; guarded because the reply is built on the
@@ -274,6 +282,9 @@ func newStubAgent(t *testing.T, nc *nats.Conn, accountID, dbID string, fail bool
 		reply := CommandReply{CommandID: cmd.CommandID, Status: CommandStatusSucceeded, Message: agent.message}
 		if agent.fail {
 			reply = CommandReply{CommandID: cmd.CommandID, Status: CommandStatusFailed, Message: "the engine did not stop"}
+		}
+		if agent.failMessage != "" {
+			reply = CommandReply{CommandID: cmd.CommandID, Status: CommandStatusFailed, Message: agent.failMessage}
 		}
 		agent.mu.Unlock()
 		payload, err := json.Marshal(reply)

@@ -247,6 +247,7 @@ func newAgent(cfg Config, cp controlPlane, probe *engineProbe) (*Agent, error) {
 	a.engine = eng
 	a.hb = newHeartbeater(cp, probe, a.engine, rdsinstance.HeartbeatInterval)
 	a.cmd = newCommander(cp, newCommandRegistry(a.engine, newGuestStorage(cfg, execCommandRunner)), cfg.PollWait)
+	a.cmd.vectorRegistry = newVectorRegistry(a.engine)
 	a.guard = newParamGuard(a.engine, probe, cp)
 	return a, nil
 }

@@ -188,6 +188,18 @@ func (s *Service) unquiesceEngine(ctx context.Context, accountID, dbInstanceIden
 	return err
 }
 
+// CommandFailedError is an agent's refusal of a command, carrying its message so
+// a caller can read a stable reason from it.
+type CommandFailedError struct {
+	CommandType string
+	DBInstance  string
+	Message     string
+}
+
+func (e *CommandFailedError) Error() string {
+	return fmt.Sprintf("rds: %s command failed on %s: %s", e.CommandType, e.DBInstance, e.Message)
+}
+
 // Publishes one directive and blocks until the agent replies to that command
 // ID, the budget expires, or ctx is cancelled. A reply reporting failure is
 // returned as an error carrying the agent's message, so the caller does not
@@ -279,7 +291,7 @@ func (s *Service) issueOnLane(ctx context.Context, accountID, dbInstanceIdentifi
 			continue
 		}
 		if reply.Status != CommandStatusSucceeded {
-			return nil, fmt.Errorf("rds: %s command failed on %s: %s", commandType, dbInstanceIdentifier, reply.Message)
+			return nil, &CommandFailedError{CommandType: commandType, DBInstance: dbInstanceIdentifier, Message: reply.Message}
 		}
 		slog.DebugContext(ctx, "rds: agent command completed",
 			"dbInstance", dbInstanceIdentifier, "type", commandType, "commandId", cmd.CommandID)

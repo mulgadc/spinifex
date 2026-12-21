@@ -497,14 +497,19 @@ func (e *postgresEngine) psqlRun(ctx context.Context, sql string, env ...string)
 // Reading the script from stdin is what lets one invocation serve both a
 // one-shot run and a session held open across several statements.
 func (e *postgresEngine) psqlArgs() []string {
+	return append(e.psqlBaseArgs(), "-d", "postgres", "-f", "-")
+}
+
+// The connection flags without a database, for a caller that names one through
+// PGDATABASE: a name passed after -d is read as a connection string when it holds
+// an equals sign.
+func (e *postgresEngine) psqlBaseArgs() []string {
 	return []string{
 		"--no-psqlrc", "--quiet", "--no-align", "--tuples-only",
 		"-v", "ON_ERROR_STOP=1",
 		"-h", e.socketDir,
 		"-p", strconv.FormatInt(e.probe.port.Load(), 10),
 		"-U", e.osUser,
-		"-d", "postgres",
-		"-f", "-",
 	}
 }
 

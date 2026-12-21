@@ -288,6 +288,46 @@ func TestNLBTargetHealth_ReRegisteredTargetStartsAtInitial(t *testing.T) {
 	assert.Equal(t, TargetHealthHealthy, e.states(t)["10.0.1.5"])
 }
 
+// Verifies: ADR-0020:S9
+// An OVN status of a new registration applies only after the threshold of
+// checks fits since the registration: the healthy count for online, the
+// unhealthy count for offline. Until then the target stays initial.
+func TestADR0020S9_OVNStatusWaitsForAThresholdOfChecksAfterRegistration(t *testing.T) {
+	reg := statusEpoch.Add(time.Hour)
+	registered := func(ip string) Target {
+		tt := initialTarget(ip)
+		tt.RegisteredAt = reg
+		return tt
+	}
+	e := newStatusEnv(t, registered("10.0.1.5"), registered("10.0.1.6"))
+	ctx := context.Background()
+	now := reg
+	e.svc.clock = func() time.Time { return now }
+	hc := DefaultNLBHealthCheck()
+	interval := time.Duration(hc.IntervalSeconds) * time.Second
+	healthyWindow := time.Duration(hc.HealthyThreshold) * interval
+	unhealthyWindow := time.Duration(hc.UnhealthyThreshold) * interval
+	e.putStatus(t, reg.Add(time.Second), map[string]string{"10.0.1.5": networkv1.NLBTargetOnline, "10.0.1.6": networkv1.NLBTargetOffline})
+
+	require.Less(t, unhealthyWindow, healthyWindow)
+
+	now = reg.Add(unhealthyWindow - time.Second)
+	e.rec.pass(ctx)
+	assert.Equal(t, map[string]string{"10.0.1.5": TargetHealthInitial, "10.0.1.6": TargetHealthInitial}, e.states(t))
+
+	now = reg.Add(unhealthyWindow)
+	e.rec.pass(ctx)
+	assert.Equal(t, map[string]string{"10.0.1.5": TargetHealthInitial, "10.0.1.6": TargetHealthUnhealthy}, e.states(t),
+		"offline applies after the unhealthy threshold of intervals; online still waits")
+
+	now = reg.Add(healthyWindow - time.Second)
+	e.rec.pass(ctx)
+	assert.Equal(t, TargetHealthInitial, e.states(t)["10.0.1.5"])
+	now = reg.Add(healthyWindow)
+	e.rec.pass(ctx)
+	assert.Equal(t, TargetHealthHealthy, e.states(t)["10.0.1.5"], "online applies after the healthy threshold of intervals")
+}
+
 func TestRegisterTargets_StampsRegistrationTimeOfNewTargetsOnly(t *testing.T) {
 	e := newStatusEnv(t)
 	ctx := context.Background()

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -50,9 +51,9 @@ func serverTarget(t *testing.T, srv *httptest.Server, protocol, path, matcher st
 }
 
 func TestCheckTarget_HTTPPassesOnlyOnAMatchedCodeAtThePath(t *testing.T) {
-	var agent string
+	var agent, hostHeader string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		agent = r.UserAgent()
+		agent, hostHeader = r.UserAgent(), r.Host
 		switch r.URL.Path {
 		case "/health":
 			w.WriteHeader(http.StatusOK)
@@ -65,8 +66,11 @@ func TestCheckTarget_HTTPPassesOnlyOnAMatchedCodeAtThePath(t *testing.T) {
 	defer srv.Close()
 	d := &plainDial{}
 
-	require.NoError(t, checkTarget(t.Context(), d.dial, serverTarget(t, srv, "HTTP", "/health", "200")))
+	tgt := serverTarget(t, srv, "HTTP", "/health", "200")
+	tgt.host = "10.0.1.4:443"
+	require.NoError(t, checkTarget(t.Context(), d.dial, tgt))
 	assert.Equal(t, nlbProbeUserAgent, agent)
+	assert.Equal(t, "10.0.1.4:443", hostHeader, "the Host header names the VIP and the listener port")
 	assert.Equal(t, "nlbv-x", d.vrfs[0])
 	assert.Equal(t, netip.MustParseAddr("10.0.1.200"), d.srcs[0])
 
@@ -203,7 +207,7 @@ func TestNLBProber_ChecksOnlyWhenDue(t *testing.T) {
 }
 
 func TestNLBProber_ChangedOrRemovedTargetStartsFresh(t *testing.T) {
-	p, now, _ := scriptedProber(t, true, true)
+	p, now, _ := scriptedProber(t, true, true, true)
 	tgt := tcpTarget("10.0.1.5", 3, 2)
 	p.set([]proberTarget{tgt})
 	step(t, p, now)
@@ -218,6 +222,13 @@ func TestNLBProber_ChangedOrRemovedTargetStartsFresh(t *testing.T) {
 	assert.Equal(t, networkv1.NLBTargetUnknown, p.status(tgt.key), "a changed check starts again")
 	p.record(tgt.key, tgt, nil)
 	assert.Equal(t, networkv1.NLBTargetUnknown, p.status(tgt.key), "a result of the old check is dropped")
+
+	step(t, p, now)
+	require.Equal(t, networkv1.NLBTargetOnline, p.status(tgt.key))
+	again := changed
+	again.registeredAt = time.Date(2026, 12, 21, 2, 0, 0, 0, time.UTC)
+	p.set([]proberTarget{again})
+	assert.Equal(t, networkv1.NLBTargetUnknown, p.status(tgt.key), "a target registered again starts again")
 
 	step(t, p, now)
 	require.Equal(t, networkv1.NLBTargetOnline, p.status(tgt.key))
@@ -257,7 +268,10 @@ func TestProberTargets_UsesThePluggedProbePortOfTheTargetSubnet(t *testing.T) {
 	m, err := healthrule.ParseMatcher("200-399")
 	require.NoError(t, err)
 	want := func(ip string) proberTarget {
-		return proberTarget{key: proberKey{"lb1", "tg-1", ip, 80}, vrf: host.NLBProbeVRF(port), src: netip.MustParseAddr("10.0.0.200"), check: hc, matcher: m}
+		return proberTarget{
+			key: proberKey{"lb1", "tg-1", ip, 80}, vrf: host.NLBProbeVRF(port), src: netip.MustParseAddr("10.0.0.200"), check: hc, matcher: m,
+			host: "10.0.0.10:" + strconv.Itoa(in.Mappings[0].Listeners[0].Port),
+		}
 	}
 	assert.Equal(t, []proberTarget{want("10.0.0.5"), want("192.168.9.9")}, got,
 		"no port in subnet-b here, native, no port number, UDP, bad matcher and disabled checks are left out")

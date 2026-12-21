@@ -3,6 +3,7 @@ package elbv2
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -260,6 +261,57 @@ func TestNLBHealthPass_EgressRulesDecideAndAReadFailureKeepsTheIntent(t *testing
 	e.rec.pass(ctx)
 	_, rev3, _ := e.stored(t)
 	assert.Equal(t, rev2, rev3, "a failed read keeps the stored intent")
+}
+
+// fullProbeVIPs reports a full subnet for every probe reserve while full is set.
+type fullProbeVIPs struct {
+	*fakeVIPs
+	full bool
+}
+
+func (f *fullProbeVIPs) ReserveProbeSource(ctx context.Context, subnetID, cidr, token string) (string, error) {
+	if f.full {
+		return "", fmt.Errorf("subnet %s exhausted, %w", cidr, ec2vpc.ErrSubnetExhausted)
+	}
+	return f.fakeVIPs.ReserveProbeSource(ctx, subnetID, cidr, token)
+}
+
+func TestNLBHealthPass_RevokedEgressDropsTheNativeMonitorWhenTheSubnetIsFull(t *testing.T) {
+	e := newIntentEnv(t)
+	ctx := context.Background()
+	vips := &fullProbeVIPs{fakeVIPs: &fakeVIPs{}}
+	e.rec.vips = vips
+	rules := &fakeRules{egress: map[string][]ec2vpc.SGRule{
+		"sg-2": {{IpProtocol: "tcp", FromPort: 80, ToPort: 80, CidrIp: "10.0.1.0/24"}},
+	}}
+	e.rec.rules = rules
+	e.rec.pass(ctx)
+	got, _, _ := e.stored(t)
+	require.Len(t, got.HealthTargets, 1)
+	require.False(t, got.HealthTargets[0].Prober)
+	require.Len(t, got.HealthSources, 1)
+	_, err := e.svc.store.UpdateTargetGroup(ctx, "tg1", func(tg *TargetGroupRecord) (bool, error) {
+		tg.Targets[0].HealthState = TargetHealthHealthy
+		return true, nil
+	})
+	require.NoError(t, err)
+
+	rules.egress["sg-2"] = nil
+	vips.full = true
+	e.rec.pass(ctx)
+	got, _, _ = e.stored(t)
+	assert.True(t, got.HealthTargets[0].Prober, "the native monitor leaves the intent")
+	assert.Empty(t, got.HealthSources)
+	assert.Empty(t, got.ProbeSources, "no probe port while the subnet is full")
+	tg, err := e.svc.store.GetTargetGroup(ctx, "tg1")
+	require.NoError(t, err)
+	assert.Equal(t, TargetHealthHealthy, tg.Targets[0].HealthState, "an unchecked target keeps its last state")
+
+	vips.full = false
+	e.rec.pass(ctx)
+	got, _, _ = e.stored(t)
+	require.Len(t, got.ProbeSources, 1, "the next pass reserves the probe source")
+	assert.Equal(t, "subnet-a", got.ProbeSources[0].SubnetID)
 }
 
 func TestNLBHealthPass_IndexFailureWritesNothing(t *testing.T) {

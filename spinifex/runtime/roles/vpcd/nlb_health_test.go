@@ -271,7 +271,7 @@ func TestNLBHealth_ObservedAtMovesOnlyWithTheStatus(t *testing.T) {
 	}
 }
 
-func TestNLBHealth_ReRegisteredTargetTakesANewObservedAt(t *testing.T) {
+func TestNLBHealth_ReRegisteredTargetStampsTheFirstReadAfterTheRegistration(t *testing.T) {
 	h := newHealthEnv(t)
 	kv := h.createIntentBucket(t)
 	putIntent(t, kv, healthIntent("nlb-h1", 1))
@@ -295,7 +295,7 @@ func TestNLBHealth_ReRegisteredTargetTakesANewObservedAt(t *testing.T) {
 	rec, _, _ := h.readHealth(t, "nlb-h1")
 	for _, tg := range rec.Targets {
 		if tg.IP == "10.0.0.5" {
-			assert.True(t, tg.ObservedAt.Equal(t2), "the old time does not describe the new registration")
+			assert.True(t, tg.ObservedAt.Equal(t2), "the time is the first read after the new registration; ELBv2 decides when the status counts")
 		} else {
 			assert.True(t, tg.ObservedAt.Equal(healthT0), "a target registered earlier keeps its time")
 		}

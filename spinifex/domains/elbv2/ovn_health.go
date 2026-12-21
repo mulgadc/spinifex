@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	ec2vpc "github.com/mulgadc/spinifex/spinifex/domains/ec2/vpc"
@@ -289,7 +290,8 @@ func (r *nlbIntentReconciler) reserveHealthSources(ctx context.Context, intent *
 // reserveProbeSources gives the load balancer one probe port address in each
 // subnet that holds a prober target. A prober target outside the VPC is probed
 // from the first mapping subnet. A subnet that later holds none keeps its
-// address until delete.
+// address until delete. A failed reserve leaves that subnet without a probe
+// port, so its targets stay unchecked until a later pass reserves it.
 func (r *nlbIntentReconciler) reserveProbeSources(ctx context.Context, intent *networkv1.NLBIntent, subnets []nlbSubnet) error {
 	if r.vips == nil {
 		return nil
@@ -315,7 +317,9 @@ func (r *nlbIntentReconciler) reserveProbeSources(ctx context.Context, intent *n
 		}
 		ip, err := r.vips.ReserveProbeSource(ctx, id, cidr, nlbProbeToken(intent.LoadBalancerID, id))
 		if err != nil {
-			return fmt.Errorf("reserve probe source in %s: %w", id, err)
+			slog.WarnContext(ctx, "ELBv2 NLB probe source not reserved; its targets are not checked",
+				"lbId", intent.LoadBalancerID, "subnetId", id, "err", err)
+			continue
 		}
 		intent.ProbeSources = append(intent.ProbeSources, networkv1.NLBHealthSource{SubnetID: id, IP: ip})
 	}
@@ -421,11 +425,24 @@ func (r *nlbIntentReconciler) readNLBHealth(ctx context.Context, lb *LoadBalance
 	return out
 }
 
+// nativeStatusWindow is how long after registration an OVN monitor status
+// rests on a full threshold of checks of the new registration: the monitor
+// checks without a break, so each interval adds one check.
+func nativeStatusWindow(hc HealthCheckConfig, status string) time.Duration {
+	def := DefaultNLBHealthCheck()
+	interval, count := cmp.Or(hc.IntervalSeconds, def.IntervalSeconds), cmp.Or(hc.HealthyThreshold, def.HealthyThreshold)
+	if status == networkv1.NLBTargetOffline {
+		count = cmp.Or(hc.UnhealthyThreshold, def.UnhealthyThreshold)
+	}
+	return time.Duration(interval) * time.Duration(count) * time.Second
+}
+
 // applyNLBStatus returns the change that sets the state of each checked
-// target from its status. An unknown status, a status seen before the target
-// was registered, and a missing status keep the stored state. A draining
-// target is never changed.
-func applyNLBStatus(checked map[nlbHealthKey]bool, status map[nlbHealthKey]networkv1.NLBTargetStatus) func(*TargetGroupRecord) (bool, error) {
+// target from its status. checked maps each checked target to true when OVN
+// checks it. An unknown status, a status seen before the target was
+// registered, a missing status, and an OVN status before its window after
+// registration keep the stored state. A draining target is never changed.
+func applyNLBStatus(checked map[nlbHealthKey]bool, status map[nlbHealthKey]networkv1.NLBTargetStatus, now time.Time) func(*TargetGroupRecord) (bool, error) {
 	return func(rec *TargetGroupRecord) (bool, error) {
 		changed := false
 		for i := range rec.Targets {
@@ -435,11 +452,15 @@ func applyNLBStatus(checked map[nlbHealthKey]bool, status map[nlbHealthKey]netwo
 				continue
 			}
 			key := targetHealthKey(rec, *t, ip)
-			if !checked[key] {
+			native, ok := checked[key]
+			if !ok {
 				continue
 			}
 			s, ok := status[key]
 			if !ok || s.ObservedAt.Before(t.RegisteredAt) {
+				continue
+			}
+			if native && now.Before(t.RegisteredAt.Add(nativeStatusWindow(rec.HealthCheck, s.Status))) {
 				continue
 			}
 			var state, desc string
@@ -475,14 +496,14 @@ func (r *nlbIntentReconciler) applyTargetHealth(ctx context.Context, lb *LoadBal
 		if checked[ht.TargetGroupID] == nil {
 			checked[ht.TargetGroupID] = map[nlbHealthKey]bool{}
 		}
-		checked[ht.TargetGroupID][nlbHealthKey{tg: ht.TargetGroupID, ip: ht.IP, port: ht.Port}] = true
+		checked[ht.TargetGroupID][nlbHealthKey{tg: ht.TargetGroupID, ip: ht.IP, port: ht.Port}] = !ht.Prober
 	}
 	wrote := false
 	for arn, tg := range tgs {
 		if tg == nil || len(checked[tg.TargetGroupID]) == 0 {
 			continue
 		}
-		mutate := applyNLBStatus(checked[tg.TargetGroupID], status)
+		mutate := applyNLBStatus(checked[tg.TargetGroupID], status, r.svc.clockNow().UTC())
 		probe := *tg
 		probe.Targets = slices.Clone(tg.Targets)
 		if changed, _ := mutate(&probe); !changed {

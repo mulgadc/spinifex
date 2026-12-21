@@ -44,18 +44,22 @@ type proberKey struct {
 }
 
 // proberTarget is one target that this node checks, through the VRF of its
-// probe port.
+// probe port. host is the Host header of an HTTP check: the VIP of the
+// mapping and the listener port.
 type proberTarget struct {
-	key     proberKey
-	vrf     string
-	src     netip.Addr
-	check   networkv1.NLBHealthCheck
-	matcher healthrule.Matcher
+	key          proberKey
+	vrf          string
+	src          netip.Addr
+	check        networkv1.NLBHealthCheck
+	matcher      healthrule.Matcher
+	host         string
+	registeredAt time.Time
 }
 
-// same reports whether two targets are checked in the same way.
+// same reports whether two targets are checked in the same way, for the same
+// registration.
 func (t proberTarget) same(o proberTarget) bool {
-	return t.vrf == o.vrf && t.src == o.src && t.check == o.check
+	return t.vrf == o.vrf && t.src == o.src && t.check == o.check && t.host == o.host && t.registeredAt.Equal(o.registeredAt)
 }
 
 type proberState struct {
@@ -114,10 +118,14 @@ func proberTargets(intents []networkv1.NLBIntent, plugged map[string]host.NLBPro
 	var out []proberTarget
 	for _, in := range intents {
 		checks := make(map[string]networkv1.NLBHealthCheck)
+		hosts := make(map[[2]string]string)
 		for _, m := range in.Mappings {
 			for _, l := range m.Listeners {
 				if _, ok := checks[l.TargetGroupID]; !ok {
 					checks[l.TargetGroupID] = l.HealthCheck
+				}
+				if k := [2]string{m.SubnetID, l.TargetGroupID}; hosts[k] == "" && m.PrivateVIP != "" {
+					hosts[k] = net.JoinHostPort(m.PrivateVIP, strconv.Itoa(l.Port))
 				}
 			}
 		}
@@ -149,9 +157,14 @@ func proberTargets(intents []networkv1.NLBIntent, plugged map[string]host.NLBPro
 			} else if !strings.EqualFold(hc.Protocol, "TCP") {
 				continue
 			}
+			hostHeader := hosts[[2]string{subnet, t.TargetGroupID}]
+			for i := 0; hostHeader == "" && i < len(in.Mappings); i++ {
+				hostHeader = hosts[[2]string{in.Mappings[i].SubnetID, t.TargetGroupID}]
+			}
 			out = append(out, proberTarget{
 				key: proberKey{in.LoadBalancerID, t.TargetGroupID, t.IP, t.Port},
 				vrf: host.NLBProbeVRF(port), src: p.Addr.Addr(), check: hc, matcher: m,
+				host: hostHeader, registeredAt: t.RegisteredAt,
 			})
 		}
 	}
@@ -162,8 +175,9 @@ func isHTTPCheck(protocol string) bool {
 	return strings.EqualFold(protocol, "HTTP") || strings.EqualFold(protocol, "HTTPS")
 }
 
-// set replaces the targets. A new target, or one whose check changed, starts
-// from the initial state; a target that stays keeps its counters.
+// set replaces the targets. A new target, one whose check changed, and one
+// registered again start from the initial state; a target that stays keeps
+// its counters.
 func (p *nlbProber) set(targets []proberTarget) {
 	if p == nil {
 		return
@@ -328,6 +342,9 @@ func checkTarget(ctx context.Context, dial proberDialer, t proberTarget) error {
 		return err
 	}
 	req.Header.Set("User-Agent", nlbProbeUserAgent)
+	if t.host != "" {
+		req.Host = t.host
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

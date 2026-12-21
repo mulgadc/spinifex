@@ -64,6 +64,7 @@ type fakeDest struct {
 	mu      sync.Mutex
 	objs    map[string]map[string]any
 	creates map[string]int
+	// deletes counts each delete that an apply sent, also of a replace.
 	deletes int
 	n       int
 }
@@ -88,6 +89,20 @@ func (d *fakeDest) create(r tofuRes) map[string]any {
 	d.objs[r.addr()] = attrs
 	d.creates[r.addr()]++
 	return maps.Clone(attrs)
+}
+
+// destroy deletes the object at addr, as an apply of a planned delete does.
+func (d *fakeDest) destroy(addr string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.deletes++
+	delete(d.objs, addr)
+}
+
+func (d *fakeDest) deleteCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.deletes
 }
 
 func (d *fakeDest) createCount(addr string) int {
@@ -159,8 +174,9 @@ func (f *fakeIdentities) calls() int {
 }
 
 // tofuModel is a fake OpenTofu: init installs the state that the job sends,
-// plan creates each wanted resource that the state lacks, and apply makes
-// those creates in the destination and adds them to the state.
+// plan creates each wanted resource that the state lacks and deletes each
+// state resource that is not wanted, and apply makes those changes and the
+// deletes and replaces of planLines in the destination and in the state.
 type tofuModel struct {
 	dest *fakeDest
 	want []tofuRes
@@ -172,6 +188,8 @@ type tofuModel struct {
 	installed [][]byte
 	got       []map[string][]byte
 	planned   []string
+	// destroys are the addresses that the last plan deletes or replaces.
+	destroys map[string]string
 	// planLines are more plan events; onPlan runs in each plan.
 	planLines []string
 	onPlan    func()
@@ -194,6 +212,36 @@ func (m *tofuModel) missing() []tofuRes {
 	for _, r := range m.want {
 		if !slices.ContainsFunc(m.cur, func(c tofuRes) bool { return c.addr() == r.addr() }) {
 			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// unwanted returns the state resources that are not wanted.
+func (m *tofuModel) unwanted() []tofuRes {
+	var out []tofuRes
+	for _, c := range m.cur {
+		if !slices.ContainsFunc(m.want, func(r tofuRes) bool { return r.addr() == c.addr() }) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// destructive returns the addresses that a plan line deletes or replaces.
+func destructive(lines []string) map[string]string {
+	out := map[string]string{}
+	for _, l := range lines {
+		var ev struct {
+			Change struct {
+				Resource struct {
+					Addr string `json:"addr"`
+				} `json:"resource"`
+				Action string `json:"action"`
+			} `json:"change"`
+		}
+		if json.Unmarshal([]byte(l), &ev) == nil && (ev.Change.Action == "delete" || ev.Change.Action == "replace") {
+			out[ev.Change.Resource.Addr] = ev.Change.Action
 		}
 	}
 	return out
@@ -258,22 +306,43 @@ func (m *tofuModel) plan(job WorkerJob) {
 		on()
 	}
 	m.mu.Lock()
-	miss, extra := m.missing(), slices.Clone(m.planLines)
+	miss, gone, extra := m.missing(), m.unwanted(), slices.Clone(m.planLines)
 	for _, r := range miss {
 		m.planned = append(m.planned, r.addr())
 	}
+	m.destroys = destructive(extra)
+	for _, r := range gone {
+		m.destroys[r.addr()] = "delete"
+	}
+	removes := len(m.destroys)
 	m.mu.Unlock()
 	for _, r := range miss {
 		job.Line(planLine(r, "create"))
 	}
+	for _, r := range gone {
+		job.Line(planLine(r, "delete"))
+	}
 	for _, l := range extra {
 		job.Line(l)
 	}
-	job.Line(fmt.Sprintf(`{"type":"change_summary","changes":{"add":%d,"remove":0,"operation":"plan"}}`, len(miss)))
+	job.Line(fmt.Sprintf(`{"type":"change_summary","changes":{"add":%d,"remove":%d,"operation":"plan"}}`, len(miss), removes))
 }
 
 func (m *tofuModel) apply(job WorkerJob) error {
 	m.mu.Lock()
+	for i := len(m.cur) - 1; i >= 0; i-- {
+		r := m.cur[i]
+		action, ok := m.destroys[r.addr()]
+		if !ok {
+			continue
+		}
+		m.dest.destroy(r.addr())
+		if action == "replace" {
+			m.cur[i].attrs = m.dest.create(r)
+			continue
+		}
+		m.cur = slices.Delete(m.cur, i, i+1)
+	}
 	miss, fail := m.missing(), m.failApply
 	m.mu.Unlock()
 	for _, r := range miss {

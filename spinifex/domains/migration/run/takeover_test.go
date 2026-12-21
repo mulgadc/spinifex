@@ -294,7 +294,7 @@ func TestS7_RecoveryKeepsTheInstanceVolumeAndData(t *testing.T) {
 	require.Equal(t, ApplyDone, m.ApplyState, m.StatusMessage)
 	assert.Empty(t, model.plans(), "the recovered plan creates nothing")
 	assert.Equal(t, before, dest.snapshot(), "the IDs and the data are unchanged")
-	assert.Zero(t, dest.deletes)
+	assert.Zero(t, dest.deleteCount(), "the recovery deletes nothing")
 	state, err := h.store.getPrivate(t.Context(), eB.Seal, m.Checkpoint.Key, m.Checkpoint.Digest, MaxStateBytes)
 	require.NoError(t, err)
 	insts, err := stateInstances(state)

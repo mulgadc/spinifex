@@ -25,6 +25,9 @@ import (
 // guestSentinelFile is the file written into a freshly formatted data volume.
 const guestSentinelFile = "e2e-sentinel.bin"
 
+// GuestSentinelFile is the name of the sentinel file under the mountpoint.
+const GuestSentinelFile = guestSentinelFile
+
 // guestExecTimeout bounds a single guest command by default (mkfs/dd are
 // sub-second on the small payloads most callers use; the ceiling only guards
 // against a hung SSH). Callers driving a larger payload — enough data that

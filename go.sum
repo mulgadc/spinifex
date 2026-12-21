@@ -321,6 +321,8 @@ github.com/mulgadc/predastore v1.28.0 h1:X775wx7Nz9RbsZkkt8wX6c9dqTYR+/jYzsOY2Dt
 github.com/mulgadc/predastore v1.28.0/go.mod h1:jfIinFW8RftB+L6DBuUjvHE/AiMsLEcpgNTT3B++vh4=
 github.com/mulgadc/viperblock v1.28.0 h1:Ui6dGrmbIA13GE1ROOuuVUYz9Hg5Nnl3o+V2cTBzRXc=
 github.com/mulgadc/viperblock v1.28.0/go.mod h1:jF1sk8KHpRAD8LwOEOElcPvBBl7Zh7vMGRaRpYL+WUI=
+github.com/mulgadc/viperblock v1.28.1-0.20261221055950-a569d3ae861c h1:8CSTLiimByk1hdtoRQYh73mtbTRzlNHV2QkIniCXUbI=
+github.com/mulgadc/viperblock v1.28.1-0.20261221055950-a569d3ae861c/go.mod h1:jF1sk8KHpRAD8LwOEOElcPvBBl7Zh7vMGRaRpYL+WUI=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/nats-io/jwt/v2 v2.8.3 h1:pqImTmlqH2zPHKNdRXO0YRyWif2diGRlrtLFJ2RxM2I=

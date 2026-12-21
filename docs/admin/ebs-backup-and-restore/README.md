@@ -48,7 +48,7 @@ A restored volume keeps its volume ID, size, type and tags. It is `available`, s
 
 - **A cluster node.** Run the commands on a node of the cluster, as a member of the `spinifex` group. You can also use the wrapper script `/usr/local/share/spinifex/spx-as-spinifex.sh`.
 - **The default EBS storage.** Every node must use the `viperblockd` EBS provider. This is the default.
-- **Detached volumes.** Each volume that you back up or replace must be `available`. Stop its instance and detach the volume first. See [Detach a Volume](#detach-a-volume).
+- **Detached volumes for a restore.** Each volume that a restore replaces must be `available`. Stop its instance and detach the volume first. See [Detach a Volume](#detach-a-volume). A backup does not need this step.
 - **Free space.** The backup directory needs space for all the selected volumes. It can be a local disk, a removable disk or a mounted network share.
 - **The encryption key.** Encrypted volumes restore only on a cluster that has the same encryption key. The key file is `/etc/spinifex/viperblock/encryption.key`. Keep a copy in a safe location, apart from the backup.
 - **The same accounts.** Each account that owns a volume must exist on the target cluster, with the same account ID and the same name.
@@ -57,7 +57,7 @@ A restored volume keeps its volume ID, size, type and tags. It is `available`, s
 
 ## Detach a Volume
 
-The tool backs up and replaces only volumes that are not in use. A volume on a stopped instance is still attached, so you must detach it too. This also applies to the root volume of an instance.
+A restore replaces only volumes that are not in use. A volume on a stopped instance is still attached, so you must detach it too. This also applies to the root volume of an instance.
 
 ```bash
 aws ec2 stop-instances --instance-ids i-0123456789abcdef0
@@ -68,11 +68,13 @@ aws ec2 wait volume-available --volume-ids vol-0123456789abcdef0
 
 ## Back Up Volumes
 
-### Step 1. Detach the Volumes
+You can back up a volume that is attached to a running instance. The volume must be `available` or `in-use`.
 
-Detach each volume that you will back up. See [Detach a Volume](#detach-a-volume).
+The backup holds the data that the cluster storage holds when the command reads the volume. It does not hold writes that the instance did not yet send to the cluster storage. For a backup that holds all the writes, stop the instance before the backup.
 
-### Step 2. Do a Test Run
+A restored volume is always `available`, also when the backup was made from an attached volume.
+
+### Step 1. Do a Test Run
 
 The test run shows the volumes and the data size. It copies nothing.
 
@@ -80,7 +82,7 @@ The test run shows the volumes and the data size. It copies nothing.
 spx admin ebs dump /mnt/backup/ebs --dry-run
 ```
 
-### Step 3. Back Up the Volumes
+### Step 2. Back Up the Volumes
 
 ```bash
 spx admin ebs dump /mnt/backup/ebs
@@ -92,9 +94,9 @@ When the backup is complete, the command shows a summary:
 Dumped 3 volumes, 412 objects (2147483648 bytes); copied 37 objects (100663296 bytes).
 ```
 
-To update the backup later, detach the volumes again and run the same command with the same directory. The command copies only the changes. If a backup fails, the previous backup in the directory stays usable.
+To update the backup later, run the same command with the same directory. The command copies only the changes. If a backup fails, the previous backup in the directory stays usable.
 
-The command keeps old data that the new backup does not use. To delete that data, add `--prune`.
+When a backup is complete, it replaces the previous backup in the directory. The command deletes the data that the new backup does not use. A copy of `manifest.json` does not keep the previous backup. To keep an earlier backup, copy the full directory before you run the command.
 
 A volume made from an AMI, for example a root volume, also includes the data of that AMI. So the backup can be much larger than the volume.
 
@@ -221,7 +223,14 @@ A node uses a different EBS storage type. The tool cannot back up or restore the
 
 Another backup or restore uses the directory. Wait until it completes, then run the command again.
 
-### Backup or Restore Stops with `selected volumes are not closed`
+### Backup Stops with `selected volumes cannot be dumped`
+
+The message gives the reason for each volume:
+
+- `state is ...`: The volume is not `available` or `in-use`, for example because it is `creating` or `deleting`. Wait until the volume is `available` or `in-use`, then run the backup again.
+- `it has no map head`: The volume uses an earlier storage format. The tool cannot back up this volume. Leave it out with `--exclude`.
+
+### Restore Stops with `selected volumes are not closed`
 
 A volume is in use. Stop its instance and detach the volume. See [Detach a Volume](#detach-a-volume).
 
@@ -233,7 +242,7 @@ Check the order of your filters. The last filter that matches decides. See [Choo
 
 ### Backup Stops with `changed during the dump`
 
-A volume changed during the backup, for example because someone attached it. Detach the volume and run the backup again. The previous backup did not change.
+A volume changed during the backup. For example, the volume started to delete, or its size changed. Or the cluster deleted data that the backup read, three times in sequence. This can occur when the instance writes a large quantity of data. Run the backup again, or stop the instance first. The previous backup did not change.
 
 ### Backup or Restore Stops with `this node has no master key`
 

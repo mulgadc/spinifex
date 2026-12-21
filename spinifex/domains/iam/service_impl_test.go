@@ -3084,11 +3084,60 @@ func TestValidatePath(t *testing.T) {
 		{"max length 512", "/" + strings.Repeat("a", 510) + "/", "", ""},
 		{"over max length 513", tooLong, validation,
 			"1 validation error detected: Value at 'path' failed to satisfy constraint: Member must have length less than or equal to 512"},
+		{"double slash only", "//", validation, shape},
+		{"space in path", "/a b/", validation, shape},
+		{"non-ascii in path", "/caf\u00e9/", validation, shape},
+		{"tab in path", "/a\tb/", validation, shape},
+		{"DEL in path", "/\x7f/", validation, shape},
+		{"punctuation allowed", "/a!b/", "", ""},
+		{"asterisk allowed", "/a*b/", "", ""},
+		// The model pattern allows slashes inside the interior, so a doubled
+		// interior slash is a valid identity path.
+		{"doubled interior slash", "/a//b/", "", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			err := validatePath(tt.input)
+			if tt.wantMsg == "" {
+				assert.NoError(t, err)
+				return
+			}
+			requireIAMError(t, err, tt.wantCode, tt.wantMsg)
+		})
+	}
+}
+
+func TestValidatePolicyPath(t *testing.T) {
+	t.Parallel()
+	const shape = "The specified value for path is invalid. It must begin and end with / and contain only alphanumeric characters and/or / characters."
+	tooLong := "/" + strings.Repeat("a", 511) + "/"
+	validation := awserrors.ErrorValidationError
+	tests := []struct {
+		name     string
+		input    string
+		wantCode string
+		wantMsg  string
+	}{
+		{"root path", "/", "", ""},
+		{"nested path", "/division/engineering/", "", ""},
+		{"allowed punctuation", "/a.,+@=_-b/", "", ""},
+		{"no leading slash", "division/", validation, shape},
+		{"no trailing slash", "/division", validation, shape},
+		{"empty string", "", validation, shape},
+		{"double slash only", "//", validation, shape},
+		{"doubled interior slash", "/a//b/", validation, shape},
+		{"space in path", "/a b/", validation, shape},
+		{"non-ascii in path", "/caf\u00e9/", validation, shape},
+		{"exclamation mark", "/a!b/", validation, shape},
+		{"asterisk", "/a*b/", validation, shape},
+		{"over max length 513", tooLong, validation,
+			"1 validation error detected: Value at 'path' failed to satisfy constraint: Member must have length less than or equal to 512"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validatePolicyPath(tt.input)
 			if tt.wantMsg == "" {
 				assert.NoError(t, err)
 				return

@@ -1535,7 +1535,7 @@ func (s *IAMServiceImpl) CreatePolicy(accountID string, input *iam.CreatePolicyI
 	path := "/"
 	if input.Path != nil {
 		path = *input.Path
-		if err := validatePath(path); err != nil {
+		if err := validatePolicyPath(path); err != nil {
 			return nil, err
 		}
 	}
@@ -2593,8 +2593,25 @@ func validatePermissionsBoundary(boundary *string) error {
 		"PermissionsBoundary is not supported in this release; omit it and scope the identity with its attached policies instead")
 }
 
+// The two Path shapes in the IAM model: identity paths (users, roles, groups,
+// instance profiles) allow any ASCII character from ! (0x21) through ~ (0x7E)
+// between the slashes, slashes included; policy paths allow only
+// alphanumeric segments joined by single slashes.
+var (
+	identityPathPattern = regexp.MustCompile(`^(/|/[\x21-\x7E]+/)$`)
+	policyPathPattern   = regexp.MustCompile(`^((/[A-Za-z0-9.,+@=_-]+)*)/$`)
+)
+
 func validatePath(path string) error {
-	if !strings.HasPrefix(path, "/") || !strings.HasSuffix(path, "/") {
+	return validatePathWithPattern(path, identityPathPattern)
+}
+
+func validatePolicyPath(path string) error {
+	return validatePathWithPattern(path, policyPathPattern)
+}
+
+func validatePathWithPattern(path string, pattern *regexp.Regexp) error {
+	if !pattern.MatchString(path) {
 		return awserrors.Errorf(awserrors.ErrorValidationError,
 			"The specified value for path is invalid. It must begin and end with / and contain only alphanumeric characters and/or / characters.")
 	}

@@ -18,6 +18,7 @@ A Bedrock knowledge base on Spinifex keeps its vectors in an RDS PostgreSQL inst
 - An RDS PostgreSQL instance launched from a current Spinifex RDS image. An instance from an older image is refused. Launch a new instance, or restore a snapshot into a new instance.
 - Network access from your workstation to the instance, to run `psql` as the master user.
 - An S3 bucket that holds the source documents.
+- An embedding model that is staged and served on the cluster. Ask your Spinifex operator. If the model is not served when you start the first sync, the ingestion job fails with `ModelNotReadyException`. To use `retrieve-and-generate`, a text model must also be staged and served.
 - Python 3 with `boto3` (Step 4).
 
 ## Instructions
@@ -160,6 +161,9 @@ aws bedrock-agent delete-data-source --knowledge-base-id <kb-id> --data-source-i
 
 The record moves to `DELETING` and the call returns at once. A background task removes the rows of that data source only, then removes the record. It never drops your table, your database or your instance. A new ingestion job on a `DELETING` data source returns `ConflictException`.
 
+> [!IMPORTANT]
+> Keep the execution role and its policy until the delete of the knowledge base is complete. The background task assumes the role to remove the rows. If you delete the role first, the knowledge base stays in `DELETING`. To correct this, see Troubleshooting.
+
 ## Step 8. Remove the old vector appliance (upgrades only)
 
 Older Spinifex versions ran a shared vector database named `ochre-vector-pg`. Spinifex no longer uses it and does not remove it. An operator removes the items below. Knowledge bases that used the appliance must be created again on your own instance.
@@ -181,7 +185,7 @@ Your knowledge base now stores its vectors in your own database. To launch the d
 
 ## Troubleshooting
 
-Each of these errors from create-knowledge-base reads "the RDS instance … cannot be used as the store: <reason>".
+The errors that start with "the RDS instance" come from create-knowledge-base. They read "the RDS instance … cannot be used as the store: <reason>".
 
 ### The knowledge base database role does not exist
 
@@ -230,3 +234,11 @@ The execution role does not allow one of the actions in Step 2 on the instance A
 ### ValidationException: credentialsSecretArn is not supported
 
 Remove `credentialsSecretArn` from the request. Spinifex uses the database role instead of a secret.
+
+### The ingestion job fails with ModelNotReadyException
+
+The embedding model is not served on the cluster. Ask your Spinifex operator to stage and serve the model. Then start the ingestion job again.
+
+### The knowledge base stays in DELETING
+
+The execution role was deleted before the delete of the knowledge base was complete. Create the role again with the same name, the `bedrock.amazonaws.com` trust policy from Step 2 and the same policy. The delete then completes. Delete the role only after the knowledge base no longer appears in `list-knowledge-bases`.

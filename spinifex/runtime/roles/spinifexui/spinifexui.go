@@ -48,6 +48,12 @@ type Config struct {
 	// MigrationEnabled is the node's [migration] enabled setting, so the
 	// console shows the Migrate from AWS area only where the API runs.
 	MigrationEnabled bool `json:"migration_enabled"`
+	// AWSGateway overrides the gateway address behind /proxy/awsgw/.
+	AWSGateway string `json:"-"`
+	// Hosted enables the experimental direct OIDC sign-in. Nil keeps it off.
+	Hosted *HostedSignIn `json:"-"`
+	// ProxyCACert overrides the CA beside TLSCert for the proxy and /api/ca.pem.
+	ProxyCACert string `json:"-"`
 }
 
 // clusterConfig is the body of GET /api/config. It carries only non-secret
@@ -56,6 +62,7 @@ type clusterConfig struct {
 	Region           string `json:"region"`
 	OchreEnabled     bool   `json:"ochreEnabled"`
 	MigrationEnabled bool   `json:"migrationEnabled"`
+	HostedSignIn     bool   `json:"hostedSignIn,omitempty"`
 }
 
 // namedRoute labels a route's request metrics with a fixed action, so
@@ -88,6 +95,19 @@ func clusterConfigHandler(body clusterConfig) http.HandlerFunc {
 // Service represents the spinifex-ui service.
 type Service struct {
 	Config *Config
+
+	hosted *hostedBroker
+}
+
+// s3Upstream is the object store behind /proxy/s3/.
+const s3Upstream = "localhost:8443"
+
+// gatewayAddr is the gateway behind /proxy/awsgw/ and /branding/.
+func (svc *Service) gatewayAddr() string {
+	if svc.Config.AWSGateway != "" {
+		return svc.Config.AWSGateway
+	}
+	return "localhost:9999"
 }
 
 // New creates a new spinifex-ui service.
@@ -200,10 +220,18 @@ func (svc *Service) newHandler(contentFS fs.FS, caCertPath string, proxyTranspor
 	mux := http.NewServeMux()
 
 	// Reverse proxy routes — must be registered before the SPA catch-all.
-	mux.Handle("/proxy/awsgw/", namedRoute("ui.proxy.awsgw", newReverseProxy("localhost:9999", "/proxy/awsgw", proxyTransport)))
-	mux.Handle("/proxy/s3/", namedRoute("ui.proxy.s3", withTransferDeadline(transferDeadline,
-		newReverseProxy("localhost:8443", "/proxy/s3", proxyTransport))))
-	mux.Handle("/branding/", namedRoute("ui.proxy.branding", newBrandingProxy("localhost:9999", proxyTransport, brandingDeadline)))
+	keyProxy := newReverseProxy(svc.gatewayAddr(), "/proxy/awsgw", proxyTransport)
+	if svc.hosted != nil {
+		svc.hosted.register(mux, keyProxy)
+	} else {
+		mux.Handle("/proxy/awsgw/", namedRoute("ui.proxy.awsgw", keyProxy))
+	}
+	s3Proxy := newReverseProxy(s3Upstream, "/proxy/s3", proxyTransport)
+	if svc.hosted != nil {
+		s3Proxy = svc.hosted.s3Proxy(s3Proxy, s3Upstream)
+	}
+	mux.Handle("/proxy/s3/", namedRoute("ui.proxy.s3", withTransferDeadline(transferDeadline, s3Proxy)))
+	mux.Handle("/branding/", namedRoute("ui.proxy.branding", newBrandingProxy(svc.gatewayAddr(), proxyTransport, brandingDeadline)))
 
 	// CA certificate download.
 	mux.HandleFunc("/api/ca.pem", func(w http.ResponseWriter, r *http.Request) {
@@ -227,6 +255,7 @@ func (svc *Service) newHandler(contentFS fs.FS, caCertPath string, proxyTranspor
 		Region:           svc.Config.Region,
 		OchreEnabled:     svc.Config.OchreEnabled,
 		MigrationEnabled: svc.Config.MigrationEnabled,
+		HostedSignIn:     svc.hosted != nil,
 	})))
 
 	// SPA catch-all.
@@ -262,6 +291,9 @@ func (svc *Service) launchService() error {
 
 	// Derive CA cert path from server cert directory.
 	caCertPath := filepath.Join(filepath.Dir(svc.Config.TLSCert), "ca.pem")
+	if svc.Config.ProxyCACert != "" {
+		caCertPath = svc.Config.ProxyCACert
+	}
 
 	// Build TLS transport for reverse proxies using the same CA the UI trusts.
 	proxyTransport, err := newProxyTransport(caCertPath)
@@ -269,6 +301,12 @@ func (svc *Service) launchService() error {
 		return fmt.Errorf("proxy transport: %w", err)
 	}
 
+	if svc.Config.Hosted != nil {
+		svc.hosted, err = newHostedBroker(svc.Config.Hosted, svc.gatewayAddr(), svc.Config.Region, proxyTransport)
+		if err != nil {
+			return fmt.Errorf("hosted sign-in: %w", err)
+		}
+	}
 	finalHandler := svc.newHandler(contentFS, caCertPath, proxyTransport)
 
 	addr := fmt.Sprintf("%s:%d", svc.Config.Host, svc.Config.Port)

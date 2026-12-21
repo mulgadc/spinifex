@@ -14,6 +14,7 @@ import (
 	operatorv1 "github.com/mulgadc/spinifex/contracts/operator/v1"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/operator/consolebranding"
 	"github.com/nats-io/nats.go"
@@ -137,6 +138,67 @@ func TestConsoleBranding_OnlyTheOperatorIsAuthorized(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The configured branding role reaches IAM for the branding methods only. A
+// second role, a tenant role and an unconfigured profile stay refused.
+func TestConsoleBranding_ConfiguredRoleOnly(t *testing.T) {
+	t.Parallel()
+	account := awsidentifiers.DefaultAccountID()
+	role := "arn:aws:iam::" + account + ":role/console-admin"
+	session := func(accountID, roleARN string) dispatch.Actor {
+		return dispatch.Actor{
+			AccountID: accountID, PrincipalType: dispatch.PrincipalTypeAssumedRole, PrincipalARN: roleARN,
+			CallerARN:   strings.Replace(strings.Replace(roleARN, ":iam:", ":sts:", 1), ":role/", ":assumed-role/", 1) + "/s1",
+			SessionName: "s1",
+		}
+	}
+	configured := Deps{BrandingRoleARN: role}
+	for _, method := range brandingMethods {
+		inv, _ := restInvocation(http.MethodPost, "/admin/"+method, "{}", allowAll, ServiceName)
+		assert.NoError(t, configured.authorizeREST(inv, method, session(account, role)), "%s: the configured role", method)
+
+		inv, _ = restInvocation(http.MethodPost, "/admin/"+method, "{}", denyAll, ServiceName)
+		assert.Equal(t, awserrors.ErrorAccessDenied, errorCode(t, configured.authorizeREST(inv, method, session(account, role))),
+			"%s: the configured role without the IAM grant", method)
+
+		denied := map[string]struct {
+			d      Deps
+			caller dispatch.Actor
+		}{
+			"second role":    {configured, session(account, "arn:aws:iam::"+account+":role/other-admin")},
+			"tenant role":    {Deps{BrandingRoleARN: "arn:aws:iam::123456789012:role/console-admin"}, session("123456789012", "arn:aws:iam::123456789012:role/console-admin")},
+			"profile off":    {Deps{}, session(account, role)},
+			"role of a peer": {configured, session(account, "arn:aws:iam::123456789012:role/console-admin")},
+		}
+		for name, c := range denied {
+			inv, _ := restInvocation(http.MethodPost, "/admin/"+method, "{}", allowAll, ServiceName)
+			assert.Equal(t, awserrors.ErrorAccessDenied, errorCode(t, c.d.authorizeREST(inv, method, c.caller)), "%s: %s", method, name)
+		}
+	}
+	// Every other user-only method keeps its restriction for the configured role.
+	for _, method := range operatorv1.AdminMethodNames() {
+		if slices.Contains(brandingMethods, method) {
+			continue
+		}
+		inv, _ := restInvocation(http.MethodPost, "/admin/"+method, "{}", allowAll, ServiceName)
+		assert.Equal(t, awserrors.ErrorAccessDenied, errorCode(t, configured.authorizeREST(inv, method, session(account, role))), method)
+	}
+}
+
+// A role session's change names the session ARN, so it maps to one sign-in.
+func TestConsoleBranding_RoleChangeNamesTheSession(t *testing.T) {
+	d, _ := brandingDeps(t)
+	caller := dispatch.Actor{
+		AccountID: awsidentifiers.DefaultAccountID(), PrincipalType: dispatch.PrincipalTypeAssumedRole,
+		PrincipalARN: "arn:aws:iam::" + awsidentifiers.DefaultAccountID() + ":role/console-admin",
+		CallerARN:    "arn:aws:sts::" + awsidentifiers.DefaultAccountID() + ":assumed-role/console-admin/s1", SessionName: "s1",
+	}
+	_, err := d.RunMethod(t.Context(), "PutConsoleBranding", caller, []byte(`{"productName":"Lab"}`))
+	require.NoError(t, err)
+	got, err := runBranding(t, d, "GetConsoleBranding", struct{}{})
+	require.NoError(t, err)
+	assert.Equal(t, caller.CallerARN, got.UpdatedBy)
 }
 
 // principalAuthorize evaluates the inline policy spx admin principal create

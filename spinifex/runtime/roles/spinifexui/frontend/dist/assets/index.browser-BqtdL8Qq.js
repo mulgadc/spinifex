@@ -1,1 +1,0 @@
-import"./aws-client-J5cGgo_-.js";export{t as EventStreamSerde,r as eventStreamSerdeProvider}from"./index.browser-BDbKGTGW.js";

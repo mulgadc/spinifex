@@ -128,6 +128,9 @@ type VPCServiceImpl struct {
 
 	// The same, for DeleteSubnet; the check receives the subnet ID.
 	subnetDependencyChecks map[string]DependencyCheck
+
+	// The same, for DeleteSecurityGroup; the check receives the group ID.
+	sgDependencyChecks map[string]DependencyCheck
 }
 
 // DependencyCheck reports whether a resource of one kind blocks deleting
@@ -150,6 +153,15 @@ func (s *VPCServiceImpl) SetSubnetDependencyCheck(kind string, check DependencyC
 		s.subnetDependencyChecks = map[string]DependencyCheck{}
 	}
 	s.subnetDependencyChecks[kind] = check
+}
+
+// SetSecurityGroupDependencyCheck is SetDependencyCheck for
+// DeleteSecurityGroup: check receives the group ID in place of the VPC ID.
+func (s *VPCServiceImpl) SetSecurityGroupDependencyCheck(kind string, check DependencyCheck) {
+	if s.sgDependencyChecks == nil {
+		s.sgDependencyChecks = map[string]DependencyCheck{}
+	}
+	s.sgDependencyChecks[kind] = check
 }
 
 // SetPrefixListReady installs the check a write adding a prefix-list peer

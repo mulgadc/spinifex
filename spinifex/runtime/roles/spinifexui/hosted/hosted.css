@@ -1,0 +1,118 @@
+/* Hosted sign-in pages: the console dark palette, mark and Geist font. */
+@font-face {
+  font-family: "Geist Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("geist.woff2") format("woff2-variations");
+}
+
+:root {
+  --spx-background: oklch(20.7% 0.012 254.1);
+  --spx-foreground: oklch(93% 0.006 250);
+  --spx-card: oklch(24.2% 0.015 256.8);
+  --spx-muted-foreground: oklch(70.6% 0.013 248);
+  --spx-border: oklch(100% 0 0 / 8%);
+  --spx-primary: oklch(68% 0.18 38);
+  --spx-primary-hover: oklch(72% 0.17 38);
+  --spx-primary-foreground: oklch(21.1% 0.012 254.1);
+  --spx-radius: 0.5rem;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  background-color: var(--spx-background);
+  color: var(--spx-foreground);
+  font-family: "Geist Variable", system-ui, sans-serif;
+  margin: 0;
+  min-height: 100vh;
+}
+
+.spx-bar {
+  align-items: center;
+  border-bottom: 1px solid var(--spx-border);
+  display: flex;
+  font-size: 14px;
+  font-weight: 600;
+  gap: 10px;
+  height: 52px;
+  padding: 0 20px;
+}
+
+.spx-mark { height: 24px; width: auto; }
+
+.spx-wrap {
+  margin: 80px auto;
+  max-width: 424px;
+  padding: 0 16px;
+}
+
+.spx-card {
+  background-color: var(--spx-card);
+  border: 1px solid var(--spx-border);
+  border-radius: calc(var(--spx-radius) + 4px);
+  padding: 24px 18px;
+}
+
+.spx-status {
+  align-items: center;
+  display: flex;
+  font-size: 16px;
+  font-weight: 600;
+  gap: 10px;
+  margin: 0 0 20px;
+}
+
+.spx-spinner {
+  animation: spx-spin 0.9s linear infinite;
+  border: 2px solid var(--spx-border);
+  border-radius: 50%;
+  border-top-color: var(--spx-primary);
+  flex: none;
+  height: 16px;
+  width: 16px;
+}
+
+@keyframes spx-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .spx-spinner { animation: none; }
+}
+
+.spx-form { margin: 0; }
+
+.spx-btn {
+  align-items: center;
+  background-color: var(--spx-primary);
+  border: none;
+  border-radius: var(--spx-radius);
+  color: var(--spx-primary-foreground);
+  cursor: pointer;
+  display: flex;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  height: 36px;
+  justify-content: center;
+  text-decoration: none;
+  width: 100%;
+}
+
+.spx-btn:hover { background-color: var(--spx-primary-hover); }
+
+.spx-btn:focus-visible {
+  outline: 2px solid var(--spx-foreground);
+  outline-offset: 2px;
+}
+
+.spx-hint {
+  color: var(--spx-muted-foreground);
+  font-size: 13px;
+  margin: 16px 0 0;
+}
+
+@media (max-width: 480px) {
+  .spx-wrap { margin: 40px auto; }
+}

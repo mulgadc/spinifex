@@ -39,10 +39,12 @@ func runNLBUnhealthyTargetsSuite(t *testing.T, c *harness.AWSClient, f *sharedFi
 	t.Cleanup(func() { deregisterTargets(t, c, tgArn, f.AppInstanceIDs) })
 
 	lb, _ := createActiveLB(t, c, f, "lb-e2e-nlb-health", "network", "internal", "TCP", tcpPort, tgArn, label, nil)
-	captureLBConsoleOnFailure(t, c, "net", lb)
+	if !nlbOnOVN() {
+		captureLBConsoleOnFailure(t, c, "net", lb)
+	}
 	harness.WaitForTargetsHealthy(t, c, tgArn, 2, label, 2*time.Minute)
 
-	lbIP := privateIP(lbENI(t, c, "net", lb))
+	lbIP := nlbPrivateAddress(t, c, lb)
 	require.NotEmpty(t, lbIP, label+" needs private IP")
 
 	appIPs := make([]string, len(f.AppInstanceIDs))

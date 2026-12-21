@@ -17,6 +17,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
 	"github.com/mulgadc/spinifex/spinifex/providers/ebs/viperblock"
 	"github.com/mulgadc/spinifex/spinifex/runtime/daemon"
+	"github.com/mulgadc/spinifex/spinifex/runtime/hostedlab"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/nats"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/northstar"
@@ -744,27 +745,35 @@ var spinifexUIStartCmd = &cobra.Command{
 		baseDir := viper.GetString("spinifex-ui-base-dir")
 		ochreEnabled := viper.GetBool("spinifex-ui-ochre-enabled")
 
-		cfg, err := loadLocalConfig()
-		if err != nil {
-			return fmt.Errorf("load config for spinifex-ui service: %w", err)
+		uiConfig := &spinifexui.Config{
+			Port:         port,
+			Host:         host,
+			TLSCert:      tlsCert,
+			TLSKey:       tlsKey,
+			BaseDir:      baseDir,
+			OchreEnabled: ochreEnabled,
 		}
-		region, err := consoleRegion(cfg)
+		hosted, err := hostedlab.Console(tlsCert, tlsKey)
 		if err != nil {
-			return err
+			return fmt.Errorf("spinifex-ui: %w", err)
+		}
+		if hosted != nil {
+			// A hosted console reads only its own inputs, never the shared node configuration.
+			uiConfig.Hosted, uiConfig.Region, uiConfig.ProxyCACert = hosted, hosted.Region, hosted.ProxyCACert
+		} else {
+			cfg, err := loadLocalConfig()
+			if err != nil {
+				return fmt.Errorf("load config for spinifex-ui service: %w", err)
+			}
+			if uiConfig.Region, err = consoleRegion(cfg); err != nil {
+				return err
+			}
+			uiConfig.MigrationEnabled = consoleMigrationEnabled(cfg)
 		}
 
 		defer initTelemetry("spinifex-ui", false)()
 
-		svc, err := service.New("spinifex-ui", &spinifexui.Config{
-			Port:             port,
-			Host:             host,
-			TLSCert:          tlsCert,
-			TLSKey:           tlsKey,
-			BaseDir:          baseDir,
-			Region:           region,
-			OchreEnabled:     ochreEnabled,
-			MigrationEnabled: consoleMigrationEnabled(cfg),
-		})
+		svc, err := service.New("spinifex-ui", uiConfig)
 
 		if err != nil {
 			return fmt.Errorf("create spinifex-ui service: %w", err)

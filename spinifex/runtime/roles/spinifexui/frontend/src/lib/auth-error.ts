@@ -25,6 +25,26 @@ function hasErrorCode(err: unknown): err is { name: string } {
   )
 }
 
+// AWS error codes for a request the caller is not allowed to make.
+const DENIED_ERROR_CODES = new Set([
+  "UnauthorizedOperation",
+  "AccessDenied",
+  "AccessDeniedException",
+])
+
+// isAuthorizationDenied reports whether the caller's policy refused the request,
+// as opposed to an outage or stale credentials.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- classifies query errors of any shape
+export function isAuthorizationDenied(err: unknown): boolean {
+  return hasErrorCode(err) && DENIED_ERROR_CODES.has(err.name)
+}
+
+// retryUnlessDenied keeps the default three retries but fails a denied read at
+// once, so its card shows the denial while the other cards load.
+export function retryUnlessDenied(failureCount: number, error: Error): boolean {
+  return !isAuthorizationDenied(error) && failureCount < 3
+}
+
 // isStaleCredentialsError reports whether an error came from stale or invalid
 // credentials, keying off the AWS error code (err.name) rather than the message
 // or bare HTTP status. Both SDK errors and signed-fetch errors expose the code

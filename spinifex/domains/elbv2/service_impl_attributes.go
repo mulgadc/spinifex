@@ -229,6 +229,9 @@ func (s *ELBv2ServiceImpl) tgAttrResource(ctx context.Context, arn, accountID, o
 			return targetGroupAttributeKeys[key]
 		},
 		validate: func(r *TargetGroupRecord, key, value string) error {
+			if key == preserveClientIPKey && value == "false" && r.Protocol != ProtocolGENEVE && !tgPreservesClientIPAlways(r) {
+				return s.checkOVNGroupInUse(ctx, r.TargetGroupArn)
+			}
 			if r.Protocol != ProtocolGENEVE {
 				return nil
 			}

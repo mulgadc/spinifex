@@ -158,6 +158,7 @@ export function NodesTable({
   onRowClick,
   sort,
   onSortChange,
+  empty = "No nodes responding.",
 }: {
   nodes: readonly NodeInfo[]
   facts?: readonly NodeFacts[]
@@ -165,6 +166,8 @@ export function NodesTable({
   onRowClick: (node: string) => void
   sort: SortState
   onSortChange: (sort: SortState) => void
+  // Shown with no rows; a caller with a failed read passes its own text.
+  empty?: string
 }) {
   const byNode = new Map(facts.map((f) => [f.node, f]))
 
@@ -178,7 +181,7 @@ export function NodesTable({
       activeId={activeId}
       caption="Cluster nodes"
       columns={NODE_COLUMNS}
-      empty="No nodes responding."
+      empty={empty}
       getRowId={({ info }) => info.node}
       onRowClick={onRowClick}
       onSortChange={onSortChange}

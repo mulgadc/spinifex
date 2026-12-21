@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	acmdomain "github.com/mulgadc/spinifex/spinifex/domains/acm"
 	"github.com/mulgadc/spinifex/spinifex/domains/dns"
@@ -150,6 +151,12 @@ type ELBv2ServiceImpl struct {
 	clock func() time.Time
 	// gatewayEndpoints lists the endpoints a gateway node serves; nil serves none.
 	gatewayEndpoints GatewayEndpoints
+
+	// nlbRealization is RealizationOVN when new network load balancers are
+	// built from OVN rows; empty keeps the system VM realization.
+	nlbRealization string
+	// nlbVIPs reserves the private address of a mapping; nil uses VPCService.
+	nlbVIPs nlbVIPAllocator
 }
 
 // WaitLaunches blocks until every in-flight asynchronous LB-VM launch started by
@@ -207,6 +214,16 @@ func NewELBv2ServiceImplWithNATS(cfg *config.Config, nc *nats.Conn, masterKey []
 		reaperInterval: lbReaperInterval,
 	}
 	hc.onChanged = svc.reRenderForTargetGroups
+	if cfg != nil {
+		switch cfg.ELBv2.NLBRealization {
+		case "":
+		case RealizationOVN:
+			svc.nlbRealization = RealizationOVN
+		default:
+			slog.Warn("ELBv2 nlb_realization is not a known value; network load balancers keep the system VM realization",
+				"nlb_realization", cfg.ELBv2.NLBRealization)
+		}
+	}
 	return svc, nil
 }
 
@@ -228,11 +245,19 @@ func (s *ELBv2ServiceImpl) ResetTargetHealthOnStartup(ctx context.Context) error
 	if err != nil {
 		return fmt.Errorf("list target groups: %w", err)
 	}
+	// The data-path leader owns the state of the targets of OVN load balancers.
+	ovn, err := s.store.ovnServedTargetGroups(ctx)
+	if err != nil {
+		return fmt.Errorf("find target groups of OVN load balancers: %w", err)
+	}
 	resetTGs := 0
 	resetTargets := 0
 	for _, tg := range tgs {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if ovn[tg.TargetGroupID] {
+			continue
 		}
 		// Counted inside the CAS body and only added on commit, so a retried
 		// attempt does not count the same target twice.
@@ -683,7 +708,8 @@ func (s *ELBv2ServiceImpl) resolveENIBindAddr(ctx context.Context, lb *LoadBalan
 // updateStoredConfig generates the data-plane config, hashes it, and stores it
 // on the LB record. The agent fetches it on the next heartbeat when the hash changes.
 func (s *ELBv2ServiceImpl) updateStoredConfig(ctx context.Context, lb *LoadBalancerRecord) error {
-	if lb.InstanceID == "" {
+	// An OVN load balancer has no data-path VM; the intent pass compiles it.
+	if lb.InstanceID == "" || lb.Realization == RealizationOVN {
 		return nil
 	}
 	if lb.Type == LoadBalancerTypeGateway {
@@ -1165,6 +1191,10 @@ func (s *ELBv2ServiceImpl) LBAgentHeartbeat(ctx context.Context, input *LBAgentH
 			"lbId", lbID, "accountId", accountID, "found", lb != nil)
 		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
 	}
+	// An OVN load balancer has no agent, and only the intent pass activates it.
+	if lb.Realization == RealizationOVN {
+		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
+	}
 
 	now := time.Now().UTC()
 	heartbeatStale := now.Sub(lb.LastHeartbeat) >= heartbeatPersistInterval
@@ -1253,7 +1283,7 @@ func (s *ELBv2ServiceImpl) GetLBConfig(ctx context.Context, input *GetLBConfigIn
 		slog.ErrorContext(ctx, "GetLBConfig: failed to get LB", "lbId", lbID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if lb == nil || (lb.AccountID != accountID && accountID != awsidentifiers.GlobalAccountID) {
+	if lb == nil || lb.Realization == RealizationOVN || (lb.AccountID != accountID && accountID != awsidentifiers.GlobalAccountID) {
 		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
 	}
 
@@ -1472,9 +1502,24 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 		}
 	}
 
+	// Calls that wait for the data path (EKS) and internet-facing NLBs, which
+	// the OVN realization cannot serve yet, stay on the system VM realization.
+	ovn := s.nlbRealization == RealizationOVN && lbType == LoadBalancerTypeNetwork && scheme == SchemeInternal &&
+		!syncLaunch && len(crossAccountENIs) == 0
+
 	want := &LoadBalancerRecord{Type: lbType, Scheme: scheme, Subnets: subnets, SecurityGroups: securityGroups, Tags: tags}
+	if ovn {
+		want.RequestedAddresses = requestedMappingAddresses(input.SubnetMappings)
+	}
 	if out, err := s.repeatCreateLoadBalancer(ctx, want, name, accountID); out != nil || err != nil {
 		return out, err
+	}
+	var ovnPlan ovnCreatePlan
+	if ovn {
+		var err error
+		if ovnPlan, err = s.planOVNCreate(ctx, subnets, securityGroups, want.RequestedAddresses, accountID); err != nil {
+			return nil, err
+		}
 	}
 
 	lbID := awsidentifiers.GenerateResourceID("lb")
@@ -1511,6 +1556,30 @@ func (s *ELBv2ServiceImpl) createLoadBalancer(ctx context.Context, input *elbv2.
 	}
 	if !claimOK {
 		return nil, errors.New(awserrors.ErrorServerInternal)
+	}
+
+	if ovn {
+		record := &LoadBalancerRecord{
+			LoadBalancerArn:    lbArn,
+			LoadBalancerID:     lbID,
+			DNSName:            dnsName,
+			Name:               name,
+			Scheme:             scheme,
+			Type:               lbType,
+			Realization:        RealizationOVN,
+			State:              StateProvisioning,
+			VpcId:              ovnPlan.vpcID,
+			SecurityGroups:     securityGroups,
+			Subnets:            subnets,
+			AvailZones:         ovnPlan.zones,
+			RequestedAddresses: want.RequestedAddresses,
+			IPAddressType:      IPAddressTypeIPv4,
+			NodeID:             s.nodeID,
+			Tags:               tags,
+			AccountID:          accountID,
+			CreatedAt:          time.Now().UTC(),
+		}
+		return s.createOVNLoadBalancer(ctx, record, ovnPlan)
 	}
 
 	// Create ENIs in each subnet (when VPC service is available)
@@ -1702,7 +1771,7 @@ func (s *ELBv2ServiceImpl) repeatCreateLoadBalancer(ctx context.Context, want *L
 	}
 	if existing.Type == want.Type && existing.Scheme == want.Scheme &&
 		sameStringSet(existing.Subnets, want.Subnets) && sameStringSet(existing.SecurityGroups, want.SecurityGroups) &&
-		maps.Equal(existing.Tags, want.Tags) {
+		maps.Equal(existing.Tags, want.Tags) && maps.Equal(existing.RequestedAddresses, want.RequestedAddresses) {
 		return &elbv2.CreateLoadBalancerOutput{
 			LoadBalancers: []*elbv2.LoadBalancer{s.lbRecordToSDK(ctx, existing)},
 		}, nil
@@ -1817,6 +1886,14 @@ func (s *ELBv2ServiceImpl) DesiredDNSChanges() (changes []dns.Change, ok bool) {
 		return nil, false
 	}
 	for _, lb := range lbs {
+		if lb.Realization == RealizationOVN {
+			ch, ok := s.ovnDNSChanges(lb)
+			if !ok {
+				return nil, false
+			}
+			changes = append(changes, ch...)
+			continue
+		}
 		if (lb.State != StateProvisioning && lb.State != StateActive) ||
 			lb.DNSName == "" || lbFrontendIP(lb) == "" {
 			continue
@@ -1826,6 +1903,37 @@ func (s *ELBv2ServiceImpl) DesiredDNSChanges() (changes []dns.Change, ok bool) {
 		)...)
 	}
 	return changes, true
+}
+
+// ovnDNSChanges returns the record of an OVN-realized load balancer. The name
+// resolves only while the load balancer is active and then to the private VIP
+// of each mapping. ok is false when the stored intent cannot be read, so the
+// caller does not prune on a partial view.
+func (s *ELBv2ServiceImpl) ovnDNSChanges(lb *LoadBalancerRecord) (changes []dns.Change, ok bool) {
+	if lb.State != StateActive || lb.DNSName == "" {
+		return nil, true
+	}
+	entry, err := s.store.intentGet(s.ctx, lb.LoadBalancerID)
+	if err != nil {
+		return nil, errors.Is(err, jetstream.ErrKeyNotFound)
+	}
+	intent, err := networkv1.DecodeNLBIntent(entry.Value())
+	if err != nil {
+		return nil, false
+	}
+	var vips []string
+	for _, m := range intent.Mappings {
+		if m.PrivateVIP != "" {
+			vips = append(vips, m.PrivateVIP)
+		}
+	}
+	if len(vips) == 0 || s.dnsBaseDomain == "" {
+		return nil, true
+	}
+	slices.Sort(vips)
+	return []dns.Change{{
+		Action: dns.ActionUpsertSet, Zone: s.dnsBaseDomain, Name: lb.DNSName, Type: "A", Values: slices.Compact(vips),
+	}}, true
 }
 
 // launchLBVMAsync runs provisionLBDataPlane on the background goroutine spawned
@@ -1974,6 +2082,10 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 		// Idempotent: return success for absent/unowned LBs.
 		return &elbv2.DeleteLoadBalancerOutput{}, nil
 	}
+	if isOVNNetworkLB(lb) && lb.State == StateDeleting {
+		// A repeat delete: the first one already marked it.
+		return &elbv2.DeleteLoadBalancerOutput{}, nil
+	}
 	// Refuse before any cascade so a protected balancer loses nothing.
 	if deletionProtected(lb) {
 		return nil, awserrors.Errorf(awserrors.ErrorOperationNotPermitted,
@@ -1987,6 +2099,10 @@ func (s *ELBv2ServiceImpl) DeleteLoadBalancer(ctx context.Context, input *elbv2.
 	if held {
 		return nil, awserrors.Errorf(awserrors.ErrorELBv2ResourceInUse,
 			"Load balancer '%s' cannot be deleted because it is currently associated with another service", lb.LoadBalancerArn)
+	}
+
+	if isOVNNetworkLB(lb) {
+		return s.deleteOVNLoadBalancer(ctx, lb)
 	}
 
 	// Exclude data-path repair before anything touches the VM or its ENIs.
@@ -2134,7 +2250,7 @@ func (s *ELBv2ServiceImpl) DescribeLoadBalancers(ctx context.Context, input *elb
 
 	result := make([]*elbv2.LoadBalancer, 0)
 	for _, lb := range allLBs {
-		if lb.AccountID != accountID {
+		if lb.AccountID != accountID || lb.State == StateDeleting {
 			continue
 		}
 		if len(arnFilter) > 0 && !arnFilter[lb.LoadBalancerArn] {
@@ -2726,6 +2842,7 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 			PrivateIP:   privateIP,
 		})
 	}
+	registeredAt := time.Now().UTC()
 
 	if len(invalid) > 0 {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationError, "The following targets are not valid instances: %s", strings.Join(invalid, ", "))
@@ -2740,6 +2857,7 @@ func (s *ELBv2ServiceImpl) RegisterTargets(ctx context.Context, input *elbv2.Reg
 		}
 		changed := false
 		for _, t := range pending {
+			t.RegisteredAt = registeredAt
 			key := targetKey(t.Id, t.Port)
 			// Registering a draining target again ends its deregistration.
 			if i, ok := present[key]; ok {
@@ -2800,13 +2918,24 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 		removeSet[targetKey(*td.Id, port)] = true
 	}
 
+	// A target of an OVN load balancer always drains; the data-path leader
+	// removes it once the delay has passed, also when the delay is zero.
+	ovnDrain := false
+	if networkTargetProtocol(tg.Protocol) {
+		ovnDrain, err = s.dependencyBlocks(ctx, dependencyTargetGroup, tg.TargetGroupID, "")
+		if err != nil {
+			slog.ErrorContext(ctx, "DeregisterTargets: failed to read the listeners of a target group", "arn", tgArn, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
+
 	// removed is rebuilt on every attempt, so a lost CAS race cannot leave a
 	// target from an abandoned attempt in the health-checker eviction list.
 	var removed []Target
 	now := s.clockNow().UTC()
 	updated, err := s.updateTargetGroupCAS(ctx, tgArn, accountID, "DeregisterTargets", func(rec *TargetGroupRecord) (bool, error) {
 		removed = nil
-		drains := rec.Protocol == ProtocolGENEVE && deregistrationDelay(rec) > 0
+		drains := ovnDrain || (rec.Protocol == ProtocolGENEVE && deregistrationDelay(rec) > 0)
 		remaining := make([]Target, 0, len(rec.Targets))
 		for _, t := range rec.Targets {
 			if removeSet[targetKey(t.Id, t.Port)] {
@@ -2836,8 +2965,10 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 		s.hc.removeTarget(updated.TargetGroupID, t.Id, t.Port)
 	}
 
-	// A gateway node converges from its heartbeat, as in RegisterTargets.
-	if tg.Protocol != ProtocolGENEVE {
+	// A gateway node converges from its heartbeat, as in RegisterTargets. The
+	// data-path leader converges an OVN load balancer, so its group needs no
+	// configuration fan-out.
+	if tg.Protocol != ProtocolGENEVE && !ovnDrain {
 		if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
 			slog.ErrorContext(ctx, "DeregisterTargets: failed to update config", "arn", tgArn, "err", err)
 			return nil, errors.New(awserrors.ErrorServerInternal)
@@ -3107,7 +3238,8 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 		slog.ErrorContext(ctx, "CreateListener: failed to get LB", "arn", *input.LoadBalancerArn, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
 	}
-	if lb == nil || lb.AccountID != accountID {
+	// A deleting load balancer is already gone to its owner.
+	if lb == nil || lb.AccountID != accountID || lb.State == StateDeleting {
 		return nil, errors.New(awserrors.ErrorELBv2LoadBalancerNotFound)
 	}
 
@@ -3134,6 +3266,9 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 		default:
 			return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 		}
+		if err := checkOVNListenerProtocol(lb, protocol); err != nil {
+			return nil, err
+		}
 	default: // application
 		switch protocol {
 		case ProtocolHTTP, ProtocolHTTPS:
@@ -3157,11 +3292,12 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 	}
 
 	// Validate listener-to-target-group protocol compatibility.
-	for _, a := range input.DefaultActions {
-		if a.Type != nil && *a.Type == ActionTypeForward && a.TargetGroupArn != nil {
-			tg, tgErr := s.store.GetTargetGroupByArn(ctx, *a.TargetGroupArn)
+	for _, sdk := range input.DefaultActions {
+		// Check the stored form: it also takes the group from ForwardConfig.
+		if a := listenerActionFromSDK(sdk); a.Type == ActionTypeForward && a.TargetGroupArn != "" {
+			tg, tgErr := s.store.GetTargetGroupByArn(ctx, a.TargetGroupArn)
 			if tgErr != nil {
-				slog.ErrorContext(ctx, "CreateListener: failed to get target group", "arn", *a.TargetGroupArn, "err", tgErr)
+				slog.ErrorContext(ctx, "CreateListener: failed to get target group", "arn", a.TargetGroupArn, "err", tgErr)
 				return nil, errors.New(awserrors.ErrorServerInternal)
 			}
 			if tg == nil || tg.AccountID != accountID {
@@ -3169,6 +3305,9 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 			}
 			if !isCompatibleProtocol(protocol, tg.Protocol) {
 				return nil, incompatibleGroupError(protocol, tg.TargetGroupArn)
+			}
+			if err := checkOVNListenerGroup(lb, tg); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -3219,6 +3358,13 @@ func (s *ELBv2ServiceImpl) CreateListener(ctx context.Context, input *elbv2.Crea
 		slog.ErrorContext(ctx, "CreateListener: failed to snapshot cert usage", "lbArn", lb.LoadBalancerArn, "err", certsBeforeErr)
 	}
 
+	// The target groups are marked in use before the listener names them.
+	if isOVNNetworkLB(lb) {
+		if err := s.store.PutDependencyKeys(ctx, listenerID, dependencyTargetGroup, listenerTargetGroupIDs(record)); err != nil {
+			slog.ErrorContext(ctx, "CreateListener: failed to mark target groups in use", "listenerId", listenerID, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
 	if err := s.store.PutListener(ctx, record); err != nil {
 		slog.ErrorContext(ctx, "CreateListener: failed to persist record", "listenerId", listenerID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -3296,6 +3442,10 @@ func (s *ELBv2ServiceImpl) deleteListenerCascade(ctx context.Context, listener *
 	}
 	if err := s.store.DeleteListener(ctx, listener.ListenerID); err != nil {
 		return fmt.Errorf("delete listener %s: %w", listener.ListenerID, err)
+	}
+	// The keys go after the listener; a failed delete is left to the sweep.
+	if err := s.store.deleteListenerDependencyKeys(ctx, listener); err != nil {
+		slog.WarnContext(ctx, "deleteListenerCascade: failed to remove target group keys", "listenerId", listener.ListenerID, "err", err)
 	}
 
 	s.syncCertInUseIndex(ctx, listener.LoadBalancerArn, certsBefore)
@@ -3391,6 +3541,9 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 			default:
 				return nil, errors.New(awserrors.ErrorInvalidParameterValue)
 			}
+			if err := checkOVNListenerProtocol(lb, proto); err != nil {
+				return nil, err
+			}
 		default:
 			switch proto {
 			case ProtocolHTTP, ProtocolHTTPS:
@@ -3441,6 +3594,9 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 				if !isCompatibleProtocol(updated.Protocol, tg.Protocol) {
 					return nil, incompatibleGroupError(updated.Protocol, tg.TargetGroupArn)
 				}
+				if err := checkOVNListenerGroup(lb, tg); err != nil {
+					return nil, err
+				}
 			}
 			actions = append(actions, action)
 		}
@@ -3460,6 +3616,9 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 			}
 			if !isCompatibleProtocol(updated.Protocol, tg.Protocol) {
 				return nil, errors.New(awserrors.ErrorInvalidParameterValue)
+			}
+			if err := checkOVNListenerGroup(lb, tg); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -3496,6 +3655,12 @@ func (s *ELBv2ServiceImpl) ModifyListener(ctx context.Context, input *elbv2.Modi
 		updated.SslPolicy = policy
 	}
 
+	if isOVNNetworkLB(lb) {
+		if err := s.store.PutDependencyKeys(ctx, updated.ListenerID, dependencyTargetGroup, listenerTargetGroupIDs(&updated)); err != nil {
+			slog.ErrorContext(ctx, "ModifyListener: failed to mark target groups in use", "listenerId", updated.ListenerID, "err", err)
+			return nil, errors.New(awserrors.ErrorServerInternal)
+		}
+	}
 	if err := s.store.PutListener(ctx, &updated); err != nil {
 		slog.ErrorContext(ctx, "ModifyListener: failed to persist record", "listenerId", updated.ListenerID, "err", err)
 		return nil, errors.New(awserrors.ErrorServerInternal)
@@ -3518,10 +3683,14 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 	var listeners []*ListenerRecord
 	var err error
 
+	// The listeners of a deleting load balancer stay until the intent pass
+	// removes them; they are gone to the owner at once. One read per parent.
+	deleting := make(map[string]bool)
 	if lbArn := aws.StringValue(input.LoadBalancerArn); lbArn != "" {
 		if err := s.requireLoadBalancer(ctx, lbArn, accountID); err != nil {
 			return nil, err
 		}
+		deleting[lbArn] = false
 		listeners, err = s.store.ListListenersByLB(ctx, lbArn)
 	} else {
 		listeners, err = s.store.ListListeners(ctx)
@@ -3547,6 +3716,19 @@ func (s *ELBv2ServiceImpl) DescribeListeners(ctx context.Context, input *elbv2.D
 			continue
 		}
 		if len(arnFilter) > 0 && !arnFilter[l.ListenerArn] {
+			continue
+		}
+		gone, seen := deleting[l.LoadBalancerArn]
+		if !seen {
+			lb, err := s.store.GetLoadBalancerByArn(ctx, l.LoadBalancerArn)
+			if err != nil {
+				slog.ErrorContext(ctx, "DescribeListeners: failed to get LB", "lbArn", l.LoadBalancerArn, "err", err)
+				return nil, errors.New(awserrors.ErrorServerInternal)
+			}
+			gone = lb != nil && lb.State == StateDeleting
+			deleting[l.LoadBalancerArn] = gone
+		}
+		if gone {
 			continue
 		}
 		result = append(result, s.listenerRecordToSDK(l))
@@ -3581,7 +3763,7 @@ func (s *ELBv2ServiceImpl) requireLoadBalancer(ctx context.Context, lbArn, accou
 			return errors.New(awserrors.ErrorServerInternal)
 		}
 	}
-	if lb == nil || lb.AccountID != accountID {
+	if lb == nil || lb.AccountID != accountID || lb.State == StateDeleting {
 		return awserrors.Errorf(awserrors.ErrorELBv2LoadBalancerNotFound, "Load balancer '%s' not found", lbArn)
 	}
 	return nil
@@ -3755,6 +3937,7 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 		}
 	}
 
+	vipBySubnet := s.ovnVIPsBySubnet(ctx, r)
 	for _, az := range r.AvailZones {
 		sdkAZ := &elbv2.AvailabilityZone{
 			ZoneName: aws.String(az.ZoneName),
@@ -3763,6 +3946,11 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 		if privateIP, ok := privateIPBySubnet[az.SubnetId]; ok && privateIP != "" {
 			sdkAZ.LoadBalancerAddresses = append(sdkAZ.LoadBalancerAddresses, &elbv2.LoadBalancerAddress{
 				PrivateIPv4Address: aws.String(privateIP),
+			})
+		}
+		if vip := vipBySubnet[az.SubnetId]; vip != "" {
+			sdkAZ.LoadBalancerAddresses = append(sdkAZ.LoadBalancerAddresses, &elbv2.LoadBalancerAddress{
+				PrivateIPv4Address: aws.String(vip),
 			})
 		}
 		if az.PublicIP != "" {
@@ -3774,6 +3962,34 @@ func (s *ELBv2ServiceImpl) lbRecordToSDK(ctx context.Context, r *LoadBalancerRec
 	}
 
 	return lb
+}
+
+// ovnVIPsBySubnet returns the private address of each mapping of an OVN load
+// balancer, from its stored intent. It is empty for any other load balancer and
+// while no intent or address exists.
+func (s *ELBv2ServiceImpl) ovnVIPsBySubnet(ctx context.Context, r *LoadBalancerRecord) map[string]string {
+	if r.Realization != RealizationOVN || r.Type != LoadBalancerTypeNetwork || s.store == nil || s.store.intentKV == nil {
+		return nil
+	}
+	entry, err := s.store.intentGet(ctx, r.LoadBalancerID)
+	if err != nil {
+		if !errors.Is(err, jetstream.ErrKeyNotFound) {
+			slog.DebugContext(ctx, "lbRecordToSDK: failed to read NLB intent; addresses omitted", "lbArn", r.LoadBalancerArn, "err", err)
+		}
+		return nil
+	}
+	intent, err := networkv1.DecodeNLBIntent(entry.Value())
+	if err != nil {
+		slog.DebugContext(ctx, "lbRecordToSDK: stored NLB intent unreadable; addresses omitted", "lbArn", r.LoadBalancerArn, "err", err)
+		return nil
+	}
+	out := make(map[string]string, len(intent.Mappings))
+	for _, m := range intent.Mappings {
+		if m.PrivateVIP != "" {
+			out[m.SubnetID] = m.PrivateVIP
+		}
+	}
+	return out
 }
 
 // targetGroupLoadBalancers maps each target group ARN to the live load

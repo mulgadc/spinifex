@@ -13,10 +13,11 @@ import { RDSClient } from "@aws-sdk/client-rds"
 import { Route53Client } from "@aws-sdk/client-route-53"
 import { S3Client } from "@aws-sdk/client-s3"
 import { XhrHttpHandler } from "@aws-sdk/xhr-http-handler"
-import { HttpRequest } from "@smithy/protocol-http"
+import { HttpRequest, HttpResponse } from "@smithy/protocol-http"
 
 import { getCredentials } from "./auth"
 import { getRegion } from "./cluster-config"
+import { getHostedSession } from "./hosted-session"
 
 // SDK signs against the real backend host so the SigV4 signature includes
 // the correct Host header value. Middleware rewrites the outgoing URL
@@ -41,35 +42,78 @@ let bedrockAgentRuntimeClient: BedrockAgentRuntimeClient | null = null
 let bedrockClient: BedrockClient | null = null
 let bedrockRuntimeClient: BedrockRuntimeClient | null = null
 
-export function getEc2Client(): EC2Client {
-  if (!ec2Client) {
-    const credentials = getCredentials()
+// A hosted session signs on the server, so the SDK sends the request unsigned.
+const hostedNoAuth = {
+  httpAuthSchemes: [
+    {
+      schemeId: "smithy.api#noAuth",
+      // oxlint-disable-next-line eslint/require-await -- the SDK identity provider interface returns a promise
+      identityProvider: () => async () => ({}),
+      // oxlint-disable-next-line eslint/require-await -- the SDK signer interface returns a promise
+      signer: { sign: async (request: HttpRequest) => request },
+    },
+  ],
+  httpAuthSchemeProvider: () => [{ schemeId: "smithy.api#noAuth" }],
+}
 
-    if (!credentials) {
-      throw new Error("AWS credentials not configured")
-    }
+// authConfig picks the config fragment that decides how the SDK
+// authenticates: browser-held keys sign in the browser, a hosted session sends
+// unsigned and the console server signs.
+export function authConfig() {
+  const credentials = getCredentials()
 
-    ec2Client = new EC2Client({
-      endpoint: AWSGW_SIGN_ENDPOINT,
-      region: getRegion(),
+  if (credentials) {
+    return {
       credentials: {
         accessKeyId: credentials.accessKeyId,
         secretAccessKey: credentials.secretAccessKey,
         sessionToken: credentials.sessionToken,
       },
-    })
-    ec2Client.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
+    }
+  }
 
+  if (getHostedSession()) {
+    return hostedNoAuth
+  }
+
+  throw new Error("AWS credentials not configured")
+}
+
+// proxyRewrite points a signed (or unsigned) SDK request at a same-origin
+// proxy once the SDK has finished with the real backend host. It rewrites a
+// copy, because the retry middleware sends the same request on each attempt.
+export const proxyRewrite =
+  (prefix: string) =>
+  <A extends { request: unknown }, R>(next: (args: A) => Promise<R>) =>
+    async function rewritten(args: A): Promise<R> {
+      if (!HttpRequest.isInstance(args.request)) {
         return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+      }
+
+      const request = HttpRequest.clone(args.request)
+      request.hostname = window.location.hostname
+      request.port = Number(window.location.port) || 443
+      request.path = `${prefix}${request.path}`
+
+      return await next({ ...args, request })
+    }
+
+const gatewayRewrite = proxyRewrite("/proxy/awsgw")
+
+export const GATEWAY_REWRITE_OPTIONS = {
+  step: "finalizeRequest",
+  name: "proxyRewrite",
+  override: true,
+} as const
+
+export function getEc2Client(): EC2Client {
+  if (!ec2Client) {
+    ec2Client = new EC2Client({
+      endpoint: AWSGW_SIGN_ENDPOINT,
+      region: getRegion(),
+      ...authConfig(),
+    })
+    ec2Client.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return ec2Client
@@ -77,33 +121,12 @@ export function getEc2Client(): EC2Client {
 
 export function getEksClient(): EKSClient {
   if (!eksClient) {
-    const credentials = getCredentials()
-
-    if (!credentials) {
-      throw new Error("AWS credentials not configured")
-    }
-
     eksClient = new EKSClient({
       endpoint: AWSGW_SIGN_ENDPOINT,
       region: getRegion(),
-      credentials: {
-        accessKeyId: credentials.accessKeyId,
-        secretAccessKey: credentials.secretAccessKey,
-        sessionToken: credentials.sessionToken,
-      },
+      ...authConfig(),
     })
-    eksClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+    eksClient.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return eksClient
@@ -111,33 +134,12 @@ export function getEksClient(): EKSClient {
 
 export function getElbv2Client(): ElasticLoadBalancingV2Client {
   if (!elbv2Client) {
-    const credentials = getCredentials()
-
-    if (!credentials) {
-      throw new Error("AWS credentials not configured")
-    }
-
     elbv2Client = new ElasticLoadBalancingV2Client({
       endpoint: AWSGW_SIGN_ENDPOINT,
       region: getRegion(),
-      credentials: {
-        accessKeyId: credentials.accessKeyId,
-        secretAccessKey: credentials.secretAccessKey,
-        sessionToken: credentials.sessionToken,
-      },
+      ...authConfig(),
     })
-    elbv2Client.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+    elbv2Client.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return elbv2Client
@@ -145,33 +147,12 @@ export function getElbv2Client(): ElasticLoadBalancingV2Client {
 
 export function getAcmClient(): ACMClient {
   if (!acmClient) {
-    const credentials = getCredentials()
-
-    if (!credentials) {
-      throw new Error("AWS credentials not configured")
-    }
-
     acmClient = new ACMClient({
       endpoint: AWSGW_SIGN_ENDPOINT,
       region: getRegion(),
-      credentials: {
-        accessKeyId: credentials.accessKeyId,
-        secretAccessKey: credentials.secretAccessKey,
-        sessionToken: credentials.sessionToken,
-      },
+      ...authConfig(),
     })
-    acmClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+    acmClient.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return acmClient
@@ -179,33 +160,12 @@ export function getAcmClient(): ACMClient {
 
 export function getIamClient(): IAMClient {
   if (!iamClient) {
-    const credentials = getCredentials()
-
-    if (!credentials) {
-      throw new Error("AWS credentials not configured")
-    }
-
     iamClient = new IAMClient({
       endpoint: AWSGW_SIGN_ENDPOINT,
       region: getRegion(),
-      credentials: {
-        accessKeyId: credentials.accessKeyId,
-        secretAccessKey: credentials.secretAccessKey,
-        sessionToken: credentials.sessionToken,
-      },
+      ...authConfig(),
     })
-    iamClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+    iamClient.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return iamClient
@@ -213,33 +173,12 @@ export function getIamClient(): IAMClient {
 
 export function getEcrClient(): ECRClient {
   if (!ecrClient) {
-    const credentials = getCredentials()
-
-    if (!credentials) {
-      throw new Error("AWS credentials not configured")
-    }
-
     ecrClient = new ECRClient({
       endpoint: AWSGW_SIGN_ENDPOINT,
       region: getRegion(),
-      credentials: {
-        accessKeyId: credentials.accessKeyId,
-        secretAccessKey: credentials.secretAccessKey,
-        sessionToken: credentials.sessionToken,
-      },
+      ...authConfig(),
     })
-    ecrClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+    ecrClient.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return ecrClient
@@ -247,33 +186,12 @@ export function getEcrClient(): ECRClient {
 
 export function getEcsClient(): ECSClient {
   if (!ecsClient) {
-    const credentials = getCredentials()
-
-    if (!credentials) {
-      throw new Error("AWS credentials not configured")
-    }
-
     ecsClient = new ECSClient({
       endpoint: AWSGW_SIGN_ENDPOINT,
       region: getRegion(),
-      credentials: {
-        accessKeyId: credentials.accessKeyId,
-        secretAccessKey: credentials.secretAccessKey,
-        sessionToken: credentials.sessionToken,
-      },
+      ...authConfig(),
     })
-    ecsClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+    ecsClient.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return ecsClient
@@ -281,33 +199,12 @@ export function getEcsClient(): ECSClient {
 
 export function getRdsClient(): RDSClient {
   if (!rdsClient) {
-    const credentials = getCredentials()
-
-    if (!credentials) {
-      throw new Error("AWS credentials not configured")
-    }
-
     rdsClient = new RDSClient({
       endpoint: AWSGW_SIGN_ENDPOINT,
       region: getRegion(),
-      credentials: {
-        accessKeyId: credentials.accessKeyId,
-        secretAccessKey: credentials.secretAccessKey,
-        sessionToken: credentials.sessionToken,
-      },
+      ...authConfig(),
     })
-    rdsClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+    rdsClient.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return rdsClient
@@ -319,59 +216,71 @@ const ROUTE53_SIGNING_REGION = "us-east-1"
 
 export function getRoute53Client(): Route53Client {
   if (!route53Client) {
-    const credentials = getCredentials()
-
-    if (!credentials) {
-      throw new Error("AWS credentials not configured")
-    }
-
     route53Client = new Route53Client({
       endpoint: AWSGW_SIGN_ENDPOINT,
       region: ROUTE53_SIGNING_REGION,
-      credentials: {
-        accessKeyId: credentials.accessKeyId,
-        secretAccessKey: credentials.secretAccessKey,
-        sessionToken: credentials.sessionToken,
-      },
+      ...authConfig(),
     })
-    route53Client.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+    route53Client.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return route53Client
 }
 
+// The console server sends a hosted object's stored Cache-Control in this
+// header, as the reply itself is never cached.
+const OBJECT_CACHE_CONTROL_HEADER = "x-spx-object-cache-control"
+
+// showStoredCacheControl reports the stored Cache-Control of a hosted object
+// HEAD instead of the no-store policy of the reply. It is absent when the
+// object has none.
+const showStoredCacheControl =
+  <A, R extends { output: unknown; response: unknown }>(
+    handler: (args: A) => Promise<R>,
+    context: { commandName?: string },
+  ) =>
+  async (args: A): Promise<R> => {
+    const result = await handler(args)
+
+    if (
+      context.commandName === "HeadObjectCommand" &&
+      HttpResponse.isInstance(result.response)
+    ) {
+      const headers = Object.fromEntries(
+        Object.entries(result.response.headers).map(([k, v]) => [
+          k.toLowerCase(),
+          v,
+        ]),
+      )
+
+      // SAFETY: HeadObject output is an object with an optional CacheControl.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the generic output is HeadObjectOutput here
+      const output = result.output as { CacheControl?: string }
+      output.CacheControl = headers[OBJECT_CACHE_CONTROL_HEADER] || undefined
+    }
+
+    return result
+  }
+
 function newS3Client(
   requestHandler?: XhrHttpHandler,
   maxAttempts?: number,
 ): S3Client {
-  const credentials = getCredentials()
-
-  if (!credentials) {
-    throw new Error("AWS credentials not configured")
-  }
+  const auth = authConfig()
 
   const client = new S3Client({
     endpoint: S3_SIGN_ENDPOINT,
     region: getRegion(),
-    credentials: {
-      accessKeyId: credentials.accessKeyId,
-      secretAccessKey: credentials.secretAccessKey,
-      sessionToken: credentials.sessionToken,
-    },
+    ...auth,
     forcePathStyle: true,
     requestHandler,
     maxAttempts,
+    // A hosted request is unsigned and the server signs it with an unsigned
+    // payload, so the SDK adds no checksum header, trailer or chunked framing.
+    ...(auth === hostedNoAuth && {
+      requestChecksumCalculation: "WHEN_REQUIRED" as const,
+      responseChecksumValidation: "WHEN_REQUIRED" as const,
+    }),
   })
 
   // Remove trailing slashes from request paths to fix compatibility with
@@ -391,18 +300,15 @@ function newS3Client(
     },
     { step: "build", name: "removeTrailingSlash" },
   )
-  client.middlewareStack.add(
-    (next) => async (args) => {
-      if (HttpRequest.isInstance(args.request)) {
-        args.request.hostname = window.location.hostname
-        args.request.port = Number(window.location.port) || 443
-        args.request.path = `/proxy/s3${args.request.path}`
-      }
+  client.middlewareStack.add(proxyRewrite("/proxy/s3"), GATEWAY_REWRITE_OPTIONS)
 
-      return await next(args)
-    },
-    { step: "finalizeRequest", name: "proxyRewrite", override: true },
-  )
+  if (auth === hostedNoAuth) {
+    client.middlewareStack.addRelativeTo(showStoredCacheControl, {
+      relation: "before",
+      toMiddleware: "deserializerMiddleware",
+      name: "showStoredCacheControl",
+    })
+  }
 
   return client
 }
@@ -445,16 +351,8 @@ export function getBedrockAgentClient(): BedrockAgentClient {
       },
     })
     bedrockAgentClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
+      gatewayRewrite,
+      GATEWAY_REWRITE_OPTIONS,
     )
   }
 
@@ -479,16 +377,8 @@ export function getBedrockAgentRuntimeClient(): BedrockAgentRuntimeClient {
       },
     })
     bedrockAgentRuntimeClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
+      gatewayRewrite,
+      GATEWAY_REWRITE_OPTIONS,
     )
   }
 
@@ -512,18 +402,7 @@ export function getBedrockClient(): BedrockClient {
         sessionToken: credentials.sessionToken,
       },
     })
-    bedrockClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
-    )
+    bedrockClient.middlewareStack.add(gatewayRewrite, GATEWAY_REWRITE_OPTIONS)
   }
 
   return bedrockClient
@@ -547,16 +426,8 @@ export function getBedrockRuntimeClient(): BedrockRuntimeClient {
       },
     })
     bedrockRuntimeClient.middlewareStack.add(
-      (next) => async (args) => {
-        if (HttpRequest.isInstance(args.request)) {
-          args.request.hostname = window.location.hostname
-          args.request.port = Number(window.location.port) || 443
-          args.request.path = `/proxy/awsgw${args.request.path}`
-        }
-
-        return await next(args)
-      },
-      { step: "finalizeRequest", name: "proxyRewrite", override: true },
+      gatewayRewrite,
+      GATEWAY_REWRITE_OPTIONS,
     )
   }
 

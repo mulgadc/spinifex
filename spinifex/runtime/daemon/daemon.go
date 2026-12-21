@@ -2522,6 +2522,8 @@ func (d *Daemon) startCluster() error {
 
 	if d.vpcService != nil {
 		d.elbv2Service.VPCService = d.vpcService
+		d.vpcService.SetSubnetDependencyCheck("load-balancer", d.elbv2Service.SubnetBlocksDeletion)
+		d.vpcService.SetSecurityGroupDependencyCheck("load-balancer", d.elbv2Service.SecurityGroupBlocksDeletion)
 	}
 	d.elbv2Service.SetEndpointServiceLookup(d.endpointSvcService.ServiceExists)
 	d.endpointSvcService.SetGatewayLoadBalancers(d.elbv2Service)

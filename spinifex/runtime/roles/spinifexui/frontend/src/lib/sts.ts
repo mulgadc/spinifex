@@ -1,11 +1,7 @@
 import { GetSessionTokenCommand, STSClient } from "@aws-sdk/client-sts"
-import { HttpRequest } from "@smithy/protocol-http"
 
-import {
-  type AwsCredentialsInput,
-  getCredentials,
-  type SessionCredentials,
-} from "./auth"
+import type { AwsCredentialsInput, SessionCredentials } from "./auth"
+import { authConfig, GATEWAY_REWRITE_OPTIONS, proxyRewrite } from "./aws-client"
 import { getRegion } from "./cluster-config"
 
 // SDK signs against the real backend host so the SigV4 signature includes the
@@ -18,16 +14,8 @@ const SESSION_DURATION_SECONDS = 43_200
 
 function addProxyRewrite(client: STSClient): void {
   client.middlewareStack.add(
-    (next) => async (args) => {
-      if (HttpRequest.isInstance(args.request)) {
-        args.request.hostname = window.location.hostname
-        args.request.port = Number(window.location.port) || 443
-        args.request.path = `/proxy/awsgw${args.request.path}`
-      }
-
-      return await next(args)
-    },
-    { step: "finalizeRequest", name: "proxyRewrite", override: true },
+    proxyRewrite("/proxy/awsgw"),
+    GATEWAY_REWRITE_OPTIONS,
   )
 }
 
@@ -47,20 +35,19 @@ function buildStsClient(credentials: {
   return client
 }
 
-// getStsClient builds an STS client from the stored session credentials, for
-// authenticated calls such as GetCallerIdentity.
+// getStsClient builds an STS client for authenticated calls such as
+// GetCallerIdentity: signed in the browser with stored keys, or unsigned for a
+// hosted session whose requests the console server signs.
 export function getStsClient(): STSClient {
-  const credentials = getCredentials()
-
-  if (!credentials) {
-    throw new Error("AWS credentials not configured")
-  }
-
-  return buildStsClient({
-    accessKeyId: credentials.accessKeyId,
-    secretAccessKey: credentials.secretAccessKey,
-    sessionToken: credentials.sessionToken,
+  const client = new STSClient({
+    endpoint: AWSGW_SIGN_ENDPOINT,
+    region: getRegion(),
+    ...authConfig(),
   })
+
+  addProxyRewrite(client)
+
+  return client
 }
 
 // exchangeForSession trades the user's long-lived credentials for short-lived

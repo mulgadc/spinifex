@@ -540,6 +540,24 @@ func (s *VPCServiceImpl) checkSGDependencies(ctx context.Context, accountID, gro
 			}
 		}
 	}
+	return s.rejectOwnedSGDependency(ctx, accountID, groupId)
+}
+
+// rejectOwnedSGDependency runs the injected checks for users of the group that
+// another service owns, such as a load balancer without an interface. A failed
+// check refuses the delete.
+func (s *VPCServiceImpl) rejectOwnedSGDependency(ctx context.Context, accountID, groupId string) error {
+	for _, kind := range slices.Sorted(maps.Keys(s.sgDependencyChecks)) {
+		blocked, err := s.sgDependencyChecks[kind](ctx, accountID, groupId)
+		if err != nil {
+			slog.WarnContext(ctx, "checkSGDependencies: dependency check failed", "kind", kind, "groupId", groupId, "err", err)
+			return errors.New(awserrors.ErrorServerInternal)
+		}
+		if blocked {
+			slog.WarnContext(ctx, "checkSGDependencies: SG used by another service", "kind", kind, "groupId", groupId, "accountID", accountID)
+			return sgDependentObjectError(groupId)
+		}
+	}
 	return nil
 }
 
@@ -1236,6 +1254,24 @@ func (s *VPCServiceImpl) loadSGRecord(ctx context.Context, accountID, groupId st
 		return "", nil, nil, errors.New(awserrors.ErrorServerInternal)
 	}
 	return key, entry, &record, nil
+}
+
+// SecurityGroupIngressRules returns the stored inbound rules of one group.
+func (s *VPCServiceImpl) SecurityGroupIngressRules(ctx context.Context, accountID, groupID string) ([]SGRule, error) {
+	_, _, record, err := s.loadSGRecord(ctx, accountID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Clone(record.IngressRules), nil
+}
+
+// SecurityGroupEgressRules returns the stored outbound rules of one group.
+func (s *VPCServiceImpl) SecurityGroupEgressRules(ctx context.Context, accountID, groupID string) ([]SGRule, error) {
+	_, _, record, err := s.loadSGRecord(ctx, accountID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Clone(record.EgressRules), nil
 }
 
 // authorizeSGRules adds req.permissions to one side of a security group and

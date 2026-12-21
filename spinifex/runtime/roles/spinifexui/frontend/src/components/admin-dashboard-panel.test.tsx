@@ -59,32 +59,52 @@ const nodeData = {
   predastore_role: "primary",
 }
 
+function deniedError(): Error {
+  const error = new Error("not authorized")
+  error.name = "AccessDenied"
+
+  return error
+}
+
 function setupMocks({
   isAdmin = true,
+  hostedOperator = false,
   license = "open-source",
   nodes = [nodeData],
   vms = [{ instance_id: "i-1", status: "running" }],
   clusterMode = "single-node",
+  versionError = null,
+  nodesError = null,
 }: {
   isAdmin?: boolean
+  hostedOperator?: boolean
   license?: string
   nodes?: (typeof nodeData)[]
   vms?: { instance_id: string; status: string }[]
   clusterMode?: string
+  versionError?: Error | null
+  nodesError?: Error | null
 } = {}) {
+  const admitted = isAdmin || hostedOperator
+  const hasVersion = admitted && versionError === null
+
   mockUseAdmin.mockReturnValue({
     isAdmin,
-    version: isAdmin ? version : null,
-    license,
+    hostedOperator,
+    version: hasVersion ? version : null,
+    versionError,
+    license: hasVersion ? license : null,
   })
 
-  // SAFETY: the panel calls useQuery with a query key alone and reads only data.
+  // SAFETY: the panel calls useQuery with a query key alone and reads only data and error.
   mockUseQuery.mockImplementation(((opts: { queryKey: string[] }) => {
     if (opts.queryKey[1] === "nodes") {
-      // SAFETY: the panel reads only data from a query result.
-      return {
-        data: { nodes, cluster_mode: clusterMode },
-      } as ReturnType<typeof useQuery>
+      // SAFETY: the panel reads only data and error from a query result.
+      return (
+        nodesError
+          ? { data: undefined, error: nodesError }
+          : { data: { nodes, cluster_mode: clusterMode }, error: null }
+      ) as ReturnType<typeof useQuery>
     }
 
     // SAFETY: the panel reads only data from a query result.
@@ -230,6 +250,50 @@ describe("AdminDashboardPanel", () => {
     setupMocks({ nodes: [shortUptimeNode] })
     renderWithClient(<AdminDashboardPanel />, createTestQueryClient())
     expect(screen.getByText("2h 1m")).toBeInTheDocument()
+  })
+
+  it("opens for a hosted session in the admin account", () => {
+    setupMocks({ isAdmin: false, hostedOperator: true })
+    renderWithClient(<AdminDashboardPanel />, createTestQueryClient())
+    expect(screen.getByText("8 / 16")).toBeInTheDocument()
+    expect(screen.getByText("1.2.3")).toBeInTheDocument()
+  })
+
+  it("keeps the cluster card when the version read is denied", () => {
+    setupMocks({
+      isAdmin: false,
+      hostedOperator: true,
+      versionError: deniedError(),
+    })
+    renderWithClient(<AdminDashboardPanel />, createTestQueryClient())
+    expect(screen.getByText("8 / 16")).toBeInTheDocument()
+    expect(screen.getByText("us-east-1")).toBeInTheDocument()
+    expect(
+      screen.getByText("Build information is not available to this role"),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText("License information is not available to this role"),
+    ).toBeInTheDocument()
+    expect(screen.queryByText("Open Source (AGPLv3)")).not.toBeInTheDocument()
+  })
+
+  it("does not call another version failure a denial", () => {
+    setupMocks({ versionError: new Error("gateway unreachable") })
+    renderWithClient(<AdminDashboardPanel />, createTestQueryClient())
+    expect(
+      screen.getByText("Build information could not be loaded"),
+    ).toBeInTheDocument()
+    expect(screen.getByText("8 / 16")).toBeInTheDocument()
+  })
+
+  it("shows a denied node read on the cluster card only", () => {
+    setupMocks({ nodesError: deniedError() })
+    renderWithClient(<AdminDashboardPanel />, createTestQueryClient())
+    expect(
+      screen.getByText("Cluster status is not available to this role"),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Nodes ready/)).not.toBeInTheDocument()
+    expect(screen.getByText("1.2.3")).toBeInTheDocument()
   })
 
   it("formats uptime in minutes only when less than an hour", () => {

@@ -384,3 +384,84 @@ func TestRemoveKnowledgeBaseSource_NeedsTheContract(t *testing.T) {
 	require.ErrorIs(t, err, ErrKnowledgeBaseContractUnsupported)
 	assert.Empty(t, h.agent.received())
 }
+
+func kbQueryRequestOf(results int) KnowledgeBaseQueryRequest {
+	req := kbSchemaRequest()
+	req.Schema = "public"
+	req.Dimension = 3
+	return KnowledgeBaseQueryRequest{KnowledgeBaseSchemaRequest: req, Vector: []float32{0.25, -1, 2}, NumberOfResults: results}
+}
+
+func TestKnowledgeBaseQueryRequest_RefusesWhatCannotBeSearched(t *testing.T) {
+	t.Parallel()
+	for name, mutate := range map[string]func(*KnowledgeBaseQueryRequest){
+		"no results":        func(r *KnowledgeBaseQueryRequest) { r.NumberOfResults = 0 },
+		"too many results":  func(r *KnowledgeBaseQueryRequest) { r.NumberOfResults = MaxKBQueryResults + 1 },
+		"wrong dimension":   func(r *KnowledgeBaseQueryRequest) { r.Vector = r.Vector[:2] },
+		"not a number":      func(r *KnowledgeBaseQueryRequest) { r.Vector[0] = float32(math.NaN()) },
+		"infinite":          func(r *KnowledgeBaseQueryRequest) { r.Vector[1] = float32(math.Inf(1)) },
+		"no role":           func(r *KnowledgeBaseQueryRequest) { r.RoleName = "" },
+	} {
+		req := kbQueryRequestOf(5)
+		mutate(&req)
+		assert.Error(t, req.Validate(), name)
+	}
+	assert.NoError(t, kbQueryRequestOf(MaxKBQueryResults).Validate())
+}
+
+func TestKnowledgeBaseQueryRequest_RoundTripsThroughTheCommandParameters(t *testing.T) {
+	t.Parallel()
+	params, err := kbQueryRequestOf(7).Parameters()
+	require.NoError(t, err)
+	values := map[string]string{}
+	for _, p := range params {
+		values[p.Name] = p.Value
+	}
+	got, err := KnowledgeBaseQueryRequestFrom(values)
+	require.NoError(t, err)
+	assert.Equal(t, kbQueryRequestOf(7), got)
+}
+
+func TestQueryKnowledgeBase_ParsesRowsInOrderOnTheVectorLane(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
+	h.agent.replyWith(`[{"chunk":"a","metadata":{"page":1},"sourceKey":"docs/a.txt","score":0.9},{"chunk":"b","metadata":null,"sourceKey":"","score":0.4}]`)
+
+	results, err := h.svc.QueryKnowledgeBase(t.Context(), testAccountID, testDBID, kbQueryRequestOf(5))
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	assert.Equal(t, KnowledgeBaseQueryResult{Chunk: "a", Metadata: map[string]any{"page": float64(1)}, SourceKey: "docs/a.txt", Score: 0.9}, results[0])
+	assert.InDelta(t, 0.4, results[1].Score, 1e-9)
+
+	issued := h.agent.received()
+	require.Len(t, issued, 1)
+	assert.Equal(t, CommandKBQuery, issued[0].Type)
+	assert.Equal(t, CommandLaneVector, issued[0].Lane)
+}
+
+func TestQueryKnowledgeBase_MapsReplyTooLargeAndRejectsBadReplies(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
+
+	h.agent.refuseWith(KBReasonReplyTooLarge + ": 600000 bytes")
+	_, err := h.svc.QueryKnowledgeBase(t.Context(), testAccountID, testDBID, kbQueryRequestOf(5))
+	require.ErrorIs(t, err, ErrKBReplyTooLarge)
+
+	h.agent.replyWith("not json")
+	_, err = h.svc.QueryKnowledgeBase(t.Context(), testAccountID, testDBID, kbQueryRequestOf(5))
+	require.Error(t, err)
+
+	h.agent.replyWith(`[{"chunk":"a","score":1},{"chunk":"b","score":1}]`)
+	_, err = h.svc.QueryKnowledgeBase(t.Context(), testAccountID, testDBID, kbQueryRequestOf(1))
+	require.Error(t, err, "more rows than asked for")
+}
+
+func TestQueryKnowledgeBase_NeedsTheContract(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, 0)
+	_, err := h.svc.QueryKnowledgeBase(t.Context(), testAccountID, testDBID, kbQueryRequestOf(5))
+	require.ErrorIs(t, err, ErrKnowledgeBaseContractUnsupported)
+}

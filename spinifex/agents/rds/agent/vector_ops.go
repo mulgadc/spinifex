@@ -18,6 +18,7 @@ type vectorOps interface {
 	CheckKnowledgeBaseSchema(ctx context.Context, req rdsinstance.KnowledgeBaseSchemaRequest) error
 	WriteKnowledgeBaseChunks(ctx context.Context, req rdsinstance.KnowledgeBaseWriteRequest) (int, error)
 	RemoveKnowledgeBaseSource(ctx context.Context, req rdsinstance.KnowledgeBaseRemoveRequest) (rdsinstance.KnowledgeBaseRemoveResult, error)
+	QueryKnowledgeBase(ctx context.Context, req rdsinstance.KnowledgeBaseQueryRequest) (string, error)
 }
 
 func newVectorRegistry(e any) commandRegistry {
@@ -52,6 +53,13 @@ func newVectorRegistry(e any) commandRegistry {
 			}
 			reply, err := json.Marshal(result)
 			return string(reply), err
+		}
+		registry[rdsinstance.CommandKBQuery] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
+			req, err := rdsinstance.KnowledgeBaseQueryRequestFrom(commandParams(cmd))
+			if err != nil {
+				return "", err
+			}
+			return ops.QueryKnowledgeBase(ctx, req)
 		}
 	}
 	return registry
@@ -206,7 +214,7 @@ func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsin
 	if err != nil {
 		return 0, err
 	}
-	path, err := e.writeRowsFile(document)
+	path, err := e.stageFile(document)
 	if err != nil {
 		return 0, err
 	}
@@ -251,6 +259,15 @@ func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsin
 	return 0, &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
 }
 
+// pgvector's text form of a vector.
+func knowledgeBaseVectorText(vector []float32) string {
+	components := make([]string, len(vector))
+	for i, v := range vector {
+		components[i] = strconv.FormatFloat(float64(v), 'g', -1, 32)
+	}
+	return "[" + strings.Join(components, ",") + "]"
+}
+
 // One JSON object per row, keyed by the customer's column names, so the engine
 // maps each value onto its column by name. The vector goes as pgvector's text
 // form. The two keys that identify the data source and object are set last, so a
@@ -265,14 +282,10 @@ func knowledgeBaseRowsDocument(req rdsinstance.KnowledgeBaseWriteRequest) ([]byt
 		metadata[rdsinstance.KBMetadataDataSourceID] = req.DataSourceID
 		metadata[rdsinstance.KBMetadataSourceKey] = req.ObjectKey
 
-		components := make([]string, len(row.Vector))
-		for i, v := range row.Vector {
-			components[i] = strconv.FormatFloat(float64(v), 'g', -1, 32)
-		}
 		rows = append(rows, map[string]any{
 			req.PrimaryKeyField: row.PK,
 			req.TextField:       row.Text,
-			req.VectorField:     "[" + strings.Join(components, ",") + "]",
+			req.VectorField:     knowledgeBaseVectorText(row.Vector),
 			req.MetadataField:   metadata,
 		})
 	}
@@ -281,16 +294,16 @@ func knowledgeBaseRowsDocument(req rdsinstance.KnowledgeBaseWriteRequest) ([]byt
 
 // Owner-only and owned by the engine's OS user, which is who psql runs as. The
 // caller removes it as soon as psql has returned.
-func (e *postgresEngine) writeRowsFile(document []byte) (string, error) {
-	file, err := os.CreateTemp("", "rds-kb-rows-*.json")
+func (e *postgresEngine) stageFile(document []byte) (string, error) {
+	file, err := os.CreateTemp("", "rds-kb-*.json")
 	if err != nil {
-		return "", fmt.Errorf("stage the knowledge base rows: %w", err)
+		return "", fmt.Errorf("stage the knowledge base input: %w", err)
 	}
 	path := file.Name()
 	cleanup := func(cause error) (string, error) {
 		_ = file.Close()
 		_ = os.Remove(path)
-		return "", fmt.Errorf("stage the knowledge base rows: %w", cause)
+		return "", fmt.Errorf("stage the knowledge base input: %w", cause)
 	}
 	if err := file.Chmod(0o600); err != nil {
 		return cleanup(err)
@@ -307,7 +320,7 @@ func (e *postgresEngine) writeRowsFile(document []byte) (string, error) {
 	}
 	if err := file.Close(); err != nil {
 		_ = os.Remove(path)
-		return "", fmt.Errorf("stage the knowledge base rows: %w", err)
+		return "", fmt.Errorf("stage the knowledge base input: %w", err)
 	}
 	return path, nil
 }
@@ -381,4 +394,81 @@ func (e *postgresEngine) RemoveKnowledgeBaseSource(ctx context.Context, req rdsi
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
 	return rdsinstance.KnowledgeBaseRemoveResult{}, &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
+}
+
+// A read-only search as the switched role, nearest first. The query vector is
+// staged in a file for the same reason as the written rows. The result is one
+// JSON array built by the engine, so no value is spliced into text here.
+const postgresKBQueryScript = postgresKBRolePrelude + `\getenv lim KB_RESULTS
+\if :pass
+SET ROLE :"role";
+\set qvec ` + "`cat \"$KB_QUERY_FILE\"`" + `
+BEGIN READ ONLY;
+WITH hits AS (
+  SELECT :"txt" AS chunk, CAST(:"meta" AS jsonb) AS metadata,
+         1 - (:"vec" <=> CAST(:'qvec' AS vector)) AS score
+  FROM :"schema".:"tbl"
+  ORDER BY :"vec" <=> CAST(:'qvec' AS vector)
+  LIMIT CAST(:'lim' AS integer)
+)
+SELECT 'ok: ' || CAST(coalesce(jsonb_agg(jsonb_build_object(
+    'chunk', chunk, 'metadata', metadata,
+    'sourceKey', metadata ->> '` + rdsinstance.KBMetadataSourceKey + `', 'score', score) ORDER BY score DESC), '[]'::jsonb) AS text) AS verdict FROM hits \gset
+COMMIT;
+\endif
+\echo :verdict
+`
+
+// Returns the matching rows as a JSON array, or fails with reply-too-large when
+// the array would not fit one reply.
+func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsinstance.KnowledgeBaseQueryRequest) (string, error) {
+	if err := req.Validate(); err != nil {
+		return "", err
+	}
+	if err := e.refuseReservedRole(req.RoleName); err != nil {
+		return "", err
+	}
+	path, err := e.stageFile([]byte(knowledgeBaseVectorText(req.Vector)))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	out, err := e.run(ctx, command{
+		Name: e.psql,
+		Args: append(e.psqlBaseArgs(), "-f", "-"),
+		Env: []string{
+			"PATH=" + defaultGuestPath,
+			"PGDATABASE=" + req.Database,
+			"KB_ROLE=" + req.RoleName,
+			"KB_SCHEMA=" + req.Schema,
+			"KB_TABLE=" + req.Table,
+			"KB_PRIMARY_KEY=" + req.PrimaryKeyField,
+			"KB_VECTOR_FIELD=" + req.VectorField,
+			"KB_TEXT_FIELD=" + req.TextField,
+			"KB_METADATA_FIELD=" + req.MetadataField,
+			"KB_RESULTS=" + strconv.Itoa(req.NumberOfResults),
+			"KB_QUERY_FILE=" + path,
+		},
+		Stdin: postgresKBQueryScript,
+		User:  e.osUser,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
+			return "", &rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonDatabaseMissing}
+		}
+		return "", fmt.Errorf("query the knowledge base: %w", err)
+	}
+	verdict := strings.TrimSpace(out)
+	if body, ok := strings.CutPrefix(verdict, "ok: "); ok {
+		if len(body) > rdsinstance.MaxVectorRequestBytes {
+			return "", &rdsinstance.KnowledgeBaseReason{
+				Code:   rdsinstance.KBReasonReplyTooLarge,
+				Detail: fmt.Sprintf("%d bytes, limit %d", len(body), rdsinstance.MaxVectorRequestBytes),
+			}
+		}
+		return body, nil
+	}
+	code, detail, _ := strings.Cut(verdict, ": ")
+	return "", &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
 }

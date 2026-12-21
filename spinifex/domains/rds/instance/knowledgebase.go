@@ -23,6 +23,9 @@ const CommandKBWriteChunks = "kb-write-chunks"
 // CommandKBRemoveSource deletes one batch of a data source's rows.
 const CommandKBRemoveSource = "kb-remove-source"
 
+// CommandKBQuery runs a read-only similarity search.
+const CommandKBQuery = "kb-query"
+
 // The metadata keys the agent stamps on every row it writes. They are how a later
 // removal finds the rows of one data source, and of one object within it. The
 // object key is stored under the name ingest already gives the source key.
@@ -47,6 +50,8 @@ const (
 	CommandParamKBReplace       = "KBReplace"
 	CommandParamKBRows          = "KBRows"
 	CommandParamKBBatchLimit    = "KBBatchLimit"
+	CommandParamKBQueryVector   = "KBQueryVector"
+	CommandParamKBResults       = "KBResults"
 )
 
 // The stable reasons an agent gives for refusing a knowledge base operation. The
@@ -60,6 +65,7 @@ const (
 	KBReasonColumnMissing     = "column-missing"
 	KBReasonDimensionMismatch = "dimension-mismatch"
 	KBReasonTypeMismatch      = "type-mismatch"
+	KBReasonReplyTooLarge     = "reply-too-large"
 )
 
 // What a caller can map without parsing a message.
@@ -71,6 +77,7 @@ var (
 	ErrKBColumnMissing     = errors.New("rds: a mapped knowledge base column is missing")
 	ErrKBDimensionMismatch = errors.New("rds: the vector column dimension does not match the embedding model")
 	ErrKBTypeMismatch      = errors.New("rds: a mapped knowledge base column has the wrong type")
+	ErrKBReplyTooLarge     = errors.New("rds: the knowledge base query result is too large for one reply")
 )
 
 var kbReasonErrors = map[string]error{
@@ -81,6 +88,7 @@ var kbReasonErrors = map[string]error{
 	KBReasonColumnMissing:     ErrKBColumnMissing,
 	KBReasonDimensionMismatch: ErrKBDimensionMismatch,
 	KBReasonTypeMismatch:      ErrKBTypeMismatch,
+	KBReasonReplyTooLarge:     ErrKBReplyTooLarge,
 }
 
 // KnowledgeBaseReason is the error an agent handler returns to refuse with a
@@ -515,4 +523,96 @@ func (s *Service) RemoveKnowledgeBaseSource(ctx context.Context, accountID, dbIn
 		return 0, false, fmt.Errorf("rds: the agent reported an unreadable removal result %q", reply.Message)
 	}
 	return result.Removed, result.More, nil
+}
+
+// MaxKBQueryResults is the most rows one query returns, as for Bedrock.
+const MaxKBQueryResults = 100
+
+// KnowledgeBaseQueryRequest asks for the rows nearest to Vector by cosine
+// distance.
+type KnowledgeBaseQueryRequest struct {
+	KnowledgeBaseSchemaRequest
+	Vector          []float32
+	NumberOfResults int
+}
+
+func (r KnowledgeBaseQueryRequest) Validate() error {
+	if err := r.KnowledgeBaseSchemaRequest.Validate(); err != nil {
+		return err
+	}
+	if r.NumberOfResults < 1 || r.NumberOfResults > MaxKBQueryResults {
+		return fmt.Errorf("rds: knowledge base query asks for %d results, allowed 1..%d", r.NumberOfResults, MaxKBQueryResults)
+	}
+	if len(r.Vector) != r.Dimension {
+		return fmt.Errorf("rds: knowledge base query vector has %d dimensions, want %d", len(r.Vector), r.Dimension)
+	}
+	for _, v := range r.Vector {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return errors.New("rds: knowledge base query vector has a non-finite value")
+		}
+	}
+	return nil
+}
+
+func (r KnowledgeBaseQueryRequest) Parameters() ([]Parameter, error) {
+	encoded, err := json.Marshal(r.Vector)
+	if err != nil {
+		return nil, fmt.Errorf("rds: encode knowledge base query vector: %w", err)
+	}
+	return append(r.KnowledgeBaseSchemaRequest.Parameters(),
+		Parameter{Name: CommandParamKBQueryVector, Value: string(encoded)},
+		Parameter{Name: CommandParamKBResults, Value: strconv.Itoa(r.NumberOfResults)},
+	), nil
+}
+
+// KnowledgeBaseQueryRequestFrom reads the command form back on the agent and
+// validates it.
+func KnowledgeBaseQueryRequestFrom(params map[string]string) (KnowledgeBaseQueryRequest, error) {
+	schema, err := KnowledgeBaseSchemaRequestFrom(params)
+	if err != nil {
+		return KnowledgeBaseQueryRequest{}, err
+	}
+	count, err := strconv.Atoi(params[CommandParamKBResults])
+	if err != nil {
+		return KnowledgeBaseQueryRequest{}, fmt.Errorf("rds: knowledge base result count %q is not a number", params[CommandParamKBResults])
+	}
+	req := KnowledgeBaseQueryRequest{KnowledgeBaseSchemaRequest: schema, NumberOfResults: count}
+	if err := json.Unmarshal([]byte(params[CommandParamKBQueryVector]), &req.Vector); err != nil {
+		return KnowledgeBaseQueryRequest{}, fmt.Errorf("rds: decode knowledge base query vector: %w", err)
+	}
+	return req, req.Validate()
+}
+
+// KnowledgeBaseQueryResult is one matching row. Score is 1 minus the cosine
+// distance, and SourceKey comes from the row's metadata.
+type KnowledgeBaseQueryResult struct {
+	Chunk     string         `json:"chunk"`
+	Metadata  map[string]any `json:"metadata"`
+	SourceKey string         `json:"sourceKey"`
+	Score     float64        `json:"score"`
+}
+
+// QueryKnowledgeBase has the agent run the similarity search as the execution
+// role's database role and returns the rows, nearest first. A result that would
+// not fit one reply fails with ErrKBReplyTooLarge and is never cut short.
+func (s *Service) QueryKnowledgeBase(ctx context.Context, accountID, dbInstanceIdentifier string, req KnowledgeBaseQueryRequest) ([]KnowledgeBaseQueryResult, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	params, err := req.Parameters()
+	if err != nil {
+		return nil, err
+	}
+	reply, err := s.issueVectorCommand(ctx, accountID, dbInstanceIdentifier, CommandKBQuery, params)
+	if err != nil {
+		return nil, mapKnowledgeBaseReason(err)
+	}
+	var results []KnowledgeBaseQueryResult
+	if err := json.Unmarshal([]byte(reply.Message), &results); err != nil {
+		return nil, fmt.Errorf("rds: the agent reported an unreadable query result: %w", err)
+	}
+	if len(results) > req.NumberOfResults {
+		return nil, fmt.Errorf("rds: the agent returned %d rows for a request of %d", len(results), req.NumberOfResults)
+	}
+	return results, nil
 }

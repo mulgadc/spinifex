@@ -4,21 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"uuid"
 
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 // KnowledgeBaseAgent runs the four knowledge base operations on a customer's RDS
-// instance through its guest agent. *rdsinstance.Service implements it.
+// instance through its guest agent. The daemon wires the RDS instance service to it.
 type KnowledgeBaseAgent interface {
-	WriteKnowledgeBaseChunks(ctx context.Context, accountID, dbInstanceIdentifier string, req rdsinstance.KnowledgeBaseWriteRequest) (int, error)
-	RemoveKnowledgeBaseSource(ctx context.Context, accountID, dbInstanceIdentifier string, req rdsinstance.KnowledgeBaseRemoveRequest) (int, bool, error)
-	QueryKnowledgeBase(ctx context.Context, accountID, dbInstanceIdentifier string, req rdsinstance.KnowledgeBaseQueryRequest) ([]rdsinstance.KnowledgeBaseQueryResult, error)
+	WriteKnowledgeBaseChunks(ctx context.Context, accountID, dbInstanceIdentifier string, req rdsv1.KnowledgeBaseWriteRequest) (int, error)
+	RemoveKnowledgeBaseSource(ctx context.Context, accountID, dbInstanceIdentifier string, req rdsv1.KnowledgeBaseRemoveRequest) (int, bool, error)
+	QueryKnowledgeBase(ctx context.Context, accountID, dbInstanceIdentifier string, req rdsv1.KnowledgeBaseQueryRequest) ([]rdsv1.KnowledgeBaseQueryResult, error)
 }
-
-var _ KnowledgeBaseAgent = (*rdsinstance.Service)(nil)
 
 // agentBackend stores an index's vectors in the customer's own table. The index
 // record names the table and the execution role; the customer prepares the
@@ -43,7 +41,7 @@ func NewAgentBackend(agent KnowledgeBaseAgent, registry *Registry, region string
 type storeTarget struct {
 	instance string
 	roleArn  string
-	request  rdsinstance.KnowledgeBaseSchemaRequest
+	request  rdsv1.KnowledgeBaseSchemaRequest
 }
 
 // authorizeData checks the role's policy for one data action on the instance.
@@ -68,8 +66,8 @@ func (b *agentBackend) target(ctx context.Context, accountID, indexID string) (s
 		return storeTarget{}, fmt.Errorf("ochrevector: index %s has no customer store", indexID)
 	}
 	store := rec.Store
-	request := rdsinstance.KnowledgeBaseSchemaRequest{
-		RoleName: rdsinstance.KnowledgeBaseRoleName(rec.RoleArn), Database: store.Database, Schema: store.Schema, Table: store.Table,
+	request := rdsv1.KnowledgeBaseSchemaRequest{
+		RoleName: rdsv1.KnowledgeBaseRoleName(rec.RoleArn), Database: store.Database, Schema: store.Schema, Table: store.Table,
 		PrimaryKeyField: store.PrimaryKeyField, VectorField: store.VectorField, TextField: store.TextField, MetadataField: store.MetadataField,
 		Dimension: rec.Dimension,
 	}
@@ -103,9 +101,9 @@ func (b *agentBackend) IndexExists(ctx context.Context, accountID, indexID strin
 // DropIndex never touches the customer's table.
 func (b *agentBackend) DropIndex(context.Context, string, string) error { return nil }
 
-// ReplaceDocument writes the object's rows in batches that each fit one agent
-// request. The first batch removes the object's earlier rows; a failed batch
-// returns its error, so the caller retries the whole object.
+// ReplaceDocument writes the object's rows and removes its earlier ones. The
+// capability batches them; a failed batch returns its error, so the caller
+// retries the whole object.
 func (b *agentBackend) ReplaceDocument(ctx context.Context, accountID, indexID, dataSourceID, sourceKey string, rows []VectorRow) error {
 	t, err := b.target(ctx, accountID, indexID)
 	if err != nil {
@@ -114,21 +112,18 @@ func (b *agentBackend) ReplaceDocument(ctx context.Context, accountID, indexID, 
 	if err := b.authorizeData(ctx, accountID, t, ActionBatchExecuteStatement); err != nil {
 		return err
 	}
-	write := rdsinstance.KnowledgeBaseWriteRequest{
+	write := rdsv1.KnowledgeBaseWriteRequest{
 		KnowledgeBaseSchemaRequest: t.request, DataSourceID: dataSourceID, ObjectKey: sourceKey, Replace: true,
-		Rows: make([]rdsinstance.KnowledgeBaseRow, len(rows)),
+		Rows: make([]rdsv1.KnowledgeBaseRow, len(rows)),
 	}
 	for i, row := range rows {
-		write.Rows[i] = rdsinstance.KnowledgeBaseRow{PK: uuid.NewV4().String(), Text: row.Chunk, Vector: row.Embedding, Metadata: row.Metadata}
+		write.Rows[i] = rdsv1.KnowledgeBaseRow{PK: uuid.NewV4().String(), Text: row.Chunk, Vector: row.Embedding, Metadata: row.Metadata}
 	}
-	batches, err := rdsinstance.SplitKnowledgeBaseWrite(write)
-	if err != nil {
+	if err := write.Validate(); err != nil {
 		return awserrors.Errorf(awserrors.ErrorValidationException, "ochrevector: %v", err)
 	}
-	for _, batch := range batches {
-		if _, err := b.agent.WriteKnowledgeBaseChunks(ctx, accountID, t.instance, batch); err != nil {
-			return mapAgentError(err)
-		}
+	if _, err := b.agent.WriteKnowledgeBaseChunks(ctx, accountID, t.instance, write); err != nil {
+		return mapAgentError(err)
 	}
 	return nil
 }
@@ -143,7 +138,7 @@ func (b *agentBackend) RemoveDataSource(ctx context.Context, accountID, indexID,
 	if err := b.authorizeData(ctx, accountID, t, ActionExecuteStatement); err != nil {
 		return 0, false, err
 	}
-	removed, more, err := b.agent.RemoveKnowledgeBaseSource(ctx, accountID, t.instance, rdsinstance.KnowledgeBaseRemoveRequest{
+	removed, more, err := b.agent.RemoveKnowledgeBaseSource(ctx, accountID, t.instance, rdsv1.KnowledgeBaseRemoveRequest{
 		KnowledgeBaseSchemaRequest: t.request, DataSourceID: dataSourceID, BatchLimit: batch,
 	})
 	if err != nil {
@@ -164,13 +159,13 @@ func (b *agentBackend) Query(ctx context.Context, accountID, indexID string, que
 	if k <= 0 {
 		k = defaultQueryK
 	}
-	k = min(k, maxQueryK, rdsinstance.MaxKBQueryResults)
+	k = min(k, maxQueryK, rdsv1.MaxKBQueryResults)
 
 	mapped := toKnowledgeBaseFilter(filter)
 	if err := mapped.Validate(); err != nil {
 		return nil, awserrors.Errorf(awserrors.ErrorValidationException, "ochrevector: invalid metadata filter: %v", err)
 	}
-	found, err := b.agent.QueryKnowledgeBase(ctx, accountID, t.instance, rdsinstance.KnowledgeBaseQueryRequest{
+	found, err := b.agent.QueryKnowledgeBase(ctx, accountID, t.instance, rdsv1.KnowledgeBaseQueryRequest{
 		KnowledgeBaseSchemaRequest: t.request, Vector: queryVector, NumberOfResults: k, Filter: mapped,
 	})
 	if err != nil {
@@ -183,11 +178,11 @@ func (b *agentBackend) Query(ctx context.Context, accountID, indexID string, que
 	return results, nil
 }
 
-func toKnowledgeBaseFilter(f *Filter) *rdsinstance.KnowledgeBaseFilter {
+func toKnowledgeBaseFilter(f *Filter) *rdsv1.KnowledgeBaseFilter {
 	if f == nil {
 		return nil
 	}
-	mapped := &rdsinstance.KnowledgeBaseFilter{Op: string(f.Op), Key: f.Key, Value: f.Value}
+	mapped := &rdsv1.KnowledgeBaseFilter{Op: string(f.Op), Key: f.Key, Value: f.Value}
 	if list, ok := f.Value.([]string); ok {
 		values := make([]any, len(list))
 		for i, v := range list {
@@ -204,9 +199,9 @@ func toKnowledgeBaseFilter(f *Filter) *rdsinstance.KnowledgeBaseFilter {
 // What the customer can fix in their database or instance after the knowledge
 // base exists.
 var customerFixable = []error{
-	rdsinstance.ErrKnowledgeBaseContractUnsupported, rdsinstance.ErrKBRoleMissing, rdsinstance.ErrKBRoleRefused,
-	rdsinstance.ErrKBDatabaseMissing, rdsinstance.ErrKBTableMissing, rdsinstance.ErrKBColumnMissing,
-	rdsinstance.ErrKBDimensionMismatch, rdsinstance.ErrKBTypeMismatch, rdsinstance.ErrKBReplyTooLarge,
+	rdsv1.ErrVectorRequestTooLarge, rdsv1.ErrKnowledgeBaseContractUnsupported, rdsv1.ErrKBRoleMissing, rdsv1.ErrKBRoleRefused,
+	rdsv1.ErrKBDatabaseMissing, rdsv1.ErrKBTableMissing, rdsv1.ErrKBColumnMissing,
+	rdsv1.ErrKBDimensionMismatch, rdsv1.ErrKBTypeMismatch, rdsv1.ErrKBReplyTooLarge,
 }
 
 // ErrStoreInstanceGone reports that the customer's RDS instance no longer exists.

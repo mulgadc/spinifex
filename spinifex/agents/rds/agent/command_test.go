@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"slices"
 	"sync"
 	"testing"
@@ -533,7 +534,7 @@ func TestCommander_AVectorCommandCompletesWhileTheEngineLaneIsBlocked(t *testing
 	cp := newFakeControlPlane()
 	cp.pollQueue = [][]rdsinstance.Command{
 		{{CommandID: "cmd-apply", Type: rdsinstance.CommandApplyParams}},
-		{{CommandID: "cmd-vector", Type: "vector-probe", Lane: rdsinstance.CommandLaneVector}},
+		{{CommandID: "cmd-vector", Type: "vector-probe", Lane: rdsv1.CommandLaneVector}},
 	}
 	applying, release := make(chan struct{}), make(chan struct{})
 	registry := commandRegistry{rdsinstance.CommandApplyParams: func(ctx context.Context, _ rdsinstance.Command) (string, error) {
@@ -579,7 +580,7 @@ func TestCommander_AFullVectorLaneRefusesAtOnceAndLeavesTheEngineLaneOpen(t *tes
 	defer close(release)
 
 	vec := func(id string) rdsinstance.Command {
-		return rdsinstance.Command{CommandID: id, Type: "vector-probe", Lane: rdsinstance.CommandLaneVector}
+		return rdsinstance.Command{CommandID: id, Type: "vector-probe", Lane: rdsv1.CommandLaneVector}
 	}
 	c.dispatch(ctx, vec("vec-blocker"))
 	<-running
@@ -639,7 +640,7 @@ func TestCommander_AnEngineTypeOnTheVectorLaneIsRefused(t *testing.T) {
 	ctx := t.Context()
 	go c.serveVector(ctx)
 
-	c.dispatch(ctx, rdsinstance.Command{CommandID: "x", Type: rdsinstance.CommandSetPassword, Lane: rdsinstance.CommandLaneVector})
+	c.dispatch(ctx, rdsinstance.Command{CommandID: "x", Type: rdsinstance.CommandSetPassword, Lane: rdsv1.CommandLaneVector})
 	waitFor(t, func() bool { return len(c.pendingReplies()) == 1 }, "the refusal")
 	reply := c.pendingReplies()[0]
 	assert.Equal(t, rdsinstance.CommandStatusFailed, reply.Status)
@@ -662,5 +663,5 @@ func TestPollResponse_CarriesTheLaneToTheAgent(t *testing.T) {
 	body := `<PollDBCommandsResponse><Commands><member><CommandId>c1</CommandId><Type>probe</Type><Lane>vector</Lane></member></Commands></PollDBCommandsResponse>`
 	require.NoError(t, xml.Unmarshal([]byte(body), &out))
 	require.Len(t, out.Commands, 1)
-	assert.Equal(t, rdsinstance.CommandLaneVector, out.Commands[0].Lane)
+	assert.Equal(t, rdsv1.CommandLaneVector, out.Commands[0].Lane)
 }

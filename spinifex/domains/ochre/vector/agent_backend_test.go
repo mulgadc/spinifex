@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"testing"
 	"time"
 
 	"github.com/mulgadc/spinifex/internal/testkit"
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,21 +22,21 @@ const (
 
 // fakeKBAgent records each request and answers from its fields.
 type fakeKBAgent struct {
-	writes  []rdsinstance.KnowledgeBaseWriteRequest
-	removes []rdsinstance.KnowledgeBaseRemoveRequest
-	queries []rdsinstance.KnowledgeBaseQueryRequest
+	writes  []rdsv1.KnowledgeBaseWriteRequest
+	removes []rdsv1.KnowledgeBaseRemoveRequest
+	queries []rdsv1.KnowledgeBaseQueryRequest
 	targets []string
 
 	writeErrs   map[int]error // keyed by the 1-based call number
 	removeOut   func() (int, bool, error)
-	queryOut    []rdsinstance.KnowledgeBaseQueryResult
+	queryOut    []rdsv1.KnowledgeBaseQueryResult
 	queryErr    error
 	writeOneErr error
 }
 
 var _ KnowledgeBaseAgent = (*fakeKBAgent)(nil)
 
-func (f *fakeKBAgent) WriteKnowledgeBaseChunks(_ context.Context, _, instance string, req rdsinstance.KnowledgeBaseWriteRequest) (int, error) {
+func (f *fakeKBAgent) WriteKnowledgeBaseChunks(_ context.Context, _, instance string, req rdsv1.KnowledgeBaseWriteRequest) (int, error) {
 	f.writes = append(f.writes, req)
 	f.targets = append(f.targets, instance)
 	if err := f.writeErrs[len(f.writes)]; err != nil {
@@ -49,7 +48,7 @@ func (f *fakeKBAgent) WriteKnowledgeBaseChunks(_ context.Context, _, instance st
 	return len(req.Rows), nil
 }
 
-func (f *fakeKBAgent) RemoveKnowledgeBaseSource(_ context.Context, _, instance string, req rdsinstance.KnowledgeBaseRemoveRequest) (int, bool, error) {
+func (f *fakeKBAgent) RemoveKnowledgeBaseSource(_ context.Context, _, instance string, req rdsv1.KnowledgeBaseRemoveRequest) (int, bool, error) {
 	f.removes = append(f.removes, req)
 	f.targets = append(f.targets, instance)
 	if f.removeOut != nil {
@@ -58,7 +57,7 @@ func (f *fakeKBAgent) RemoveKnowledgeBaseSource(_ context.Context, _, instance s
 	return 0, false, nil
 }
 
-func (f *fakeKBAgent) QueryKnowledgeBase(_ context.Context, _, instance string, req rdsinstance.KnowledgeBaseQueryRequest) ([]rdsinstance.KnowledgeBaseQueryResult, error) {
+func (f *fakeKBAgent) QueryKnowledgeBase(_ context.Context, _, instance string, req rdsv1.KnowledgeBaseQueryRequest) ([]rdsv1.KnowledgeBaseQueryResult, error) {
 	f.queries = append(f.queries, req)
 	f.targets = append(f.targets, instance)
 	return f.queryOut, f.queryErr
@@ -107,7 +106,7 @@ func TestAgentBackend_RequestsNameTheStoreTheRoleAndTheDimension(t *testing.T) {
 	require.Len(t, agent.writes, 1)
 	got := agent.writes[0]
 	assert.Equal(t, "kb-db", agent.targets[0])
-	assert.Equal(t, rdsinstance.KnowledgeBaseSchemaRequest{
+	assert.Equal(t, rdsv1.KnowledgeBaseSchemaRequest{
 		RoleName: "kb-role", Database: "kb", Schema: "public", Table: "chunks",
 		PrimaryKeyField: "id", VectorField: "embedding", TextField: "chunks", MetadataField: "metadata", Dimension: 3,
 	}, got.KnowledgeBaseSchemaRequest)
@@ -131,41 +130,30 @@ func TestAgentBackend_AnObjectWithNoRowsStillRemovesItsEarlierRows(t *testing.T)
 	assert.Empty(t, agent.writes[0].Rows)
 }
 
-func TestAgentBackend_ALargeWriteSplitsAndAFailedBatchFailsTheWrite(t *testing.T) {
+func TestAgentBackend_ADocumentIsOneCapabilityCallWithEveryRow(t *testing.T) {
 	t.Parallel()
 	backend, agent := newAgentBackendFixture(t, customerRecord())
-	big := strings.Repeat("x", 300*1024)
-	rows := []VectorRow{
-		{Embedding: []float32{1, 2, 3}, Chunk: big}, {Embedding: []float32{1, 2, 3}, Chunk: big}, {Embedding: []float32{1, 2, 3}, Chunk: big},
-	}
-	failure := errors.New("rds: the agent did not answer in time")
-	agent.writeErrs = map[int]error{2: failure}
-
-	err := backend.ReplaceDocument(context.Background(), agentAccount, agentIndex, "ds-1", "docs/a.txt", rows)
-
-	require.ErrorIs(t, err, failure)
-	require.Len(t, agent.writes, 2, "no batch after the failed one is sent")
-	assert.True(t, agent.writes[0].Replace)
-	assert.False(t, agent.writes[1].Replace, "only the first batch removes the earlier rows")
-}
-
-func TestAgentBackend_ALargeWriteSendsEveryRowOnce(t *testing.T) {
-	t.Parallel()
-	backend, agent := newAgentBackendFixture(t, customerRecord())
-	big := strings.Repeat("x", 300*1024)
 	rows := make([]VectorRow, 3)
 	for i := range rows {
-		rows[i] = VectorRow{Embedding: []float32{1, 2, 3}, Chunk: fmt.Sprintf("%d%s", i, big)}
+		rows[i] = VectorRow{Embedding: []float32{1, 2, 3}, Chunk: fmt.Sprintf("chunk %d", i)}
 	}
 
 	require.NoError(t, backend.ReplaceDocument(context.Background(), agentAccount, agentIndex, "ds-1", "docs/a.txt", rows))
 
-	require.Greater(t, len(agent.writes), 1)
-	total := 0
-	for _, w := range agent.writes {
-		total += len(w.Rows)
-	}
-	assert.Equal(t, 3, total)
+	require.Len(t, agent.writes, 1)
+	assert.Len(t, agent.writes[0].Rows, 3)
+	assert.True(t, agent.writes[0].Replace)
+}
+
+func TestAgentBackend_AFailedWriteReturnsTheCapabilitysError(t *testing.T) {
+	t.Parallel()
+	backend, agent := newAgentBackendFixture(t, customerRecord())
+	failure := errors.New("rds: the agent did not answer in time")
+	agent.writeErrs = map[int]error{1: failure}
+
+	err := backend.ReplaceDocument(context.Background(), agentAccount, agentIndex, "ds-1", "docs/a.txt", []VectorRow{{Embedding: []float32{1, 2, 3}, Chunk: "x"}})
+
+	require.ErrorIs(t, err, failure)
 }
 
 func TestAgentBackend_RefusesAnIndexWithNoStoreOrNoRoleAndSendsNothing(t *testing.T) {
@@ -238,7 +226,7 @@ func TestAgentBackend_RemoveDataSourcePassesTheBatchAndReturnsWhatTheAgentSaid(t
 func TestAgentBackend_QueryMapsResultsAndClampsK(t *testing.T) {
 	t.Parallel()
 	backend, agent := newAgentBackendFixture(t, customerRecord())
-	agent.queryOut = []rdsinstance.KnowledgeBaseQueryResult{
+	agent.queryOut = []rdsv1.KnowledgeBaseQueryResult{
 		{Chunk: "alpha", Metadata: map[string]any{"page": float64(2)}, SourceKey: "docs/a.txt", Score: 0.75},
 	}
 
@@ -296,7 +284,7 @@ func TestAgentBackend_AFilterOverTheLimitsIsAValidationErrorAndSendsNothing(t *t
 	t.Parallel()
 	backend, agent := newAgentBackendFixture(t, customerRecord())
 	deep := Equals("k", "v")
-	for range rdsinstance.MaxKBFilterDepth + 1 {
+	for range rdsv1.MaxKBFilterDepth + 1 {
 		deep = AndAll(deep)
 	}
 
@@ -315,15 +303,15 @@ func TestAgentBackend_MapsWhatTheCustomerCanFixAndPassesTheRest(t *testing.T) {
 		err   error
 		fixed bool
 	}{
-		{"reply too large", fmt.Errorf("%w: 900000 bytes", rdsinstance.ErrKBReplyTooLarge), true},
-		{"contract", rdsinstance.ErrKnowledgeBaseContractUnsupported, true},
-		{"role missing", fmt.Errorf("%w: kb-role", rdsinstance.ErrKBRoleMissing), true},
-		{"role refused", rdsinstance.ErrKBRoleRefused, true},
-		{"database missing", rdsinstance.ErrKBDatabaseMissing, true},
-		{"table missing", fmt.Errorf("%w: chunks", rdsinstance.ErrKBTableMissing), true},
-		{"column missing", rdsinstance.ErrKBColumnMissing, true},
-		{"dimension", rdsinstance.ErrKBDimensionMismatch, true},
-		{"type", rdsinstance.ErrKBTypeMismatch, true},
+		{"reply too large", fmt.Errorf("%w: 900000 bytes", rdsv1.ErrKBReplyTooLarge), true},
+		{"contract", rdsv1.ErrKnowledgeBaseContractUnsupported, true},
+		{"role missing", fmt.Errorf("%w: kb-role", rdsv1.ErrKBRoleMissing), true},
+		{"role refused", rdsv1.ErrKBRoleRefused, true},
+		{"database missing", rdsv1.ErrKBDatabaseMissing, true},
+		{"table missing", fmt.Errorf("%w: chunks", rdsv1.ErrKBTableMissing), true},
+		{"column missing", rdsv1.ErrKBColumnMissing, true},
+		{"dimension", rdsv1.ErrKBDimensionMismatch, true},
+		{"type", rdsv1.ErrKBTypeMismatch, true},
 		{"instance gone", errors.New(awserrors.ErrorDBInstanceNotFound), true},
 		{"outage", outage, false},
 	} {

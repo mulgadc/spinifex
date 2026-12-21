@@ -3,7 +3,7 @@ package vector
 import (
 	"context"
 
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
@@ -25,7 +25,7 @@ func AuthorizeStoreAccess(ctx context.Context, authorize Authorizer, accountID, 
 	if authorize == nil {
 		return awserrors.Errorf(awserrors.ErrorAccessDeniedException, "the knowledge base execution role cannot be authorized")
 	}
-	resource := rdsinstance.FormatARN(rdsinstance.ResourceKindDBInstance, region, accountID, instance)
+	resource := rdsv1.FormatARN(rdsv1.ARNKindDBInstance, region, accountID, instance)
 	for _, action := range []string{ActionDescribeDBInstances, dataAction} {
 		if err := authorize(ctx, accountID, roleArn, action, resource); err != nil {
 			return err

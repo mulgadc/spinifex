@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -900,7 +901,7 @@ func TestRun_RegistersTheKnowledgeBaseContractVersion(t *testing.T) {
 	if len(cp.registerReqs) != 1 {
 		t.Fatalf("registered %d times, want 1", len(cp.registerReqs))
 	}
-	if got := cp.registerReqs[0].KnowledgeBaseContractVersion; got != rdsinstance.KnowledgeBaseContractVersion {
-		t.Errorf("registered contract version %d, want %d", got, rdsinstance.KnowledgeBaseContractVersion)
+	if got := cp.registerReqs[0].KnowledgeBaseContractVersion; got != rdsv1.KnowledgeBaseContractVersion {
+		t.Errorf("registered contract version %d, want %d", got, rdsv1.KnowledgeBaseContractVersion)
 	}
 }

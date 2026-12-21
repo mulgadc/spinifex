@@ -13,6 +13,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+var _ ochrevector.KnowledgeBaseAgent = (*rdsinstance.Service)(nil)
+
 // ochreServing is what the vector subjects serve from.
 type ochreServing struct {
 	backend ochrevector.VectorBackend

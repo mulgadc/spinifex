@@ -2,10 +2,9 @@ package agent
 
 import (
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"strconv"
 	"strings"
-
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 )
 
 // compileKBFilter turns a validated filter tree into one jsonpath predicate over
@@ -13,7 +12,7 @@ import (
 // jsonpath string literal, so a value can only ever be data in the predicate.
 // A missing key never matches, as with the SQL comparisons it replaces; equals,
 // in and the comparisons are typed, so the string "5" does not equal the number 5.
-func compileKBFilter(f *rdsinstance.KnowledgeBaseFilter) (string, error) {
+func compileKBFilter(f *rdsv1.KnowledgeBaseFilter) (string, error) {
 	if f == nil {
 		return "", nil
 	}
@@ -23,11 +22,11 @@ func compileKBFilter(f *rdsinstance.KnowledgeBaseFilter) (string, error) {
 	return compileKBFilterNode(f)
 }
 
-func compileKBFilterNode(f *rdsinstance.KnowledgeBaseFilter) (string, error) {
+func compileKBFilterNode(f *rdsv1.KnowledgeBaseFilter) (string, error) {
 	switch f.Op {
-	case rdsinstance.KBFilterAndAll, rdsinstance.KBFilterOrAll:
+	case rdsv1.KBFilterAndAll, rdsv1.KBFilterOrAll:
 		joiner := " && "
-		if f.Op == rdsinstance.KBFilterOrAll {
+		if f.Op == rdsv1.KBFilterOrAll {
 			joiner = " || "
 		}
 		parts := make([]string, len(f.Children))
@@ -43,25 +42,25 @@ func compileKBFilterNode(f *rdsinstance.KnowledgeBaseFilter) (string, error) {
 
 	key := "$" + jsonpathKey(f.Key)
 	switch f.Op {
-	case rdsinstance.KBFilterEquals, rdsinstance.KBFilterNotEquals:
+	case rdsv1.KBFilterEquals, rdsv1.KBFilterNotEquals:
 		value, err := jsonpathScalar(f.Value)
 		if err != nil {
 			return "", err
 		}
 		op := " == "
-		if f.Op == rdsinstance.KBFilterNotEquals {
+		if f.Op == rdsv1.KBFilterNotEquals {
 			op = " != "
 		}
 		return key + op + value, nil
-	case rdsinstance.KBFilterGreaterThan, rdsinstance.KBFilterGreaterThanOrEqual,
-		rdsinstance.KBFilterLessThan, rdsinstance.KBFilterLessThanOrEqual:
-		number, _ := rdsinstance.KnowledgeBaseFilterNumber(f.Value)
+	case rdsv1.KBFilterGreaterThan, rdsv1.KBFilterGreaterThanOrEqual,
+		rdsv1.KBFilterLessThan, rdsv1.KBFilterLessThanOrEqual:
+		number, _ := rdsv1.KnowledgeBaseFilterNumber(f.Value)
 		op := map[string]string{
-			rdsinstance.KBFilterGreaterThan: " > ", rdsinstance.KBFilterGreaterThanOrEqual: " >= ",
-			rdsinstance.KBFilterLessThan: " < ", rdsinstance.KBFilterLessThanOrEqual: " <= ",
+			rdsv1.KBFilterGreaterThan: " > ", rdsv1.KBFilterGreaterThanOrEqual: " >= ",
+			rdsv1.KBFilterLessThan: " < ", rdsv1.KBFilterLessThanOrEqual: " <= ",
 		}[f.Op]
 		return key + op + strconv.FormatFloat(number, 'f', -1, 64), nil
-	case rdsinstance.KBFilterIn, rdsinstance.KBFilterNotIn:
+	case rdsv1.KBFilterIn, rdsv1.KBFilterNotIn:
 		list, _ := f.Value.([]any)
 		parts := make([]string, len(list))
 		for i, item := range list {
@@ -72,24 +71,24 @@ func compileKBFilterNode(f *rdsinstance.KnowledgeBaseFilter) (string, error) {
 			parts[i] = key + " == " + value
 		}
 		anyOf := "(" + strings.Join(parts, " || ") + ")"
-		if f.Op == rdsinstance.KBFilterIn {
+		if f.Op == rdsv1.KBFilterIn {
 			return anyOf, nil
 		}
 		// A row without the key is not "not in" the list, as with the SQL form.
 		return "(exists(" + key + ") && !" + anyOf + ")", nil
-	case rdsinstance.KBFilterStartsWith:
+	case rdsv1.KBFilterStartsWith:
 		text, err := filterText(f)
 		if err != nil {
 			return "", err
 		}
 		return key + " starts with " + jsonpathString(text), nil
-	case rdsinstance.KBFilterStringContains:
+	case rdsv1.KBFilterStringContains:
 		text, err := filterText(f)
 		if err != nil {
 			return "", err
 		}
 		return key + " like_regex " + jsonpathString(regexpEscape(text)), nil
-	case rdsinstance.KBFilterListContains:
+	case rdsv1.KBFilterListContains:
 		text, err := filterText(f)
 		if err != nil {
 			return "", err
@@ -99,7 +98,7 @@ func compileKBFilterNode(f *rdsinstance.KnowledgeBaseFilter) (string, error) {
 	return "", fmt.Errorf("unknown knowledge base filter operator %q", f.Op)
 }
 
-func filterText(f *rdsinstance.KnowledgeBaseFilter) (string, error) {
+func filterText(f *rdsv1.KnowledgeBaseFilter) (string, error) {
 	text, ok := f.Value.(string)
 	if !ok {
 		return "", fmt.Errorf("knowledge base filter operator %q needs a string value", f.Op)
@@ -116,7 +115,7 @@ func jsonpathScalar(v any) (string, error) {
 	case bool:
 		return strconv.FormatBool(t), nil
 	}
-	if number, ok := rdsinstance.KnowledgeBaseFilterNumber(v); ok {
+	if number, ok := rdsv1.KnowledgeBaseFilterNumber(v); ok {
 		return strconv.FormatFloat(number, 'f', -1, 64), nil
 	}
 	return "", fmt.Errorf("knowledge base filter value %v is not a string, bool or number", v)

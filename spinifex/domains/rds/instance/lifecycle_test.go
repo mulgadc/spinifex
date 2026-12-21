@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/rds"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	ec2instance "github.com/mulgadc/spinifex/spinifex/domains/ec2/instance"
@@ -232,6 +234,14 @@ type stubAgent struct {
 	silence string
 	// When set, every command is refused with this message.
 	failMessage string
+	// When set, a vector write is answered with the number of rows it carried.
+	echoRows bool
+}
+
+func (a *stubAgent) echoRowCounts() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.echoRows = true
 }
 
 func (a *stubAgent) refuseWith(message string) {
@@ -280,6 +290,15 @@ func newStubAgent(t *testing.T, nc *nats.Conn, accountID, dbID string, fail bool
 			return
 		}
 		reply := CommandReply{CommandID: cmd.CommandID, Status: CommandStatusSucceeded, Message: agent.message}
+		if agent.echoRows {
+			var rows []json.RawMessage
+			for _, p := range cmd.Parameters {
+				if p.Name == rdsv1.CommandParamKBRows {
+					_ = json.Unmarshal([]byte(p.Value), &rows)
+				}
+			}
+			reply.Message = strconv.Itoa(len(rows))
+		}
 		if agent.fail {
 			reply = CommandReply{CommandID: cmd.CommandID, Status: CommandStatusFailed, Message: "the engine did not stop"}
 		}

@@ -3,8 +3,7 @@ package vector
 import (
 	"context"
 	"fmt"
-
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 )
 
 // RemoveDataSourceRows removes every row of one data source from the index's
@@ -17,7 +16,7 @@ func RemoveDataSourceRows(ctx context.Context, backend VectorBackend, accountID,
 	}
 	total := 0
 	for {
-		removed, more, err := backend.RemoveDataSource(ctx, accountID, indexID, source.ID, rdsinstance.DefaultKBRemoveBatch)
+		removed, more, err := backend.RemoveDataSource(ctx, accountID, indexID, source.ID, rdsv1.DefaultKBRemoveBatch)
 		if err != nil {
 			return total, err
 		}

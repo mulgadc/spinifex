@@ -84,6 +84,8 @@ import (
 	toml "github.com/pelletier/go-toml/v2"
 )
 
+var _ ochreawsapi.KnowledgeBaseStore = (*rdsinstance.Service)(nil)
+
 // startInstanceStatus starts the read-only informer over the live instance
 // record space and pairs it with node liveness. The describe path still serves
 // from the fan-out and KV; only status synthesis reads the cache. Without it a

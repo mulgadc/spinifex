@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"regexp"
 	"strings"
 	"testing"
@@ -12,16 +13,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func kbRequest() rdsinstance.KnowledgeBaseSchemaRequest {
-	return rdsinstance.KnowledgeBaseSchemaRequest{
+func kbRequest() rdsv1.KnowledgeBaseSchemaRequest {
+	return rdsv1.KnowledgeBaseSchemaRequest{
 		RoleName: "kb-exec-role", Database: "orders", Schema: "public", Table: "chunks",
 		PrimaryKeyField: "id", VectorField: "embedding", TextField: "chunks", MetadataField: "metadata", Dimension: 1024,
 	}
 }
 
-func reasonOf(t *testing.T, err error) *rdsinstance.KnowledgeBaseReasonError {
+func reasonOf(t *testing.T, err error) *rdsv1.KnowledgeBaseReasonError {
 	t.Helper()
-	var reason *rdsinstance.KnowledgeBaseReasonError
+	var reason *rdsv1.KnowledgeBaseReasonError
 	require.ErrorAs(t, err, &reason)
 	return reason
 }
@@ -37,7 +38,7 @@ func TestPostgresEngine_CheckKnowledgeBaseSchema_RefusesReservedRolesWithoutRunn
 		req := kbRequest()
 		req.RoleName = role
 		err := engine.CheckKnowledgeBaseSchema(context.Background(), req)
-		assert.Equal(t, rdsinstance.KBReasonRoleRefused, reasonOf(t, err).Code, role)
+		assert.Equal(t, rdsv1.KBReasonRoleRefused, reasonOf(t, err).Code, role)
 	}
 	assert.Empty(t, runner.calls, "a reserved role reached the engine")
 }
@@ -48,14 +49,14 @@ func TestPostgresEngine_CheckKnowledgeBaseSchema_MapsEachVerdict(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		verdict string
-		want    rdsinstance.KnowledgeBaseReasonError
+		want    rdsv1.KnowledgeBaseReasonError
 	}{
-		{"role-missing", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonRoleMissing}},
-		{"role-refused: has CREATEROLE", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonRoleRefused, Detail: "has CREATEROLE"}},
-		{"table-missing", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonTableMissing}},
-		{"column-missing: embedding", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonColumnMissing, Detail: "embedding"}},
-		{"dimension-mismatch: vector(512)", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDimensionMismatch, Detail: "vector(512)"}},
-		{"type-mismatch: metadata", rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonTypeMismatch, Detail: "metadata"}},
+		{"role-missing", rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonRoleMissing}},
+		{"role-refused: has CREATEROLE", rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonRoleRefused, Detail: "has CREATEROLE"}},
+		{"table-missing", rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonTableMissing}},
+		{"column-missing: embedding", rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonColumnMissing, Detail: "embedding"}},
+		{"dimension-mismatch: vector(512)", rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonDimensionMismatch, Detail: "vector(512)"}},
+		{"type-mismatch: metadata", rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonTypeMismatch, Detail: "metadata"}},
 	} {
 		verdict, want := tc.verdict, tc.want
 		runner := &recordingRunner{out: verdict + "\n"}
@@ -71,7 +72,7 @@ func TestPostgresEngine_CheckKnowledgeBaseSchema_AMissingDatabaseIsAReason(t *te
 	t.Parallel()
 	runner := &recordingRunner{err: errors.New(`psql: FATAL:  database "orders" does not exist`)}
 	err := newScriptedTestEngine(t, runner.run).CheckKnowledgeBaseSchema(context.Background(), kbRequest())
-	assert.Equal(t, rdsinstance.KBReasonDatabaseMissing, reasonOf(t, err).Code)
+	assert.Equal(t, rdsv1.KBReasonDatabaseMissing, reasonOf(t, err).Code)
 }
 
 func TestPostgresEngine_CheckKnowledgeBaseSchema_OtherFailuresAreNotReasons(t *testing.T) {
@@ -79,7 +80,7 @@ func TestPostgresEngine_CheckKnowledgeBaseSchema_OtherFailuresAreNotReasons(t *t
 	runner := &recordingRunner{err: errors.New("psql: connection refused")}
 	err := newScriptedTestEngine(t, runner.run).CheckKnowledgeBaseSchema(context.Background(), kbRequest())
 	require.Error(t, err)
-	var reason *rdsinstance.KnowledgeBaseReasonError
+	var reason *rdsv1.KnowledgeBaseReasonError
 	assert.NotErrorAs(t, err, &reason)
 }
 
@@ -153,7 +154,7 @@ func TestPostgresKBScripts_HaveNoDropOrTruncatePath(t *testing.T) {
 
 func TestVectorRegistry_ServesTheSchemaCheckOnlyForAnEngineThatHasIt(t *testing.T) {
 	t.Parallel()
-	assert.Contains(t, newVectorRegistry(newScriptedTestEngine(t, (&recordingRunner{}).run)), rdsinstance.CommandKBCheckSchema)
+	assert.Contains(t, newVectorRegistry(newScriptedTestEngine(t, (&recordingRunner{}).run)), rdsv1.CommandKBCheckSchema)
 	assert.Empty(t, newVectorRegistry(&fakeEngine{}))
 }
 
@@ -164,15 +165,15 @@ func TestVectorRegistry_RepliesWithTheReasonCode(t *testing.T) {
 	c.vectorRegistry = newVectorRegistry(newScriptedTestEngine(t, runner.run))
 
 	reply := c.execute(context.Background(), rdsinstance.Command{
-		CommandID: "c1", Type: rdsinstance.CommandKBCheckSchema, Lane: rdsinstance.CommandLaneVector,
+		CommandID: "c1", Type: rdsv1.CommandKBCheckSchema, Lane: rdsv1.CommandLaneVector,
 		Parameters: kbRequest().Parameters(),
 	})
 	assert.Equal(t, rdsinstance.CommandStatusFailed, reply.Status)
 	assert.Equal(t, "column-missing: embedding", reply.Message)
 
 	reply = c.execute(context.Background(), rdsinstance.Command{
-		CommandID: "c2", Type: rdsinstance.CommandKBCheckSchema, Lane: rdsinstance.CommandLaneVector,
-		Parameters: []rdsinstance.Parameter{{Name: rdsinstance.CommandParamKBDimension, Value: "many"}},
+		CommandID: "c2", Type: rdsv1.CommandKBCheckSchema, Lane: rdsv1.CommandLaneVector,
+		Parameters: []rdsinstance.Parameter{{Name: rdsv1.CommandParamKBDimension, Value: "many"}},
 	})
 	assert.Equal(t, rdsinstance.CommandStatusFailed, reply.Status)
 }

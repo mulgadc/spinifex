@@ -3,6 +3,7 @@
 package instance
 
 import (
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -80,8 +81,8 @@ func (l *kbLive) count(where string) int {
 	return n
 }
 
-func (l *kbLive) schema(role string, dim int) KnowledgeBaseSchemaRequest {
-	return KnowledgeBaseSchemaRequest{
+func (l *kbLive) schema(role string, dim int) rdsv1.KnowledgeBaseSchemaRequest {
+	return rdsv1.KnowledgeBaseSchemaRequest{
 		RoleName: role, Database: l.dbName, Schema: "public", Table: kbLiveTable,
 		PrimaryKeyField: "id", VectorField: "embedding", TextField: "chunks", MetadataField: "metadata", Dimension: dim,
 	}
@@ -95,17 +96,17 @@ func kbLiveVector(n int) []float32 {
 	return v
 }
 
-func kbLiveRow(id, name string, page int, lang string) KnowledgeBaseRow {
+func kbLiveRow(id, name string, page int, lang string) rdsv1.KnowledgeBaseRow {
 	meta := map[string]any{"page": page}
 	if lang != kbLiveNoLang {
 		meta["lang"] = lang
 	}
-	return KnowledgeBaseRow{PK: id, Text: name, Vector: kbLiveVector(page), Metadata: meta}
+	return rdsv1.KnowledgeBaseRow{PK: id, Text: name, Vector: kbLiveVector(page), Metadata: meta}
 }
 
 func (l *kbLive) write(source, key string, replace bool, rows ...KnowledgeBaseRow) {
 	l.t.Helper()
-	n, err := l.svc.WriteKnowledgeBaseChunks(context.Background(), l.account, l.db, KnowledgeBaseWriteRequest{
+	n, err := l.svc.WriteKnowledgeBaseChunks(context.Background(), l.account, l.db, rdsv1.KnowledgeBaseWriteRequest{
 		KnowledgeBaseSchemaRequest: l.schema(kbLiveRole, kbLiveDims),
 		DataSourceID:               source, ObjectKey: key, Replace: replace, Rows: rows,
 	})
@@ -113,16 +114,16 @@ func (l *kbLive) write(source, key string, replace bool, rows ...KnowledgeBaseRo
 	require.Equal(l.t, len(rows), n)
 }
 
-func (l *kbLive) query(filter *KnowledgeBaseFilter, k int, around int) []KnowledgeBaseQueryResult {
+func (l *kbLive) query(filter *rdsv1.KnowledgeBaseFilter, k int, around int) []rdsv1.KnowledgeBaseQueryResult {
 	l.t.Helper()
-	results, err := l.svc.QueryKnowledgeBase(context.Background(), l.account, l.db, KnowledgeBaseQueryRequest{
+	results, err := l.svc.QueryKnowledgeBase(context.Background(), l.account, l.db, rdsv1.KnowledgeBaseQueryRequest{
 		KnowledgeBaseSchemaRequest: l.schema(kbLiveRole, kbLiveDims), Vector: kbLiveVector(around), NumberOfResults: k, Filter: filter,
 	})
 	require.NoError(l.t, err)
 	return results
 }
 
-func chunks(results []KnowledgeBaseQueryResult) []string {
+func chunks(results []rdsv1.KnowledgeBaseQueryResult) []string {
 	names := make([]string, len(results))
 	for i, r := range results {
 		names[i] = r.Chunk
@@ -130,8 +131,8 @@ func chunks(results []KnowledgeBaseQueryResult) []string {
 	return names
 }
 
-func eq(key string, value any) *KnowledgeBaseFilter {
-	return &KnowledgeBaseFilter{Op: KBFilterEquals, Key: key, Value: value}
+func eq(key string, value any) *rdsv1.KnowledgeBaseFilter {
+	return &rdsv1.KnowledgeBaseFilter{Op: rdsv1.KBFilterEquals, Key: key, Value: value}
 }
 
 func TestKBLive(t *testing.T) {
@@ -158,10 +159,10 @@ GRANT SELECT, INSERT, DELETE ON %[1]s TO %[3]s;
 
 	t.Run("SchemaCheck", func(t *testing.T) {
 		require.NoError(t, l.svc.CheckKnowledgeBaseSchema(ctx, l.account, l.db, l.schema(kbLiveRole, kbLiveDims)))
-		assert.ErrorIs(t, l.svc.CheckKnowledgeBaseSchema(ctx, l.account, l.db, l.schema(kbLiveRole, 512)), ErrKBDimensionMismatch)
-		assert.ErrorIs(t, l.svc.CheckKnowledgeBaseSchema(ctx, l.account, l.db, l.schema(kbLiveMaster, kbLiveDims)), ErrKBRoleRefused)
-		assert.ErrorIs(t, l.svc.CheckKnowledgeBaseSchema(ctx, l.account, l.db, l.schema(kbLiveUnknown, kbLiveDims)), ErrKBRoleMissing)
-		assert.ErrorIs(t, l.svc.CheckKnowledgeBaseSchema(ctx, l.account, l.db, l.schema(kbLiveNoGrant, kbLiveDims)), ErrKBTableMissing)
+		assert.ErrorIs(t, l.svc.CheckKnowledgeBaseSchema(ctx, l.account, l.db, l.schema(kbLiveRole, 512)), rdsv1.ErrKBDimensionMismatch)
+		assert.ErrorIs(t, l.svc.CheckKnowledgeBaseSchema(ctx, l.account, l.db, l.schema(kbLiveMaster, kbLiveDims)), rdsv1.ErrKBRoleRefused)
+		assert.ErrorIs(t, l.svc.CheckKnowledgeBaseSchema(ctx, l.account, l.db, l.schema(kbLiveUnknown, kbLiveDims)), rdsv1.ErrKBRoleMissing)
+		assert.ErrorIs(t, l.svc.CheckKnowledgeBaseSchema(ctx, l.account, l.db, l.schema(kbLiveNoGrant, kbLiveDims)), rdsv1.ErrKBTableMissing)
 	})
 
 	// Two sources under one key: replacing one must leave the other alone.
@@ -193,15 +194,15 @@ GRANT SELECT, INSERT, DELETE ON %[1]s TO %[3]s;
 		assert.Len(t, l.query(nil, 2, 4), 2)
 
 		assert.ElementsMatch(t, []string{"a4", "b1", "b2"}, chunks(l.query(eq("sourceKey", "k1"), 10, 4)))
-		assert.ElementsMatch(t, []string{"b1", "b2"}, chunks(l.query(&KnowledgeBaseFilter{Op: KBFilterAndAll, Children: []*KnowledgeBaseFilter{
+		assert.ElementsMatch(t, []string{"b1", "b2"}, chunks(l.query(&rdsv1.KnowledgeBaseFilter{Op: rdsv1.KBFilterAndAll, Children: []*rdsv1.KnowledgeBaseFilter{
 			eq("sourceKey", "k1"), eq("x-amz-bedrock-kb-data-source-id", kbLiveSourceB),
 		}}, 10, 4)))
-		assert.ElementsMatch(t, []string{"a6", "b1", "b2"}, chunks(l.query(&KnowledgeBaseFilter{Op: KBFilterGreaterThan, Key: "page", Value: float64(5)}, 10, 4)),
+		assert.ElementsMatch(t, []string{"a6", "b1", "b2"}, chunks(l.query(&rdsv1.KnowledgeBaseFilter{Op: rdsv1.KBFilterGreaterThan, Key: "page", Value: float64(5)}, 10, 4)),
 			"a number in metadata compares as a number")
-		assert.ElementsMatch(t, []string{"a5", "b2"}, chunks(l.query(&KnowledgeBaseFilter{Op: KBFilterNotEquals, Key: "lang", Value: "en"}, 10, 4)),
+		assert.ElementsMatch(t, []string{"a5", "b2"}, chunks(l.query(&rdsv1.KnowledgeBaseFilter{Op: rdsv1.KBFilterNotEquals, Key: "lang", Value: "en"}, 10, 4)),
 			"a row without the key never matches notEquals")
-		assert.ElementsMatch(t, []string{"a5", "b2"}, chunks(l.query(&KnowledgeBaseFilter{Op: KBFilterStringContains, Key: "lang", Value: "r"}, 10, 4)))
-		assert.ElementsMatch(t, []string{"a4", "b1"}, chunks(l.query(&KnowledgeBaseFilter{Op: KBFilterIn, Key: "lang", Value: []any{"en", "de"}}, 10, 4)))
+		assert.ElementsMatch(t, []string{"a5", "b2"}, chunks(l.query(&rdsv1.KnowledgeBaseFilter{Op: rdsv1.KBFilterStringContains, Key: "lang", Value: "r"}, 10, 4)))
+		assert.ElementsMatch(t, []string{"a4", "b1"}, chunks(l.query(&rdsv1.KnowledgeBaseFilter{Op: rdsv1.KBFilterIn, Key: "lang", Value: []any{"en", "de"}}, 10, 4)))
 	})
 
 	t.Run("IterativeScanSetting", func(t *testing.T) {
@@ -210,7 +211,7 @@ GRANT SELECT, INSERT, DELETE ON %[1]s TO %[3]s;
 	})
 
 	t.Run("RemoveSourceInBatches", func(t *testing.T) {
-		req := KnowledgeBaseRemoveRequest{KnowledgeBaseSchemaRequest: l.schema(kbLiveRole, kbLiveDims), DataSourceID: kbLiveSourceA, BatchLimit: 1}
+		req := rdsv1.KnowledgeBaseRemoveRequest{KnowledgeBaseSchemaRequest: l.schema(kbLiveRole, kbLiveDims), DataSourceID: kbLiveSourceA, BatchLimit: 1}
 		total, calls := 0, 0
 		for more := true; more; {
 			removed, m, err := l.svc.RemoveKnowledgeBaseSource(ctx, l.account, l.db, req)

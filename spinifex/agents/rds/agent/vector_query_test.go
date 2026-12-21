@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"os"
 	"strings"
 	"testing"
@@ -12,10 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func kbQueryRequest(results int) rdsinstance.KnowledgeBaseQueryRequest {
+func kbQueryRequest(results int) rdsv1.KnowledgeBaseQueryRequest {
 	schema := kbRequest()
 	schema.Dimension = 3
-	return rdsinstance.KnowledgeBaseQueryRequest{
+	return rdsv1.KnowledgeBaseQueryRequest{
 		KnowledgeBaseSchemaRequest: schema, Vector: []float32{0.5, -1, 2.25}, NumberOfResults: results,
 	}
 }
@@ -62,7 +63,7 @@ func TestPostgresEngine_QueryKnowledgeBase_RefusesAnOversizeResultWithoutCutting
 
 	body, err := engine.QueryKnowledgeBase(context.Background(), kbQueryRequest(5))
 	assert.Empty(t, body)
-	assert.Equal(t, rdsinstance.KBReasonReplyTooLarge, reasonOf(t, err).Code)
+	assert.Equal(t, rdsv1.KBReasonReplyTooLarge, reasonOf(t, err).Code)
 }
 
 func TestPostgresEngine_QueryKnowledgeBase_RefusesReservedRolesAndBadRequestsWithoutRunningSQL(t *testing.T) {
@@ -73,8 +74,8 @@ func TestPostgresEngine_QueryKnowledgeBase_RefusesReservedRolesAndBadRequestsWit
 	req := kbQueryRequest(5)
 	req.RoleName = "postgres"
 	_, err := engine.QueryKnowledgeBase(context.Background(), req)
-	assert.Equal(t, rdsinstance.KBReasonRoleRefused, reasonOf(t, err).Code)
-	for _, results := range []int{0, rdsinstance.MaxKBQueryResults + 1} {
+	assert.Equal(t, rdsv1.KBReasonRoleRefused, reasonOf(t, err).Code)
+	for _, results := range []int{0, rdsv1.MaxKBQueryResults + 1} {
 		_, err = engine.QueryKnowledgeBase(context.Background(), kbQueryRequest(results))
 		assert.Error(t, err, results)
 	}
@@ -85,7 +86,7 @@ func TestPostgresEngine_QueryKnowledgeBase_MapsVerdicts(t *testing.T) {
 	t.Parallel()
 	engine := newScriptedTestEngine(t, func(context.Context, command) (string, error) { return "role-missing\n", nil })
 	_, err := engine.QueryKnowledgeBase(context.Background(), kbQueryRequest(5))
-	assert.Equal(t, rdsinstance.KBReasonRoleMissing, reasonOf(t, err).Code)
+	assert.Equal(t, rdsv1.KBReasonRoleMissing, reasonOf(t, err).Code)
 }
 
 // The query reads in a read-only transaction, bounds its rows, ranks by cosine
@@ -110,10 +111,10 @@ func TestVectorRegistry_QueryRepliesWithTheRowsAsJSON(t *testing.T) {
 	require.NoError(t, err)
 
 	reply := c.execute(context.Background(), rdsinstance.Command{
-		CommandID: "c1", Type: rdsinstance.CommandKBQuery, Lane: rdsinstance.CommandLaneVector, Parameters: params,
+		CommandID: "c1", Type: rdsv1.CommandKBQuery, Lane: rdsv1.CommandLaneVector, Parameters: params,
 	})
 	require.Equal(t, rdsinstance.CommandStatusSucceeded, reply.Status, reply.Message)
-	var got []rdsinstance.KnowledgeBaseQueryResult
+	var got []rdsv1.KnowledgeBaseQueryResult
 	require.NoError(t, json.Unmarshal([]byte(reply.Message), &got))
 	require.Len(t, got, 2)
 	assert.Equal(t, "docs/a.txt", got[0].SourceKey)

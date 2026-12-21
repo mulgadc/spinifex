@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,13 +19,13 @@ import (
 // fakeCustomerStore records the schema checks it is asked for and answers with err.
 type fakeCustomerStore struct {
 	err   error
-	calls []rdsinstance.KnowledgeBaseSchemaRequest
+	calls []rdsv1.KnowledgeBaseSchemaRequest
 	where []string
 }
 
 var _ KnowledgeBaseStore = (*fakeCustomerStore)(nil)
 
-func (f *fakeCustomerStore) CheckKnowledgeBaseSchema(_ context.Context, accountID, db string, req rdsinstance.KnowledgeBaseSchemaRequest) error {
+func (f *fakeCustomerStore) CheckKnowledgeBaseSchema(_ context.Context, accountID, db string, req rdsv1.KnowledgeBaseSchemaRequest) error {
 	f.calls = append(f.calls, req)
 	f.where = append(f.where, accountID+"/"+db)
 	return f.err
@@ -96,7 +96,7 @@ func TestCreateKnowledgeBase_ChecksTheTableAsTheRoleNamedAfterTheExecutionRole(t
 
 	require.Len(t, store.calls, 1)
 	assert.Equal(t, bedrockAgentTestAccount+"/kb-db", store.where[0], "the check goes to the named instance of the caller's account")
-	assert.Equal(t, rdsinstance.KnowledgeBaseSchemaRequest{
+	assert.Equal(t, rdsv1.KnowledgeBaseSchemaRequest{
 		RoleName: "kb-role", Database: "kb", Schema: "public", Table: "chunks",
 		PrimaryKeyField: "id", VectorField: "embedding", TextField: "chunks", MetadataField: "metadata", Dimension: 1024,
 	}, store.calls[0])
@@ -119,15 +119,15 @@ func TestCreateKnowledgeBase_MapsTheStoreOutcomeAndCreatesNothingOnARefusal(t *t
 		validation bool
 		contains   string
 	}{
-		{"contract unsupported", rdsinstance.ErrKnowledgeBaseContractUnsupported, true, "current RDS image"},
+		{"contract unsupported", rdsv1.ErrKnowledgeBaseContractUnsupported, true, "current RDS image"},
 		{"instance missing", errors.New(awserrors.ErrorDBInstanceNotFound), true, "kb-db"},
-		{"role missing", fmt.Errorf("%w: kb-role", rdsinstance.ErrKBRoleMissing), true, "kb-role"},
-		{"role refused", fmt.Errorf("%w: member of rds_superuser", rdsinstance.ErrKBRoleRefused), true, "rds_superuser"},
-		{"database missing", fmt.Errorf("%w: kb", rdsinstance.ErrKBDatabaseMissing), true, "database"},
-		{"table missing", fmt.Errorf("%w: chunks", rdsinstance.ErrKBTableMissing), true, "chunks"},
-		{"column missing", fmt.Errorf("%w: embedding", rdsinstance.ErrKBColumnMissing), true, "embedding"},
-		{"dimension mismatch", fmt.Errorf("%w: vector(768)", rdsinstance.ErrKBDimensionMismatch), true, "vector(768)"},
-		{"type mismatch", fmt.Errorf("%w: metadata", rdsinstance.ErrKBTypeMismatch), true, "metadata"},
+		{"role missing", fmt.Errorf("%w: kb-role", rdsv1.ErrKBRoleMissing), true, "kb-role"},
+		{"role refused", fmt.Errorf("%w: member of rds_superuser", rdsv1.ErrKBRoleRefused), true, "rds_superuser"},
+		{"database missing", fmt.Errorf("%w: kb", rdsv1.ErrKBDatabaseMissing), true, "database"},
+		{"table missing", fmt.Errorf("%w: chunks", rdsv1.ErrKBTableMissing), true, "chunks"},
+		{"column missing", fmt.Errorf("%w: embedding", rdsv1.ErrKBColumnMissing), true, "embedding"},
+		{"dimension mismatch", fmt.Errorf("%w: vector(768)", rdsv1.ErrKBDimensionMismatch), true, "vector(768)"},
+		{"type mismatch", fmt.Errorf("%w: metadata", rdsv1.ErrKBTypeMismatch), true, "metadata"},
 		{"agent outage", outage, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

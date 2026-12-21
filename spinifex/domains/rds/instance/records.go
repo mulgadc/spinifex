@@ -1,6 +1,10 @@
 package instance
 
-import "time"
+import (
+	"time"
+
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
+)
 
 // DBInstanceRecord is the db-instances/{id} record. Fields are grouped by writer: the AWS API owns the
 // configuration, the reconciler the plumbing, the agent protocol Bootstrap and Agent.
@@ -386,12 +390,8 @@ type RetainedVolumeRecord struct {
 	RetainedAt        time.Time `json:"retainedAt"`
 }
 
-// Parameter is one name/value pair. A member list is used rather than a map because the XML marshaller
-// renders a map as an AWS-foreign <entry> shape in nondeterministic order.
-type Parameter struct {
-	Name  string `json:"name" locationName:"Name"`
-	Value string `json:"value" locationName:"Value"`
-}
+// Parameter is one name/value pair of an agent command.
+type Parameter = rdsv1.Parameter
 
 // EngineHealth is the agent-reported state of the database engine, separate from Status: the reconciler
 // needs both to tell "stopped because we stopped it" from "stopped because it died".

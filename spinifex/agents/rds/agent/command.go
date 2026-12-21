@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -259,7 +260,7 @@ func (c *commander) dispatch(ctx context.Context, cmd rdsinstance.Command) {
 
 	q := queuedCommand{cmd: cmd, deadline: time.Now().Add(c.budgetFor(cmd))}
 	switch cmd.Lane {
-	case rdsinstance.CommandLaneVector:
+	case rdsv1.CommandLaneVector:
 		select {
 		case c.vector <- q:
 		default:
@@ -287,7 +288,7 @@ func (c *commander) dispatch(ctx context.Context, cmd rdsinstance.Command) {
 // issuer will not wait out.
 func (c *commander) budgetFor(cmd rdsinstance.Command) time.Duration {
 	budget := c.budget(cmd.Type)
-	if cmd.Lane == rdsinstance.CommandLaneVector {
+	if cmd.Lane == rdsv1.CommandLaneVector {
 		budget = rdsinstance.VectorCommandBudget()
 	}
 	if cmd.RemainingBudgetMs > 0 {
@@ -351,7 +352,7 @@ func (c *commander) finish(cmd rdsinstance.Command, reply rdsinstance.CommandRep
 // silent drop costs it a full timeout.
 func (c *commander) execute(ctx context.Context, cmd rdsinstance.Command) rdsinstance.CommandReply {
 	registry := c.registry
-	if cmd.Lane == rdsinstance.CommandLaneVector {
+	if cmd.Lane == rdsv1.CommandLaneVector {
 		registry = c.vectorRegistry
 	}
 	handler, ok := registry[cmd.Type]

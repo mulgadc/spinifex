@@ -2,6 +2,7 @@ package instance
 
 import (
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -14,7 +15,7 @@ import (
 // FormatARN builds arn:aws:rds:{region}:{account}:{kind}:{identifier}; it is the one place the ARN
 // shape is written.
 func FormatARN(kind ResourceKind, region, accountID, identifier string) string {
-	return fmt.Sprintf("arn:aws:rds:%s:%s:%s:%s", region, accountID, kind, identifier)
+	return rdsv1.FormatARN(string(kind), region, accountID, identifier)
 }
 
 // ResourceKind is the resource-type segment of an RDS ARN, and the key the tag registry and
@@ -22,7 +23,7 @@ func FormatARN(kind ResourceKind, region, accountID, identifier string) string {
 type ResourceKind string
 
 const (
-	ResourceKindDBInstance ResourceKind = "db"
+	ResourceKindDBInstance ResourceKind = rdsv1.ARNKindDBInstance
 	// Manual and automated snapshots share the one resource type.
 	ResourceKindDBSnapshot       ResourceKind = "snapshot"
 	ResourceKindDBSubnetGroup    ResourceKind = "subgrp"

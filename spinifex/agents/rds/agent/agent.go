@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"log/slog"
 	"net/url"
 	"os"
@@ -221,7 +222,7 @@ func newAgent(cfg Config, cp controlPlane, probe *engineProbe) (*Agent, error) {
 		AgentVersion:         cfg.AgentVersion,
 		EngineVersion:        cfg.EngineVersion,
 
-		KnowledgeBaseContractVersion: rdsinstance.KnowledgeBaseContractVersion,
+		KnowledgeBaseContractVersion: rdsv1.KnowledgeBaseContractVersion,
 	}
 	eng, err := newEngine(cfg, execCommandRunner, execSessionRunner, probe)
 	if err != nil {

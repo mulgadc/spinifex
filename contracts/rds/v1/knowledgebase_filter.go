@@ -1,4 +1,4 @@
-package instance
+package rdsv1
 
 import (
 	"encoding/json"

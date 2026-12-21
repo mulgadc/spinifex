@@ -3,19 +3,17 @@ package awsapi
 import (
 	"context"
 	"errors"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 )
 
 // KnowledgeBaseStore checks a customer's RDS table for a knowledge base. The
 // RDS instance service implements it through the instance's guest agent.
 type KnowledgeBaseStore interface {
-	CheckKnowledgeBaseSchema(ctx context.Context, accountID, dbInstanceIdentifier string, req rdsinstance.KnowledgeBaseSchemaRequest) error
+	CheckKnowledgeBaseSchema(ctx context.Context, accountID, dbInstanceIdentifier string, req rdsv1.KnowledgeBaseSchemaRequest) error
 }
-
-var _ KnowledgeBaseStore = (*rdsinstance.Service)(nil)
 
 type (
 	storeContextKey      struct{}
@@ -41,9 +39,9 @@ func storeAuthorizerFrom(ctx context.Context) ochrevector.Authorizer {
 
 // The reasons the agent gives for a table the customer can fix.
 var customerStoreReasons = []error{
-	rdsinstance.ErrKBRoleMissing, rdsinstance.ErrKBRoleRefused, rdsinstance.ErrKBDatabaseMissing,
-	rdsinstance.ErrKBTableMissing, rdsinstance.ErrKBColumnMissing, rdsinstance.ErrKBDimensionMismatch,
-	rdsinstance.ErrKBTypeMismatch,
+	rdsv1.ErrKBRoleMissing, rdsv1.ErrKBRoleRefused, rdsv1.ErrKBDatabaseMissing,
+	rdsv1.ErrKBTableMissing, rdsv1.ErrKBColumnMissing, rdsv1.ErrKBDimensionMismatch,
+	rdsv1.ErrKBTypeMismatch,
 }
 
 // checkCustomerStore first checks the execution role's policy for the instance,
@@ -54,8 +52,8 @@ func checkCustomerStore(ctx context.Context, accountID, region string, store Kno
 	if store == nil {
 		return errors.New(awserrors.ErrorServerInternal)
 	}
-	request := rdsinstance.KnowledgeBaseSchemaRequest{
-		RoleName: rdsinstance.KnowledgeBaseRoleName(roleArn), Database: target.database, Schema: target.schema, Table: target.table,
+	request := rdsv1.KnowledgeBaseSchemaRequest{
+		RoleName: rdsv1.KnowledgeBaseRoleName(roleArn), Database: target.database, Schema: target.schema, Table: target.table,
 		PrimaryKeyField: target.primaryKey, VectorField: target.vector, TextField: target.text, MetadataField: target.metadata,
 		Dimension: dimension,
 	}
@@ -71,7 +69,7 @@ func checkCustomerStore(ctx context.Context, accountID, region string, store Kno
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, rdsinstance.ErrKnowledgeBaseContractUnsupported):
+	case errors.Is(err, rdsv1.ErrKnowledgeBaseContractUnsupported):
 		return awserrors.Errorf(awserrors.ErrorValidationException,
 			"bedrock-agent: the RDS instance %q runs guest software that cannot serve a knowledge base; use an instance launched from a current RDS image (a new instance, or a restore from a snapshot)", target.instance)
 	case awserrors.IsErrorCode(err, awserrors.ErrorDBInstanceNotFound):

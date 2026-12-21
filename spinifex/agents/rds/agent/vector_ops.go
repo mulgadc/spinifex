@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"maps"
 	"os"
 	"strconv"
@@ -16,24 +17,24 @@ import (
 // implement it leaves the lane's registry empty, and a vector command to it is
 // answered as unsupported.
 type vectorOps interface {
-	CheckKnowledgeBaseSchema(ctx context.Context, req rdsinstance.KnowledgeBaseSchemaRequest) error
-	WriteKnowledgeBaseChunks(ctx context.Context, req rdsinstance.KnowledgeBaseWriteRequest) (int, error)
-	RemoveKnowledgeBaseSource(ctx context.Context, req rdsinstance.KnowledgeBaseRemoveRequest) (rdsinstance.KnowledgeBaseRemoveResult, error)
-	QueryKnowledgeBase(ctx context.Context, req rdsinstance.KnowledgeBaseQueryRequest) (string, error)
+	CheckKnowledgeBaseSchema(ctx context.Context, req rdsv1.KnowledgeBaseSchemaRequest) error
+	WriteKnowledgeBaseChunks(ctx context.Context, req rdsv1.KnowledgeBaseWriteRequest) (int, error)
+	RemoveKnowledgeBaseSource(ctx context.Context, req rdsv1.KnowledgeBaseRemoveRequest) (rdsv1.KnowledgeBaseRemoveResult, error)
+	QueryKnowledgeBase(ctx context.Context, req rdsv1.KnowledgeBaseQueryRequest) (string, error)
 }
 
 func newVectorRegistry(e any) commandRegistry {
 	registry := commandRegistry{}
 	if ops, ok := e.(vectorOps); ok {
-		registry[rdsinstance.CommandKBCheckSchema] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
-			req, err := rdsinstance.KnowledgeBaseSchemaRequestFrom(commandParams(cmd))
+		registry[rdsv1.CommandKBCheckSchema] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
+			req, err := rdsv1.KnowledgeBaseSchemaRequestFrom(commandParams(cmd))
 			if err != nil {
 				return "", err
 			}
 			return "", ops.CheckKnowledgeBaseSchema(ctx, req)
 		}
-		registry[rdsinstance.CommandKBWriteChunks] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
-			req, err := rdsinstance.KnowledgeBaseWriteRequestFrom(commandParams(cmd))
+		registry[rdsv1.CommandKBWriteChunks] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
+			req, err := rdsv1.KnowledgeBaseWriteRequestFrom(commandParams(cmd))
 			if err != nil {
 				return "", err
 			}
@@ -43,8 +44,8 @@ func newVectorRegistry(e any) commandRegistry {
 			}
 			return strconv.Itoa(written), nil
 		}
-		registry[rdsinstance.CommandKBRemoveSource] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
-			req, err := rdsinstance.KnowledgeBaseRemoveRequestFrom(commandParams(cmd))
+		registry[rdsv1.CommandKBRemoveSource] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
+			req, err := rdsv1.KnowledgeBaseRemoveRequestFrom(commandParams(cmd))
 			if err != nil {
 				return "", err
 			}
@@ -55,8 +56,8 @@ func newVectorRegistry(e any) commandRegistry {
 			reply, err := json.Marshal(result)
 			return string(reply), err
 		}
-		registry[rdsinstance.CommandKBQuery] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
-			req, err := rdsinstance.KnowledgeBaseQueryRequestFrom(commandParams(cmd))
+		registry[rdsv1.CommandKBQuery] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
+			req, err := rdsv1.KnowledgeBaseQueryRequestFrom(commandParams(cmd))
 			if err != nil {
 				return "", err
 			}
@@ -71,10 +72,10 @@ func newVectorRegistry(e any) commandRegistry {
 // IAM role the whole engine.
 func (e *postgresEngine) refuseReservedRole(role string) error {
 	if strings.EqualFold(role, e.osUser) {
-		return &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonRoleRefused, Detail: "the role is the engine's bootstrap role"}
+		return &rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonRoleRefused, Detail: "the role is the engine's bootstrap role"}
 	}
 	if err := e.meta.ValidateUsernameNotReserved(role); err != nil {
-		return &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonRoleRefused, Detail: "the role name is reserved by the engine"}
+		return &rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonRoleRefused, Detail: "the role name is reserved by the engine"}
 	}
 	return nil
 }
@@ -131,7 +132,7 @@ SELECT CASE
 // Checks the customer's table as the execution role's database role: it must
 // exist and be visible to that role, carry the mapped columns, hold a vector
 // column of the embedding dimension, and keep metadata and text in suitable types.
-func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsinstance.KnowledgeBaseSchemaRequest) error {
+func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsv1.KnowledgeBaseSchemaRequest) error {
 	if err := req.Validate(); err != nil {
 		return err
 	}
@@ -158,7 +159,7 @@ func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsin
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
-			return &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDatabaseMissing}
+			return &rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonDatabaseMissing}
 		}
 		return fmt.Errorf("check the knowledge base table: %w", err)
 	}
@@ -167,7 +168,7 @@ func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsin
 		return nil
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
-	return &rdsinstance.KnowledgeBaseReasonError{Code: code, Detail: detail}
+	return &rdsv1.KnowledgeBaseReasonError{Code: code, Detail: detail}
 }
 
 // The rows arrive as one JSON document in a file only the engine's OS user can
@@ -186,8 +187,8 @@ SET ROLE :"role";
 BEGIN;
 \if :rep
 DELETE FROM :"schema".:"tbl"
-  WHERE (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataDataSourceID + `') = :'dsid'
-    AND (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataSourceKey + `') = :'objkey';
+  WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'
+    AND (:"meta"::jsonb ->> '` + rdsv1.KBMetadataSourceKey + `') = :'objkey';
 \endif
 WITH ins AS (
   INSERT INTO :"schema".:"tbl" (:"pk", :"vec", :"txt", :"meta")
@@ -204,7 +205,7 @@ COMMIT;
 // Stores req's rows in the customer's table as the execution role's database
 // role and returns how many were stored. With Replace, the rows of the same data
 // source and object are removed first, in the same transaction.
-func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsinstance.KnowledgeBaseWriteRequest) (int, error) {
+func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsv1.KnowledgeBaseWriteRequest) (int, error) {
 	if err := req.Validate(); err != nil {
 		return 0, err
 	}
@@ -244,7 +245,7 @@ func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsin
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
-			return 0, &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDatabaseMissing}
+			return 0, &rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonDatabaseMissing}
 		}
 		return 0, fmt.Errorf("write the knowledge base chunks: %w", err)
 	}
@@ -257,7 +258,7 @@ func (e *postgresEngine) WriteKnowledgeBaseChunks(ctx context.Context, req rdsin
 		return written, nil
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
-	return 0, &rdsinstance.KnowledgeBaseReasonError{Code: code, Detail: detail}
+	return 0, &rdsv1.KnowledgeBaseReasonError{Code: code, Detail: detail}
 }
 
 // pgvector's text form of a vector.
@@ -273,13 +274,13 @@ func knowledgeBaseVectorText(vector []float32) string {
 // maps each value onto its column by name. The vector goes as pgvector's text
 // form. The two keys that identify the data source and object are set last, so a
 // caller's own metadata cannot name another source.
-func knowledgeBaseRowsDocument(req rdsinstance.KnowledgeBaseWriteRequest) ([]byte, error) {
+func knowledgeBaseRowsDocument(req rdsv1.KnowledgeBaseWriteRequest) ([]byte, error) {
 	rows := make([]map[string]any, 0, len(req.Rows))
 	for _, row := range req.Rows {
 		metadata := make(map[string]any, len(row.Metadata)+2)
 		maps.Copy(metadata, row.Metadata)
-		metadata[rdsinstance.KBMetadataDataSourceID] = req.DataSourceID
-		metadata[rdsinstance.KBMetadataSourceKey] = req.ObjectKey
+		metadata[rdsv1.KBMetadataDataSourceID] = req.DataSourceID
+		metadata[rdsv1.KBMetadataSourceKey] = req.ObjectKey
 
 		rows = append(rows, map[string]any{
 			req.PrimaryKeyField: row.PK,
@@ -333,29 +334,29 @@ const postgresKBRemoveSourceScript = postgresKBRolePrelude + `\getenv dsid KB_DA
 SET ROLE :"role";
 WITH gone AS (
   DELETE FROM :"schema".:"tbl"
-  WHERE (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataDataSourceID + `') = :'dsid'
+  WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'
     AND :"pk" IN (
       SELECT :"pk" FROM :"schema".:"tbl"
-      WHERE (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataDataSourceID + `') = :'dsid'
+      WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'
       LIMIT CAST(:'lim' AS integer))
   RETURNING 1
 )
 SELECT count(*) AS removed FROM gone \gset
 SELECT 'ok: ' || :'removed' || ' ' || CAST(EXISTS (
   SELECT 1 FROM :"schema".:"tbl"
-  WHERE (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataDataSourceID + `') = :'dsid') AS text) AS verdict \gset
+  WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid') AS text) AS verdict \gset
 \endif
 \echo :verdict
 `
 
 // Deletes at most the request's batch limit of the data source's rows as the
 // execution role's database role, and says whether rows of that source remain.
-func (e *postgresEngine) RemoveKnowledgeBaseSource(ctx context.Context, req rdsinstance.KnowledgeBaseRemoveRequest) (rdsinstance.KnowledgeBaseRemoveResult, error) {
+func (e *postgresEngine) RemoveKnowledgeBaseSource(ctx context.Context, req rdsv1.KnowledgeBaseRemoveRequest) (rdsv1.KnowledgeBaseRemoveResult, error) {
 	if err := req.Validate(); err != nil {
-		return rdsinstance.KnowledgeBaseRemoveResult{}, err
+		return rdsv1.KnowledgeBaseRemoveResult{}, err
 	}
 	if err := e.refuseReservedRole(req.RoleName); err != nil {
-		return rdsinstance.KnowledgeBaseRemoveResult{}, err
+		return rdsv1.KnowledgeBaseRemoveResult{}, err
 	}
 	out, err := e.run(ctx, command{
 		Name: e.psql,
@@ -378,21 +379,21 @@ func (e *postgresEngine) RemoveKnowledgeBaseSource(ctx context.Context, req rdsi
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
-			return rdsinstance.KnowledgeBaseRemoveResult{}, &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDatabaseMissing}
+			return rdsv1.KnowledgeBaseRemoveResult{}, &rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonDatabaseMissing}
 		}
-		return rdsinstance.KnowledgeBaseRemoveResult{}, fmt.Errorf("remove the knowledge base source: %w", err)
+		return rdsv1.KnowledgeBaseRemoveResult{}, fmt.Errorf("remove the knowledge base source: %w", err)
 	}
 	verdict := strings.TrimSpace(out)
 	if fields, ok := strings.CutPrefix(verdict, "ok: "); ok {
 		count, more, _ := strings.Cut(fields, " ")
 		removed, convErr := strconv.Atoi(count)
 		if convErr != nil || (more != "true" && more != "false") {
-			return rdsinstance.KnowledgeBaseRemoveResult{}, fmt.Errorf("remove the knowledge base source: unreadable result %q", fields)
+			return rdsv1.KnowledgeBaseRemoveResult{}, fmt.Errorf("remove the knowledge base source: unreadable result %q", fields)
 		}
-		return rdsinstance.KnowledgeBaseRemoveResult{Removed: removed, More: more == "true"}, nil
+		return rdsv1.KnowledgeBaseRemoveResult{Removed: removed, More: more == "true"}, nil
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
-	return rdsinstance.KnowledgeBaseRemoveResult{}, &rdsinstance.KnowledgeBaseReasonError{Code: code, Detail: detail}
+	return rdsv1.KnowledgeBaseRemoveResult{}, &rdsv1.KnowledgeBaseReasonError{Code: code, Detail: detail}
 }
 
 // A read-only search as the switched role, nearest first. The query vector is
@@ -418,7 +419,7 @@ WITH hits AS (
 )
 SELECT 'ok: ' || CAST(coalesce(jsonb_agg(jsonb_build_object(
     'chunk', chunk, 'metadata', metadata,
-    'sourceKey', metadata ->> '` + rdsinstance.KBMetadataSourceKey + `', 'score', score) ORDER BY score DESC), '[]'::jsonb) AS text) AS verdict FROM hits \gset
+    'sourceKey', metadata ->> '` + rdsv1.KBMetadataSourceKey + `', 'score', score) ORDER BY score DESC), '[]'::jsonb) AS text) AS verdict FROM hits \gset
 COMMIT;
 \endif
 \echo :verdict
@@ -426,7 +427,7 @@ COMMIT;
 
 // Returns the matching rows as a JSON array, or fails with reply-too-large when
 // the array would not fit one reply.
-func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsinstance.KnowledgeBaseQueryRequest) (string, error) {
+func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsv1.KnowledgeBaseQueryRequest) (string, error) {
 	if err := req.Validate(); err != nil {
 		return "", err
 	}
@@ -465,20 +466,20 @@ func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsinstance
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
-			return "", &rdsinstance.KnowledgeBaseReasonError{Code: rdsinstance.KBReasonDatabaseMissing}
+			return "", &rdsv1.KnowledgeBaseReasonError{Code: rdsv1.KBReasonDatabaseMissing}
 		}
 		return "", fmt.Errorf("query the knowledge base: %w", err)
 	}
 	verdict := strings.TrimSpace(out)
 	if body, ok := strings.CutPrefix(verdict, "ok: "); ok {
 		if len(body) > rdsinstance.MaxVectorRequestBytes {
-			return "", &rdsinstance.KnowledgeBaseReasonError{
-				Code:   rdsinstance.KBReasonReplyTooLarge,
+			return "", &rdsv1.KnowledgeBaseReasonError{
+				Code:   rdsv1.KBReasonReplyTooLarge,
 				Detail: fmt.Sprintf("%d bytes, limit %d", len(body), rdsinstance.MaxVectorRequestBytes),
 			}
 		}
 		return body, nil
 	}
 	code, detail, _ := strings.Cut(verdict, ": ")
-	return "", &rdsinstance.KnowledgeBaseReasonError{Code: code, Detail: detail}
+	return "", &rdsv1.KnowledgeBaseReasonError{Code: code, Detail: detail}
 }

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"strings"
 	"testing"
 
@@ -11,8 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func kbRemoveRequest(limit int) rdsinstance.KnowledgeBaseRemoveRequest {
-	return rdsinstance.KnowledgeBaseRemoveRequest{
+func kbRemoveRequest(limit int) rdsv1.KnowledgeBaseRemoveRequest {
+	return rdsv1.KnowledgeBaseRemoveRequest{
 		KnowledgeBaseSchemaRequest: kbRequest(), DataSourceID: "ds-1", BatchLimit: limit,
 	}
 }
@@ -27,7 +28,7 @@ func TestPostgresEngine_RemoveKnowledgeBaseSource_ScriptIsConstantAndValuesTrave
 
 	result, err := engine.RemoveKnowledgeBaseSource(context.Background(), kbRemoveRequest(250))
 	require.NoError(t, err)
-	assert.Equal(t, rdsinstance.KnowledgeBaseRemoveResult{Removed: 7, More: false}, result)
+	assert.Equal(t, rdsv1.KnowledgeBaseRemoveResult{Removed: 7, More: false}, result)
 
 	assert.Equal(t, postgresKBRemoveSourceScript, call.Stdin)
 	assert.NotContains(t, call.Stdin, "ds-1")
@@ -58,24 +59,24 @@ func TestPostgresEngine_RemoveKnowledgeBaseSource_RefusesBadLimitsAndReservedRol
 	runner := &recordingRunner{out: "ok: 0 false\n"}
 	engine := newScriptedTestEngine(t, runner.run)
 
-	for _, limit := range []int{-1, rdsinstance.MaxKBRemoveBatch + 1} {
+	for _, limit := range []int{-1, rdsv1.MaxKBRemoveBatch + 1} {
 		_, err := engine.RemoveKnowledgeBaseSource(context.Background(), kbRemoveRequest(limit))
 		assert.Error(t, err, "limit %d", limit)
 	}
-	_, err := engine.RemoveKnowledgeBaseSource(context.Background(), kbRemoveRequest(rdsinstance.MaxKBRemoveBatch))
+	_, err := engine.RemoveKnowledgeBaseSource(context.Background(), kbRemoveRequest(rdsv1.MaxKBRemoveBatch))
 	require.NoError(t, err, "the maximum limit is allowed")
 
 	req := kbRemoveRequest(10)
 	req.RoleName = "rds_superuser"
 	before := len(runner.calls)
 	_, err = engine.RemoveKnowledgeBaseSource(context.Background(), req)
-	assert.Equal(t, rdsinstance.KBReasonRoleRefused, reasonOf(t, err).Code)
+	assert.Equal(t, rdsv1.KBReasonRoleRefused, reasonOf(t, err).Code)
 	assert.Len(t, runner.calls, before)
 }
 
 func TestPostgresEngine_RemoveKnowledgeBaseSource_ReportsMoreWhileRowsRemain(t *testing.T) {
 	t.Parallel()
-	for out, want := range map[string]rdsinstance.KnowledgeBaseRemoveResult{
+	for out, want := range map[string]rdsv1.KnowledgeBaseRemoveResult{
 		"ok: 1000 true\n": {Removed: 1000, More: true},
 		"ok: 40 false\n":  {Removed: 40, More: false},
 	} {
@@ -92,13 +93,13 @@ func TestPostgresEngine_RemoveKnowledgeBaseSource_MapsVerdictsAndRejectsGarbage(
 		return "role-refused: the role has a privileged attribute\n", nil
 	})
 	_, err := engine.RemoveKnowledgeBaseSource(context.Background(), kbRemoveRequest(10))
-	assert.Equal(t, rdsinstance.KBReasonRoleRefused, reasonOf(t, err).Code)
+	assert.Equal(t, rdsv1.KBReasonRoleRefused, reasonOf(t, err).Code)
 
 	for _, out := range []string{"ok: many true\n", "ok: 3 maybe\n", "ok: 3\n"} {
 		engine := newScriptedTestEngine(t, func(context.Context, command) (string, error) { return out, nil })
 		_, err := engine.RemoveKnowledgeBaseSource(context.Background(), kbRemoveRequest(10))
 		require.Error(t, err, out)
-		var reason *rdsinstance.KnowledgeBaseReasonError
+		var reason *rdsv1.KnowledgeBaseReasonError
 		assert.NotErrorAs(t, err, &reason, out)
 	}
 }
@@ -108,11 +109,11 @@ func TestPostgresKBRemoveScript_DeletesOnlyTheDataSourceInOneBoundedStatement(t 
 	t.Parallel()
 	script := postgresKBRemoveSourceScript
 	assert.Equal(t, 1, strings.Count(script, "DELETE FROM"))
-	assert.NotContains(t, script, rdsinstance.KBMetadataSourceKey)
+	assert.NotContains(t, script, rdsv1.KBMetadataSourceKey)
 	assert.NotContains(t, script, "objkey")
 	assert.Contains(t, script, "LIMIT CAST(:'lim' AS integer)")
 	deleteStatement := script[strings.Index(script, "DELETE FROM"):strings.Index(script, "RETURNING")]
-	assert.Equal(t, 2, strings.Count(deleteStatement, rdsinstance.KBMetadataDataSourceID),
+	assert.Equal(t, 2, strings.Count(deleteStatement, rdsv1.KBMetadataDataSourceID),
 		"both the delete and its batch subselect must test the data source")
 }
 
@@ -123,11 +124,11 @@ func TestVectorRegistry_RemoveSourceRepliesWithTheResultAsJSON(t *testing.T) {
 	c.vectorRegistry = newVectorRegistry(newScriptedTestEngine(t, runner.run))
 
 	reply := c.execute(context.Background(), rdsinstance.Command{
-		CommandID: "c1", Type: rdsinstance.CommandKBRemoveSource, Lane: rdsinstance.CommandLaneVector,
+		CommandID: "c1", Type: rdsv1.CommandKBRemoveSource, Lane: rdsv1.CommandLaneVector,
 		Parameters: kbRemoveRequest(100).Parameters(),
 	})
 	require.Equal(t, rdsinstance.CommandStatusSucceeded, reply.Status, reply.Message)
-	var got rdsinstance.KnowledgeBaseRemoveResult
+	var got rdsv1.KnowledgeBaseRemoveResult
 	require.NoError(t, json.Unmarshal([]byte(reply.Message), &got))
-	assert.Equal(t, rdsinstance.KnowledgeBaseRemoveResult{Removed: 12, More: true}, got)
+	assert.Equal(t, rdsv1.KnowledgeBaseRemoveResult{Removed: 12, More: true}, got)
 }

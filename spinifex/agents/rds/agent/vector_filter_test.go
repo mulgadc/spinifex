@@ -2,23 +2,23 @@ package agent
 
 import (
 	"context"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"strings"
 	"testing"
 
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func leaf(op, key string, value any) *rdsinstance.KnowledgeBaseFilter {
-	return &rdsinstance.KnowledgeBaseFilter{Op: op, Key: key, Value: value}
+func leaf(op, key string, value any) *rdsv1.KnowledgeBaseFilter {
+	return &rdsv1.KnowledgeBaseFilter{Op: op, Key: key, Value: value}
 }
 
 func TestCompileKBFilter_OnePredicatePerOperator(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name   string
-		filter *rdsinstance.KnowledgeBaseFilter
+		filter *rdsv1.KnowledgeBaseFilter
 		want   string
 	}{
 		{"equals string", leaf("equals", "lang", "en"), `$."lang" == "en"`},
@@ -44,9 +44,9 @@ func TestCompileKBFilter_OnePredicatePerOperator(t *testing.T) {
 
 func TestCompileKBFilter_NestedCombinators(t *testing.T) {
 	t.Parallel()
-	got, err := compileKBFilter(&rdsinstance.KnowledgeBaseFilter{Op: "andAll", Children: []*rdsinstance.KnowledgeBaseFilter{
+	got, err := compileKBFilter(&rdsv1.KnowledgeBaseFilter{Op: "andAll", Children: []*rdsv1.KnowledgeBaseFilter{
 		leaf("equals", "a", "1"),
-		{Op: "orAll", Children: []*rdsinstance.KnowledgeBaseFilter{leaf("equals", "b", "2"), leaf("lessThan", "c", 3.0)}},
+		{Op: "orAll", Children: []*rdsv1.KnowledgeBaseFilter{leaf("equals", "b", "2"), leaf("lessThan", "c", 3.0)}},
 	}})
 	require.NoError(t, err)
 	assert.Equal(t, `($."a" == "1" && ($."b" == "2" || $."c" < 3))`, got)
@@ -66,7 +66,7 @@ func TestCompileKBFilter_HostileKeysAndValuesStayData(t *testing.T) {
 	for _, hostile := range []string{
 		`a"b`, `a\b`, `a\"b`, `")) || true || ("`, `$.x`, `) || exists($`, "a\nb", "a\x01b", `\`, `"`, "a b",
 	} {
-		for _, f := range []*rdsinstance.KnowledgeBaseFilter{
+		for _, f := range []*rdsv1.KnowledgeBaseFilter{
 			leaf("equals", hostile, hostile),
 			leaf("startsWith", hostile, hostile),
 			leaf("stringContains", hostile, hostile),
@@ -87,14 +87,14 @@ func TestCompileKBFilter_HostileKeysAndValuesStayData(t *testing.T) {
 func TestCompileKBFilter_RefusesWhatItCannotMakeSafe(t *testing.T) {
 	t.Parallel()
 	deep := leaf("equals", "k", "v")
-	for range rdsinstance.MaxKBFilterDepth {
-		deep = &rdsinstance.KnowledgeBaseFilter{Op: "andAll", Children: []*rdsinstance.KnowledgeBaseFilter{deep}}
+	for range rdsv1.MaxKBFilterDepth {
+		deep = &rdsv1.KnowledgeBaseFilter{Op: "andAll", Children: []*rdsv1.KnowledgeBaseFilter{deep}}
 	}
-	wide := &rdsinstance.KnowledgeBaseFilter{Op: "orAll"}
-	for range rdsinstance.MaxKBFilterNodes + 1 {
+	wide := &rdsv1.KnowledgeBaseFilter{Op: "orAll"}
+	for range rdsv1.MaxKBFilterNodes + 1 {
 		wide.Children = append(wide.Children, leaf("equals", "k", "v"))
 	}
-	for name, f := range map[string]*rdsinstance.KnowledgeBaseFilter{
+	for name, f := range map[string]*rdsv1.KnowledgeBaseFilter{
 		"too deep":          deep,
 		"too many nodes":    wide,
 		"unknown operator":  leaf("matches", "k", "v"),
@@ -106,9 +106,9 @@ func TestCompileKBFilter_RefusesWhatItCannotMakeSafe(t *testing.T) {
 		"in empty list":     leaf("in", "k", []any{}),
 		"in nested list":    leaf("in", "k", []any{[]any{"a"}}),
 		"empty combinator":  {Op: "andAll"},
-		"leaf with kids":    {Op: "equals", Key: "k", Value: "v", Children: []*rdsinstance.KnowledgeBaseFilter{leaf("equals", "k", "v")}},
+		"leaf with kids":    {Op: "equals", Key: "k", Value: "v", Children: []*rdsv1.KnowledgeBaseFilter{leaf("equals", "k", "v")}},
 		"listContains num":  leaf("listContains", "k", 1.0),
-		"oversize":          leaf("equals", "k", strings.Repeat("x", rdsinstance.MaxKBFilterBytes)),
+		"oversize":          leaf("equals", "k", strings.Repeat("x", rdsv1.MaxKBFilterBytes)),
 	} {
 		_, err := compileKBFilter(f)
 		assert.Error(t, err, name)
@@ -119,7 +119,7 @@ func TestCompileKBFilter_RefusesWhatItCannotMakeSafe(t *testing.T) {
 // the per-string cap of 128 KiB.
 func TestCompileKBFilter_WorstCaseFitsOneEnvironmentString(t *testing.T) {
 	t.Parallel()
-	f := leaf("stringContains", "k", strings.Repeat(".", rdsinstance.MaxKBFilterBytes-64))
+	f := leaf("stringContains", "k", strings.Repeat(".", rdsv1.MaxKBFilterBytes-64))
 	got, err := compileKBFilter(f)
 	require.NoError(t, err)
 	assert.Less(t, len(got), 64*1024)
@@ -136,7 +136,7 @@ func TestPostgresEngine_QueryKnowledgeBase_FilterTravelsAsOneEnvironmentValueAnd
 	filtered := kbQueryRequest(5)
 	filtered.Filter = leaf("equals", "lang", `e"n`)
 
-	for _, req := range []rdsinstance.KnowledgeBaseQueryRequest{plain, filtered} {
+	for _, req := range []rdsv1.KnowledgeBaseQueryRequest{plain, filtered} {
 		_, err := engine.QueryKnowledgeBase(context.Background(), req)
 		require.NoError(t, err)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"os"
 	"strings"
 	"testing"
@@ -13,16 +14,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func kbWriteRequest(replace bool) rdsinstance.KnowledgeBaseWriteRequest {
-	return rdsinstance.KnowledgeBaseWriteRequest{
-		KnowledgeBaseSchemaRequest: rdsinstance.KnowledgeBaseSchemaRequest{
+func kbWriteRequest(replace bool) rdsv1.KnowledgeBaseWriteRequest {
+	return rdsv1.KnowledgeBaseWriteRequest{
+		KnowledgeBaseSchemaRequest: rdsv1.KnowledgeBaseSchemaRequest{
 			RoleName: "kb-exec-role", Database: "orders", Schema: "public", Table: "chunks",
 			PrimaryKeyField: "id", VectorField: "embedding", TextField: "chunk", MetadataField: "metadata", Dimension: 3,
 		},
 		DataSourceID: "ds-1", ObjectKey: "docs/a.txt", Replace: replace,
-		Rows: []rdsinstance.KnowledgeBaseRow{
+		Rows: []rdsv1.KnowledgeBaseRow{
 			{PK: "row-1", Text: "first 'quoted' \"text\" \\ line\nbreak", Vector: []float32{0.5, -1, 2.25}, Metadata: map[string]any{"page": 1}},
-			{PK: "row-2", Text: "second", Vector: []float32{0, 0, 1}, Metadata: map[string]any{rdsinstance.KBMetadataDataSourceID: "ds-other", "sourceKey": "other.txt"}},
+			{PK: "row-2", Text: "second", Vector: []float32{0, 0, 1}, Metadata: map[string]any{rdsv1.KBMetadataDataSourceID: "ds-other", "sourceKey": "other.txt"}},
 		},
 	}
 }
@@ -79,13 +80,13 @@ func TestPostgresEngine_WriteKnowledgeBaseChunks_RowsTravelInAnOwnerOnlyFileThat
 	assert.Equal(t, "[0.5,-1,2.25]", staged[0]["embedding"])
 	meta := staged[0]["metadata"].(map[string]any)
 	assert.EqualValues(t, 1, meta["page"])
-	assert.Equal(t, "ds-1", meta[rdsinstance.KBMetadataDataSourceID])
-	assert.Equal(t, "docs/a.txt", meta[rdsinstance.KBMetadataSourceKey])
+	assert.Equal(t, "ds-1", meta[rdsv1.KBMetadataDataSourceID])
+	assert.Equal(t, "docs/a.txt", meta[rdsv1.KBMetadataSourceKey])
 
 	// A row cannot claim another data source or object.
 	other := staged[1]["metadata"].(map[string]any)
-	assert.Equal(t, "ds-1", other[rdsinstance.KBMetadataDataSourceID])
-	assert.Equal(t, "docs/a.txt", other[rdsinstance.KBMetadataSourceKey])
+	assert.Equal(t, "ds-1", other[rdsv1.KBMetadataDataSourceID])
+	assert.Equal(t, "docs/a.txt", other[rdsv1.KBMetadataSourceKey])
 }
 
 func TestPostgresEngine_WriteKnowledgeBaseChunks_CarriesTheReplaceFlag(t *testing.T) {
@@ -114,8 +115,8 @@ func TestPostgresKBWriteScript_DeletesOnlyInsideReplaceAndOnBothKeys(t *testing.
 	require.True(t, start >= 0 && end > start)
 	guarded := script[start:end]
 	assert.Contains(t, guarded, "DELETE")
-	assert.Contains(t, guarded, rdsinstance.KBMetadataDataSourceID)
-	assert.Contains(t, guarded, rdsinstance.KBMetadataSourceKey)
+	assert.Contains(t, guarded, rdsv1.KBMetadataDataSourceID)
+	assert.Contains(t, guarded, rdsv1.KBMetadataSourceKey)
 	assert.Contains(t, guarded, "AND")
 
 	assert.Contains(t, script, "BEGIN;")
@@ -132,7 +133,7 @@ func TestPostgresEngine_WriteKnowledgeBaseChunks_RefusesReservedRolesBeforeStagi
 	req.RoleName = "rdsadmin"
 
 	_, err := engine.WriteKnowledgeBaseChunks(context.Background(), req)
-	assert.Equal(t, rdsinstance.KBReasonRoleRefused, reasonOf(t, err).Code)
+	assert.Equal(t, rdsv1.KBReasonRoleRefused, reasonOf(t, err).Code)
 	assert.Empty(t, runner.calls)
 }
 
@@ -141,16 +142,16 @@ func TestPostgresEngine_WriteKnowledgeBaseChunks_MapsTheVerdict(t *testing.T) {
 	runner := &recordingRunner{out: "role-refused: the role has a privileged attribute\n"}
 	_, err := newScriptedTestEngine(t, runner.run).WriteKnowledgeBaseChunks(context.Background(), kbWriteRequest(false))
 	reason := reasonOf(t, err)
-	assert.Equal(t, rdsinstance.KBReasonRoleRefused, reason.Code)
+	assert.Equal(t, rdsv1.KBReasonRoleRefused, reason.Code)
 
 	runner = &recordingRunner{out: "role-missing\n"}
 	_, err = newScriptedTestEngine(t, runner.run).WriteKnowledgeBaseChunks(context.Background(), kbWriteRequest(false))
-	assert.Equal(t, rdsinstance.KBReasonRoleMissing, reasonOf(t, err).Code)
+	assert.Equal(t, rdsv1.KBReasonRoleMissing, reasonOf(t, err).Code)
 
 	runner = &recordingRunner{err: errors.New(`psql: ERROR:  expected 3 dimensions, not 5`)}
 	_, err = newScriptedTestEngine(t, runner.run).WriteKnowledgeBaseChunks(context.Background(), kbWriteRequest(false))
 	require.Error(t, err)
-	var reason2 *rdsinstance.KnowledgeBaseReasonError
+	var reason2 *rdsv1.KnowledgeBaseReasonError
 	assert.NotErrorAs(t, err, &reason2, "an engine error is not a reason code")
 }
 
@@ -163,14 +164,14 @@ func TestVectorRegistry_WriteChunksRepliesWithTheRowCount(t *testing.T) {
 	params, err := kbWriteRequest(true).Parameters()
 	require.NoError(t, err)
 	reply := c.execute(context.Background(), rdsinstance.Command{
-		CommandID: "w1", Type: rdsinstance.CommandKBWriteChunks, Lane: rdsinstance.CommandLaneVector, Parameters: params,
+		CommandID: "w1", Type: rdsv1.CommandKBWriteChunks, Lane: rdsv1.CommandLaneVector, Parameters: params,
 	})
 	assert.Equal(t, rdsinstance.CommandStatusSucceeded, reply.Status)
 	assert.Equal(t, "2", reply.Message)
 
 	reply = c.execute(context.Background(), rdsinstance.Command{
-		CommandID: "w2", Type: rdsinstance.CommandKBWriteChunks, Lane: rdsinstance.CommandLaneVector,
-		Parameters: []rdsinstance.Parameter{{Name: rdsinstance.CommandParamKBRows, Value: "not json"}},
+		CommandID: "w2", Type: rdsv1.CommandKBWriteChunks, Lane: rdsv1.CommandLaneVector,
+		Parameters: []rdsinstance.Parameter{{Name: rdsv1.CommandParamKBRows, Value: "not json"}},
 	})
 	assert.Equal(t, rdsinstance.CommandStatusFailed, reply.Status)
 }

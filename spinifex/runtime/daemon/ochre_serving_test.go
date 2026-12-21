@@ -6,6 +6,7 @@ package daemon
 
 import (
 	"context"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -15,7 +16,6 @@ import (
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,18 +35,18 @@ type servingAgent struct {
 
 var _ ochrevector.KnowledgeBaseAgent = (*servingAgent)(nil)
 
-func (a *servingAgent) WriteKnowledgeBaseChunks(context.Context, string, string, rdsinstance.KnowledgeBaseWriteRequest) (int, error) {
+func (a *servingAgent) WriteKnowledgeBaseChunks(context.Context, string, string, rdsv1.KnowledgeBaseWriteRequest) (int, error) {
 	return 0, nil
 }
 
-func (a *servingAgent) RemoveKnowledgeBaseSource(context.Context, string, string, rdsinstance.KnowledgeBaseRemoveRequest) (int, bool, error) {
+func (a *servingAgent) RemoveKnowledgeBaseSource(context.Context, string, string, rdsv1.KnowledgeBaseRemoveRequest) (int, bool, error) {
 	a.removes.Add(1)
 	return 0, false, nil
 }
 
-func (a *servingAgent) QueryKnowledgeBase(context.Context, string, string, rdsinstance.KnowledgeBaseQueryRequest) ([]rdsinstance.KnowledgeBaseQueryResult, error) {
+func (a *servingAgent) QueryKnowledgeBase(context.Context, string, string, rdsv1.KnowledgeBaseQueryRequest) ([]rdsv1.KnowledgeBaseQueryResult, error) {
 	a.queries++
-	return []rdsinstance.KnowledgeBaseQueryResult{{Chunk: "from the customer table", SourceKey: "docs/a.txt", Score: 0.9}}, nil
+	return []rdsv1.KnowledgeBaseQueryResult{{Chunk: "from the customer table", SourceKey: "docs/a.txt", Score: 0.9}}, nil
 }
 
 func reserveServingIndex(t *testing.T, registry *ochrevector.Registry) {

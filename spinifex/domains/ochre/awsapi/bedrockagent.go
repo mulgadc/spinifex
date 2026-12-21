@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/rest"
 	"log/slog"
 	"math"
@@ -18,7 +19,6 @@ import (
 	"github.com/aws/aws-sdk-go/service/bedrockagent"
 	"github.com/mulgadc/spinifex/spinifex/domains/ochre"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
-	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/paging"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
@@ -1007,7 +1007,7 @@ func parseStorageConfiguration(region, accountID string, storage *bedrockagent.S
 	}
 
 	resourceArn := aws.StringValue(rds.ResourceArn)
-	arn, err := rdsinstance.ParseARN(resourceArn, region, accountID)
+	instanceID, err := rdsv1.ParseDBInstanceARN(resourceArn, region, accountID)
 	switch {
 	case strings.Contains(resourceArn, ":cluster:"):
 		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
@@ -1015,9 +1015,6 @@ func parseStorageConfiguration(region, accountID string, storage *bedrockagent.S
 	case err != nil:
 		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
 			"bedrock-agent: rdsConfiguration.resourceArn must be an RDS DB instance ARN of your account and region (arn:aws:rds:%s:%s:db:<identifier>): %v", region, accountID, err)
-	case arn.Kind != rdsinstance.ResourceKindDBInstance:
-		return nil, awserrors.Errorf(awserrors.ErrorValidationException,
-			"bedrock-agent: rdsConfiguration.resourceArn must name a DB instance, not a %q resource; Aurora clusters are not supported", arn.Kind)
 	}
 
 	if err := validateStorageIdentifier("rdsConfiguration.databaseName", aws.StringValue(rds.DatabaseName)); err != nil {
@@ -1056,7 +1053,7 @@ func parseStorageConfiguration(region, accountID string, storage *bedrockagent.S
 		seen[field.value] = field.name
 	}
 	return &customerStore{
-		instance: arn.Identifier, database: aws.StringValue(rds.DatabaseName), schema: schema, table: table,
+		instance: instanceID, database: aws.StringValue(rds.DatabaseName), schema: schema, table: table,
 		primaryKey: aws.StringValue(mapping.PrimaryKeyField), vector: aws.StringValue(mapping.VectorField),
 		text: aws.StringValue(mapping.TextField), metadata: aws.StringValue(mapping.MetadataField),
 	}, nil
@@ -1066,9 +1063,9 @@ func validateStorageIdentifier(name, value string) error {
 	switch {
 	case value == "":
 		return awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: %s is required", name)
-	case len(value) > rdsinstance.MaxKBIdentifierBytes:
+	case len(value) > rdsv1.MaxKBIdentifierBytes:
 		return awserrors.Errorf(awserrors.ErrorValidationException,
-			"bedrock-agent: %s is longer than the %d bytes a PostgreSQL identifier holds", name, rdsinstance.MaxKBIdentifierBytes)
+			"bedrock-agent: %s is longer than the %d bytes a PostgreSQL identifier holds", name, rdsv1.MaxKBIdentifierBytes)
 	case strings.ContainsRune(value, 0) || strings.Contains(value, "."):
 		return awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: %s holds a character a name cannot hold", name)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -33,11 +34,6 @@ const (
 	CommandUnquiesce = "unquiesce"
 )
 
-// CommandLaneVector is the agent's second lane. The engine lane is the default
-// and runs one command at a time; the vector lane has its own queue and budget,
-// so work on the customer's vector store never waits behind an engine command.
-const CommandLaneVector = "vector"
-
 const (
 	// How long the control plane waits for a vector-lane command, and the most the
 	// agent lets one run.
@@ -51,19 +47,6 @@ const (
 // VectorCommandBudget is how long the control plane waits for a vector-lane
 // command. The agent reads it, so it never runs work its issuer has left.
 func VectorCommandBudget() time.Duration { return vectorCommandTimeout }
-
-// KnowledgeBaseContractVersion is the version of the vector-operation contract
-// the platform speaks. An agent serving a lower one, or none, is sent no vector
-// command.
-const KnowledgeBaseContractVersion = 1
-
-// ErrKnowledgeBaseContractUnsupported means the instance's agent has not
-// recorded a knowledge base contract version the platform speaks.
-var ErrKnowledgeBaseContractUnsupported = errors.New("rds: the instance's agent does not serve the knowledge base contract")
-
-// ErrVectorRequestTooLarge means a vector-lane request would exceed
-// MaxVectorRequestBytes once encoded. Nothing was published.
-var ErrVectorRequestTooLarge = errors.New("rds: the vector request is larger than the agent lane accepts")
 
 // Parameter names carried on a command. They are AWS-shaped rather than
 // engine-shaped: the agent maps them onto ALTER ROLE or a config write.
@@ -214,7 +197,7 @@ func (s *Service) issueVectorCommand(ctx context.Context, accountID, dbInstanceI
 	if err := s.requireKnowledgeBaseContract(ctx, accountID, dbInstanceIdentifier); err != nil {
 		return nil, err
 	}
-	return s.issueOnLane(ctx, accountID, dbInstanceIdentifier, CommandLaneVector, commandType, vectorCommandTimeout, params)
+	return s.issueOnLane(ctx, accountID, dbInstanceIdentifier, rdsv1.CommandLaneVector, commandType, vectorCommandTimeout, params)
 }
 
 // An agent that predates the lane would run a vector command on the engine lane,
@@ -232,8 +215,8 @@ func (s *Service) requireKnowledgeBaseContract(ctx context.Context, accountID, d
 	if !found {
 		return errors.New(awserrors.ErrorDBInstanceNotFound)
 	}
-	if rec.Agent.KnowledgeBaseContractVersion < KnowledgeBaseContractVersion {
-		return ErrKnowledgeBaseContractUnsupported
+	if rec.Agent.KnowledgeBaseContractVersion < rdsv1.KnowledgeBaseContractVersion {
+		return rdsv1.ErrKnowledgeBaseContractUnsupported
 	}
 	return nil
 }
@@ -276,8 +259,8 @@ func (s *Service) issueOnLane(ctx context.Context, accountID, dbInstanceIdentifi
 		if err != nil {
 			return nil, err
 		}
-		if lane == CommandLaneVector && len(data) > MaxVectorRequestBytes {
-			return nil, fmt.Errorf("%w: %d bytes, limit %d", ErrVectorRequestTooLarge, len(data), MaxVectorRequestBytes)
+		if lane == rdsv1.CommandLaneVector && len(data) > MaxVectorRequestBytes {
+			return nil, fmt.Errorf("%w: %d bytes, limit %d", rdsv1.ErrVectorRequestTooLarge, len(data), MaxVectorRequestBytes)
 		}
 		if err := s.nc.Publish(subject, data); err != nil {
 			return nil, fmt.Errorf("rds: publish %s command to %s: %w", commandType, dbInstanceIdentifier, err)

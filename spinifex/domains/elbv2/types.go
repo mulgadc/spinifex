@@ -3,6 +3,8 @@ package elbv2
 import (
 	"maps"
 	"time"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/elbv2/healthrule"
 )
 
 const (
@@ -31,9 +33,9 @@ const (
 	TargetTypeIP       = "ip"
 
 	// Target health states.
-	TargetHealthInitial   = "initial"
-	TargetHealthHealthy   = "healthy"
-	TargetHealthUnhealthy = "unhealthy"
+	TargetHealthInitial   = healthrule.StateInitial
+	TargetHealthHealthy   = healthrule.StateHealthy
+	TargetHealthUnhealthy = healthrule.StateUnhealthy
 	TargetHealthDraining  = "draining"
 	TargetHealthUnused    = "unused"
 
@@ -96,8 +98,8 @@ const (
 	// Default health check values (ALB).
 	DefaultHealthCheckInterval           = 30
 	DefaultHealthCheckTimeout            = 5
-	DefaultHealthyThreshold              = 5
-	DefaultUnhealthyThreshold            = 2
+	DefaultHealthyThreshold              = healthrule.DefaultHealthyThreshold
+	DefaultUnhealthyThreshold            = healthrule.DefaultUnhealthyThreshold
 	DefaultHealthCheckPath               = "/"
 	DefaultHealthCheckPort               = "traffic-port"
 	DefaultHealthCheckProtocol           = ProtocolHTTP
@@ -280,6 +282,10 @@ type Target struct {
 	HealthState string `json:"health_state"` // "initial", "healthy", "unhealthy", "draining"
 	HealthDesc  string `json:"health_desc"`  // Reason for current state
 	PrivateIP   string `json:"private_ip"`   // Instance ENI IP, or the target IP for ip-type TGs
+
+	// RegisteredAt is when the target was added or registered again after
+	// draining. A status observed before it does not describe this registration.
+	RegisteredAt time.Time `json:"registered_at,omitzero"`
 
 	// DeregisteredAt is when a draining gateway target was deregistered.
 	DeregisteredAt time.Time `json:"deregistered_at,omitzero"`

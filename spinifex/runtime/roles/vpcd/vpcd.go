@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/guestmetadata"
 	ec2igw "github.com/mulgadc/spinifex/spinifex/domains/ec2/igw"
@@ -273,6 +274,28 @@ var checkOVNController = func() error {
 	}
 
 	return fmt.Errorf("ovn-controller is not running: run ./scripts/setup-ovn.sh --management")
+}
+
+// startNLBProbes binds probe ports to this chassis, installs the probe guard
+// and removes the probe ports that an earlier run of this node left. It
+// returns nil when the chassis is unknown; then this node plugs no probe port.
+func startNLBProbes(ctx context.Context, nb *ovn.LiveClient) *nlbProbes {
+	chassis, err := localSystemID()
+	if err != nil || chassis == "" {
+		slog.WarnContext(ctx, "vpcd NLB: local chassis unknown, no probe ports on this node", "err", err)
+		return nil
+	}
+	nb.SetNLBProbeChassis(chassis)
+	run := host.NewExecRunner()
+	if err := host.EnsureNLBProbeGuard(ctx, run); err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: probe guard not installed, no probe ports on this node", "err", err)
+		return nil
+	}
+	probes := newNLBProbes(execProbeHost{run: run})
+	if err := probes.clear(ctx); err != nil {
+		slog.WarnContext(ctx, "vpcd NLB: remove probe ports left by an earlier run failed", "err", err)
+	}
+	return probes
 }
 
 // localSystemID returns the OVS external-ids:system-id (the chassis name in the Southbound DB).
@@ -863,7 +886,21 @@ func launchService(cfg *Config) error {
 	}()
 
 	// One vpcd, under its own lease, keeps the NLB rows equal to the intents in KV.
-	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder))
+	// The Southbound client feeds target health only; it never gates the realizer.
+	var nlbSBClient *ovn.SBClient
+	if cfg.OVNSBAddr != "" {
+		nlbSBClient = ovn.NewSBClient(cfg.OVNSBAddr)
+		defer nlbSBClient.Close()
+		go connectSBWithRetry(loopCtx, nlbSBClient, sbRetryInterval)
+	}
+	go runNLBRealizer(loopCtx, liveClient, js, reconcile.NewLeaderLease(kvstore.OpenSyncBucket(js), keyVPCDNLB, holder), nlbSBClient, startNLBProbes(ctx, liveClient))
+
+	// Every node flushes its own conntrack entries of NLB targets no longer served.
+	flushSub, err := newNLBFlusher(host.NewExecRunner(), liveClient).subscribe(loopCtx, nc)
+	if err != nil {
+		return fmt.Errorf("subscribe %s: %w", networkv1.NLBFlushSubject, err)
+	}
+	defer func() { _ = flushSub.Unsubscribe() }()
 
 	// Per-host ovn-controller wedge watchdog. Not leader-gated: a stale-SB wedge is
 	// local to this chassis and usually strikes a non-leader placement host, so the

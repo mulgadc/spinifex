@@ -88,6 +88,10 @@ type NLBState struct {
 	Groups   map[string]nbdb.LoadBalancerGroup
 	Switches map[string][]string // switch name to the names of its groups
 	Routers  map[string][]string // router name to the names of its groups
+	// Checks holds the health checks of each row by row name, sorted by VIP.
+	Checks map[string][]nbdb.LoadBalancerHealthCheck
+	// AllChecks counts every health check row, whoever refers to it.
+	AllChecks int
 }
 
 // ReadNLBState reads the load balancer tables as named rows.
@@ -105,7 +109,13 @@ func ReadNLBState(ctx context.Context, t interface{ Fatalf(string, ...any) }, c 
 		Groups:   map[string]nbdb.LoadBalancerGroup{},
 		Switches: map[string][]string{},
 		Routers:  map[string][]string{},
+		Checks:   map[string][]nbdb.LoadBalancerHealthCheck{},
 	}
+	var checks []nbdb.LoadBalancerHealthCheck
+	if err := c.client.List(ctx, &checks); err != nil {
+		t.Fatalf("list health checks: %v", err)
+	}
+	st.AllChecks = len(checks)
 	names := map[string]string{}
 	for _, g := range groups {
 		names[g.UUID] = g.Name
@@ -124,6 +134,15 @@ func ReadNLBState(ctx context.Context, t interface{ Fatalf(string, ...any) }, c 
 		st.Groups[g.Name] = g
 	}
 	for _, r := range rows {
+		for _, u := range r.HealthCheck {
+			for _, hc := range checks {
+				if hc.UUID == u {
+					hc.UUID = ""
+					st.Checks[r.Name] = append(st.Checks[r.Name], hc)
+				}
+			}
+		}
+		slices.SortFunc(st.Checks[r.Name], func(a, b nbdb.LoadBalancerHealthCheck) int { return strings.Compare(a.Vip, b.Vip) })
 		r.UUID = ""
 		st.Rows[r.Name] = r
 	}

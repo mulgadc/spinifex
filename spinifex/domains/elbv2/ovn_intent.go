@@ -36,6 +36,7 @@ const (
 	targetAZAll = "all"
 
 	nlbIntentHistory      = 10
+	nlbHealthHistory      = 1
 	nlbIntentPassInterval = 30 * time.Second
 )
 
@@ -55,10 +56,11 @@ type vipReserver interface {
 
 var _ vipReserver = (*ec2vpc.VPCServiceImpl)(nil)
 
-// nlbRuleReader reads the inbound rules of one security group. A failure is an
-// error, never a short list.
+// nlbRuleReader reads the inbound and outbound rules of one security group. A
+// failure is an error, never a short list.
 type nlbRuleReader interface {
 	SecurityGroupIngressRules(ctx context.Context, accountID, groupID string) ([]ec2vpc.SGRule, error)
+	SecurityGroupEgressRules(ctx context.Context, accountID, groupID string) ([]ec2vpc.SGRule, error)
 }
 
 var _ nlbRuleReader = (*ec2vpc.VPCServiceImpl)(nil)
@@ -119,10 +121,24 @@ func listenerTargetGroupArn(l *ListenerRecord) string {
 	return ""
 }
 
+// defaultNLBHealthMatcher is the success code list of an NLB HTTP or HTTPS
+// check when the target group names none.
+const defaultNLBHealthMatcher = "200-399"
+
+// nlbHealthMatcher returns the success code list of an HTTP or HTTPS check, and
+// "" for any other check.
+func nlbHealthMatcher(hc HealthCheckConfig) string {
+	if hc.Protocol != ProtocolHTTP && hc.Protocol != ProtocolHTTPS {
+		return ""
+	}
+	return cmp.Or(hc.Matcher, defaultNLBHealthMatcher)
+}
+
 // compileNLBIntent builds the intent of one network load balancer. It is pure:
 // equal input gives equal output. Generation is left at zero. tgs holds the
-// target groups by ARN; a group that is absent contributes nothing.
-func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs map[string]*TargetGroupRecord, subnets []nlbSubnet) (networkv1.NLBIntent, error) {
+// target groups by ARN; a group that is absent contributes nothing. health
+// holds the inputs of the choice between OVN and the prober for each target.
+func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs map[string]*TargetGroupRecord, subnets []nlbSubnet, health nlbHealthInputs) (networkv1.NLBIntent, error) {
 	type cidrAZ struct {
 		prefix netip.Prefix
 		az     string
@@ -159,6 +175,7 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 		Mappings:         []networkv1.NLBMapping{},
 	}
 
+	out.HealthTargets = compileHealthTargets(lb, healthCandidates(listeners, tgs, subnets), health)
 	azs := slices.Clone(lb.AvailZones)
 	slices.SortFunc(azs, func(a, b AvailZoneInfo) int { return cmp.Compare(a.SubnetId, b.SubnetId) })
 	for _, az := range azs {
@@ -170,7 +187,13 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 				continue
 			}
 			crossZone := crossZoneEnabled(lb, tg)
-			backends := []networkv1.NLBBackend{}
+			type candidate struct {
+				ip       netip.Addr
+				port     int64
+				eligible bool
+			}
+			var cands []candidate
+			failOpen := true
 			for _, t := range tg.Targets {
 				ip, err := netip.ParseAddr(t.PrivateIP)
 				if t.HealthState == TargetHealthDraining || t.PrivateIP == "" || err != nil {
@@ -183,7 +206,16 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 				if port == 0 {
 					port = tg.Port
 				}
-				backends = append(backends, networkv1.NLBBackend{IP: ip.String(), Port: int(port)})
+				healthy := t.HealthState == TargetHealthHealthy
+				failOpen = failOpen && !healthy
+				cands = append(cands, candidate{ip: ip, port: port, eligible: healthy})
+			}
+			// The targets this zone serves fail open when none is healthy.
+			backends := []networkv1.NLBBackend{}
+			for _, c := range cands {
+				if failOpen || c.eligible {
+					backends = append(backends, networkv1.NLBBackend{IP: c.ip.String(), Port: int(c.port)})
+				}
 			}
 			slices.SortFunc(backends, func(a, b networkv1.NLBBackend) int {
 				return cmp.Or(cmp.Compare(a.IP, b.IP), cmp.Compare(a.Port, b.Port))
@@ -199,7 +231,7 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 					Stickiness:    sticky,
 					Backends:      slices.Clone(backends),
 					HealthCheck: networkv1.NLBHealthCheck{
-						Enabled: hc.Enabled, Protocol: hc.Protocol, Port: hc.Port, Path: hc.Path,
+						Enabled: hc.Enabled, Protocol: hc.Protocol, Port: hc.Port, Path: hc.Path, Matcher: nlbHealthMatcher(hc),
 						IntervalSeconds: int(hc.IntervalSeconds), TimeoutSeconds: int(hc.TimeoutSeconds),
 						HealthyThreshold: int(hc.HealthyThreshold), UnhealthyThreshold: int(hc.UnhealthyThreshold),
 					},
@@ -223,6 +255,12 @@ type nlbIntentReconciler struct {
 	rules   nlbRuleReader
 	// confirm returns nil only while this node still holds the leader lease.
 	confirm func(ctx context.Context) error
+	// noFlushConn is set once the missing NATS connection has been logged.
+	noFlushConn bool
+	// unflushedDrains holds the pending flush keys already logged as having no flows.
+	unflushedDrains map[string]bool
+	// putFlush writes a pending flush; nil writes to the KV.
+	putFlush func(ctx context.Context, key string, data []byte) error
 }
 
 // confirmLease confirms leadership at the stream leader for the current holding.
@@ -236,8 +274,8 @@ func confirmLease(lease *kvsync.Lease) func(ctx context.Context) error {
 	}
 }
 
-// startNLBIntentLoop runs the intent pass every nlbIntentPassInterval until ctx
-// ends. The caller runs the election on lease.
+// startNLBIntentLoop runs the intent pass at each watched change and every
+// nlbIntentPassInterval until ctx ends. The caller runs the election on lease.
 func (s *ELBv2ServiceImpl) startNLBIntentLoop(ctx context.Context, lease *kvsync.Lease) {
 	rec := &nlbIntentReconciler{svc: s, confirm: confirmLease(lease)}
 	if s.VPCService != nil {
@@ -245,17 +283,11 @@ func (s *ELBv2ServiceImpl) startNLBIntentLoop(ctx context.Context, lease *kvsync
 		rec.vips = s.VPCService
 		rec.rules = s.VPCService
 	}
+	w := newNLBWatcher(s.store, lease.Held)
 	go func() {
 		ticker := time.NewTicker(nlbIntentPassInterval)
 		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				rec.pass(ctx)
-			}
-		}
+		runNLBIntentLoop(ctx, ticker.C, w, rec.pass)
 	}()
 }
 
@@ -289,6 +321,21 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 			liveArns[lb.LoadBalancerArn] = true
 		}
 	}
+	var listeners []*ListenerRecord
+	var listenersErr error
+	if len(ovn) > 0 {
+		listeners, listenersErr = st.ListListeners(ctx)
+	}
+	var keepLBs map[string]bool
+	if listenersErr == nil {
+		var keepTGs map[string]bool
+		keepLBs, keepTGs = r.recordDrainFlushes(ctx, lbs, listeners)
+		r.expireDrained(ctx, keepTGs)
+	}
+	live := map[string]bool{}
+	for _, id := range ovn {
+		live[id] = true
+	}
 	vpcSubnets := map[string]vpcSubnetsResult{}
 	for _, lb := range deleting {
 		if err := r.reapDeleting(ctx, lb, vpcSubnets); err != nil {
@@ -298,19 +345,28 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 	r.sweepOrphanApplied(ctx)
 	present := r.sweepDependencyKeys(ctx, lbs)
 	if len(ovn) == 0 {
+		r.publishFlushes(ctx, live)
 		return
 	}
-	listeners, err := st.ListListeners(ctx)
-	if err != nil {
-		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list listeners", "err", err)
+	if listenersErr != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to list listeners", "err", listenersErr)
 		return
 	}
 	r.backfillListenerKeys(ctx, listeners, liveArns, present)
+	conflicts, err := r.buildHealthConflicts(ctx, ovn, listeners, vpcSubnets)
+	if err != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to index health check endpoints", "err", err)
+		return
+	}
 	for _, id := range ovn {
-		if err := r.reconcileOne(ctx, id, listeners, vpcSubnets); err != nil {
+		if keepLBs[id] {
+			continue
+		}
+		if err := r.reconcileOne(ctx, id, listeners, vpcSubnets, conflicts); err != nil {
 			slog.WarnContext(ctx, "ELBv2 NLB intent not written", "lbId", id, "err", err)
 		}
 	}
+	r.publishFlushes(ctx, live)
 }
 
 type vpcSubnetsResult struct {
@@ -338,7 +394,7 @@ func (r *nlbIntentReconciler) vpcSubnetList(ctx context.Context, accountID, vpcI
 	return res.subnets, res.err
 }
 
-func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, listeners []*ListenerRecord, cache map[string]vpcSubnetsResult) error {
+func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, listeners []*ListenerRecord, cache map[string]vpcSubnetsResult, conflicts healthConflicts) error {
 	st := r.svc.store
 	lb, err := st.GetLoadBalancer(ctx, lbID)
 	if err != nil {
@@ -375,11 +431,31 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	if err != nil {
 		return err
 	}
-	intent, err := compileNLBIntent(lb, mine, tgs, subnets)
+	egress, err := r.egressRules(ctx, lb.AccountID, lbENIGroups(lb))
 	if err != nil {
 		return err
 	}
+	inputs := nlbHealthInputs{conflicts: conflicts, egress: egress}
+	intent, err := compileNLBIntent(lb, mine, tgs, subnets, inputs)
+	if err != nil {
+		return err
+	}
+	changed, err := r.applyTargetHealth(ctx, lb, intent.HealthTargets, tgs)
+	if err != nil {
+		return err
+	}
+	if changed {
+		if intent, err = compileNLBIntent(lb, mine, tgs, subnets, inputs); err != nil {
+			return err
+		}
+	}
 	if err := r.reserveVIPs(ctx, &intent, subnets, lb.RequestedAddresses); err != nil {
+		return err
+	}
+	if err := r.reserveHealthSources(ctx, &intent, subnets); err != nil {
+		return err
+	}
+	if err := r.reserveProbeSources(ctx, &intent, subnets); err != nil {
 		return err
 	}
 	if intent.InboundRules, err = r.inboundRules(ctx, lb.AccountID, intent.SecurityGroupIDs); err != nil {
@@ -388,6 +464,9 @@ func (r *nlbIntentReconciler) reconcileOne(ctx context.Context, lbID string, lis
 	gen, err := r.store(ctx, intent)
 	if err != nil || gen == 0 {
 		return err
+	}
+	if err := r.resolveFlushes(ctx, lb, gen, intent, tgs); err != nil {
+		slog.WarnContext(ctx, "ELBv2 NLB pending flushes not resolved", "lbId", lb.LoadBalancerID, "err", err)
 	}
 	return r.activate(ctx, lb, gen)
 }

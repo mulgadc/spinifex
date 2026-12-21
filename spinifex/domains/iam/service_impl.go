@@ -2593,28 +2593,41 @@ func validatePermissionsBoundary(boundary *string) error {
 		"PermissionsBoundary is not supported in this release; omit it and scope the identity with its attached policies instead")
 }
 
-// The two Path shapes in the IAM model: identity paths (users, roles, groups,
-// instance profiles) allow any ASCII character from ! (0x21) through ~ (0x7E)
-// between the slashes, slashes included; policy paths allow only
-// alphanumeric segments joined by single slashes.
+// The Path shapes AWS accepts. Identity paths (users, roles, groups, instance
+// profiles) must fit the IAM model pattern, any ASCII character from ! (0x21)
+// through ~ (0x7E) between the slashes, slashes included. AWS then refuses,
+// with a second message, every character outside letters, digits, slashes
+// and + = , . @ _ -. Policy paths allow only segments of that character set
+// joined by single slashes.
 var (
-	identityPathPattern = regexp.MustCompile(`^(/|/[\x21-\x7E]+/)$`)
-	policyPathPattern   = regexp.MustCompile(`^((/[A-Za-z0-9.,+@=_-]+)*)/$`)
+	identityPathModelPattern = regexp.MustCompile(`^(/|/[\x21-\x7E]+/)$`)
+	identityPathPattern      = regexp.MustCompile(`^[A-Za-z0-9+=,.@_/-]+$`)
+	policyPathPattern        = regexp.MustCompile(`^((/[A-Za-z0-9.,+@=_-]+)*)/$`)
+)
+
+const (
+	pathShapeMessage             = "The specified value for path is invalid. It must begin and end with / and contain only alphanumeric characters and/or / characters."
+	identityPathCharacterMessage = "The specified value for path is invalid. It must begin and end with / and must be alphanumeric, including the following common characters: equal (=), comma (,), period (.), at (@), and hyphen (-)"
 )
 
 func validatePath(path string) error {
-	return validatePathWithPattern(path, identityPathPattern)
+	if !identityPathModelPattern.MatchString(path) {
+		return awserrors.Errorf(awserrors.ErrorValidationError, pathShapeMessage)
+	}
+	if !identityPathPattern.MatchString(path) {
+		return awserrors.Errorf(awserrors.ErrorValidationError, identityPathCharacterMessage)
+	}
+	return validatePathLength(path)
 }
 
 func validatePolicyPath(path string) error {
-	return validatePathWithPattern(path, policyPathPattern)
+	if !policyPathPattern.MatchString(path) {
+		return awserrors.Errorf(awserrors.ErrorValidationError, pathShapeMessage)
+	}
+	return validatePathLength(path)
 }
 
-func validatePathWithPattern(path string, pattern *regexp.Regexp) error {
-	if !pattern.MatchString(path) {
-		return awserrors.Errorf(awserrors.ErrorValidationError,
-			"The specified value for path is invalid. It must begin and end with / and contain only alphanumeric characters and/or / characters.")
-	}
+func validatePathLength(path string) error {
 	if len(path) > 512 {
 		return lengthViolation("path", "less than or equal to 512")
 	}

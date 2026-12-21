@@ -3067,6 +3067,7 @@ func requireIAMError(t *testing.T, err error, wantCode, wantMsg string) {
 func TestValidatePath(t *testing.T) {
 	t.Parallel()
 	const shape = "The specified value for path is invalid. It must begin and end with / and contain only alphanumeric characters and/or / characters."
+	const characters = "The specified value for path is invalid. It must begin and end with / and must be alphanumeric, including the following common characters: equal (=), comma (,), period (.), at (@), and hyphen (-)"
 	tooLong := "/" + strings.Repeat("a", 511) + "/"
 	validation := awserrors.ErrorValidationError
 	tests := []struct {
@@ -3089,8 +3090,11 @@ func TestValidatePath(t *testing.T) {
 		{"non-ascii in path", "/caf\u00e9/", validation, shape},
 		{"tab in path", "/a\tb/", validation, shape},
 		{"DEL in path", "/\x7f/", validation, shape},
-		{"punctuation allowed", "/a!b/", "", ""},
-		{"asterisk allowed", "/a*b/", "", ""},
+		{"common punctuation allowed", "/a+=,.@_-b/", "", ""},
+		{"exclamation mark", "/a!b/", validation, characters},
+		{"asterisk", "/a*b/", validation, characters},
+		{"colon", "/a:b/", validation, characters},
+		{"tilde", "/a~b/", validation, characters},
 		// The model pattern allows slashes inside the interior, so a doubled
 		// interior slash is a valid identity path.
 		{"doubled interior slash", "/a//b/", "", ""},

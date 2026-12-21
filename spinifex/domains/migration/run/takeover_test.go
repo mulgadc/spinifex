@@ -372,6 +372,8 @@ func TestTheSuccessorNeverClearsTheDeadAdmission(t *testing.T) {
 	}
 	before := presenceRev()
 	eB, wB := applyExecutor(t, h, "node-b")
+	// A short interval lets the throttle timer of the results writer end soon.
+	eB.resultsEvery = 20 * time.Millisecond
 	newTofuModel(dest, wB, resVPC)
 	h.expire()
 

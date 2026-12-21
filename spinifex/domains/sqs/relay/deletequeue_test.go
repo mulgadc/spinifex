@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -157,14 +158,15 @@ func TestS8_DeleteQueueAnswersAtDurableIntent(t *testing.T) {
 	assert.Equal(t, "application/x-amz-json-1.0", w.Header().Get("Content-Type"))
 	assert.Zero(t, w.Body.Len(), "the response has no elements, so no body")
 
+	// Only the queue bucket's own stream may be named; any other API request
+	// before the reply, listings and consumers included, fails the test.
 	var queueBucket int
 	for _, s := range subjects {
-		assert.NotContains(t, s, "SQS_M_", "DeleteQueue touched a message stream: %s", s)
-		assert.NotContains(t, s, "KV_sqs_state_", "DeleteQueue touched a state bucket: %s", s)
-		assert.NotContains(t, s, ".PURGE.", "DeleteQueue purged: %s", s)
-		if strings.Contains(s, "KV_"+queue.Bucket) {
+		if slices.Contains(strings.Split(s, "."), "KV_"+queue.Bucket) {
 			queueBucket++
+			continue
 		}
+		assert.Fail(t, "DeleteQueue made a JetStream API request outside the queue bucket", s)
 	}
 	assert.Positive(t, queueBucket, "the recorder saw the intent's queue-bucket requests")
 

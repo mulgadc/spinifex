@@ -12,6 +12,23 @@ import {
   type KnowledgeBaseFormData,
 } from "./bedrock-agent"
 
+const RDS_FIELDS = {
+  roleArn: "arn:aws:iam::123456789012:role/kb-role",
+  dbInstanceArn: "arn:aws:rds:us-east-1:123456789012:db:kb-db",
+  databaseName: "kb",
+  tableName: "public.chunks",
+}
+
+const FULL_KB_FORM: KnowledgeBaseFormData = {
+  ...EMPTY_KB_FORM_DEFAULTS,
+  ...RDS_FIELDS,
+  name: "docs-kb",
+  description: "Product docs",
+  embeddingModelArn:
+    "arn:aws:bedrock:local::foundation-model/nomic-embed-text-v1.5",
+  dimensions: 768,
+}
+
 describe("kbFormSchema", () => {
   it("rejects a form missing the required fields", () => {
     const result = kbFormSchema.safeParse(EMPTY_KB_FORM_DEFAULTS)
@@ -37,9 +54,28 @@ describe("kbFormSchema", () => {
       embeddingModelArn:
         "arn:aws:bedrock:local::foundation-model/nomic-embed-text-v1.5",
       dimensions: 768,
+      ...RDS_FIELDS,
     })
 
     expect(result.success).toBeTruthy()
+  })
+
+  it.each([
+    "roleArn",
+    "dbInstanceArn",
+    "databaseName",
+    "tableName",
+    "primaryKeyField",
+    "vectorField",
+    "textField",
+    "metadataField",
+  ] as const)("rejects an empty %s", (field) => {
+    const result = kbFormSchema.safeParse({
+      ...FULL_KB_FORM,
+      [field]: "",
+    })
+
+    expect(result.success).toBeFalsy()
   })
 })
 
@@ -61,20 +97,28 @@ describe("dimensionsForModelArn", () => {
   })
 })
 
-const FULL_KB_FORM: KnowledgeBaseFormData = {
-  name: "docs-kb",
-  description: "Product docs",
-  embeddingModelArn:
-    "arn:aws:bedrock:local::foundation-model/nomic-embed-text-v1.5",
-  dimensions: 768,
-  roleArn: "",
-}
-
 describe("formToCreateKnowledgeBaseInput", () => {
-  it("synthesizes a non-nil storageConfiguration", () => {
+  it("maps the form to an RDS storageConfiguration with the AWS field defaults", () => {
     const input = formToCreateKnowledgeBaseInput(FULL_KB_FORM)
-    expect(input.storageConfiguration).toBeDefined()
-    expect(input.storageConfiguration?.type).toBe("S3_VECTORS")
+    expect(input.storageConfiguration).toStrictEqual({
+      type: "RDS",
+      rdsConfiguration: {
+        resourceArn: RDS_FIELDS.dbInstanceArn,
+        databaseName: "kb",
+        tableName: "public.chunks",
+        fieldMapping: {
+          primaryKeyField: "id",
+          vectorField: "embedding",
+          textField: "chunks",
+          metadataField: "metadata",
+        },
+      },
+    })
+  })
+
+  it("sends no credentialsSecretArn", () => {
+    const input = formToCreateKnowledgeBaseInput(FULL_KB_FORM)
+    expect(JSON.stringify(input)).not.toContain("credentialsSecretArn")
   })
 
   it("builds a VECTOR knowledgeBaseConfiguration with the embedding model and dimensions", () => {
@@ -91,19 +135,10 @@ describe("formToCreateKnowledgeBaseInput", () => {
     ).toBe(768)
   })
 
-  it("defaults roleArn when the field is blank", () => {
+  it("sends the role ARN the customer entered", () => {
     const input = formToCreateKnowledgeBaseInput(FULL_KB_FORM)
-    expect(input.roleArn).toBeTruthy()
-    expect(input.roleArn?.length).toBeGreaterThan(0)
-  })
 
-  it("uses the given roleArn when provided", () => {
-    const input = formToCreateKnowledgeBaseInput({
-      ...FULL_KB_FORM,
-      roleArn: "arn:aws:iam::local:role/custom",
-    })
-
-    expect(input.roleArn).toBe("arn:aws:iam::local:role/custom")
+    expect(input.roleArn).toBe(RDS_FIELDS.roleArn)
   })
 
   it("omits description when blank", () => {

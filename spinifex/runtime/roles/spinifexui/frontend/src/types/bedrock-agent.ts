@@ -1,25 +1,9 @@
 import type {
   CreateDataSourceCommandInput,
   CreateKnowledgeBaseCommandInput,
+  RdsConfiguration,
 } from "@aws-sdk/client-bedrock-agent"
 import { z } from "zod"
-
-// Ochre only stores and echoes roleArn back — it never assumes the account's
-// IAM actually grants it anything — so a stable placeholder satisfies the
-// non-empty requirement when the field is left blank in the UI.
-const DEFAULT_KNOWLEDGE_BASE_ROLE_ARN =
-  "arn:aws:iam::local:role/ochre-knowledge-base"
-
-// Ochre requires storageConfiguration to be non-nil but never inspects its
-// contents. S3VectorsConfiguration is the only StorageConfiguration union
-// member whose fields are all optional, so `{}` is the smallest shape the
-// SDK will serialize without a client-side type error.
-const SYNTHESIZED_STORAGE_CONFIGURATION: NonNullable<
-  CreateKnowledgeBaseCommandInput["storageConfiguration"]
-> = {
-  type: "S3_VECTORS",
-  s3VectorsConfiguration: {},
-}
 
 // Vector dimensions Ochre's self-hosted embedders are known to produce,
 // keyed by the model id segment of the embedding model ARN (the part after
@@ -52,7 +36,14 @@ export const kbFormSchema = z.object({
     .number()
     .int("Dimensions must be a whole number")
     .min(MIN_DIMENSIONS, "Dimensions must be greater than 0"),
-  roleArn: z.string(),
+  roleArn: z.string().min(1, "Execution role ARN is required"),
+  dbInstanceArn: z.string().min(1, "DB instance ARN is required"),
+  databaseName: z.string().min(1, "Database is required"),
+  tableName: z.string().min(1, "Table is required"),
+  primaryKeyField: z.string().min(1, "Primary key field is required"),
+  vectorField: z.string().min(1, "Vector field is required"),
+  textField: z.string().min(1, "Text field is required"),
+  metadataField: z.string().min(1, "Metadata field is required"),
 })
 
 export type KnowledgeBaseFormData = z.infer<typeof kbFormSchema>
@@ -63,6 +54,13 @@ export const EMPTY_KB_FORM_DEFAULTS: KnowledgeBaseFormData = {
   embeddingModelArn: "",
   dimensions: 0,
   roleArn: "",
+  dbInstanceArn: "",
+  databaseName: "",
+  tableName: "",
+  primaryKeyField: "id",
+  vectorField: "embedding",
+  textField: "chunks",
+  metadataField: "metadata",
 }
 
 // An optional string field is sent only when it carries something: an empty
@@ -74,11 +72,23 @@ function optional(value: string): string | undefined {
 export function formToCreateKnowledgeBaseInput(
   data: KnowledgeBaseFormData,
 ): CreateKnowledgeBaseCommandInput {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- SAFETY: the SDK type requires a secret ARN that the gateway refuses, so it is left out
+  const rdsConfiguration = {
+    resourceArn: data.dbInstanceArn,
+    databaseName: data.databaseName,
+    tableName: data.tableName,
+    fieldMapping: {
+      primaryKeyField: data.primaryKeyField,
+      vectorField: data.vectorField,
+      textField: data.textField,
+      metadataField: data.metadataField,
+    },
+  } as RdsConfiguration
+
   return {
     name: data.name,
     description: optional(data.description),
-    roleArn:
-      data.roleArn.length > 0 ? data.roleArn : DEFAULT_KNOWLEDGE_BASE_ROLE_ARN,
+    roleArn: data.roleArn,
     knowledgeBaseConfiguration: {
       type: "VECTOR",
       vectorKnowledgeBaseConfiguration: {
@@ -90,7 +100,7 @@ export function formToCreateKnowledgeBaseInput(
         },
       },
     },
-    storageConfiguration: SYNTHESIZED_STORAGE_CONFIGURATION,
+    storageConfiguration: { type: "RDS", rdsConfiguration },
   }
 }
 

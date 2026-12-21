@@ -103,6 +103,9 @@ type NLBListener struct {
 	Stickiness    NLBStickiness  `json:"stickiness"`
 	HealthCheck   NLBHealthCheck `json:"health_check"`
 	Backends      []NLBBackend   `json:"backends"`
+	// Registered holds every registered target with an address, of any health,
+	// draining ones included until the drain ends. It is sorted.
+	Registered []NLBBackend `json:"registered,omitempty"`
 }
 
 // NLBStickiness holds the effective stickiness attributes of the target group.

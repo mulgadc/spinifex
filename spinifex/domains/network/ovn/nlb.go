@@ -27,6 +27,8 @@ type NLBApplyResult struct {
 	ACLs     int // VIP filter ACLs added or removed, summed over the switches
 	// ProbePorts counts probe ports created, changed or removed.
 	ProbePorts int
+	// ReplyRows counts reply marks and reply allows added or removed.
+	ReplyRows int
 }
 
 // nlbOpsHook lets a test see the operations of an apply before they run.
@@ -340,9 +342,20 @@ func (c *LiveClient) ApplyNLBIntents(ctx context.Context, vpcID string, intents 
 	}
 	res.ProbePorts = probeChanged
 
+	reply, err := c.readReplyState(ctx, vpcID, switches)
+	if err != nil {
+		return res, err
+	}
+	marks, allows := buildReplyRows(intents, reply)
+	replyAdd, replyRemove, replyChanged, err := c.nlbReplyOps(vpcID, switches, reply, marks, allows)
+	if err != nil {
+		return res, err
+	}
+	res.ReplyRows = replyChanged
+
 	// A filter is written before the VIP row it guards and removed after the
 	// row that stops serving the VIP.
-	ops = slices.Concat(filterAdd, inserts, updates, groupOps, switchOps, arpOps, probeAdd, pruneOps, groupDeleteOps, probeRemove, filterRemove)
+	ops = slices.Concat(filterAdd, replyAdd, inserts, updates, groupOps, switchOps, arpOps, probeAdd, pruneOps, groupDeleteOps, probeRemove, replyRemove, filterRemove)
 	if len(ops) == 0 {
 		return res, nil
 	}
@@ -762,10 +775,16 @@ func (c *LiveClient) ReadNLBApplied(ctx context.Context, vpcID string, intents [
 	if err := c.client.WhereCache(func(r *nbdb.LogicalRouter) bool { return r.Name == vpcRouterName(vpcID) }).List(ctx, &routers); err != nil {
 		return nil, fmt.Errorf("list logical routers: %w", err)
 	}
+	reply, err := c.readReplyState(ctx, vpcID, switches)
+	if err != nil {
+		return nil, err
+	}
+	marks, allows := buildReplyRows(intents, reply)
 	out := make(map[string]uint64, len(intents))
 	for _, in := range intents {
 		ok := arpAnswersVIPs(subnetPorts, in) && filtersApplied(in.LoadBalancerID, vpcID, switches, byUUID, filters) &&
-			probesApplied(in.LoadBalancerID, vpcID, probes, probeWant) && routerServes(in.LoadBalancerID, want, byName, gwGroups, routers)
+			probesApplied(in.LoadBalancerID, vpcID, probes, probeWant) && routerServes(in.LoadBalancerID, want, byName, gwGroups, routers) &&
+			replyApplied(in.LoadBalancerID, vpcID, switches, reply, marks, allows)
 		expected := 0
 		for name, w := range want {
 			if !ok {
@@ -821,7 +840,7 @@ func arpAnswersVIPs(ports map[string]*nbdb.LogicalSwitchPort, in networkv1.NLBIn
 // ReadNLBAbsent reads the client cache and reports, for each deleting intent,
 // whether no OVN state of its load balancer remains in the VPC: no load
 // balancer row, no VIP filter ACL on a subnet switch or the shared external
-// switch, no probe port, and no VIP
+// switch, no probe port, no reply mark, and no VIP
 // of the intent in the arp_proxy option of a subnet router port.
 func (c *LiveClient) ReadNLBAbsent(ctx context.Context, vpcID string, intents []networkv1.NLBIntent) (map[string]bool, error) {
 	var rows []nbdb.LoadBalancer
@@ -844,9 +863,14 @@ func (c *LiveClient) ReadNLBAbsent(ctx context.Context, vpcID string, intents []
 	if err != nil {
 		return nil, err
 	}
+	reply, err := c.readReplyState(ctx, vpcID, switches)
+	if err != nil {
+		return nil, err
+	}
 	out := make(map[string]bool, len(intents))
 	for _, in := range intents {
-		out[in.LoadBalancerID] = in.VpcID == vpcID && nlbStateAbsent(in, rows, switches, subnetPorts, byUUID) && probesAbsent(in.LoadBalancerID, probes)
+		out[in.LoadBalancerID] = in.VpcID == vpcID && nlbStateAbsent(in, rows, switches, subnetPorts, byUUID) && probesAbsent(in.LoadBalancerID, probes) &&
+			replyMarksAbsent(in.LoadBalancerID, switches, reply.qos)
 	}
 	return out, nil
 }

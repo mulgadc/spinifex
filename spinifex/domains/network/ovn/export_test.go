@@ -42,6 +42,34 @@ func SwitchACLs(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *L
 	return out
 }
 
+// SwitchQoS reads the QoS rows of each switch, by switch name, sorted by match.
+func SwitchQoS(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient) map[string][]nbdb.QoS {
+	var switches []nbdb.LogicalSwitch
+	var rows []nbdb.QoS
+	if err := c.client.List(ctx, &switches); err != nil {
+		t.Fatalf("list switches: %v", err)
+	}
+	if err := c.client.List(ctx, &rows); err != nil {
+		t.Fatalf("list QoS rows: %v", err)
+	}
+	out := map[string][]nbdb.QoS{}
+	for _, ls := range switches {
+		for _, u := range ls.QOSRules {
+			for _, q := range rows {
+				if q.UUID == u {
+					q.UUID = ""
+					out[ls.Name] = append(out[ls.Name], q)
+				}
+			}
+		}
+		slices.SortFunc(out[ls.Name], func(a, b nbdb.QoS) int { return strings.Compare(a.Match, b.Match) })
+	}
+	return out
+}
+
+// SubnetRouterPortName is the router port of a subnet on the VPC router.
+var SubnetRouterPortName = subnetRouterPortName
+
 // AddSwitchACL attaches a foreign ACL row to the named switch.
 func AddSwitchACL(ctx context.Context, t interface{ Fatalf(string, ...any) }, c *LiveClient, switchName string, acl nbdb.ACL) {
 	acl.UUID = "acl_foreign"

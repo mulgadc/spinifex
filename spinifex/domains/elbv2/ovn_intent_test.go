@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -170,6 +171,34 @@ func TestCompileNLBIntent_FiltersTargetsListenersAndGroups(t *testing.T) {
 	for _, m := range in.Mappings {
 		assert.Len(t, m.Listeners, 1, "TLS listener and the unattached group add nothing")
 	}
+}
+
+// A draining or unhealthy target stays in the registered targets, so its
+// replies keep their path until the drain ends and the target is removed.
+func TestCompileNLBIntent_RegisteredKeepsDrainingTargetsUntilRemoved(t *testing.T) {
+	draining := intentTarget("10.0.1.6", 80)
+	draining.HealthState = TargetHealthDraining
+	unhealthy := intentTarget("10.0.1.7", 0)
+	unhealthy.HealthState = TargetHealthUnhealthy
+	tg := intentTG(intentTGArn, nil, intentTarget("10.0.1.5", 80), draining, unhealthy)
+	ls := []*ListenerRecord{intentListener("l1", ProtocolTCP, 443, intentTGArn)}
+
+	listener := func(in networkv1.NLBIntent) networkv1.NLBListener {
+		for _, m := range in.Mappings {
+			if m.SubnetID == "subnet-a" {
+				return m.Listeners[0]
+			}
+		}
+		t.Fatal("no subnet-a mapping")
+		return networkv1.NLBListener{}
+	}
+	l := listener(compileFor(t, intentLB(nil), ls, tg))
+	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}}, l.Backends)
+	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}, {IP: "10.0.1.6", Port: 80}, {IP: "10.0.1.7", Port: 80}}, l.Registered)
+
+	tg.Targets = slices.DeleteFunc(tg.Targets, func(x Target) bool { return x.HealthState == TargetHealthDraining })
+	l = listener(compileFor(t, intentLB(nil), ls, tg))
+	assert.Equal(t, []networkv1.NLBBackend{{IP: "10.0.1.5", Port: 80}, {IP: "10.0.1.7", Port: 80}}, l.Registered)
 }
 
 func TestCompileNLBIntent_IsDeterministic(t *testing.T) {

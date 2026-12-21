@@ -193,10 +193,11 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 				eligible bool
 			}
 			var cands []candidate
+			var registered []networkv1.NLBBackend
 			failOpen := true
 			for _, t := range tg.Targets {
 				ip, err := netip.ParseAddr(t.PrivateIP)
-				if t.HealthState == TargetHealthDraining || t.PrivateIP == "" || err != nil {
+				if t.PrivateIP == "" || err != nil {
 					continue
 				}
 				if zone := targetAZ(ip); !crossZone && zone != targetAZAll && zone != az.ZoneName {
@@ -205,6 +206,11 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 				port := t.Port
 				if port == 0 {
 					port = tg.Port
+				}
+				// A draining target still answers its open connections.
+				registered = append(registered, networkv1.NLBBackend{IP: ip.String(), Port: int(port)})
+				if t.HealthState == TargetHealthDraining {
+					continue
 				}
 				healthy := t.HealthState == TargetHealthHealthy
 				failOpen = failOpen && !healthy
@@ -221,6 +227,10 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 				return cmp.Or(cmp.Compare(a.IP, b.IP), cmp.Compare(a.Port, b.Port))
 			})
 			backends = slices.Compact(backends)
+			slices.SortFunc(registered, func(a, b networkv1.NLBBackend) int {
+				return cmp.Or(cmp.Compare(a.IP, b.IP), cmp.Compare(a.Port, b.Port))
+			})
+			registered = slices.Compact(registered)
 			hc := tg.HealthCheck
 			sticky := targetGroupStickiness(tg)
 			for _, proto := range protos {
@@ -230,6 +240,7 @@ func compileNLBIntent(lb *LoadBalancerRecord, listeners []*ListenerRecord, tgs m
 					TargetGroupID: tg.TargetGroupID,
 					Stickiness:    sticky,
 					Backends:      slices.Clone(backends),
+					Registered:    slices.Clone(registered),
 					HealthCheck: networkv1.NLBHealthCheck{
 						Enabled: hc.Enabled, Protocol: hc.Protocol, Port: hc.Port, Path: hc.Path, Matcher: nlbHealthMatcher(hc),
 						IntervalSeconds: int(hc.IntervalSeconds), TimeoutSeconds: int(hc.TimeoutSeconds),

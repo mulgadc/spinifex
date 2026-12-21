@@ -626,3 +626,21 @@ func TestADR0020S9_TargetServedAgainCancelsThePendingFlush(t *testing.T) {
 	e.rec.pass(ctx)
 	assert.Empty(t, w.take(t))
 }
+
+// Verifies: ADR-0020:S9
+// The flush of a public listener holds the private and the public VIP tuple
+// of the target's group only.
+func TestADR0020S9_FlushFlowsHoldThePublicVIP(t *testing.T) {
+	in := networkv1.NLBIntent{Mappings: []networkv1.NLBMapping{
+		{PrivateVIP: "10.0.1.10", PublicVIP: "198.51.100.7", Listeners: []networkv1.NLBListener{
+			{Protocol: "tcp", Port: 80, TargetGroupID: "tg-1"},
+			{Protocol: "tcp", Port: 81, TargetGroupID: "tg-2"},
+		}},
+		{PrivateVIP: "10.0.2.10", Listeners: []networkv1.NLBListener{{Protocol: "tcp", Port: 80, TargetGroupID: "tg-1"}}},
+	}}
+	got := flushFlowsFor(in, nlbFlushPending{TargetGroupID: "tg-1", TargetIP: "10.0.1.5", TargetPort: 8080})
+	flow := func(vip string) networkv1.NLBFlushFlow {
+		return networkv1.NLBFlushFlow{VIP: vip, Port: 80, Protocol: "tcp", TargetIP: "10.0.1.5", TargetPort: 8080}
+	}
+	assert.Equal(t, []networkv1.NLBFlushFlow{flow("10.0.1.10"), flow("10.0.2.10"), flow("198.51.100.7")}, got)
+}

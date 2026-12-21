@@ -217,9 +217,9 @@ func TestCleanerNeverRemovesANewerRecord(t *testing.T) {
 	assert.Equal(t, rev, after)
 }
 
-// Verifies: ADR-0003:S7. No owner write path changes a deleting record, and a
+// Verifies: ADR-0012:S3. No owner write path changes a deleting record, and a
 // create of its name is refused during the reservation, then gets a new ID.
-func TestS7_OwnerWritesLeaveADeletingRecordAlone(t *testing.T) {
+func TestDeletingRecordSurvivesOwnerWrites(t *testing.T) {
 	ctx := context.Background()
 	f := newCleanupFixture(t)
 	t0 := f.now

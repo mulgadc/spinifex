@@ -1429,13 +1429,12 @@ request-payment: Requester Pays shifts transfer charges to the caller, which nee
 
 ## sqs
 
-`2012-11-05` — 15 of 23 modelled operations implemented (65.2%), 0 stubbed, 0 require SDK v2, 0 not applicable, 0 registered outside the pinned model.
+`2012-11-05` — 16 of 23 modelled operations implemented (69.6%), 0 stubbed, 0 require SDK v2, 0 not applicable, 0 registered outside the pinned model.
 
 ### Not implemented
 
 - `AddPermission`
 - `CancelMessageMoveTask`
-- `DeleteQueue`
 - `ListDeadLetterSourceQueues`
 - `ListMessageMoveTasks`
 - `PurgeQueue`

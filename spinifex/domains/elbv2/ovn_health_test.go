@@ -267,6 +267,7 @@ func TestNLBHealthPass_EgressRulesDecideAndAReadFailureKeepsTheIntent(t *testing
 // set, and probeErr while that is set.
 type fullProbeVIPs struct {
 	*fakeVIPs
+
 	full     bool
 	probeErr error
 }

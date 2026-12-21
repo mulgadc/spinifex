@@ -455,19 +455,28 @@ func TestDump_ReadsTheHeadAgainWhenAChunkGoes(t *testing.T) {
 func TestDump_ReadsTheHeadAgainWhenTheBaseGoesBeforeTheFirstCopy(t *testing.T) {
 	f := newFixture(t)
 	f.seedVolume(t, "vol-a")
-	gone := true
+	// A compaction replaces the base and deletes the old one after the head read.
+	compacted := false
 	f.store.failGet = func(key string) error {
-		if key == "vol-a/"+baseA1 && gone {
-			gone = false
-			return noSuchKey(key)
+		if key != "vol-a/"+baseA1 {
+			return nil
 		}
-		return nil
+		if !compacted {
+			compacted = true
+			f.commitHead(t, "vol-a", 1, "vol-a/"+chunkA1)
+		}
+		return noSuchKey(key)
 	}
 
 	_, err := f.dump(t, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 3, f.chain.headReads())
-	assert.Contains(t, objectKeys(requireLoadable(t, f.dir)), "vol-a/"+baseA1)
+	keys := objectKeys(requireLoadable(t, f.dir))
+	assert.Contains(t, keys, "vol-a/map/head.00000000000000000011.00000000000000000001")
+	assert.Contains(t, keys, "vol-a/map/base.00000000000000000011.00000000000000000001")
+	assert.Contains(t, keys, "vol-a/"+chunkA1)
+	assert.NotContains(t, keys, "vol-a/"+baseA1)
+	assert.NotContains(t, keys, "vol-a/"+headA1)
 }
 
 // Verifies: Q-65.
@@ -496,6 +505,8 @@ func TestDump_FailureLeavesThePreviousBackupWhole(t *testing.T) {
 		name    string
 		inject  func(t *testing.T, f *fixture)
 		wantErr error
+		// heads is the head reads of the second dump: the check, then each try.
+		heads int
 	}{
 		{name: "listing fails", inject: func(t *testing.T, f *fixture) { f.store.failList = errStore }, wantErr: errStore},
 		{name: "a read fails", inject: func(t *testing.T, f *fixture) {
@@ -513,10 +524,10 @@ func TestDump_FailureLeavesThePreviousBackupWhole(t *testing.T) {
 				}
 				return nil
 			}
-		}, wantErr: ErrChanged},
+		}, wantErr: ErrChanged, heads: 1 + maxHeadReads},
 		{name: "the size never matches the record", inject: func(t *testing.T, f *fixture) {
 			f.store.put(t, "vol-a/config.json", `{"VolumeSize":2147483648}`)
-		}, wantErr: ErrChanged},
+		}, wantErr: ErrChanged, heads: 1 + maxHeadReads},
 		{name: "the volume is being deleted", inject: func(t *testing.T, f *fixture) {
 			f.store.onList = func(prefix string) {
 				if prefix == "vol-a/" {
@@ -538,11 +549,15 @@ func TestDump_FailureLeavesThePreviousBackupWhole(t *testing.T) {
 			f.store.put(t, newChunk, "new chunk")
 			f.commitHead(t, "vol-a", 1, newChunk)
 			tc.inject(t, f)
+			first := f.chain.headReads()
 			_, err = f.dump(t, nil)
 
 			require.Error(t, err)
 			if tc.wantErr != nil {
 				assert.ErrorIs(t, err, tc.wantErr)
+			}
+			if tc.heads > 0 {
+				assert.Equal(t, tc.heads, f.chain.headReads()-first, "the dump stops after %d head reads", maxHeadReads)
 			}
 			after, err := os.ReadFile(filepath.Join(f.dir, ManifestName))
 			require.NoError(t, err)
@@ -674,6 +689,30 @@ func TestDump_PrunesTheBlobsTheNewManifestDoesNotName(t *testing.T) {
 	assert.Equal(t, 3, res.Unnamed, "the old head, base and chunk")
 	assert.NoFileExists(t, old.BlobPath(oldChunk.SHA256))
 	requireOnlyNamedBlobs(t, f.dir, requireLoadable(t, f.dir))
+}
+
+// Verifies: Q-41.
+func TestDump_AFailedPruneReportsTheCommittedBackup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can delete from a read-only directory")
+	}
+	f := newFixture(t)
+	f.seedVolume(t, "vol-a")
+	f.seedVolume(t, "vol-b")
+	_, err := f.dump(t, nil)
+	require.NoError(t, err)
+
+	blobs := filepath.Join(f.dir, BlobsDir)
+	require.NoError(t, os.Chmod(blobs, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(blobs, 0o700) })
+	res, err := f.dump(t, func(o *DumpOptions) {
+		o.Filters = []s3dump.FilterRule{{Action: s3dump.FilterExclude, Pattern: testAccount + "/vol-b"}}
+	})
+
+	require.ErrorIs(t, err, ErrPruneIncomplete)
+	require.NotNil(t, res, "the result of the committed backup")
+	b := requireLoadable(t, f.dir)
+	assert.NotContains(t, objectKeys(b), "vol-b/"+chunkA1, "the new manifest is committed")
 }
 
 // requireOnlyNamedBlobs checks that blobs/ holds only the blobs b names.

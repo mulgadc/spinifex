@@ -36,6 +36,10 @@ var ErrNoMapHead = errors.New("no map head")
 // after the dump read the head. The dump reads the head again.
 var errStale = errors.New("deleted or changed after the head read")
 
+// ErrPruneIncomplete means that the new backup is complete, but the delete of
+// the blobs it does not name stopped. The previous backup is no longer whole.
+var ErrPruneIncomplete = errors.New("the backup is complete, but the delete of the blobs it does not name stopped; the next dump deletes them")
+
 // maxHeadReads is how many head reads one volume gets in a dump.
 const maxHeadReads = 3
 
@@ -175,7 +179,8 @@ type listed struct {
 }
 
 // Dump copies the selected volumes and what they read to opts.Dir, and
-// commits the new manifest only when every copy and check succeeds.
+// commits the new manifest only when every copy and check succeeds. With
+// ErrPruneIncomplete it also returns the result of the committed backup.
 func Dump(ctx context.Context, c Cluster, opts DumpOptions) (*DumpResult, error) {
 	if err := CheckProvider(opts.Config); err != nil {
 		return nil, err
@@ -274,7 +279,10 @@ func Dump(ctx context.Context, c Cluster, opts DumpOptions) (*DumpResult, error)
 		return nil, err
 	}
 	res.Unnamed, res.UnnamedBytes, err = pruneBlobs(opts.Dir, m)
-	return res, err
+	if err != nil {
+		return res, fmt.Errorf("%w: %w", ErrPruneIncomplete, err)
+	}
+	return res, nil
 }
 
 func now(opts DumpOptions) time.Time {

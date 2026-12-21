@@ -94,7 +94,7 @@ When the backup is complete, the command shows a summary:
 Dumped 3 volumes, 412 objects (2147483648 bytes); copied 37 objects (100663296 bytes).
 ```
 
-To update the backup later, run the same command with the same directory. The command copies only the changes. If a backup fails, the previous backup in the directory stays usable.
+To update the backup later, run the same command with the same directory. The command copies only the changes. If a backup fails before it writes the new `manifest.json`, the previous backup in the directory stays usable.
 
 When a backup is complete, it replaces the previous backup in the directory. The command deletes the data that the new backup does not use. A copy of `manifest.json` does not keep the previous backup. To keep an earlier backup, copy the full directory before you run the command.
 
@@ -243,6 +243,10 @@ Check the order of your filters. The last filter that matches decides. See [Choo
 ### Backup Stops with `changed during the dump`
 
 A volume changed during the backup. For example, the volume started to delete, or its size changed. Or the cluster deleted data that the backup read, three times in sequence. This can occur when the instance writes a large quantity of data. Run the backup again, or stop the instance first. The previous backup did not change.
+
+### Backup Stops with `the backup is complete, but the delete of the blobs it does not name stopped`
+
+The new backup is complete and usable. The command could not delete all the old data, for example because of a disk error or a permission error on the `blobs` directory. The previous backup is not complete. Correct the cause, then run the backup again. The next backup deletes the remaining old data.
 
 ### Backup or Restore Stops with `this node has no master key`
 

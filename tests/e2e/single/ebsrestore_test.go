@@ -232,10 +232,14 @@ func runEBSDumpOfAnAttachedVolume(t *testing.T, fix *Fixture) {
 	synced, syncedID, _ := newestMapHead(t, cli, volID)
 	harness.Detail(t, "guest_dev", dev, "sentinel_sha256", wantSha)
 
+	// The writer stops at the end of a pass when the stop file exists, so no
+	// write is open when the test unmounts.
 	harness.Step(t, "keep the guest writing to another file")
 	mnt := "/mnt/" + ebsLiveLabel
-	out, err := harness.GuestExec(tgt, fmt.Sprintf("sudo mkdir -p %[1]s && sudo mount /dev/%[2]s %[1]s && "+
-		"(sudo nohup sh -c 'while true; do dd if=/dev/urandom of=%[1]s/noise bs=1M count=8 conv=fsync status=none; done' >/dev/null 2>&1 &)", mnt, dev))
+	stop, done := "/tmp/"+ebsLiveLabel+".stop", "/tmp/"+ebsLiveLabel+".done"
+	out, err := harness.GuestExec(tgt, fmt.Sprintf("sudo rm -f %[3]s %[4]s && sudo mkdir -p %[1]s && sudo mount /dev/%[2]s %[1]s && "+
+		"(sudo nohup sh -c 'while [ ! -e %[3]s ]; do dd if=/dev/urandom of=%[1]s/noise bs=1M count=8 conv=fsync status=none; done; touch %[4]s' >/dev/null 2>&1 &)",
+		mnt, dev, stop, done))
 	require.NoError(t, err, "start the guest writer: %s", out)
 
 	// Drains are serial, so the second head committed after the sync holds it.
@@ -252,9 +256,13 @@ func runEBSDumpOfAnAttachedVolume(t *testing.T, fix *Fixture) {
 	harness.Step(t, "spx admin ebs dump %s while it is attached", volID)
 	t.Logf("dump:\n%s", harness.SpxRun(t, false, append([]string{"admin", "ebs", "dump", dir}, filters...)...))
 
-	harness.Step(t, "stop the guest writer and detach %s", volID)
-	out, err = harness.GuestExec(tgt, fmt.Sprintf("sudo pkill -f '%s/noise'; sleep 1; sudo umount %s", mnt, mnt))
-	require.NoError(t, err, "stop the guest writer: %s", out)
+	// The load must put the sentinel back, so a load that writes nothing fails.
+	harness.Step(t, "stop the guest writer, overwrite the sentinel and detach %s", volID)
+	out, err = harness.GuestExec(tgt, fmt.Sprintf("sudo touch %[1]s && for i in $(seq 120); do [ -e %[2]s ] && break; sleep 1; done && [ -e %[2]s ] && "+
+		"sudo dd if=/dev/urandom of=%[3]s/%[4]s bs=1M count=4 conv=fsync status=none && sync && sudo umount %[3]s", stop, done, mnt, harness.GuestSentinelFile))
+	require.NoError(t, err, "stop the guest writer and overwrite the sentinel: %s", out)
+	changed := harness.GuestReadSentinelSha(t, tgt, "/dev/"+dev, ebsLiveLabel)
+	require.NotEqual(t, wantSha, changed, "the sentinel of %s did not change before the load", volID)
 	harness.DetachVolumeWait(t, fix.AWS, volID)
 	harness.WaitForVolumeState(t, fix.AWS, volID, "available")
 

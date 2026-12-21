@@ -98,10 +98,12 @@ func runEBSDump(cmd *cobra.Command, args []string) error {
 		Dir: args[0], Config: env.cfg, Filters: filters, DryRun: dryRun,
 		KeyFingerprint: fingerprint, ToolVersion: Version,
 	})
-	if err != nil {
-		return err
+	if res != nil {
+		if perr := printEBSDump(cmd.OutOrStdout(), res, dryRun); err == nil {
+			err = perr
+		}
 	}
-	return printEBSDump(cmd.OutOrStdout(), res, dryRun)
+	return err
 }
 
 func runEBSLoad(cmd *cobra.Command, args []string) error {

@@ -379,6 +379,9 @@ func TestTheSuccessorNeverClearsTheDeadAdmission(t *testing.T) {
 
 	require.Equal(t, ApplyDone, h.record().ApplyState)
 	assert.Equal(t, before, presenceRev(), "no presence write for node A")
+	// Node B writes its results snapshots after the apply; let them settle.
+	require.Eventually(t, func() bool { return resultsSettled(eB) }, 10*time.Second, 10*time.Millisecond,
+		"node B's results writes end")
 	_, err = h.kv.Put(t.Context(), accounttermination.SealKey(testAccount), []byte("{}"))
 	require.NoError(t, err)
 	census := &accounttermination.Census{JS: h.js, KV: h.kv, Bucket: connect.Bucket, Window: 30 * time.Second, Now: h.clock.Now}
@@ -390,4 +393,15 @@ func TestTheSuccessorNeverClearsTheDeadAdmission(t *testing.T) {
 		states = append(states, a.State)
 	}
 	assert.Equal(t, []string{accounttermination.AdmissionUnknown}, states)
+}
+
+// resultsSettled reports that e wrote the final results snapshot of every
+// migration it noted and has no write running or waiting.
+func resultsSettled(e *Executor) bool {
+	if e.results == nil {
+		return true
+	}
+	e.results.mu.Lock()
+	defer e.results.mu.Unlock()
+	return len(e.results.jobs) == 0
 }

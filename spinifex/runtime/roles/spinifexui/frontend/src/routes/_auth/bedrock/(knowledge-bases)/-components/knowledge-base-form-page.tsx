@@ -1,17 +1,7 @@
 import { zodResolver } from "@hookform/resolvers/zod"
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
-import {
-  Controller,
-  type DeepPartialSkipArrayKey,
-  useForm,
-  useWatch,
-} from "react-hook-form"
+import { Controller, useForm, useWatch } from "react-hook-form"
 
-import {
-  type CliCommand,
-  CliCommandPanel,
-  shellSingleQuote,
-} from "@/components/cli-command-panel"
 import { FormActions } from "@/components/form-actions"
 import { FormLock } from "@/components/form-lock"
 import {
@@ -35,7 +25,6 @@ import { rdsDBInstancesQueryOptions } from "@/queries/rds"
 import {
   dimensionsForModelArn,
   EMPTY_KB_FORM_DEFAULTS,
-  formToCreateKnowledgeBaseInput,
   kbFormSchema,
   type KnowledgeBaseFormData,
 } from "@/types/bedrock-agent"
@@ -314,8 +303,6 @@ export function KnowledgeBaseFormPage({
           <FieldError errors={[errors.metadataField]} />
         </Field>
 
-        <CliCommandPanel commands={buildCreateKnowledgeBaseCommands(values)} />
-
         <FormActions
           error={createKnowledgeBase.error}
           errorMsg="Failed to create the knowledge base"
@@ -330,31 +317,4 @@ export function KnowledgeBaseFormPage({
       </FormLock>
     </form>
   )
-}
-
-// The configuration nests too deeply for flags, so the request goes as one
-// JSON document, the same input the console sends.
-function buildCreateKnowledgeBaseCommands(
-  values: DeepPartialSkipArrayKey<KnowledgeBaseFormData>,
-): CliCommand[] {
-  const input = formToCreateKnowledgeBaseInput({
-    ...EMPTY_KB_FORM_DEFAULTS,
-    ...values,
-    name: values.name || "<Name>",
-    embeddingModelArn: values.embeddingModelArn || "<EmbeddingModelArn>",
-  })
-
-  return [
-    {
-      label: "Create knowledge base",
-      parts: [
-        {
-          type: "bin",
-          value: "AWS_PROFILE=spinifex aws bedrock-agent create-knowledge-base",
-        },
-        { type: "flag", value: " --cli-input-json" },
-        { type: "value", value: ` ${shellSingleQuote(JSON.stringify(input))}` },
-      ],
-    },
-  ]
 }

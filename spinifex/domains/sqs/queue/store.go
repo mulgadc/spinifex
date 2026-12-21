@@ -337,7 +337,7 @@ func (s *Store) resolveBinding(ctx context.Context, account, region, name string
 		return Record{}, 0, ErrQueueDoesNotExist
 	case err != nil:
 		return Record{}, 0, err
-	case b.State != BindingBound && !(withReserved && b.State == BindingReserved):
+	case b.State != BindingBound && (!withReserved || b.State != BindingReserved):
 		return Record{}, 0, ErrQueueDoesNotExist
 	}
 	r, rev, err := s.readRecord(ctx, account, b.QueueID)

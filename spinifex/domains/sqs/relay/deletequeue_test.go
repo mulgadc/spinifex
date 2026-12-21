@@ -351,15 +351,13 @@ func TestDeleteQueue_RepeatAnswersOK(t *testing.T) {
 		errs := make([]error, 2)
 		var wg sync.WaitGroup
 		for i := range codes {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				w, err := dispatchDelete(ctx, t, r, "orders")
 				errs[i] = err
 				if w != nil {
 					codes[i] = w.Code
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		for i := range codes {

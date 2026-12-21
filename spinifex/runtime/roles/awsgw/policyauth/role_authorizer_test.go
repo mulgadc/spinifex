@@ -8,6 +8,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/sts"
+	"github.com/mulgadc/bluebottle/pkg/iampolicy"
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
@@ -117,4 +118,31 @@ func TestAssumingRoleAuthorizer_WithoutAnAssumerDenies(t *testing.T) {
 	err := policyauth.New(nil).AssumingRoleAuthorizer(nil)(context.Background(), "111111111111", kbRoleArn, "rds-data:ExecuteStatement", kbInstance)
 	require.Error(t, err)
 	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorAccessDeniedException), "got %v", err)
+}
+
+// A Deny that needs a session key must fire: the role session carries the
+// principal type, so a Deny on AssumedRole stops an otherwise allowed query.
+func TestRoleAuthorizers_AConditionalDenyOnThePrincipalTypeDeniesTheQuery(t *testing.T) {
+	t.Parallel()
+	iam := &gwfix.PolicyIAM{GetRolePoliciesFn: func(_, _ string) ([]iamdomain.PolicyDocument, error) {
+		return []iamdomain.PolicyDocument{{Version: "2012-10-17", Statement: []iamdomain.Statement{
+			{Effect: "Allow", Action: iamdomain.StringOrArr{"rds-data:*"}, Resource: iamdomain.StringOrArr{kbInstance}},
+			{Effect: "Deny", Action: iamdomain.StringOrArr{"rds-data:ExecuteStatement"}, Resource: iamdomain.StringOrArr{kbInstance},
+				Condition: map[string]map[string]iampolicy.ConditionValue{"StringEquals": {"aws:PrincipalType": {"AssumedRole"}}}},
+		}}}, nil
+	}}
+	evaluator := policyauth.New(iam, policyauth.WithRetryBase(time.Millisecond))
+
+	for name, authorize := range map[string]func(context.Context, string, string, string, string) error{
+		"create gate": evaluator.RoleAuthorizer(),
+		"per-op gate": evaluator.AssumingRoleAuthorizer(&fakeAssumer{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := authorize(context.Background(), "111111111111", kbRoleArn, "rds-data:ExecuteStatement", kbInstance)
+			require.Error(t, err)
+			assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorAccessDeniedException), "got %v", err)
+			require.NoError(t, authorize(context.Background(), "111111111111", kbRoleArn, "rds-data:BatchExecuteStatement", kbInstance))
+		})
+	}
 }

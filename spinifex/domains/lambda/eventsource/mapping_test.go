@@ -129,6 +129,11 @@ func TestStore_ReadsGoToTheStreamLeader(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.NoError(t, nc.Flush())
+	// Flush only proves the server saw the requests; the barrier proves the
+	// subscription callback has handled every message delivered so far.
+	delivered := make(chan struct{})
+	require.NoError(t, nc.Barrier(func() { close(delivered) }))
+	<-delivered
 
 	mu.Lock()
 	defer mu.Unlock()

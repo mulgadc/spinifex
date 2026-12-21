@@ -17,6 +17,7 @@ import (
 type vectorOps interface {
 	CheckKnowledgeBaseSchema(ctx context.Context, req rdsinstance.KnowledgeBaseSchemaRequest) error
 	WriteKnowledgeBaseChunks(ctx context.Context, req rdsinstance.KnowledgeBaseWriteRequest) (int, error)
+	RemoveKnowledgeBaseSource(ctx context.Context, req rdsinstance.KnowledgeBaseRemoveRequest) (rdsinstance.KnowledgeBaseRemoveResult, error)
 }
 
 func newVectorRegistry(e any) commandRegistry {
@@ -39,6 +40,18 @@ func newVectorRegistry(e any) commandRegistry {
 				return "", err
 			}
 			return strconv.Itoa(written), nil
+		}
+		registry[rdsinstance.CommandKBRemoveSource] = func(ctx context.Context, cmd rdsinstance.Command) (string, error) {
+			req, err := rdsinstance.KnowledgeBaseRemoveRequestFrom(commandParams(cmd))
+			if err != nil {
+				return "", err
+			}
+			result, err := ops.RemoveKnowledgeBaseSource(ctx, req)
+			if err != nil {
+				return "", err
+			}
+			reply, err := json.Marshal(result)
+			return string(reply), err
 		}
 	}
 	return registry
@@ -297,4 +310,75 @@ func (e *postgresEngine) writeRowsFile(document []byte) (string, error) {
 		return "", fmt.Errorf("stage the knowledge base rows: %w", err)
 	}
 	return path, nil
+}
+
+// One bounded DELETE as the switched role. The batch is chosen by primary key
+// inside the data source, and the outer delete repeats the data source test, so
+// no other source's row can match. The script has no DROP or TRUNCATE path.
+const postgresKBRemoveSourceScript = postgresKBRolePrelude + `\getenv dsid KB_DATA_SOURCE_ID
+\getenv lim KB_BATCH_LIMIT
+\if :pass
+SET ROLE :"role";
+WITH gone AS (
+  DELETE FROM :"schema".:"tbl"
+  WHERE (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataDataSourceID + `') = :'dsid'
+    AND :"pk" IN (
+      SELECT :"pk" FROM :"schema".:"tbl"
+      WHERE (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataDataSourceID + `') = :'dsid'
+      LIMIT CAST(:'lim' AS integer))
+  RETURNING 1
+)
+SELECT count(*) AS removed FROM gone \gset
+SELECT 'ok: ' || :'removed' || ' ' || CAST(EXISTS (
+  SELECT 1 FROM :"schema".:"tbl"
+  WHERE (:"meta"::jsonb ->> '` + rdsinstance.KBMetadataDataSourceID + `') = :'dsid') AS text) AS verdict \gset
+\endif
+\echo :verdict
+`
+
+// Deletes at most the request's batch limit of the data source's rows as the
+// execution role's database role, and says whether rows of that source remain.
+func (e *postgresEngine) RemoveKnowledgeBaseSource(ctx context.Context, req rdsinstance.KnowledgeBaseRemoveRequest) (rdsinstance.KnowledgeBaseRemoveResult, error) {
+	if err := req.Validate(); err != nil {
+		return rdsinstance.KnowledgeBaseRemoveResult{}, err
+	}
+	if err := e.refuseReservedRole(req.RoleName); err != nil {
+		return rdsinstance.KnowledgeBaseRemoveResult{}, err
+	}
+	out, err := e.run(ctx, command{
+		Name: e.psql,
+		Args: append(e.psqlBaseArgs(), "-f", "-"),
+		Env: []string{
+			"PATH=" + defaultGuestPath,
+			"PGDATABASE=" + req.Database,
+			"KB_ROLE=" + req.RoleName,
+			"KB_SCHEMA=" + req.Schema,
+			"KB_TABLE=" + req.Table,
+			"KB_PRIMARY_KEY=" + req.PrimaryKeyField,
+			"KB_VECTOR_FIELD=" + req.VectorField,
+			"KB_TEXT_FIELD=" + req.TextField,
+			"KB_METADATA_FIELD=" + req.MetadataField,
+			"KB_DATA_SOURCE_ID=" + req.DataSourceID,
+			"KB_BATCH_LIMIT=" + strconv.Itoa(req.EffectiveBatchLimit()),
+		},
+		Stdin: postgresKBRemoveSourceScript,
+		User:  e.osUser,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "database") && strings.Contains(err.Error(), "does not exist") {
+			return rdsinstance.KnowledgeBaseRemoveResult{}, &rdsinstance.KnowledgeBaseReason{Code: rdsinstance.KBReasonDatabaseMissing}
+		}
+		return rdsinstance.KnowledgeBaseRemoveResult{}, fmt.Errorf("remove the knowledge base source: %w", err)
+	}
+	verdict := strings.TrimSpace(out)
+	if fields, ok := strings.CutPrefix(verdict, "ok: "); ok {
+		count, more, _ := strings.Cut(fields, " ")
+		removed, convErr := strconv.Atoi(count)
+		if convErr != nil || (more != "true" && more != "false") {
+			return rdsinstance.KnowledgeBaseRemoveResult{}, fmt.Errorf("remove the knowledge base source: unreadable result %q", fields)
+		}
+		return rdsinstance.KnowledgeBaseRemoveResult{Removed: removed, More: more == "true"}, nil
+	}
+	code, detail, _ := strings.Cut(verdict, ": ")
+	return rdsinstance.KnowledgeBaseRemoveResult{}, &rdsinstance.KnowledgeBaseReason{Code: code, Detail: detail}
 }

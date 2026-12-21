@@ -303,3 +303,84 @@ func TestWriteKnowledgeBaseChunks_AnOversizeRequestIsNotPublished(t *testing.T) 
 	require.ErrorIs(t, err, ErrVectorRequestTooLarge)
 	assert.Empty(t, h.agent.received())
 }
+
+func kbRemoveRequestOf(limit int) KnowledgeBaseRemoveRequest {
+	req := kbSchemaRequest()
+	req.Schema = "public"
+	return KnowledgeBaseRemoveRequest{KnowledgeBaseSchemaRequest: req, DataSourceID: "ds-1", BatchLimit: limit}
+}
+
+func TestKnowledgeBaseRemoveRequest_BoundsTheBatchAndNeedsADataSource(t *testing.T) {
+	t.Parallel()
+	for name, req := range map[string]KnowledgeBaseRemoveRequest{
+		"negative limit": kbRemoveRequestOf(-1),
+		"over the max":   kbRemoveRequestOf(MaxKBRemoveBatch + 1),
+		"no data source": {KnowledgeBaseSchemaRequest: kbRemoveRequestOf(1).KnowledgeBaseSchemaRequest},
+	} {
+		assert.Error(t, req.Validate(), name)
+	}
+	assert.NoError(t, kbRemoveRequestOf(0).Validate())
+	assert.NoError(t, kbRemoveRequestOf(MaxKBRemoveBatch).Validate())
+	assert.Equal(t, DefaultKBRemoveBatch, kbRemoveRequestOf(0).EffectiveBatchLimit())
+	assert.Equal(t, 5, kbRemoveRequestOf(5).EffectiveBatchLimit())
+}
+
+func TestKnowledgeBaseRemoveRequest_RoundTripsWithTheDefaultMadeExplicit(t *testing.T) {
+	t.Parallel()
+	values := map[string]string{}
+	for _, p := range kbRemoveRequestOf(0).Parameters() {
+		values[p.Name] = p.Value
+	}
+	got, err := KnowledgeBaseRemoveRequestFrom(values)
+	require.NoError(t, err)
+	assert.Equal(t, kbRemoveRequestOf(DefaultKBRemoveBatch), got)
+}
+
+func TestRemoveKnowledgeBaseSource_SendsOnTheVectorLaneAndParsesTheResult(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
+	h.agent.replyWith(`{"removed":1000,"more":true}`)
+
+	removed, more, err := h.svc.RemoveKnowledgeBaseSource(t.Context(), testAccountID, testDBID, kbRemoveRequestOf(1000))
+	require.NoError(t, err)
+	assert.Equal(t, 1000, removed)
+	assert.True(t, more)
+
+	issued := h.agent.received()
+	require.Len(t, issued, 1)
+	assert.Equal(t, CommandKBRemoveSource, issued[0].Type)
+	assert.Equal(t, CommandLaneVector, issued[0].Lane)
+
+	h.agent.replyWith(`{"removed":3,"more":false}`)
+	removed, more, err = h.svc.RemoveKnowledgeBaseSource(t.Context(), testAccountID, testDBID, kbRemoveRequestOf(1000))
+	require.NoError(t, err)
+	assert.Equal(t, 3, removed)
+	assert.False(t, more)
+}
+
+func TestRemoveKnowledgeBaseSource_RejectsAnUnreadableReplyAndMapsReasons(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, KnowledgeBaseContractVersion)
+
+	for _, reply := range []string{"", "12", `{"removed":-1,"more":false}`} {
+		h.agent.replyWith(reply)
+		_, _, err := h.svc.RemoveKnowledgeBaseSource(t.Context(), testAccountID, testDBID, kbRemoveRequestOf(10))
+		assert.Error(t, err, reply)
+	}
+
+	h.agent.refuseWith(KBReasonTableMissing)
+	_, _, err := h.svc.RemoveKnowledgeBaseSource(t.Context(), testAccountID, testDBID, kbRemoveRequestOf(10))
+	require.ErrorIs(t, err, ErrKBTableMissing)
+}
+
+func TestRemoveKnowledgeBaseSource_NeedsTheContract(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+	h.registerAgent(t, 0)
+
+	_, _, err := h.svc.RemoveKnowledgeBaseSource(t.Context(), testAccountID, testDBID, kbRemoveRequestOf(10))
+	require.ErrorIs(t, err, ErrKnowledgeBaseContractUnsupported)
+	assert.Empty(t, h.agent.received())
+}

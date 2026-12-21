@@ -20,6 +20,9 @@ const CommandKBCheckSchema = "kb-check-schema"
 // execution role's database role, in one transaction.
 const CommandKBWriteChunks = "kb-write-chunks"
 
+// CommandKBRemoveSource deletes one batch of a data source's rows.
+const CommandKBRemoveSource = "kb-remove-source"
+
 // The metadata keys the agent stamps on every row it writes. They are how a later
 // removal finds the rows of one data source, and of one object within it. The
 // object key is stored under the name ingest already gives the source key.
@@ -43,6 +46,7 @@ const (
 	CommandParamKBObjectKey     = "KBObjectKey"
 	CommandParamKBReplace       = "KBReplace"
 	CommandParamKBRows          = "KBRows"
+	CommandParamKBBatchLimit    = "KBBatchLimit"
 )
 
 // The stable reasons an agent gives for refusing a knowledge base operation. The
@@ -423,4 +427,92 @@ func encodedRowSize(row KnowledgeBaseRow) (int, error) {
 		return 0, err
 	}
 	return len(outer) - 2 + 1, nil
+}
+
+// The rows one remove command may delete. A source of any size is removed by
+// repeating the command until it reports nothing more, so no command scales with
+// the source.
+const (
+	DefaultKBRemoveBatch = 1000
+	MaxKBRemoveBatch     = 10000
+)
+
+// KnowledgeBaseRemoveRequest removes up to BatchLimit rows of one data source.
+// Zero BatchLimit means DefaultKBRemoveBatch.
+type KnowledgeBaseRemoveRequest struct {
+	KnowledgeBaseSchemaRequest
+	DataSourceID string
+	BatchLimit   int
+}
+
+// EffectiveBatchLimit is the limit the agent applies.
+func (r KnowledgeBaseRemoveRequest) EffectiveBatchLimit() int {
+	if r.BatchLimit == 0 {
+		return DefaultKBRemoveBatch
+	}
+	return r.BatchLimit
+}
+
+func (r KnowledgeBaseRemoveRequest) Validate() error {
+	if err := r.KnowledgeBaseSchemaRequest.Validate(); err != nil {
+		return err
+	}
+	if r.DataSourceID == "" {
+		return errors.New("rds: a knowledge base removal needs a data source")
+	}
+	if r.BatchLimit < 0 || r.BatchLimit > MaxKBRemoveBatch {
+		return fmt.Errorf("rds: knowledge base removal batch limit %d is outside 0..%d", r.BatchLimit, MaxKBRemoveBatch)
+	}
+	return nil
+}
+
+func (r KnowledgeBaseRemoveRequest) Parameters() []Parameter {
+	return append(r.KnowledgeBaseSchemaRequest.Parameters(),
+		Parameter{Name: CommandParamKBDataSourceID, Value: r.DataSourceID},
+		Parameter{Name: CommandParamKBBatchLimit, Value: strconv.Itoa(r.EffectiveBatchLimit())},
+	)
+}
+
+// KnowledgeBaseRemoveRequestFrom reads the command form back on the agent and
+// validates it.
+func KnowledgeBaseRemoveRequestFrom(params map[string]string) (KnowledgeBaseRemoveRequest, error) {
+	schema, err := KnowledgeBaseSchemaRequestFrom(params)
+	if err != nil {
+		return KnowledgeBaseRemoveRequest{}, err
+	}
+	limit, err := strconv.Atoi(params[CommandParamKBBatchLimit])
+	if err != nil {
+		return KnowledgeBaseRemoveRequest{}, fmt.Errorf("rds: knowledge base batch limit %q is not a number", params[CommandParamKBBatchLimit])
+	}
+	req := KnowledgeBaseRemoveRequest{
+		KnowledgeBaseSchemaRequest: schema,
+		DataSourceID:               params[CommandParamKBDataSourceID],
+		BatchLimit:                 limit,
+	}
+	return req, req.Validate()
+}
+
+// KnowledgeBaseRemoveResult is the agent's reply to one remove command. More says
+// rows of the data source remain.
+type KnowledgeBaseRemoveResult struct {
+	Removed int  `json:"removed"`
+	More    bool `json:"more"`
+}
+
+// RemoveKnowledgeBaseSource has the agent delete one batch of a data source's rows
+// and returns how many it deleted and whether more remain. The caller repeats
+// until more is false. Refusals map to the ErrKB sentinels as for the schema check.
+func (s *Service) RemoveKnowledgeBaseSource(ctx context.Context, accountID, dbInstanceIdentifier string, req KnowledgeBaseRemoveRequest) (int, bool, error) {
+	if err := req.Validate(); err != nil {
+		return 0, false, err
+	}
+	reply, err := s.issueVectorCommand(ctx, accountID, dbInstanceIdentifier, CommandKBRemoveSource, req.Parameters())
+	if err != nil {
+		return 0, false, mapKnowledgeBaseReason(err)
+	}
+	var result KnowledgeBaseRemoveResult
+	if err := json.Unmarshal([]byte(reply.Message), &result); err != nil || result.Removed < 0 {
+		return 0, false, fmt.Errorf("rds: the agent reported an unreadable removal result %q", reply.Message)
+	}
+	return result.Removed, result.More, nil
 }

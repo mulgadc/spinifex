@@ -117,8 +117,8 @@ func TestPostgresKBScripts_QuoteEveryVariableTheyRead(t *testing.T) {
 	// Set by the script itself, not read from a request: the verdict and the two
 	// flags are tested with \if, and rows is the staged file.
 	bare := map[string]bool{"pass": true, "rep": true}
-	generated := map[string]bool{"verdict": true, "rows": true}
-	for name, script := range map[string]string{"check": postgresKBCheckSchemaScript, "write": postgresKBWriteChunksScript} {
+	generated := map[string]bool{"verdict": true, "rows": true, "removed": true}
+	for name, script := range kbScripts() {
 		defined := map[string]bool{}
 		for _, m := range regexp.MustCompile(`\\getenv (\w+) KB_`).FindAllStringSubmatch(script, -1) {
 			defined[m[1]] = true
@@ -132,6 +132,22 @@ func TestPostgresKBScripts_QuoteEveryVariableTheyRead(t *testing.T) {
 			assert.True(t, defined[variable], "%s: variable %q is used but never read from the environment", name, variable)
 			assert.NotEmpty(t, m[1], "%s: variable %q is spliced without quoting", name, variable)
 		}
+	}
+}
+
+func kbScripts() map[string]string {
+	return map[string]string{
+		"check": postgresKBCheckSchemaScript, "write": postgresKBWriteChunksScript, "remove": postgresKBRemoveSourceScript,
+	}
+}
+
+// No vector operation may destroy a table or empty it; the only deletes are
+// the row deletes the operations name.
+func TestPostgresKBScripts_HaveNoDropOrTruncatePath(t *testing.T) {
+	t.Parallel()
+	forbidden := regexp.MustCompile(`(?i)\b(drop|truncate|alter|grant|revoke|create)\b`)
+	for name, script := range kbScripts() {
+		assert.Empty(t, forbidden.FindString(script), "%s script holds a statement that changes the schema or privileges", name)
 	}
 }
 

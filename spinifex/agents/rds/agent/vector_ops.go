@@ -459,7 +459,7 @@ WITH hits AS (
   SELECT :"txt" AS chunk, CAST(:"meta" AS jsonb) AS metadata,
          1 - (:"vec" <=> CAST(:'qvec' AS vector)) AS score
   FROM :"schema".:"tbl"
-  WHERE CASE WHEN :'jp' = '' THEN true ELSE CAST(:"meta" AS jsonb) @@ CAST(:'jp' AS jsonpath) END
+  WHERE CASE WHEN :'jp' = '' THEN true ELSE CAST(:"meta" AS jsonb) @@ CAST(NULLIF(:'jp', '') AS jsonpath) END
   ORDER BY :"vec" <=> CAST(:'qvec' AS vector)
   LIMIT CAST(:'lim' AS integer)
 )

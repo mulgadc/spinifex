@@ -167,7 +167,10 @@ func TestPostgresEngine_QueryKnowledgeBase_AnInvalidFilterRunsNothingAndStagesNo
 func TestPostgresKBQueryScript_FilterIsBoundAndIterativeScanOnlyWhenFiltering(t *testing.T) {
 	t.Parallel()
 	script := postgresKBQueryScript
-	assert.Contains(t, script, `CASE WHEN :'jp' = '' THEN true ELSE CAST(:"meta" AS jsonb) @@ CAST(:'jp' AS jsonpath) END`)
+	// PostgreSQL folds a constant cast at plan time even in a dead CASE branch,
+	// so an empty path must reach the cast as NULL.
+	assert.Contains(t, script, `CASE WHEN :'jp' = '' THEN true ELSE CAST(:"meta" AS jsonb) @@ CAST(NULLIF(:'jp', '') AS jsonpath) END`)
+	assert.NotContains(t, script, `CAST(:'jp' AS jsonpath)`)
 	set := strings.Index(script, "SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
 	require.Positive(t, set)
 	assert.Contains(t, script[:set], `\if :filtered`)

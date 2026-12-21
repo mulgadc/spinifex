@@ -270,8 +270,8 @@ func confirmLease(lease *kvsync.Lease) func(ctx context.Context) error {
 	}
 }
 
-// startNLBIntentLoop runs the intent pass every nlbIntentPassInterval until ctx
-// ends. The caller runs the election on lease.
+// startNLBIntentLoop runs the intent pass at each watched change and every
+// nlbIntentPassInterval until ctx ends. The caller runs the election on lease.
 func (s *ELBv2ServiceImpl) startNLBIntentLoop(ctx context.Context, lease *kvsync.Lease) {
 	rec := &nlbIntentReconciler{svc: s, confirm: confirmLease(lease)}
 	if s.VPCService != nil {
@@ -279,17 +279,11 @@ func (s *ELBv2ServiceImpl) startNLBIntentLoop(ctx context.Context, lease *kvsync
 		rec.vips = s.VPCService
 		rec.rules = s.VPCService
 	}
+	w := newNLBWatcher(s.store, lease.Held)
 	go func() {
 		ticker := time.NewTicker(nlbIntentPassInterval)
 		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				rec.pass(ctx)
-			}
-		}
+		runNLBIntentLoop(ctx, ticker.C, w, rec.pass)
 	}()
 }
 

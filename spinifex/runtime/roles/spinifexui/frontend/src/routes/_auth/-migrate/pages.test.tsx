@@ -346,9 +346,9 @@ describe("migration pages", () => {
       renderPage(<RunPage />)
       await user.type(await screen.findByLabelText(/Service role ARN/u), "   ")
       await user.click(screen.getByTestId("start-migration"))
-      expect(
-        await screen.findByText("Enter the service role ARN."),
-      ).toBeInTheDocument()
+      await expect(
+        screen.findByText("Enter the service role ARN."),
+      ).resolves.toBeInTheDocument()
       expect(start).not.toHaveBeenCalled()
     })
 
@@ -365,7 +365,9 @@ describe("migration pages", () => {
         `  ${ROLE}  `,
       )
       await user.click(screen.getByTestId("start-migration"))
-      expect(await screen.findByTestId("run-status")).toBeInTheDocument()
+      await expect(
+        screen.findByTestId("run-status"),
+      ).resolves.toBeInTheDocument()
       expect(start.mock.calls[0]?.[0].ServiceRoleArn).toBe(ROLE)
     })
 
@@ -387,17 +389,15 @@ describe("migration pages", () => {
       renderPage(<RunPage />)
       await user.type(await screen.findByLabelText(/Service role ARN/u), ROLE)
       await user.click(screen.getByTestId("start-migration"))
-      expect(
-        await screen.findByText(
-          "ValidationException: ServiceRoleArn is required.",
-        ),
-      ).toBeInTheDocument()
+      await expect(
+        screen.findByText("ValidationException: ServiceRoleArn is required."),
+      ).resolves.toBeInTheDocument()
 
       await user.click(screen.getByTestId("start-migration"))
       await vi.waitFor(() => {
         expect(start).toHaveBeenCalledTimes(2)
       })
-      expect(start.mock.calls[1]?.[0]).toEqual(start.mock.calls[0]?.[0])
+      expect(start.mock.calls[1]?.[0]).toStrictEqual(start.mock.calls[0]?.[0])
 
       // A new role is a new request, so it gets a new token.
       await user.type(screen.getByLabelText(/Service role ARN/u), "-b")

@@ -208,7 +208,7 @@ func TestAFailedEpochRevokeBlocksTheTakeover(t *testing.T) {
 
 // A create whose reply was lost on a dead node leaves an open intent. The
 // successor fences it to held: no command, no session, no permit, no retry.
-func TestALostReplyCreateOnADeadNodeIsHeldWithZeroRepeatedCreates(t *testing.T) {
+func TestADR0003S7_ALostReplyCreateOnADeadNodeIsHeldWithZeroRepeatedCreates(t *testing.T) {
 	h := newHarness(t)
 	dest := newFakeDest()
 	dest.create(resVPC)
@@ -306,7 +306,7 @@ func TestS7_RecoveryKeepsTheInstanceVolumeAndData(t *testing.T) {
 
 // A recovered plan that replaces, deletes, has an unknown action or creates
 // a restored address is refused before the intent.
-func TestS7_RecoveryRefusesAProposedReplacement(t *testing.T) {
+func TestADR0003S7_RecoveryRefusesAProposedReplacement(t *testing.T) {
 	cases := map[string]struct {
 		line  string
 		setup func(h *harness)

@@ -360,7 +360,7 @@ func (s *planScript) Run(_ context.Context, _ string, _ []string, line func(stri
 
 // The plan guards refuse a plan that cannot be shown to keep every resource
 // or that creates a resource again, and then no apply runs.
-func TestThePlanGuardsRefuseBeforeTheApply(t *testing.T) {
+func TestADR0003S7_ThePlanGuardsRefuseBeforeTheApply(t *testing.T) {
 	web := `{"type":"planned_change","change":{"resource":{"addr":"aws_instance.web","resource_type":"aws_instance","resource_name":"web"},"action":"%s"}}`
 	summary := func(remove int) string {
 		return fmt.Sprintf(`{"type":"change_summary","changes":{"add":1,"remove":%d,"operation":"plan"}}`, remove)
@@ -381,6 +381,8 @@ func TestThePlanGuardsRefuseBeforeTheApply(t *testing.T) {
 		"applied create":        {plan: []string{fmt.Sprintf(web, "create"), summary(0)}, prior: applied, want: "create [aws_instance.web] again"},
 		"applied noop":          {plan: []string{fmt.Sprintf(web, "noop"), summary(0)}, prior: applied},
 		"kept create":           {plan: []string{fmt.Sprintf(web, "create"), summary(0)}, kept: []string{"aws_instance.web"}, want: "the restored state holds them"},
+		"retry replace":         {plan: []string{fmt.Sprintf(web, "replace"), summary(0)}, prior: applied, kept: []string{"aws_instance.web"}, want: "delete or replace 1 resource(s) [aws_instance.web]"},
+		"retry delete":          {plan: []string{fmt.Sprintf(web, "delete"), summary(1)}, prior: applied, kept: []string{"aws_instance.web"}, want: "delete or replace 1 resource(s)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := &planScript{plan: tc.plan}

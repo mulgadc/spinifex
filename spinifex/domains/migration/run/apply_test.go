@@ -463,7 +463,7 @@ func TestALostExitProofHoldsTheAdmissionAndTheJob(t *testing.T) {
 
 // A later generation after a run that began to apply is held and runs no
 // command. A generation that failed in plan runs again.
-func TestALaterGenerationAfterAnApplyEffectIsHeld(t *testing.T) {
+func TestADR0003S7_ALaterGenerationAfterAnApplyEffectIsHeld(t *testing.T) {
 	queued := func(m *Migration) {
 		m.ApplyState, m.ApplyGen, m.ClaimEpoch, m.ApplyStarted, m.ApplyNode = ApplyQueued, 2, 1, true, ApplyNodeDaemon
 		m.Phase = PhasePlan

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/elbv2"
 	networkv1 "github.com/mulgadc/spinifex/contracts/network/v1"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
@@ -224,6 +226,9 @@ func TestADR0020S9_TwinVPCFlushesStayApart(t *testing.T) {
 		e.setGroupAttr(t, id, attrDeregistrationTermination, "true")
 		e.setGroupAttr(t, id, attrDeregistrationDelay, "0")
 		e.setGroupAttr(t, id, AttrCrossZone, "true")
+	}
+	e.rec.pass(ctx)
+	for _, id := range []string{"tg1", "tg2"} {
 		_, err := e.svc.store.UpdateTargetGroup(ctx, id, func(tg *TargetGroupRecord) (bool, error) {
 			tg.Targets[0].HealthState = TargetHealthDraining
 			tg.Targets[0].DeregisteredAt = drainEpoch
@@ -235,7 +240,7 @@ func TestADR0020S9_TwinVPCFlushesStayApart(t *testing.T) {
 	e.rec.pass(ctx)
 	require.Len(t, e.pendingFlushes(t), 2)
 
-	e.putAppliedFor(t, "lb1", "vpc-1", 1, 3)
+	e.putAppliedFor(t, "lb1", "vpc-1", 2, 3)
 	e.rec.pass(ctx)
 	got := w.take(t)
 	require.Len(t, got, 1)
@@ -243,7 +248,7 @@ func TestADR0020S9_TwinVPCFlushesStayApart(t *testing.T) {
 	assert.Equal(t, "vpc-1", got[0].VpcID)
 	assert.Equal(t, flowsTo("10.0.1.5", 80, "10.0.1.9", "10.0.2.9"), got[0].Flows)
 
-	e.putAppliedFor(t, "lb2", "vpc-2", 1, 5)
+	e.putAppliedFor(t, "lb2", "vpc-2", 2, 5)
 	e.rec.pass(ctx)
 	got = w.take(t)
 	require.Len(t, got, 1)
@@ -457,4 +462,167 @@ func TestADR0020S9_ServedPendingFlushIsDroppedQuietlyAtTheBound(t *testing.T) {
 	assert.Empty(t, e.pendingFlushes(t))
 	assert.Empty(t, w.take(t))
 	assert.Equal(t, []slog.Level{slog.LevelInfo, slog.LevelInfo}, levels())
+}
+
+// countLogs returns a function that counts the logs with message msg.
+func countLogs(t *testing.T, msg string) func() int {
+	t.Helper()
+	var mu sync.Mutex
+	var recs []recordedLog
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logCapture{mu: &mu, recs: &recs}))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, r := range recs {
+			if r.msg == msg {
+				n++
+			}
+		}
+		return n
+	}
+}
+
+// moveListener points listener l1 at the target group arn.
+func (e *intentEnv) moveListener(t *testing.T, arn string) {
+	t.Helper()
+	require.NoError(t, e.svc.store.PutListener(context.Background(), intentListener("l1", ProtocolTCP, 443, arn)))
+}
+
+// Verifies: ADR-0020:S9
+// A listener that moves to another group during the delay does not drop the
+// flush: it goes out after the delay with the flows the target had.
+func TestADR0020S9_ListenerMovedDuringTheDelayKeepsTheOldFlows(t *testing.T) {
+	e, w := newFlushDrain(t, "300", true)
+	ctx := context.Background()
+	require.NoError(t, e.svc.store.PutTargetGroup(ctx, intentTG(intentTG2Arn, nil, intentTarget("10.0.1.7", 80))))
+	e.rec.pass(ctx)
+	e.deregister(t, "10.0.1.5")
+	e.moveListener(t, intentTG2Arn)
+	e.rec.pass(ctx)
+
+	pend := e.pendingFlushes(t)
+	require.Len(t, pend, 1)
+	assert.Equal(t, drainEpoch.Add(300*time.Second), pend[0].NotBefore)
+	assert.Zero(t, pend[0].Generation)
+	in, _, _ := e.stored(t)
+	e.putAppliedFor(t, "lb1", "vpc-1", in.Generation, 5)
+	e.now = drainEpoch.Add(300*time.Second - time.Second)
+	e.rec.pass(ctx)
+	assert.Empty(t, w.take(t), "nothing is flushed before the delay ends")
+
+	e.now = drainEpoch.Add(300 * time.Second)
+	e.rec.pass(ctx)
+	in, _, _ = e.stored(t)
+	e.putAppliedFor(t, "lb1", "vpc-1", in.Generation, 6)
+	e.rec.pass(ctx)
+	got := w.take(t)
+	require.Len(t, got, 1)
+	assert.Equal(t, flowsTo("10.0.1.5", 80, "10.0.1.4", "10.0.2.5"), got[0].Flows)
+	assert.Empty(t, e.pendingFlushes(t))
+}
+
+// A pending flush that cannot be written keeps the stored intent and the
+// target, so the next pass still has the flows to record.
+func TestNLBDrainFlush_FailedPendingWriteKeepsTheStoredIntent(t *testing.T) {
+	e, _ := newFlushDrain(t, "0", true)
+	ctx := context.Background()
+	e.rec.pass(ctx)
+	before, rev, _ := e.stored(t)
+	e.deregister(t, "10.0.1.5")
+
+	e.rec.putFlush = func(context.Context, string, []byte) error { return assert.AnError }
+	e.rec.pass(ctx)
+	_, again, _ := e.stored(t)
+	assert.Equal(t, rev, again, "the stored intent is kept")
+	assert.Contains(t, e.health(t), "10.0.1.5", "the drained target is kept")
+	assert.Empty(t, e.pendingFlushes(t))
+
+	e.rec.putFlush = nil
+	e.rec.pass(ctx)
+	pend := e.pendingFlushes(t)
+	require.Len(t, pend, 1)
+	assert.Equal(t, before.Generation+1, pend[0].Generation)
+	assert.Equal(t, flowsTo("10.0.1.5", 80, "10.0.1.4", "10.0.2.5"), pend[0].Flows)
+	assert.NotContains(t, e.health(t), "10.0.1.5")
+}
+
+// Verifies: ADR-0020:S9
+// A new leader whose first pass meets a draining target records its flush
+// from the stored intent.
+func TestADR0020S9_NewLeaderRecordsTheDrainFlushFromTheStoredIntent(t *testing.T) {
+	e, _ := newFlushDrain(t, "300", true)
+	ctx := context.Background()
+	e.rec.pass(ctx)
+	e.deregister(t, "10.0.1.5")
+
+	next := &nlbIntentReconciler{svc: e.svc, subnets: e.subnets, vips: e.rec.vips, confirm: func(context.Context) error { return nil }}
+	next.pass(ctx)
+	pend := e.pendingFlushes(t)
+	require.Len(t, pend, 1)
+	assert.Equal(t, flowsTo("10.0.1.5", 80, "10.0.1.4", "10.0.2.5"), pend[0].Flows)
+	assert.Equal(t, drainEpoch.Add(300*time.Second), pend[0].NotBefore)
+}
+
+// A draining target that the stored intent no longer serves is logged once
+// and gets no pending flush.
+func TestNLBDrainFlush_TargetMissingFromTheStoredIntentIsNotFlushed(t *testing.T) {
+	e, w := newFlushDrain(t, "300", false)
+	ctx := context.Background()
+	e.rec.pass(ctx)
+	e.deregister(t, "10.0.1.5")
+	e.rec.pass(ctx)
+	e.setGroupAttr(t, "tg1", attrDeregistrationTermination, "true")
+	warns := countLogs(t, "ELBv2 NLB draining target is not in the stored intent; its connections are not flushed")
+
+	e.rec.pass(ctx)
+	e.rec.pass(ctx)
+	assert.Equal(t, 1, warns())
+	assert.Empty(t, e.pendingFlushes(t))
+	e.now = drainEpoch.Add(300 * time.Second)
+	e.rec.pass(ctx)
+	in, _, _ := e.stored(t)
+	e.putAppliedFor(t, "lb1", "vpc-1", in.Generation, 5)
+	e.rec.pass(ctx)
+	assert.Empty(t, w.take(t))
+}
+
+// Verifies: ADR-0020:S9
+// A target registered again before vpcd applies the generation without it is
+// not flushed, also when vpcd applies only the newer generation.
+func TestADR0020S9_TargetServedAgainCancelsThePendingFlush(t *testing.T) {
+	e, w := newFlushDrain(t, "0", true)
+	ctx := context.Background()
+	e.rec.pass(ctx)
+	e.deregister(t, "10.0.1.5")
+	e.rec.pass(ctx)
+	pend := e.pendingFlushes(t)
+	require.Len(t, pend, 1)
+	require.NotZero(t, pend[0].Generation)
+
+	_, err := e.svc.RegisterTargets(ctx, &elbv2.RegisterTargetsInput{
+		TargetGroupArn: aws.String(intentTGArn),
+		Targets:        []*elbv2.TargetDescription{{Id: aws.String("10.0.1.5"), Port: aws.Int64(80)}},
+	}, testAccountID)
+	require.NoError(t, err)
+	_, err = e.svc.store.UpdateTargetGroup(ctx, "tg1", func(tg *TargetGroupRecord) (bool, error) {
+		for i := range tg.Targets {
+			if tg.Targets[i].Id == "10.0.1.5" {
+				tg.Targets[i].HealthState = TargetHealthHealthy
+			}
+		}
+		return true, nil
+	})
+	require.NoError(t, err)
+	e.rec.pass(ctx)
+	in, _, _ := e.stored(t)
+	require.Greater(t, in.Generation, pend[0].Generation)
+	require.Contains(t, e.backends(t, 443), "10.0.1.5")
+	assert.Empty(t, e.pendingFlushes(t))
+
+	e.putAppliedFor(t, "lb1", "vpc-1", in.Generation, 8)
+	e.rec.pass(ctx)
+	assert.Empty(t, w.take(t))
 }

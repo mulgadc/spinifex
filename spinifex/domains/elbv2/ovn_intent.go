@@ -257,6 +257,10 @@ type nlbIntentReconciler struct {
 	confirm func(ctx context.Context) error
 	// noFlushConn is set once the missing NATS connection has been logged.
 	noFlushConn bool
+	// unflushedDrains holds the pending flush keys already logged as having no flows.
+	unflushedDrains map[string]bool
+	// putFlush writes a pending flush; nil writes to the KV.
+	putFlush func(ctx context.Context, key string, data []byte) error
 }
 
 // confirmLease confirms leadership at the stream leader for the current holding.
@@ -322,8 +326,11 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 	if len(ovn) > 0 {
 		listeners, listenersErr = st.ListListeners(ctx)
 	}
+	var keepLBs map[string]bool
 	if listenersErr == nil {
-		r.expireDrained(ctx, ovnGroupUsers(lbs, listeners))
+		var keepTGs map[string]bool
+		keepLBs, keepTGs = r.recordDrainFlushes(ctx, lbs, listeners)
+		r.expireDrained(ctx, keepTGs)
 	}
 	live := map[string]bool{}
 	for _, id := range ovn {
@@ -352,6 +359,9 @@ func (r *nlbIntentReconciler) pass(ctx context.Context) {
 		return
 	}
 	for _, id := range ovn {
+		if keepLBs[id] {
+			continue
+		}
 		if err := r.reconcileOne(ctx, id, listeners, vpcSubnets, conflicts); err != nil {
 			slog.WarnContext(ctx, "ELBv2 NLB intent not written", "lbId", id, "err", err)
 		}

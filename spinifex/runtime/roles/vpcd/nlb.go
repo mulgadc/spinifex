@@ -447,7 +447,8 @@ type appliedEntry struct {
 
 // record stores the applied records that differ from the stored ones. One
 // increment of nb_cfg, made after the rows are committed, serves all of them.
-// A failed increment records nb_cfg 0, which activates but never flushes.
+// A failed increment records nb_cfg 0, which activates but never flushes, and
+// a later pass retries the increment for that record.
 func (r *nlbRunner) record(ctx context.Context, entries []appliedEntry) error {
 	if len(entries) == 0 {
 		return nil
@@ -458,12 +459,16 @@ func (r *nlbRunner) record(ctx context.Context, entries []appliedEntry) error {
 	}
 	var errs []error
 	var pending []appliedEntry
+	retry := map[string]bool{}
 	for _, e := range entries {
 		entry, err := kv.Get(ctx, e.id)
 		switch {
 		case err == nil:
 			if cur, derr := networkv1.DecodeNLBApplied(entry.Value()); derr == nil && cur.Generation == e.generation && cur.VpcID == e.vpc && cur.Absent == e.absent {
-				continue
+				if cur.NbCfg != 0 || e.absent {
+					continue
+				}
+				retry[e.id] = true
 			}
 		case !errors.Is(err, jetstream.ErrKeyNotFound):
 			errs = append(errs, fmt.Errorf("read applied %s: %w", e.id, err))
@@ -485,6 +490,9 @@ func (r *nlbRunner) record(ctx context.Context, entries []appliedEntry) error {
 		}
 	}
 	for _, e := range pending {
+		if nbCfg == 0 && retry[e.id] {
+			continue
+		}
 		if err := r.confirm(ctx); err != nil {
 			return errors.Join(append(errs, fmt.Errorf("lease not confirmed: %w", err))...)
 		}

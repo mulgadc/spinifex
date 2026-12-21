@@ -36,7 +36,8 @@ const (
 
 // nlbFlushPending is the obligation to flush the connections of one target
 // that a network load balancer stopped serving. Generation is zero until the
-// intent that no longer holds the target is stored.
+// intent that no longer holds the target is stored. A deregistered target
+// keeps the flows of the intent that served it and waits for NotBefore.
 type nlbFlushPending struct {
 	LoadBalancerID string                   `json:"load_balancer_id"`
 	VpcID          string                   `json:"vpc_id"`
@@ -48,6 +49,7 @@ type nlbFlushPending struct {
 	Generation     uint64                   `json:"generation"`
 	Served         bool                     `json:"served,omitempty"`
 	Flows          []networkv1.NLBFlushFlow `json:"flows,omitempty"`
+	NotBefore      time.Time                `json:"not_before,omitzero"`
 }
 
 var flushTokenReplacer = strings.NewReplacer(".", "-", ":", "-")
@@ -111,7 +113,14 @@ func (r *nlbIntentReconciler) writeFlushPending(ctx context.Context, key string,
 	if err := r.confirm(ctx); err != nil {
 		return fmt.Errorf("leadership not confirmed: %w", err)
 	}
-	if _, err := r.svc.store.kv.Put(ctx, key, data); err != nil {
+	put := r.putFlush
+	if put == nil {
+		put = func(ctx context.Context, key string, data []byte) error {
+			_, err := r.svc.store.kv.Put(ctx, key, data)
+			return err
+		}
+	}
+	if err := put(ctx, key, data); err != nil {
 		return fmt.Errorf("write pending flush %s: %w", key, err)
 	}
 	return nil
@@ -169,30 +178,6 @@ func (r *nlbIntentReconciler) listFlushPendings(ctx context.Context, prefix stri
 		out = append(out, storedFlushPending{key: key, nlbFlushPending: rec})
 	}
 	return out, nil
-}
-
-// ovnGroupUsers maps each target group ID to the live OVN load balancers whose
-// listeners forward to it.
-func ovnGroupUsers(lbs []*LoadBalancerRecord, listeners []*ListenerRecord) map[string][]*LoadBalancerRecord {
-	byArn := map[string]*LoadBalancerRecord{}
-	for _, lb := range lbs {
-		if isOVNNetworkLB(lb) && lb.State != StateDeleting {
-			byArn[lb.LoadBalancerArn] = lb
-		}
-	}
-	out := map[string][]*LoadBalancerRecord{}
-	for _, l := range listeners {
-		lb := byArn[l.LoadBalancerArn]
-		if lb == nil || len(nlbProtocols(l.Protocol)) == 0 {
-			continue
-		}
-		for _, id := range listenerTargetGroupIDs(l) {
-			if !slices.Contains(out[id], lb) {
-				out[id] = append(out[id], lb)
-			}
-		}
-	}
-	return out
 }
 
 // intentServes reports whether any listener of the intent for the group has
@@ -267,8 +252,26 @@ func (r *nlbIntentReconciler) resolveFlushes(ctx context.Context, lb *LoadBalanc
 	if err != nil {
 		return err
 	}
+	now := r.svc.clockNow().UTC()
 	for _, p := range pend {
 		if p.Generation != 0 {
+			if gen <= p.Generation || !intentServes(intent, p.TargetGroupID, p.TargetIP, p.TargetPort) {
+				continue
+			}
+			// A newer intent serves the target again, so its connections stay.
+			if failOpenServes(p.nlbFlushPending, tgs) {
+				p.Generation, p.Flows, p.Served = 0, nil, true
+				if err := r.writeFlushPending(ctx, p.key, p.nlbFlushPending); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := r.deleteFlushPending(ctx, p.key); err != nil {
+				return err
+			}
+			continue
+		}
+		if now.Before(p.NotBefore) {
 			continue
 		}
 		if intentServes(intent, p.TargetGroupID, p.TargetIP, p.TargetPort) {
@@ -287,7 +290,10 @@ func (r *nlbIntentReconciler) resolveFlushes(ctx context.Context, lb *LoadBalanc
 			}
 			continue
 		}
-		flows := flushFlowsFor(intent, p.nlbFlushPending)
+		flows := p.Flows
+		if len(flows) == 0 {
+			flows = flushFlowsFor(intent, p.nlbFlushPending)
+		}
 		if len(flows) == 0 {
 			if err := r.deleteFlushPending(ctx, p.key); err != nil {
 				return err
@@ -341,7 +347,11 @@ func (r *nlbIntentReconciler) publishFlushes(ctx context.Context, live map[strin
 				due = append(due, p)
 				continue
 			}
-			age := now.Sub(p.CreatedAt)
+			start := p.CreatedAt
+			if p.NotBefore.After(start) {
+				start = p.NotBefore
+			}
+			age := now.Sub(start)
 			if age < nlbFlushBound {
 				continue
 			}
@@ -416,23 +426,113 @@ func (r *nlbIntentReconciler) readApplied(ctx context.Context, lbID string) (net
 	return a, true
 }
 
-// flushDrainedTargets records the pending flush of each drained target of tg
-// for each live OVN load balancer that uses the group, when the group asks
-// for connection termination on deregistration.
-func (r *nlbIntentReconciler) flushDrainedTargets(ctx context.Context, tg *TargetGroupRecord, users []*LoadBalancerRecord, now time.Time) error {
-	if targetGroupAttr(tg, attrDeregistrationTermination) != "true" {
-		return nil
-	}
-	delay := deregistrationDelay(tg)
-	for _, t := range tg.Targets {
-		if !drained(t, delay, now) || t.PrivateIP == "" {
+// recordDrainFlushes writes the pending flush of each draining target of each
+// live OVN load balancer whose group asks for connection termination. The flows
+// come from the stored intent, which still serves the target on the listeners
+// it had at deregistration. It returns the load balancers and groups whose
+// pendings were not all written, so the pass keeps their intent and targets.
+func (r *nlbIntentReconciler) recordDrainFlushes(ctx context.Context, lbs []*LoadBalancerRecord, listeners []*ListenerRecord) (failedLBs, failedTGs map[string]bool) {
+	failedLBs, failedTGs = map[string]bool{}, map[string]bool{}
+	st := r.svc.store
+	now := r.svc.clockNow().UTC()
+	groups := map[string]*TargetGroupRecord{}
+	for _, lb := range lbs {
+		if !isOVNNetworkLB(lb) || lb.State == StateDeleting {
 			continue
 		}
-		for _, lb := range users {
-			if err := r.putFlushPending(ctx, lb, tg, t, flushReasonDeregistered); err != nil {
-				return err
+		var stored networkv1.NLBIntent
+		entry, err := st.intentGet(ctx, lb.LoadBalancerID)
+		switch {
+		case err == nil:
+			if stored, err = networkv1.DecodeNLBIntent(entry.Value()); err != nil {
+				slog.WarnContext(ctx, "ELBv2 NLB intent pass: stored intent is not readable", "lbId", lb.LoadBalancerID, "err", err)
+				failedLBs[lb.LoadBalancerID] = true
+				continue
+			}
+		case !errors.Is(err, jetstream.ErrKeyNotFound):
+			slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to read stored intent", "lbId", lb.LoadBalancerID, "err", err)
+			failedLBs[lb.LoadBalancerID] = true
+			continue
+		}
+		var ids []string
+		for _, m := range stored.Mappings {
+			for _, l := range m.Listeners {
+				ids = append(ids, l.TargetGroupID)
+			}
+		}
+		for _, l := range listeners {
+			if l.LoadBalancerArn == lb.LoadBalancerArn {
+				ids = append(ids, listenerTargetGroupIDs(l)...)
+			}
+		}
+		slices.Sort(ids)
+		for _, tgID := range slices.Compact(ids) {
+			tg, seen := groups[tgID]
+			if !seen {
+				if tg, err = st.GetTargetGroup(ctx, tgID); err != nil {
+					slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to read target group", "tgId", tgID, "err", err)
+					failedLBs[lb.LoadBalancerID], failedTGs[tgID] = true, true
+					continue
+				}
+				groups[tgID] = tg
+			}
+			if tg == nil || targetGroupAttr(tg, attrDeregistrationTermination) != "true" {
+				continue
+			}
+			for _, t := range tg.Targets {
+				if t.HealthState != TargetHealthDraining || t.PrivateIP == "" {
+					continue
+				}
+				if err := r.recordDrainFlush(ctx, lb, tg, t, stored, now); err != nil {
+					slog.WarnContext(ctx, "ELBv2 NLB intent pass: failed to record pending flush; intent and target kept", "lbId", lb.LoadBalancerID, "tgId", tgID, "err", err)
+					failedLBs[lb.LoadBalancerID], failedTGs[tgID] = true, true
+				}
 			}
 		}
 	}
+	return failedLBs, failedTGs
+}
+
+// recordDrainFlush writes the pending flush of one draining target unless one
+// for this drain exists. A stored intent that no longer serves the target
+// gives no flows, so the target is not flushed.
+func (r *nlbIntentReconciler) recordDrainFlush(ctx context.Context, lb *LoadBalancerRecord, tg *TargetGroupRecord, t Target, stored networkv1.NLBIntent, now time.Time) error {
+	ip := canonicalIP(t.PrivateIP)
+	port := effectiveTargetPort(tg, t)
+	key := nlbFlushKey(lb.LoadBalancerID, tg.TargetGroupID, ip, port)
+	if key == "" {
+		return fmt.Errorf("pending flush of %s:%d is not a KV key", ip, port)
+	}
+	notBefore := t.DeregisteredAt.Add(deregistrationDelay(tg)).UTC()
+	var cur nlbFlushPending
+	entry, err := r.svc.store.pointGet(ctx, key)
+	exists := err == nil
+	switch {
+	case exists:
+		if json.Unmarshal(entry.Value(), &cur) == nil && cur.Reason == flushReasonDeregistered && cur.NotBefore.Equal(notBefore) {
+			return nil
+		}
+	case !errors.Is(err, jetstream.ErrKeyNotFound):
+		return fmt.Errorf("read %s: %w", key, err)
+	}
+	rec := nlbFlushPending{
+		LoadBalancerID: lb.LoadBalancerID, VpcID: lb.VpcId, TargetGroupID: tg.TargetGroupID,
+		TargetIP: ip, TargetPort: port, Reason: flushReasonDeregistered, CreatedAt: now, NotBefore: notBefore,
+	}
+	if intentServes(stored, tg.TargetGroupID, ip, port) {
+		if rec.Flows = flushFlowsFor(stored, rec); len(rec.Flows) == 0 {
+			return nil
+		}
+		return r.writeFlushPending(ctx, key, rec)
+	}
+	if exists || r.unflushedDrains[key] {
+		return nil
+	}
+	if r.unflushedDrains == nil {
+		r.unflushedDrains = map[string]bool{}
+	}
+	r.unflushedDrains[key] = true
+	slog.WarnContext(ctx, "ELBv2 NLB draining target is not in the stored intent; its connections are not flushed",
+		"lbId", lb.LoadBalancerID, "tgId", tg.TargetGroupID, "target", ip+":"+strconv.Itoa(port))
 	return nil
 }

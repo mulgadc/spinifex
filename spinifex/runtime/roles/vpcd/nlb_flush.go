@@ -84,14 +84,12 @@ func (f *nlbFlusher) handle(ctx context.Context, req networkv1.NLBFlush) {
 	flushed, failed := 0, 0
 	for _, flow := range req.Flows {
 		for _, z := range zones {
-			for _, args := range nlbFlushCommands(z.zone, flow, z.addrs) {
-				if out, err := f.run.Run(ctx, "ovs-appctl", args...); err != nil {
-					failed++
-					log.Debug("vpcd: NLB conntrack flush failed", "zone", z.zone, "out", strings.TrimSpace(string(out)), "err", err)
-					continue
-				}
-				flushed++
+			if out, err := f.run.Run(ctx, "ovs-appctl", nlbFlushCommand(z.zone, flow)...); err != nil {
+				failed++
+				log.Debug("vpcd: NLB conntrack flush failed", "zone", z.zone, "out", strings.TrimSpace(string(out)), "err", err)
+				continue
 			}
+			flushed++
 		}
 	}
 	log.Info("vpcd: NLB conntrack flushed", "zones", len(zones), "flows", len(req.Flows), "commands", flushed, "failed", failed)
@@ -147,11 +145,9 @@ func unquoteOVS(out []byte) string {
 	return strings.Trim(strings.TrimSpace(string(out)), `"`)
 }
 
-// localZone is the conntrack zone of one local logical port and the addresses
-// the Northbound gives that port.
+// localZone is the conntrack zone of one local logical port.
 type localZone struct {
-	zone  int
-	addrs []string
+	zone int
 }
 
 // vpcZones returns the conntrack zones of the local logical ports in vpcID,
@@ -182,20 +178,16 @@ func (f *nlbFlusher) vpcZones(ctx context.Context, vpcID string) ([]localZone, e
 		if err != nil || lsp.ExternalIDs[ovn.ExternalIDVPCID] != vpcID {
 			continue
 		}
-		addrs := slices.Clone(lsp.Addresses)
-		if lsp.DynamicAddresses != nil {
-			addrs = append(addrs, *lsp.DynamicAddresses)
-		}
-		zones = append(zones, localZone{zone: zone, addrs: addrs})
+		zones = append(zones, localZone{zone: zone})
 	}
 	slices.SortFunc(zones, func(a, b localZone) int { return a.zone - b.zone })
 	return zones, nil
 }
 
-// nlbFlushCommands returns the ovs-appctl argument lists that flush one flow in
-// one zone: the client to VIP entry by its original and reply tuples, and, in
-// the zone of the port that owns the target address, the client to target entry.
-func nlbFlushCommands(zone int, flow networkv1.NLBFlushFlow, portAddrs []string) [][]string {
+// nlbFlushCommand returns the ovs-appctl arguments that flush one flow in one
+// zone: the client to VIP entry by its original and reply tuples. A direct
+// connection to the target has other tuples and stays.
+func nlbFlushCommand(zone int, flow networkv1.NLBFlushFlow) []string {
 	proto := "6"
 	if flow.Protocol == "udp" {
 		proto = "17"
@@ -204,27 +196,9 @@ func nlbFlushCommands(zone int, flow networkv1.NLBFlushFlow, portAddrs []string)
 	if a, err := netip.ParseAddr(flow.VIP); err == nil && a.Is6() {
 		src, dst = "ct_ipv6_src", "ct_ipv6_dst"
 	}
-	z := "zone=" + strconv.Itoa(zone)
-	cmds := [][]string{{
-		"dpctl/flush-conntrack", z,
+	return []string{
+		"dpctl/flush-conntrack", "zone=" + strconv.Itoa(zone),
 		fmt.Sprintf("%s=%s,ct_nw_proto=%s,ct_tp_dst=%d", dst, flow.VIP, proto, flow.Port),
 		fmt.Sprintf("%s=%s,ct_tp_src=%d", src, flow.TargetIP, flow.TargetPort),
-	}}
-	if portOwns(portAddrs, flow.TargetIP) {
-		cmds = append(cmds, []string{
-			"dpctl/flush-conntrack", z,
-			fmt.Sprintf("%s=%s,ct_nw_proto=%s,ct_tp_dst=%d", dst, flow.TargetIP, proto, flow.TargetPort),
-		})
 	}
-	return cmds
-}
-
-// portOwns reports whether an LSP addresses entry ("<mac> <ip> ...") holds ip.
-func portOwns(addrs []string, ip string) bool {
-	for _, a := range addrs {
-		if slices.Contains(strings.Fields(a), ip) {
-			return true
-		}
-	}
-	return false
 }

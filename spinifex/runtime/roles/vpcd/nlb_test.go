@@ -566,13 +566,27 @@ func TestNLBPass_FailedNBCfgIncrementRecordsTheGenerationWithoutNBCfg(t *testing
 	putIntent(t, kv, nlbIntentFor("nlb-a1", "vpc-a", "subnet-a", "10.0.0.10", 1))
 	e.passUntilApplied(t, "nlb-a1", 1)
 
-	a, _ := e.appliedRecord(t, "nlb-a1")
+	a, rev := e.appliedRecord(t, "nlb-a1")
 	assert.Zero(t, a.NbCfg)
 	assert.Zero(t, ovntest.NBCfg(t, e.nb))
 	out := logs()
 	assert.Contains(t, out, "nb_cfg increment failed")
 	assert.Contains(t, out, "lbId=nlb-a1")
 	assert.Contains(t, out, "1 ovsdb operations failed")
+
+	e.runner.pass(t.Context())
+	_, again := e.appliedRecord(t, "nlb-a1")
+	assert.Equal(t, rev, again, "a failed retry does not rewrite the record")
+
+	e.count.nbCfgErr = nil
+	e.runner.pass(t.Context())
+	a, _ = e.appliedRecord(t, "nlb-a1")
+	assert.Equal(t, uint64(1), a.Generation, "the generation is unchanged")
+	assert.Equal(t, int64(1), a.NbCfg, "the next good pass records nb_cfg")
+	assert.Equal(t, 1, ovntest.NBCfg(t, e.nb))
+
+	e.runner.pass(t.Context())
+	assert.Equal(t, 1, ovntest.NBCfg(t, e.nb), "a recorded value is not retried")
 }
 
 // The absence record of a deleting intent carries the nb_cfg value as well.

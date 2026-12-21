@@ -143,7 +143,6 @@ func flushReq(nbCfg int64) networkv1.NLBFlush {
 var wantFlushes = []string{
 	"ovs-appctl dpctl/flush-conntrack zone=3 ct_nw_dst=10.0.0.50,ct_nw_proto=6,ct_tp_dst=80 ct_nw_src=10.0.1.4,ct_tp_src=8080",
 	"ovs-appctl dpctl/flush-conntrack zone=5 ct_nw_dst=10.0.0.50,ct_nw_proto=6,ct_tp_dst=80 ct_nw_src=10.0.1.4,ct_tp_src=8080",
-	"ovs-appctl dpctl/flush-conntrack zone=5 ct_nw_dst=10.0.1.4,ct_nw_proto=6,ct_tp_dst=8080",
 }
 
 func TestNLBFlush_AtNBCfgFlushesOnlyThatVPCsLocalZones(t *testing.T) {
@@ -219,7 +218,6 @@ func TestNLBFlush_TwinVPCWithEqualAddressesIsNotTouched(t *testing.T) {
 	f.handle(context.Background(), req)
 	want := []string{
 		"ovs-appctl dpctl/flush-conntrack zone=7 ct_nw_dst=10.0.0.50,ct_nw_proto=6,ct_tp_dst=80 ct_nw_src=10.0.1.4,ct_tp_src=8080",
-		"ovs-appctl dpctl/flush-conntrack zone=7 ct_nw_dst=10.0.1.4,ct_nw_proto=6,ct_tp_dst=8080",
 	}
 	if got := h.flushes(); !slices.Equal(got, want) {
 		t.Fatalf("flush commands:\n got %q\nwant %q", got, want)
@@ -246,18 +244,15 @@ func TestNLBFlush_RepeatedRequestRunsTheSameCommands(t *testing.T) {
 	}
 }
 
-func TestNLBFlushCommands_UDPAndIPv6(t *testing.T) {
-	udp := nlbFlushCommands(4, networkv1.NLBFlushFlow{VIP: flushVIP, Port: 53, Protocol: "udp", TargetIP: flushTIP, TargetPort: 5353}, nil)
-	wantUDP := [][]string{{"dpctl/flush-conntrack", "zone=4", "ct_nw_dst=10.0.0.50,ct_nw_proto=17,ct_tp_dst=53", "ct_nw_src=10.0.1.4,ct_tp_src=5353"}}
-	if !slices.EqualFunc(udp, wantUDP, slices.Equal) {
+func TestNLBFlushCommand_UDPAndIPv6(t *testing.T) {
+	udp := nlbFlushCommand(4, networkv1.NLBFlushFlow{VIP: flushVIP, Port: 53, Protocol: "udp", TargetIP: flushTIP, TargetPort: 5353})
+	wantUDP := []string{"dpctl/flush-conntrack", "zone=4", "ct_nw_dst=10.0.0.50,ct_nw_proto=17,ct_tp_dst=53", "ct_nw_src=10.0.1.4,ct_tp_src=5353"}
+	if !slices.Equal(udp, wantUDP) {
 		t.Fatalf("udp: got %q want %q", udp, wantUDP)
 	}
-	v6 := nlbFlushCommands(4, networkv1.NLBFlushFlow{VIP: "fd00::50", Port: 80, Protocol: "tcp", TargetIP: "fd00::4", TargetPort: 80}, []string{"02:00:00:00:00:02 fd00::4"})
-	wantV6 := [][]string{
-		{"dpctl/flush-conntrack", "zone=4", "ct_ipv6_dst=fd00::50,ct_nw_proto=6,ct_tp_dst=80", "ct_ipv6_src=fd00::4,ct_tp_src=80"},
-		{"dpctl/flush-conntrack", "zone=4", "ct_ipv6_dst=fd00::4,ct_nw_proto=6,ct_tp_dst=80"},
-	}
-	if !slices.EqualFunc(v6, wantV6, slices.Equal) {
+	v6 := nlbFlushCommand(4, networkv1.NLBFlushFlow{VIP: "fd00::50", Port: 80, Protocol: "tcp", TargetIP: "fd00::4", TargetPort: 80})
+	wantV6 := []string{"dpctl/flush-conntrack", "zone=4", "ct_ipv6_dst=fd00::50,ct_nw_proto=6,ct_tp_dst=80", "ct_ipv6_src=fd00::4,ct_tp_src=80"}
+	if !slices.Equal(v6, wantV6) {
 		t.Fatalf("ipv6: got %q want %q", v6, wantV6)
 	}
 }

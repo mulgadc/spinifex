@@ -86,27 +86,42 @@ func (s *Store) DeleteDependencyKeys(ctx context.Context, lb *LoadBalancerRecord
 	return errors.Join(errs...)
 }
 
-// dependents returns the load balancer IDs whose keys name subject.
+// dependents returns the holder IDs whose keys name subject.
 func (s *Store) dependents(ctx context.Context, kind, subject string) ([]string, error) {
+	var ids []string
+	_, err := s.eachDependent(ctx, kind, subject, func(id string) (bool, error) {
+		ids = append(ids, id)
+		return false, nil
+	})
+	return ids, err
+}
+
+// eachDependent calls fn with each holder ID whose key names subject, as the
+// keys arrive, until fn returns true. It reports whether fn stopped the walk.
+func (s *Store) eachDependent(ctx context.Context, kind, subject string, fn func(id string) (bool, error)) (bool, error) {
 	prefix := KeyPrefixDependency + kind + "." + subject + "."
 	lister, err := s.kv.ListKeysFiltered(ctx, prefix+"*")
 	if err != nil {
 		if errors.Is(err, jetstream.ErrNoKeysFound) {
-			return nil, nil
+			return false, nil
 		}
-		return nil, fmt.Errorf("list %s: %w", prefix, err)
+		return false, fmt.Errorf("list %s: %w", prefix, err)
 	}
-	var ids []string
+	defer func() { _ = lister.Stop() }()
 	for key := range lister.Keys() {
-		if id, ok := strings.CutPrefix(key, prefix); ok && id != "" {
-			ids = append(ids, id)
+		id, ok := strings.CutPrefix(key, prefix)
+		if !ok || id == "" {
+			continue
+		}
+		if stop, err := fn(id); err != nil || stop {
+			return stop, err
 		}
 	}
 	// Cancellation closes the lister early, and a short list must not read as complete.
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return false, err
 	}
-	return ids, nil
+	return false, nil
 }
 
 // dependencyMarkAge returns how long ago the key was written. found is false
@@ -178,33 +193,21 @@ func (s *ELBv2ServiceImpl) dependencyHolds(ctx context.Context, kind, subject, h
 }
 
 // dependencyBlocks reports whether an OVN network load balancer uses subject.
-// It reads only the keys of the subject and the records they name. Any read
-// error is returned, so the caller refuses the change.
+// It reads the keys of the subject and the records they name, and stops at the
+// first holder the leader confirms. Any read error is returned, so the caller
+// refuses the change.
 func (s *ELBv2ServiceImpl) dependencyBlocks(ctx context.Context, kind, subject, accountID string) (bool, error) {
-	ids, err := s.store.dependents(ctx, kind, subject)
-	if err != nil {
-		return false, err
-	}
-	for _, holderID := range ids {
+	return s.store.eachDependent(ctx, kind, subject, func(holderID string) (bool, error) {
 		exists, holds, err := s.dependencyHolds(ctx, kind, subject, holderID, accountID)
-		if err != nil {
-			return false, err
-		}
-		if holds {
-			return true, nil
-		}
-		if exists {
-			continue
+		if err != nil || holds || exists {
+			return holds, err
 		}
 		age, _, found, err := s.store.dependencyMarkAge(ctx, dependencyKey(kind, subject, holderID))
 		if err != nil {
 			return false, err
 		}
-		if found && age < dependencyMarkTTL {
-			return true, nil
-		}
-	}
-	return false, nil
+		return found && age < dependencyMarkTTL, nil
+	})
 }
 
 // SubnetBlocksDeletion reports whether an OVN network load balancer maps the

@@ -2965,8 +2965,10 @@ func (s *ELBv2ServiceImpl) DeregisterTargets(ctx context.Context, input *elbv2.D
 		s.hc.removeTarget(updated.TargetGroupID, t.Id, t.Port)
 	}
 
-	// A gateway node converges from its heartbeat, as in RegisterTargets.
-	if tg.Protocol != ProtocolGENEVE {
+	// A gateway node converges from its heartbeat, as in RegisterTargets. The
+	// data-path leader converges an OVN load balancer, so its group needs no
+	// configuration fan-out.
+	if tg.Protocol != ProtocolGENEVE && !ovnDrain {
 		if err := s.updateStoredConfigForTargetGroup(ctx, tgArn); err != nil {
 			slog.ErrorContext(ctx, "DeregisterTargets: failed to update config", "arn", tgArn, "err", err)
 			return nil, errors.New(awserrors.ErrorServerInternal)

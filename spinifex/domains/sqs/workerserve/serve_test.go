@@ -391,6 +391,86 @@ func TestRun_CleansBesideRequestsAndJoinsCleanupAtShutdown(t *testing.T) {
 	assert.True(t, p.returned.Load(), "cleanup was cancelled and joined before Run returned")
 }
 
+// Verifies: ADR-0012:S3. A worker that cleans a deleted queue with the real
+// message store leaves a live neighbour's bodies, state and record intact.
+func TestRun_CleanupLeavesALiveNeighbourIntact(t *testing.T) {
+	const acct, region = "123456789012", "ap-southeast-2"
+	_, _, js := testutil.StartTestJetStream(t)
+	ctx := context.Background()
+	cfg := sqsjs.DefaultConfig(1)
+	qs, err := queue.Open(ctx, js, cfg.MessageStreams, cfg.StateBuckets)
+	require.NoError(t, err)
+	ms, err := sqsjs.New(ctx, js, cfg)
+	require.NoError(t, err)
+
+	r := &relay.Relay{}
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = Run(runCtx, completingGateway{relayGateway{r: r}}, js, bytes.Repeat([]byte{7}, 32), nil)
+	}()
+	t.Cleanup(func() {
+		stop()
+		<-done
+	})
+	waitFor(t, r.WorkerPresent, "worker polling")
+	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	seed := func(name string) queue.Record {
+		rec, err := r.Create(callCtx, queue.CreateRequest{Account: acct, Region: region, Name: name})
+		require.NoError(t, err)
+		for _, body := range []string{name + "-1", name + "-2"} {
+			_, err := r.Send(callCtx, message.SendInput{Account: acct, Region: region, Queue: name, Sender: "AIDAALICE", Body: []byte(body)})
+			require.NoError(t, err)
+		}
+		got, err := r.Receive(callCtx, message.ReceiveInput{Account: acct, Region: region, Queue: name})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		return rec
+	}
+	gone, live := seed("gone"), seed("live")
+	liveUsage, err := ms.Count(ctx, live.Namespace())
+	require.NoError(t, err)
+	require.Equal(t, message.Usage{Messages: 2, States: 1}, liveUsage)
+	liveRecord := func() ([]byte, uint64) {
+		kv, err := js.KeyValue(ctx, queue.Bucket)
+		require.NoError(t, err)
+		e, err := kv.Get(ctx, "q."+acct+"."+live.QueueID)
+		require.NoError(t, err)
+		return e.Value(), e.Revision()
+	}
+	recBefore, revBefore := liveRecord()
+
+	// The deletion is dated an hour ago, so its reservation has passed.
+	qs.Now = func() time.Time { return time.Now().Add(-time.Hour) }
+	_, err = qs.MarkDeleting(ctx, acct, region, "gone")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		kv, err := js.KeyValue(ctx, queue.Bucket)
+		if err != nil {
+			return false
+		}
+		_, err = kv.Get(ctx, "q."+acct+"."+gone.QueueID)
+		return errors.Is(err, jetstream.ErrKeyNotFound)
+	}, 20*time.Second, 20*time.Millisecond, "the worker removed the deleted queue's record")
+
+	goneUsage, err := ms.Count(ctx, gone.Namespace())
+	require.NoError(t, err)
+	assert.Equal(t, message.Usage{}, goneUsage)
+	after, err := ms.Count(ctx, live.Namespace())
+	require.NoError(t, err)
+	assert.Equal(t, liveUsage, after, "the live queue keeps its bodies and state")
+	recAfter, revAfter := liveRecord()
+	assert.Equal(t, recBefore, recAfter)
+	assert.Equal(t, revBefore, revAfter)
+	got, err := r.Receive(callCtx, message.ReceiveInput{Account: acct, Region: region, Queue: "live"})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "live-2", string(got[0].Body), "the live queue's other message is still receivable")
+}
+
 // On shutdown the holder's cleanup is joined before its lease is released: a
 // second worker does not start cleaning while an attempt that ignores the
 // cancellation is still running, even past the lease TTL.

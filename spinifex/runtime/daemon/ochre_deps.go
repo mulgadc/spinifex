@@ -133,6 +133,7 @@ func (d *Daemon) startOchreVector() {
 	// via WithStores) before Connect was attempted; reused here, not rebuilt.
 	service := ochrevector.NewService(registry, backend)
 	ingest := ochrevector.NewIngestService(jobs, registry, backend, store, embedder)
+	ingest.StoreFor = d.ochreRoleStoreFactory(d.ctx, js, masterKey)
 
 	vectorService := ochrevector.NewVectorService(service, ingest, jobs, registry, backend, embedder, reranker)
 

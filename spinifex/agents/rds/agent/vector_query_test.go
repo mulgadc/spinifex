@@ -66,6 +66,20 @@ func TestPostgresEngine_QueryKnowledgeBase_RefusesAnOversizeResultWithoutCutting
 	assert.Equal(t, rdsv1.KBReasonReplyTooLarge, reasonOf(t, err).Code)
 }
 
+// Verifies the encoded reply budget: markup characters grow sixfold when the
+// reply is encoded as a JSON string, so a body under the raw limit can still not fit.
+func TestPostgresEngine_QueryKnowledgeBase_RefusesAResultThatOnlyEscapingMakesTooLarge(t *testing.T) {
+	t.Parallel()
+	body := `[{"chunk":"` + strings.Repeat("<", 400*1024) + `","metadata":null,"sourceKey":null,"score":1}]`
+	require.Less(t, len(body), rdsinstance.MaxVectorRequestBytes)
+	engine := newScriptedTestEngine(t, func(context.Context, command) (string, error) { return "ok: " + body + "\n", nil })
+
+	got, err := engine.QueryKnowledgeBase(context.Background(), kbQueryRequest(5))
+
+	assert.Empty(t, got)
+	assert.Equal(t, rdsv1.KBReasonReplyTooLarge, reasonOf(t, err).Code)
+}
+
 func TestPostgresEngine_QueryKnowledgeBase_RefusesReservedRolesAndBadRequestsWithoutRunningSQL(t *testing.T) {
 	t.Parallel()
 	runner := &recordingRunner{}

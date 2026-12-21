@@ -426,6 +426,10 @@ COMMIT;
 \echo :verdict
 `
 
+// The reply travels as a JSON string inside the command reply, so quotes and
+// markup grow it. A NATS payload is capped at 1 MiB; 64 KiB is left for the envelope.
+const maxEncodedQueryReplyBytes = 1<<20 - 64<<10
+
 // Returns the matching rows as a JSON array, or fails with reply-too-large when
 // the array would not fit one reply.
 func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsv1.KnowledgeBaseQueryRequest) (string, error) {
@@ -477,6 +481,16 @@ func (e *postgresEngine) QueryKnowledgeBase(ctx context.Context, req rdsv1.Knowl
 			return "", &rdsv1.KnowledgeBaseReasonError{
 				Code:   rdsv1.KBReasonReplyTooLarge,
 				Detail: fmt.Sprintf("%d bytes, limit %d", len(body), rdsinstance.MaxVectorRequestBytes),
+			}
+		}
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return "", fmt.Errorf("encode the knowledge base reply: %w", err)
+		}
+		if len(encoded) > maxEncodedQueryReplyBytes {
+			return "", &rdsv1.KnowledgeBaseReasonError{
+				Code:   rdsv1.KBReasonReplyTooLarge,
+				Detail: fmt.Sprintf("%d bytes encoded, limit %d", len(encoded), maxEncodedQueryReplyBytes),
 			}
 		}
 		return body, nil

@@ -81,7 +81,7 @@ type IGWServiceImpl struct {
 	natsConn      *nats.Conn
 	gatePublisher GatePublisher
 	// indexed is set once every gateway attached before the index is in it.
-	indexed       atomic.Bool
+	indexed atomic.Bool
 }
 
 // SetGatePublisher installs the cross-handler fan-out hook. Called by the

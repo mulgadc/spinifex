@@ -195,7 +195,7 @@ func ownedReplyMarks(ls *nbdb.LogicalSwitch, qos map[string]*nbdb.QoS, vpcID str
 			continue
 		}
 		k := replyKey{lbID: q.ExternalIDs[ExternalIDNLBID], match: q.Match, direction: q.Direction, priority: q.Priority, mark: -1}
-		if v, ok := q.Action[string(nbdb.QoSActionMark)]; ok && len(q.Action) == 1 && len(q.Bandwidth) == 0 {
+		if v, ok := q.Action[nbdb.QoSActionMark]; ok && len(q.Action) == 1 && len(q.Bandwidth) == 0 {
 			k.mark = v
 		}
 		out[k] = append(out[k], q.UUID)
@@ -255,7 +255,7 @@ func (c *LiveClient) nlbReplyOps(vpcID string, switches []nbdb.LogicalSwitch, st
 				Direction:   k.direction,
 				Priority:    k.priority,
 				Match:       m.match,
-				Action:      map[string]int{string(nbdb.QoSActionMark): NLBReplyMark},
+				Action:      map[string]int{nbdb.QoSActionMark: NLBReplyMark},
 				ExternalIDs: map[string]string{ExternalIDNLBID: m.lbID, ExternalIDVPCID: vpcID, ExternalIDRole: NLBReplyMarkRole},
 			}
 			ops, err := c.client.Create(q)

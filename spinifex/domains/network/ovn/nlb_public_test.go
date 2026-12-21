@@ -31,7 +31,7 @@ func publicIntent(gen uint64, ls ...networkv1.NLBListener) networkv1.NLBIntent {
 
 // The names kept in this package are the names topology gives the objects.
 func TestNLBNames_MatchTopology(t *testing.T) {
-	assert.Equal(t, topology.ExternalSwitchShared(), ovn.ExternalSwitchShared)
+	assert.Equal(t, ovn.ExternalSwitchShared, topology.ExternalSwitchShared())
 	assert.Equal(t, topology.VPCRouter(nlbVPC), ovn.VPCRouterName(nlbVPC))
 }
 

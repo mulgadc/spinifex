@@ -2,7 +2,6 @@ package eip
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 
@@ -39,15 +38,13 @@ func TestClaimHolder_ConcurrentClaimsHaveOneWinner(t *testing.T) {
 	var wg sync.WaitGroup
 	results := make([]error, n)
 	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			h := Holder{LoadBalancerArn: "arn:lb/" + string(rune('a'+i)), AssociationId: "eipassoc-" + string(rune('a'+i))}
 			if i%2 == 0 {
 				h = Holder{NatGatewayId: "nat-" + string(rune('a'+i)), AssociationId: "eipassoc-" + string(rune('a'+i))}
 			}
 			_, results[i] = ClaimHolder(context.Background(), svc.eipKV, nil, testAccountID, allocID, h)
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -61,7 +58,7 @@ func TestClaimHolder_ConcurrentClaimsHaveOneWinner(t *testing.T) {
 	}
 	assert.Equal(t, 1, won)
 	rec := readClaimRecord(t, svc, allocID)
-	assert.True(t, (rec.NatGatewayId == "") != (rec.LoadBalancerArn == ""), "exactly one holder is stored")
+	assert.NotEqual(t, rec.NatGatewayId == "", rec.LoadBalancerArn == "", "exactly one holder is stored")
 	assert.Equal(t, "associated", rec.State)
 }
 
@@ -105,7 +102,7 @@ func TestClaimHolder_RefusesAnAssociatedOrMissingAddress(t *testing.T) {
 	assert.Equal(t, "eni-a", readClaimRecord(t, svc, allocID).ENIId)
 
 	_, err = ClaimHolder(t.Context(), svc.eipKV, nil, testAccountID, "eipalloc-missing", Holder{LoadBalancerArn: "arn:lb/one"})
-	require.True(t, errors.Is(err, jetstream.ErrKeyNotFound), "got %v", err)
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
 
 	_, err = ClaimHolder(t.Context(), svc.eipKV, nil, testAccountID, allocID, Holder{})
 	require.Error(t, err, "a claim must name one holder")
@@ -136,6 +133,7 @@ func TestClearHolder_OnlyTheHolderClears(t *testing.T) {
 // returns, so the caller acts on a revision that is already stale.
 type claimAfterGet struct {
 	jetstream.KeyValue
+
 	claim func()
 }
 

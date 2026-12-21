@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -255,4 +256,64 @@ func TestMarkDeletingRepeatWritesNothing(t *testing.T) {
 	f.requireRemoved(t, q.QueueID)
 	_, err := markDeleting(f.fixture, "orders")
 	assert.ErrorIs(t, err, ErrQueueDoesNotExist)
+}
+
+// A deletion the owner cannot later clean is refused before it is
+// acknowledged, and nothing is written.
+func TestMarkDeletingRefusesAnIntentCleanupWouldRefuse(t *testing.T) {
+	t.Run("repeat on a deleting record with no request time", func(t *testing.T) {
+		f := newFixture(t)
+		q, err := create(f, "orders", nil)
+		require.NoError(t, err)
+		_, err = markDeleting(f, "orders")
+		require.NoError(t, err)
+		f.rewrite(t, q.QueueID, func(r *Record) { r.Deletion.RequestedAt = time.Time{} })
+		_, before := f.record(t, q.QueueID)
+
+		_, err = markDeleting(f, "orders")
+		assert.ErrorIs(t, err, ErrUnavailable)
+		_, after := f.record(t, q.QueueID)
+		assert.Equal(t, before, after)
+	})
+	t.Run("first delete of a record from a newer schema", func(t *testing.T) {
+		f := newFixture(t)
+		q, err := create(f, "orders", nil)
+		require.NoError(t, err)
+		f.rewrite(t, q.QueueID, func(r *Record) { r.V = RecordVersion + 1 })
+		_, before := f.record(t, q.QueueID)
+
+		_, err = markDeleting(f, "orders")
+		assert.ErrorIs(t, err, ErrUnavailable)
+		r, after := f.record(t, q.QueueID)
+		assert.Equal(t, before, after)
+		assert.Equal(t, StateActive, r.State)
+	})
+}
+
+// A finalized record leaves no earlier value behind in the key's history,
+// even on a bucket that keeps more than one revision.
+func TestFinalizedRecordLeavesNoValueInHistory(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	kv, err := f.js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "history_two", History: 2})
+	require.NoError(t, err)
+	ops := jsKV{js: f.js, kv: kv}
+	rev, err := ops.create(ctx, "q.acct.id", []byte(`{"v":1}`))
+	require.NoError(t, err)
+	_, err = ops.update(ctx, "q.acct.id", []byte(`{"v":1,"n":2}`), rev)
+	require.NoError(t, err)
+
+	require.True(t, isConflict(ops.delete(ctx, "q.acct.id", rev)), "a stale revision conflicts")
+	e, err := kv.Get(ctx, "q.acct.id")
+	require.NoError(t, err)
+	require.NoError(t, ops.delete(ctx, "q.acct.id", e.Revision()))
+
+	hist, err := kv.History(ctx, "q.acct.id")
+	if err != nil {
+		require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+		return
+	}
+	for _, h := range hist {
+		assert.NotEqual(t, jetstream.KeyValuePut, h.Operation(), "revision %d still holds a record value", h.Revision())
+	}
 }

@@ -27,6 +27,9 @@ func (s *Store) MarkDeleting(ctx context.Context, account, region, name string) 
 		}
 		pinned = r.QueueID
 		if r.State == StateDeleting && r.Deletion != nil && r.Deletion.Generation == r.Generation {
+			if err := r.cleanable(account, r.QueueID); err != nil {
+				return Record{}, err
+			}
 			return r, nil
 		}
 		if err := settable(&r); err != nil {
@@ -43,6 +46,9 @@ func (s *Store) MarkDeleting(ctx context.Context, account, region, name string) 
 		d.RequestedAt = s.now().UTC()
 		d.Generation = next.Generation
 		next.Deletion = &d
+		if err := next.cleanable(account, r.QueueID); err != nil {
+			return Record{}, err
+		}
 		enc, err := next.Encode()
 		if err != nil {
 			return Record{}, err

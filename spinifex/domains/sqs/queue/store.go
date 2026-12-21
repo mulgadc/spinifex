@@ -74,7 +74,7 @@ func (k jsKV) update(ctx context.Context, key string, value []byte, rev uint64) 
 }
 
 func (k jsKV) delete(ctx context.Context, key string, rev uint64) error {
-	return k.kv.Delete(ctx, key, jetstream.LastRevision(rev))
+	return k.kv.Purge(ctx, key, jetstream.LastRevision(rev))
 }
 
 // Store is the queue owner (ADR-0012:S1, S3). Every decision reads the

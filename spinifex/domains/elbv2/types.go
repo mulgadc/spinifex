@@ -3,6 +3,8 @@ package elbv2
 import (
 	"maps"
 	"time"
+
+	"github.com/mulgadc/spinifex/spinifex/domains/elbv2/healthrule"
 )
 
 const (
@@ -22,15 +24,18 @@ const (
 	StateProvisioning = "provisioning"
 	StateActive       = "active"
 	StateFailed       = "failed"
+	// StateDeleting marks a load balancer that is gone to its owner while its
+	// addresses and records are still cleaned up. It is never shown to a client.
+	StateDeleting = "deleting"
 
 	// Target group target types (v1 supports instance and ip).
 	TargetTypeInstance = "instance"
 	TargetTypeIP       = "ip"
 
 	// Target health states.
-	TargetHealthInitial   = "initial"
-	TargetHealthHealthy   = "healthy"
-	TargetHealthUnhealthy = "unhealthy"
+	TargetHealthInitial   = healthrule.StateInitial
+	TargetHealthHealthy   = healthrule.StateHealthy
+	TargetHealthUnhealthy = healthrule.StateUnhealthy
 	TargetHealthDraining  = "draining"
 	TargetHealthUnused    = "unused"
 
@@ -93,8 +98,8 @@ const (
 	// Default health check values (ALB).
 	DefaultHealthCheckInterval           = 30
 	DefaultHealthCheckTimeout            = 5
-	DefaultHealthyThreshold              = 5
-	DefaultUnhealthyThreshold            = 2
+	DefaultHealthyThreshold              = healthrule.DefaultHealthyThreshold
+	DefaultUnhealthyThreshold            = healthrule.DefaultUnhealthyThreshold
 	DefaultHealthCheckPath               = "/"
 	DefaultHealthCheckPort               = "traffic-port"
 	DefaultHealthCheckProtocol           = ProtocolHTTP
@@ -133,6 +138,9 @@ type LoadBalancerRecord struct {
 	StateReason    string   `json:"state_reason,omitempty"`
 	VpcId          string   `json:"vpc_id"`
 	SecurityGroups []string `json:"security_groups"`
+	// RequestedAddresses holds the private address a caller asked for in each
+	// subnet of an OVN network load balancer, by subnet ID.
+	RequestedAddresses map[string]string `json:"requested_addresses,omitempty"`
 	// NLBManagedSGID is the managed SG minted for an NLB created without customer
 	// SGs; attached to every LB ENI with listener-port ingress authorized on it.
 	// A gateway load balancer holds its open managed SG here too.
@@ -274,6 +282,10 @@ type Target struct {
 	HealthState string `json:"health_state"` // "initial", "healthy", "unhealthy", "draining"
 	HealthDesc  string `json:"health_desc"`  // Reason for current state
 	PrivateIP   string `json:"private_ip"`   // Instance ENI IP, or the target IP for ip-type TGs
+
+	// RegisteredAt is when the target was added or registered again after
+	// draining. A status observed before it does not describe this registration.
+	RegisteredAt time.Time `json:"registered_at,omitzero"`
 
 	// DeregisteredAt is when a draining gateway target was deregistered.
 	DeregisteredAt time.Time `json:"deregistered_at,omitzero"`

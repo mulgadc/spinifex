@@ -761,10 +761,10 @@ func ValidateTrustPolicyDocument(docJSON string) (*TrustPolicyDocument, error) {
 }
 
 // validateWebIdentityCondition gates Condition blocks to the two actions STS
-// evaluates conditions for: sts:AssumeRoleWithWebIdentity (the IRSA {iss}:sub /
-// {iss}:aud keys, StringEquals and StringLike) and sts:AssumeRole (aws:SourceAccount,
-// StringEquals only). Everything else is rejected at write time — accepting a
-// condition nothing evaluates would store a security control that never fires.
+// evaluates conditions for: sts:AssumeRoleWithWebIdentity (StringEquals and
+// StringLike, plus ForAnyValue:StringEquals on {iss}:amr) and sts:AssumeRole
+// (aws:SourceAccount, StringEquals only). Other operators are rejected at write
+// time — accepting a condition nothing evaluates would store a control that never fires.
 func validateWebIdentityCondition(i int, stmt TrustStatement) error {
 	var action string
 	if len(stmt.Action) == 1 {
@@ -780,9 +780,15 @@ func validateWebIdentityCondition(i int, stmt TrustStatement) error {
 	}
 
 	if action == STSActionAssumeRoleWithWebIdentity {
-		for op := range ops {
-			if op != "StringEquals" && op != "StringLike" {
-				return fmt.Errorf("statement %d: Condition operator %q on action %q is not supported in this release; supported operators are StringEquals and StringLike", i, op, action)
+		for op, keys := range ops {
+			switch {
+			case op == "StringEquals" || op == "StringLike":
+			case op == ConditionForAnyValueStringEquals && MethodConditions:
+				if err := validateMethodCondition(stmt, keys); err != nil {
+					return fmt.Errorf("statement %d: %w", i, err)
+				}
+			default:
+				return fmt.Errorf("statement %d: Condition operator %q on action %q is not supported in this release; supported operators are %s", i, op, action, webIdentityOperators)
 			}
 		}
 		return nil

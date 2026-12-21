@@ -50,6 +50,8 @@ export interface NavItem {
   // Shows the Beta badge beside the item in the sidebar.
   beta?: boolean
   admin?: boolean
+  // An admin item that a hosted session in the admin account may also see.
+  hostedOperator?: boolean
   // Highlighted when the path equals `to`, rather than starting with a prefix.
   exact?: boolean
   icon: LucideIcon
@@ -97,12 +99,14 @@ export const NAV: readonly NavGroup[] = [
         to: "/nodes",
         exact: true,
         admin: true,
+        hostedOperator: true,
       },
       {
         label: "Topology",
         icon: Network,
         to: "/nodes/topology",
         admin: true,
+        hostedOperator: true,
       },
     ],
   },
@@ -563,10 +567,12 @@ function isPathPrefix(prefix: string, pathname: string): boolean {
 // The groups and items a caller may see.
 export function visibleNav({
   isAdmin,
+  isHostedOperator = false,
   ochreEnabled,
   migrationEnabled,
 }: {
   isAdmin: boolean
+  isHostedOperator?: boolean
   ochreEnabled: boolean
   migrationEnabled: boolean
 }): NavGroup[] {
@@ -578,7 +584,12 @@ export function visibleNav({
       return []
     }
 
-    const items = group.items.filter((item) => !item.admin || isAdmin)
+    const items = group.items.filter(
+      (item) =>
+        !item.admin ||
+        isAdmin ||
+        (item.hostedOperator === true && isHostedOperator),
+    )
 
     return items.length > 0 ? [{ ...group, items }] : []
   })

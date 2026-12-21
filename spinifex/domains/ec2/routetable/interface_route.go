@@ -55,11 +55,10 @@ func (s *ENIStore) Interface(ctx context.Context, accountID, eniID string) (*ec2
 	return &rec, nil
 }
 
-// SetInterfaceRoutes installs the instance state query and the feature level
-// admission for routes that name a network interface.
-func (s *RouteTableServiceImpl) SetInterfaceRoutes(instances InstanceStateLookup, admit Admission) {
+// SetInterfaceRoutes installs the instance state query for routes that name a
+// network interface.
+func (s *RouteTableServiceImpl) SetInterfaceRoutes(instances InstanceStateLookup) {
 	s.instances = instances
-	s.eniAdmit = admit
 }
 
 func interfaceNotFoundError(id string) error {
@@ -67,33 +66,23 @@ func interfaceNotFoundError(id string) error {
 }
 
 // interfaceRoute checks that eniID is an interface in the route table's VPC.
-// The caller holds done until the route is written or refused.
-func (s *RouteTableServiceImpl) interfaceRoute(ctx context.Context, accountID string, record *RouteTableRecord, eniID string) (RouteRecord, func(), error) {
-	noop := func() {}
-	if s.eniAdmit == nil || s.enis == nil {
-		return RouteRecord{}, noop, errors.New(awserrors.ErrorInvalidParameterValue)
-	}
-	done, ok, err := s.eniAdmit(ctx)
-	if err != nil {
-		slog.ErrorContext(ctx, "Interface route admission failed", "networkInterfaceId", eniID, "err", err)
-		return RouteRecord{}, done, errors.New(awserrors.ErrorServerInternal)
-	}
-	if !ok {
-		return RouteRecord{}, done, errors.New(awserrors.ErrorInvalidParameterValue)
+func (s *RouteTableServiceImpl) interfaceRoute(ctx context.Context, accountID string, record *RouteTableRecord, eniID string) (RouteRecord, error) {
+	if s.enis == nil {
+		return RouteRecord{}, errors.New(awserrors.ErrorInvalidParameterValue)
 	}
 	eni, err := s.enis.Interface(ctx, accountID, eniID)
 	if err != nil {
 		slog.ErrorContext(ctx, "Interface route target lookup failed", "networkInterfaceId", eniID, "err", err)
-		return RouteRecord{}, done, errors.New(awserrors.ErrorServerInternal)
+		return RouteRecord{}, errors.New(awserrors.ErrorServerInternal)
 	}
 	if eni == nil {
-		return RouteRecord{}, done, interfaceNotFoundError(eniID)
+		return RouteRecord{}, interfaceNotFoundError(eniID)
 	}
 	if eni.VpcId != record.VpcId {
-		return RouteRecord{}, done, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
+		return RouteRecord{}, awserrors.Errorf(awserrors.ErrorInvalidParameterValue,
 			"route table %s and interface interface-%s belong to different networks", record.RouteTableId, strings.TrimPrefix(eniID, "eni-"))
 	}
-	return RouteRecord{NetworkInterfaceId: eniID, Origin: ec2.RouteOriginCreateRoute}, done, nil
+	return RouteRecord{NetworkInterfaceId: eniID, Origin: ec2.RouteOriginCreateRoute}, nil
 }
 
 // checkInterfaceDestination allows an interface route inside the VPC only at

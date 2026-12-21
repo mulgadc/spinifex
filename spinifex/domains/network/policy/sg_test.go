@@ -2,13 +2,11 @@ package policy
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/ovn/mock"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 )
@@ -211,91 +209,6 @@ func TestSGManager_ConvergePrefixLists_EmptyListIsAnEmptySet(t *testing.T) {
 	require.Contains(t, m.AddressSets, "spx_pl_6ca54005")
 	assert.NotNil(t, m.AddressSets["spx_pl_6ca54005"].Addresses)
 	assert.Empty(t, m.AddressSets["spx_pl_6ca54005"].Addresses)
-}
-
-// While prefix-list grants are withdrawn, an apply renders no prefix-list ACL
-// and writes no set, the pass converges nothing, and only applies that started
-// while grants held are counted.
-func TestSGManager_WithdrawnGrantsRenderNoPrefixListPeer(t *testing.T) {
-	ctx := context.Background()
-	m, pg := newSGMockWithPG(t, "sg-web")
-	var granted atomic.Bool
-	blocking := &blockingACLs{Client: m}
-	sg := NewSecurityGroupManager(blocking, EgressPolicy{},
-		WithPrefixLists(s3Lists("pl-6ca54005", "192.0.2.10/32"), "pl-6ca54005"),
-		WithPrefixListGrants(granted.Load))
-	spec := SGSpec{
-		GroupID: "sg-web",
-		EgressRules: []Rule{
-			{IPProtocol: "-1", CIDR: "10.0.0.0/16"},
-			{IPProtocol: "tcp", FromPort: 443, ToPort: 443, PrefixListID: "pl-6ca54005"},
-		},
-	}
-
-	require.NoError(t, sg.EnsureSG(ctx, spec))
-	for _, uuid := range m.PortGroups[pg].ACLs {
-		assert.NotContains(t, m.ACLs[uuid].Match, "spx_pl_", "no ACL names a prefix-list set while grants are withdrawn")
-	}
-	assert.Len(t, m.PortGroups[pg].ACLs, 7) // 6 infra + the CIDR rule
-	require.NoError(t, sg.ConvergePrefixLists(ctx))
-	assert.Empty(t, m.AddressSets)
-	assert.Zero(t, sg.GrantingApplies())
-
-	granted.Store(true)
-	blocking.entered, blocking.release = make(chan struct{}), make(chan struct{})
-	done := make(chan error, 1)
-	go func() { done <- sg.EnsureSG(ctx, spec) }()
-	<-blocking.entered
-	granted.Store(false)
-	assert.Equal(t, 1, sg.GrantingApplies(), "an apply that started while grants held is counted until it returns")
-	close(blocking.release)
-	require.NoError(t, <-done)
-	assert.Zero(t, sg.GrantingApplies())
-	// One write from its snapshot, never a second that could undo a newer
-	// update; the ACL it leaves is the drain's to see and a pass's to remove.
-	assert.Equal(t, int32(2), blocking.calls.Load(), "each apply writes once")
-}
-
-// An apply paused while it reads the grant is already counted, so a rollback
-// that reports no apply in flight is one every later grant read observes.
-func TestSGManager_ApplyIsCountedBeforeItReadsTheGrant(t *testing.T) {
-	ctx := context.Background()
-	m, pg := newSGMockWithPG(t, "sg-web")
-	reading, answer := make(chan struct{}), make(chan bool)
-	sg := NewSecurityGroupManager(m, EgressPolicy{},
-		WithPrefixLists(s3Lists("pl-6ca54005", "192.0.2.10/32"), "pl-6ca54005"),
-		WithPrefixListGrants(func() bool { reading <- struct{}{}; return <-answer }))
-	spec := SGSpec{GroupID: "sg-web", EgressRules: []Rule{
-		{IPProtocol: "tcp", FromPort: 443, ToPort: 443, PrefixListID: "pl-6ca54005"},
-	}}
-
-	done := make(chan error, 1)
-	go func() { done <- sg.EnsureSG(ctx, spec) }()
-	<-reading
-	assert.Equal(t, 1, sg.GrantingApplies(), "an apply is counted before it reads the grant")
-	answer <- false
-	require.NoError(t, <-done)
-	assert.Zero(t, sg.GrantingApplies())
-	for _, uuid := range m.PortGroups[pg].ACLs {
-		assert.NotContains(t, m.ACLs[uuid].Match, "spx_pl_", "an apply that read a withdrawn grant writes no prefix-list ACL")
-	}
-}
-
-// blockingACLs holds ReplaceACLs open while release is set.
-type blockingACLs struct {
-	*mock.Client
-
-	entered, release chan struct{}
-	calls            atomic.Int32
-}
-
-func (b *blockingACLs) ReplaceACLs(ctx context.Context, pg string, specs []ovn.ACLSpec) error {
-	b.calls.Add(1)
-	if b.release != nil {
-		b.entered <- struct{}{}
-		<-b.release
-	}
-	return b.Client.ReplaceACLs(ctx, pg, specs)
 }
 
 // A rule naming a list the source does not know fails the group, leaving its

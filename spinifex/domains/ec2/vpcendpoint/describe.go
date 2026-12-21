@@ -61,11 +61,6 @@ func (s *ServiceImpl) DescribeVpcEndpoints(ctx context.Context, input *ec2.Descr
 	if err != nil {
 		return nil, err
 	}
-	// Until activation is installed no endpoint can exist, and the answer
-	// stays the empty inventory the route has always returned.
-	if s.active == nil {
-		return &ec2.DescribeVpcEndpointsOutput{VpcEndpoints: []*ec2.VpcEndpoint{}}, nil
-	}
 	filters, err := parseFilters(input.Filters, describeValidFilters)
 	if err != nil {
 		return nil, err

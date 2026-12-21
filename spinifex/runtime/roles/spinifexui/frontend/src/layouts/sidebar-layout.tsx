@@ -29,6 +29,7 @@ import { useAdmin } from "@/hooks/use-admin"
 import { clearCredentials } from "@/lib/auth"
 import { docsUrl, productName } from "@/lib/branding"
 import { isMigrationEnabled, isOchreEnabled } from "@/lib/cluster-config"
+import { endHostedSession, getHostedSession } from "@/lib/hosted-session"
 import { activeNavItem, type NavGroup, visibleNav } from "@/lib/nav"
 import { signOut } from "@/lib/query-client"
 
@@ -135,9 +136,11 @@ export function SidebarLayout() {
 
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const { isAdmin } = useAdmin()
+  const { isAdmin, hostedOperator } = useAdmin()
+
   const groups = visibleNav({
     isAdmin,
+    isHostedOperator: hostedOperator,
     ochreEnabled: isOchreEnabled(),
     migrationEnabled: isMigrationEnabled(),
   })
@@ -149,9 +152,18 @@ export function SidebarLayout() {
   // Icon-only mode has no group labels to unfold, so every item shows.
   const iconOnly = state === "collapsed"
 
-  // The credentials go first, or the login route sends the user straight back.
-  // The cache is cleared once the sign-in card has faded in over the page.
+  const [signOutFailed, setSignOutFailed] = useState(false)
+
+  // A hosted session stays until the server confirms its end. Key credentials
+  // go next, or the login route sends the user straight back. The cache is
+  // cleared once the sign-in card has faded in over the page.
   async function handleLogout() {
+    if (getHostedSession() && !(await endHostedSession())) {
+      setSignOutFailed(true)
+
+      return
+    }
+
     clearCredentials()
     await navigate({
       to: "/login",
@@ -216,6 +228,14 @@ export function SidebarLayout() {
             </SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>
+        {signOutFailed && (
+          <p
+            className="px-2 text-xs text-destructive group-data-[collapsible=icon]:hidden"
+            role="alert"
+          >
+            Sign-out failed. Try again.
+          </p>
+        )}
       </SidebarFooter>
 
       <SidebarRail />

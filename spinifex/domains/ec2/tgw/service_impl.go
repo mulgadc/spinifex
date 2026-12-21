@@ -21,18 +21,11 @@ import (
 
 var _ TransitGatewayService = (*ServiceImpl)(nil)
 
-// Admission reports whether every node can carry Transit Gateway state. The
-// caller holds done until its last write and calls it on every path.
-type Admission func(ctx context.Context) (done func(), ok bool, err error)
-
 // ServiceImpl serves the Transit Gateway actions from the Transit Gateway buckets.
 type ServiceImpl struct {
 	*Store
 
 	region string
-	// active admits writes and offered answers reads; nil admits nothing.
-	active  Admission
-	offered func(context.Context) (bool, error)
 }
 
 // NewServiceImpl wraps an open store; region is the formation's Region.
@@ -78,43 +71,6 @@ func (s *ServiceImpl) accountActive(ctx context.Context, op, accountID string) e
 	}
 	if !ok {
 		return awserrors.Errorf(awserrors.ErrorAuthFailure, "The account is not active.")
-	}
-	return nil
-}
-
-// SetActivation installs the admission writes hold and the check reads use.
-func (s *ServiceImpl) SetActivation(admit Admission, offered func(context.Context) (bool, error)) {
-	s.active, s.offered = admit, offered
-}
-
-// admit holds the feature level for a write, or answers the action as not offered.
-func (s *ServiceImpl) admit(ctx context.Context, op string) (func(), error) {
-	if s.active == nil {
-		return nil, NotOffered()
-	}
-	done, ok, err := s.active(ctx)
-	if err != nil {
-		done()
-		return nil, internalError(ctx, op, err)
-	}
-	if !ok {
-		done()
-		return nil, NotOffered()
-	}
-	return done, nil
-}
-
-// readable answers whether reads are offered.
-func (s *ServiceImpl) readable(ctx context.Context, op string) error {
-	if s.offered == nil {
-		return NotOffered()
-	}
-	ok, err := s.offered(ctx)
-	if err != nil {
-		return internalError(ctx, op, err)
-	}
-	if !ok {
-		return NotOffered()
 	}
 	return nil
 }
@@ -196,11 +152,6 @@ func transitGatewayOptions(in *ec2.TransitGatewayRequestOptions) (TransitGateway
 // it available.
 func (s *ServiceImpl) CreateTransitGateway(ctx context.Context, input *ec2.CreateTransitGatewayInput, accountID string) (*ec2.CreateTransitGatewayOutput, error) {
 	const op = "CreateTransitGateway"
-	done, err := s.admit(ctx, op)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	opts, err := transitGatewayOptions(input.Options)
 	if err != nil {
 		return nil, err
@@ -251,11 +202,6 @@ func (s *ServiceImpl) CreateTransitGateway(ctx context.Context, input *ec2.Creat
 // it checked for attachments. That write is the fence admission rewrites against.
 func (s *ServiceImpl) DeleteTransitGateway(ctx context.Context, input *ec2.DeleteTransitGatewayInput, accountID string) (*ec2.DeleteTransitGatewayOutput, error) {
 	const op = "DeleteTransitGateway"
-	done, err := s.admit(ctx, op)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	id := aws.StringValue(input.TransitGatewayId)
 	if err := validTransitGatewayID(id); err != nil {
 		return nil, err
@@ -340,11 +286,6 @@ type parentRevs struct {
 // same revision loses. A parent that changed is re-read and judged again.
 func (s *ServiceImpl) CreateTransitGatewayVpcAttachment(ctx context.Context, input *ec2.CreateTransitGatewayVpcAttachmentInput, accountID string) (*ec2.CreateTransitGatewayVpcAttachmentOutput, error) {
 	const op = "CreateTransitGatewayVpcAttachment"
-	done, err := s.admit(ctx, op)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	tgwID, vpcID := aws.StringValue(input.TransitGatewayId), aws.StringValue(input.VpcId)
 	subnetIDs := awsidentifiers.Distinct(input.SubnetIds)
 	if err := validTransitGatewayID(tgwID); err != nil {
@@ -559,11 +500,6 @@ func (s *ServiceImpl) undoTransitGateway(ctx context.Context, rec *TransitGatewa
 // reconciler tears it down and moves it to the terminal bucket.
 func (s *ServiceImpl) DeleteTransitGatewayVpcAttachment(ctx context.Context, input *ec2.DeleteTransitGatewayVpcAttachmentInput, accountID string) (*ec2.DeleteTransitGatewayVpcAttachmentOutput, error) {
 	const op = "DeleteTransitGatewayVpcAttachment"
-	done, err := s.admit(ctx, op)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	id := aws.StringValue(input.TransitGatewayAttachmentId)
 	if err := validAttachmentID(id); err != nil {
 		return nil, err

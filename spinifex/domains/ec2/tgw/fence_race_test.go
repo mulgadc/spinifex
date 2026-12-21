@@ -195,8 +195,6 @@ func newRaceFixture(t *testing.T) *raceFixture {
 	service := func(store *Store) *ServiceImpl {
 		store.now = c.Now
 		svc := NewServiceImpl(store, "ap-southeast-2")
-		g := &gate{ok: true}
-		svc.SetActivation(g.admit, g.offered)
 		svc.SetAccountStatus(&fakeAccounts{active: true})
 		return svc
 	}

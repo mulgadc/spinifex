@@ -450,29 +450,27 @@ func (s *VPCServiceImpl) ruleUpdatePrefixListPeers(updates []*ec2.SecurityGroupR
 	return peers, nil
 }
 
-// admitPrefixListPeers admits a write whose rules add a prefix-list peer at the
-// feature level; done is held until the record is written. Below the level the
-// list does not exist yet, so the write answers InvalidPrefixListID.NotFound.
-func (s *VPCServiceImpl) admitPrefixListPeers(ctx context.Context, rules []SGRule) (done func(), err error) {
+// checkPrefixListPeers refuses a write whose rules add a prefix-list peer
+// while the list is not ready. Until then the list does not exist, so the
+// write answers InvalidPrefixListID.NotFound.
+func (s *VPCServiceImpl) checkPrefixListPeers(ctx context.Context, rules []SGRule) error {
 	i := slices.IndexFunc(rules, func(r SGRule) bool { return r.PrefixListId != "" })
 	if i < 0 {
-		return func() {}, nil
+		return nil
 	}
 	id := rules[i].PrefixListId
-	if s.prefixListAdmit == nil {
-		return func() {}, prefixListNotFound(id)
+	if s.prefixListReady == nil {
+		return prefixListNotFound(id)
 	}
-	done, ok, err := s.prefixListAdmit(ctx)
+	ok, err := s.prefixListReady(ctx)
 	if err != nil {
-		done()
-		slog.ErrorContext(ctx, "security group prefix-list admission unreadable", "err", err)
-		return func() {}, errors.New(awserrors.ErrorServerInternal)
+		slog.ErrorContext(ctx, "security group prefix-list readiness unreadable", "err", err)
+		return errors.New(awserrors.ErrorServerInternal)
 	}
 	if !ok {
-		done()
-		return func() {}, prefixListNotFound(id)
+		return prefixListNotFound(id)
 	}
-	return done, nil
+	return nil
 }
 
 // checkSGDependencies returns DependencyViolation if the given SG is still
@@ -540,6 +538,24 @@ func (s *VPCServiceImpl) checkSGDependencies(ctx context.Context, accountID, gro
 			if r.SourceSG == groupId {
 				return sgReferencedByError(ctx, accountID, groupId, other.GroupId, "egress")
 			}
+		}
+	}
+	return s.rejectOwnedSGDependency(ctx, accountID, groupId)
+}
+
+// rejectOwnedSGDependency runs the injected checks for users of the group that
+// another service owns, such as a load balancer without an interface. A failed
+// check refuses the delete.
+func (s *VPCServiceImpl) rejectOwnedSGDependency(ctx context.Context, accountID, groupId string) error {
+	for _, kind := range slices.Sorted(maps.Keys(s.sgDependencyChecks)) {
+		blocked, err := s.sgDependencyChecks[kind](ctx, accountID, groupId)
+		if err != nil {
+			slog.WarnContext(ctx, "checkSGDependencies: dependency check failed", "kind", kind, "groupId", groupId, "err", err)
+			return errors.New(awserrors.ErrorServerInternal)
+		}
+		if blocked {
+			slog.WarnContext(ctx, "checkSGDependencies: SG used by another service", "kind", kind, "groupId", groupId, "accountID", accountID)
+			return sgDependentObjectError(groupId)
 		}
 	}
 	return nil
@@ -1240,6 +1256,24 @@ func (s *VPCServiceImpl) loadSGRecord(ctx context.Context, accountID, groupId st
 	return key, entry, &record, nil
 }
 
+// SecurityGroupIngressRules returns the stored inbound rules of one group.
+func (s *VPCServiceImpl) SecurityGroupIngressRules(ctx context.Context, accountID, groupID string) ([]SGRule, error) {
+	_, _, record, err := s.loadSGRecord(ctx, accountID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Clone(record.IngressRules), nil
+}
+
+// SecurityGroupEgressRules returns the stored outbound rules of one group.
+func (s *VPCServiceImpl) SecurityGroupEgressRules(ctx context.Context, accountID, groupID string) ([]SGRule, error) {
+	_, _, record, err := s.loadSGRecord(ctx, accountID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Clone(record.EgressRules), nil
+}
+
 // authorizeSGRules adds req.permissions to one side of a security group and
 // returns the stored rules in their API shape.
 func (s *VPCServiceImpl) authorizeSGRules(ctx context.Context, accountID string, req sgRuleChangeRequest) ([]*ec2.SecurityGroupRule, error) {
@@ -1267,11 +1301,9 @@ func (s *VPCServiceImpl) authorizeSGRules(ctx context.Context, accountID string,
 	if err := s.validateSGRuleReferences(ctx, accountID, record.VpcId, newRules); err != nil {
 		return nil, err
 	}
-	admitted, err := s.admitPrefixListPeers(ctx, newRules)
-	if err != nil {
+	if err := s.checkPrefixListPeers(ctx, newRules); err != nil {
 		return nil, err
 	}
-	defer admitted()
 	side := sgRuleSide(record, req.egress)
 	existing := make(map[string]struct{}, len(*side))
 	for _, r := range *side {
@@ -1641,17 +1673,15 @@ func (s *VPCServiceImpl) ModifySecurityGroupRules(ctx context.Context, input *ec
 		return nil, err
 	}
 
-	// Peers are validated and admitted before any rule is matched, so below
-	// the level the list is not found whatever rule it would replace.
+	// Peers are validated and checked before any rule is matched, so while the
+	// list is not ready it is not found whatever rule it would replace.
 	peers, err := s.ruleUpdatePrefixListPeers(input.SecurityGroupRules)
 	if err != nil {
 		return nil, err
 	}
-	admitted, err := s.admitPrefixListPeers(ctx, peers)
-	if err != nil {
+	if err := s.checkPrefixListPeers(ctx, peers); err != nil {
 		return nil, err
 	}
-	defer admitted()
 	modified, err := applySGRuleModifications(&record, input.SecurityGroupRules)
 	if err != nil {
 		slog.WarnContext(ctx, "ModifySecurityGroupRules: invalid update", "groupId", groupId, "err", err)

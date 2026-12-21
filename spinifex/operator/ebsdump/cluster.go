@@ -176,3 +176,27 @@ func (c *ViperblockChain) SnapshotSources(ctx context.Context, snapshotID string
 	}
 	return sources, nil
 }
+
+// NewestHead returns the key and bytes of the volume's newest map head, as
+// the open finds it.
+func (c *ViperblockChain) NewestHead(ctx context.Context, volumeID string) (string, []byte, error) {
+	vb, err := c.reader(ctx, volumeID)
+	if err != nil {
+		return "", nil, err
+	}
+	key, head, err := vb.ReadNewestMapHead(ctx)
+	if errors.Is(err, viperblock.ErrMapHeadMissing) {
+		return "", nil, fmt.Errorf("%s: %w", volumeID, ErrNoMapHead)
+	}
+	return key, head, err
+}
+
+// MapObjects returns the keys of the base and deltas that head names.
+func (c *ViperblockChain) MapObjects(volumeID, headKey string, head []byte) ([]string, error) {
+	return viperblock.MapHeadObjects(volumeID, headKey, head)
+}
+
+// MapChunks returns the chunk keys of the map that head and objects give.
+func (c *ViperblockChain) MapChunks(volumeID, headKey string, head []byte, objects [][]byte) ([]string, error) {
+	return viperblock.MapChunks(volumeID, headKey, head, objects)
+}

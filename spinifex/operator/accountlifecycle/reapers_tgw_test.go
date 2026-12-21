@@ -173,20 +173,13 @@ func TestTransitGatewayReaperListsEveryPageAndKeepsDeleting(t *testing.T) {
 	assert.Equal(t, []string{"tgw-1", "tgw-3", "tgw-4"}, ids(found))
 }
 
-// Below the feature level the actions answer UnsupportedOperation and no
-// record can exist; any other failure must not read as an empty account.
+// A failed read must not read as an empty account.
 func TestTransitGatewayReapersListErrors(t *testing.T) {
 	t.Parallel()
-	notOfferedErr := awserrors.Errorf(awserrors.ErrorUnsupportedOperation, "Transit Gateways are not available.")
 	for _, r := range TransitGatewayReapers(nil) {
-		svc := &fakeTransitGateways{describeErr: notOfferedErr}
+		svc := &fakeTransitGateways{describeErr: errors.New(awserrors.ErrorServerInternal)}
 		setService(r, svc)
-		found, err := r.List(t.Context(), testAccountID)
-		require.NoError(t, err, r.Kind())
-		assert.Empty(t, found, r.Kind())
-
-		svc.describeErr = errors.New(awserrors.ErrorServerInternal)
-		_, err = r.List(t.Context(), testAccountID)
+		_, err := r.List(t.Context(), testAccountID)
 		require.Error(t, err, r.Kind())
 	}
 }
@@ -318,27 +311,4 @@ func TestFinalRereadSkipsReapersThatDoNotOptIn(t *testing.T) {
 	_, err := engine.Teardown(t.Context(), request())
 	require.NoError(t, err)
 	assert.True(t, accounts.deleted)
-}
-
-// A rollback below the Transit Gateway level that waits on its drain still
-// serves reads and refuses writes. The live gateway stays listed, its refused
-// delete is not taken as gone, and the account record is kept.
-func TestBlockedRollbackKeepsTheAccountForALiveGateway(t *testing.T) {
-	t.Parallel()
-	svc := &fakeTransitGateways{
-		gateways:  []*ec2.TransitGateway{gateway("tgw-1", ec2tgw.StateAvailable)},
-		deleteErr: awserrors.Errorf(awserrors.ErrorUnsupportedOperation, "Transit Gateways are not available."),
-	}
-	accounts := newFakeAccounts()
-	engine := quietEngine(accounts, &tgwAttachmentReaper{svc: svc}, &transitGatewayReaper{svc: svc})
-
-	result, err := engine.Teardown(t.Context(), request())
-	require.ErrorIs(t, err, ErrResourcesStuck)
-	assert.False(t, accounts.deleted)
-	stuck := networkStage(t, result).Stuck
-	require.NotEmpty(t, stuck)
-	for _, s := range stuck {
-		assert.Equal(t, "tgw-1", s.Resource.ID)
-	}
-	assert.Empty(t, svc.deletedGateways)
 }

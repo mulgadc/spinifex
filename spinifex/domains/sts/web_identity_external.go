@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -51,6 +52,9 @@ type verifiedWebIdentity struct {
 	provider string
 	// external is true when an external issuer's keys verified the token.
 	external bool
+	// methods is the verified amr list of an external token, or nil when the
+	// claim is missing or is not a list of non-empty strings.
+	methods []string
 }
 
 // verifyWebIdentityToken verifies rawToken. With external issuers enabled, the
@@ -139,7 +143,26 @@ func (s *STSServiceImpl) verifyExternalWebIdentity(ctx context.Context, roleARN,
 			"role_arn", roleARN, "issuer_host", oidcdiscovery.LogHost(issuer), "aud", audience)
 		return nil, errors.New(awserrors.ErrorInvalidIdentityToken)
 	}
-	return &verifiedWebIdentity{claims: claims, audience: audience, provider: issuer, external: true}, nil
+	return &verifiedWebIdentity{claims: claims, audience: audience, provider: issuer, external: true,
+		methods: verifiedMethods(claims.Methods)}, nil
+}
+
+// verifiedMethods returns the amr claim when it is a JSON array of non-empty
+// strings. Any other shape returns nil, so no method condition can hold.
+func verifiedMethods(raw json.RawMessage) []string {
+	var elems []json.RawMessage
+	if json.Unmarshal(raw, &elems) != nil || elems == nil {
+		return nil
+	}
+	methods := make([]string, 0, len(elems))
+	for _, e := range elems {
+		var m string
+		if json.Unmarshal(e, &m) != nil || m == "" {
+			return nil
+		}
+		methods = append(methods, m)
+	}
+	return methods
 }
 
 // effectiveAudience is azp when the token carries it, and aud otherwise.

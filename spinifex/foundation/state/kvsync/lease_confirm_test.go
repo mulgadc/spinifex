@@ -98,3 +98,20 @@ func TestLease_ConfirmHeldNeedsLeaderAuthority(t *testing.T) {
 		assert.ErrorIs(t, err, injected)
 	})
 }
+
+func TestLease_CurrentTokenConfirms(t *testing.T) {
+	l := kvsync.NewLease(stores(t, 1)[0], leaseKey, "node-a", confirmTTL)
+	_, ok := l.Current()
+	assert.False(t, ok, "nothing held yet")
+
+	tok, err := l.TryLock(t.Context())
+	require.NoError(t, err)
+	cur, ok := l.Current()
+	require.True(t, ok)
+	assert.Equal(t, tok, cur)
+	require.NoError(t, l.ConfirmHeld(t.Context(), cur))
+
+	l.Unlock(t.Context(), tok)
+	_, ok = l.Current()
+	assert.False(t, ok, "released")
+}

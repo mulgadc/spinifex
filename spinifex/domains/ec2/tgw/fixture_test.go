@@ -71,44 +71,12 @@ func (f *fakeAccounts) AccountActive(context.Context, string) (bool, error) {
 	return f.active, f.err
 }
 
-// gate is a feature-level admission whose answer a test sets, and which
-// counts admissions still held.
-type gate struct {
-	mu      sync.Mutex
-	ok      bool
-	err     error
-	holding int
-}
-
-func (g *gate) admit(context.Context) (func(), bool, error) {
-	g.mu.Lock()
-	g.holding++
-	g.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			g.mu.Lock()
-			g.holding--
-			g.mu.Unlock()
-		})
-	}, g.ok, g.err
-}
-
-func (g *gate) offered(context.Context) (bool, error) { return g.ok, g.err }
-
-func (g *gate) held() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.holding
-}
-
 type fixture struct {
 	t        *testing.T
 	js       jetstream.JetStream
 	svc      *ServiceImpl
 	clock    *clock
 	accounts *fakeAccounts
-	gate     *gate
 	vpcKV    jetstream.KeyValue
 	subnetKV jetstream.KeyValue
 }
@@ -121,15 +89,13 @@ func newFixture(t *testing.T) *fixture {
 	c := &clock{now: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}
 	store.now = c.Now
 	svc := NewServiceImpl(store, "ap-southeast-2")
-	g := &gate{ok: true}
-	svc.SetActivation(g.admit, g.offered)
 	accts := &fakeAccounts{active: true}
 	svc.SetAccountStatus(accts)
 	vpcKV, err := js.KeyValue(t.Context(), ec2vpc.KVBucketVPCs)
 	require.NoError(t, err)
 	subnetKV, err := js.KeyValue(t.Context(), ec2vpc.KVBucketSubnets)
 	require.NoError(t, err)
-	return &fixture{t: t, js: js, svc: svc, clock: c, accounts: accts, gate: g, vpcKV: vpcKV, subnetKV: subnetKV}
+	return &fixture{t: t, js: js, svc: svc, clock: c, accounts: accts, vpcKV: vpcKV, subnetKV: subnetKV}
 }
 
 func (f *fixture) putVPC(id, cidr string) {

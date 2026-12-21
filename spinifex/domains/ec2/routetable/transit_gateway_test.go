@@ -2,17 +2,12 @@ package routetable
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
-	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,29 +35,15 @@ func (f *fakeTGWs) RouteActive(_ context.Context, _, tgwID, vpcID string) (bool,
 	return f.active[tgwID+"/"+vpcID], nil
 }
 
-// fakeAdmission answers with ok and err, and counts calls to done.
-type fakeAdmission struct {
-	ok    bool
-	err   error
-	calls atomic.Int32
-	dones atomic.Int32
-}
-
-func (a *fakeAdmission) admit(context.Context) (func(), bool, error) {
-	a.calls.Add(1)
-	return func() { a.dones.Add(1) }, a.ok, a.err
-}
-
-func tgwService(t *testing.T) (*RouteTableServiceImpl, *fakeTGWs, *fakeAdmission, string) {
+func tgwService(t *testing.T) (*RouteTableServiceImpl, *fakeTGWs, string) {
 	t.Helper()
 	svc := setupTestService(t)
 	l := &fakeTGWs{
 		routable: map[string]bool{testTGW + "/vpc-test1": true, otherTGW + "/vpc-test1": true},
 		active:   map[string]bool{},
 	}
-	a := &fakeAdmission{ok: true}
-	svc.SetTransitGatewayLookup(l, a.admit)
-	return svc, l, a, createTestRtb(t, svc)
+	svc.SetTransitGatewayLookup(l)
+	return svc, l, createTestRtb(t, svc)
 }
 
 func createTGWRoute(svc *RouteTableServiceImpl, rtbID, dest, tgwID string) error {
@@ -90,36 +71,9 @@ func storedRoute(t *testing.T, svc *RouteTableServiceImpl, rtbID, dest string) R
 	return RouteRecord{}
 }
 
-func TestCreateRoute_TransitGatewayRefusedBelowLevel(t *testing.T) {
-	t.Parallel()
-	const msg = "Transit Gateways are not available until every node in the formation runs a release that supports them."
-
-	plain := setupTestService(t)
-	rtbID := createTestRtb(t, plain)
-	testutil.RequireAWSError(t, createTGWRoute(plain, rtbID, tgwRouted, testTGW), awserrors.ErrorUnsupportedOperation, msg)
-	assert.Len(t, storedRoutes(t, plain, rtbID), 1, "only the local route")
-
-	svc, _, a, rtbID := tgwService(t)
-	a.ok = false
-	testutil.RequireAWSError(t, createTGWRoute(svc, rtbID, tgwRouted, testTGW), awserrors.ErrorUnsupportedOperation, msg)
-	assert.Len(t, storedRoutes(t, svc, rtbID), 1)
-	assert.Equal(t, int32(1), a.dones.Load())
-
-	a.ok, a.err = false, errors.New("level store unavailable")
-	testutil.RequireAWSCode(t, createTGWRoute(svc, rtbID, tgwRouted, testTGW), awserrors.ErrorServerInternal)
-	assert.Len(t, storedRoutes(t, svc, rtbID), 1)
-	assert.Equal(t, int32(2), a.dones.Load())
-
-	_, err := svc.ReplaceRoute(t.Context(), &ec2.ReplaceRouteInput{
-		RouteTableId: aws.String(rtbID), DestinationCidrBlock: aws.String("10.0.0.0/16"), TransitGatewayId: aws.String(testTGW),
-	}, testAccountID)
-	testutil.RequireAWSCode(t, err, awserrors.ErrorServerInternal)
-	assert.Equal(t, a.calls.Load(), a.dones.Load(), "every admission is released once")
-}
-
 func TestCreateRoute_TransitGatewayTarget(t *testing.T) {
 	t.Parallel()
-	svc, l, a, rtbID := tgwService(t)
+	svc, l, rtbID := tgwService(t)
 
 	const unknown = "tgw-0aaaaaaaaaaaaaaaa"
 	testutil.RequireAWSError(t, createTGWRoute(svc, rtbID, tgwRouted, unknown),
@@ -138,7 +92,6 @@ func TestCreateRoute_TransitGatewayTarget(t *testing.T) {
 	assert.Equal(t, ec2.RouteOriginCreateRoute, r.Origin)
 	assert.Empty(t, r.GatewayId)
 	assert.Empty(t, r.State, "the state is derived when described")
-	assert.Equal(t, a.calls.Load(), a.dones.Load(), "every admission is released once")
 
 	l.routable[testTGW+"/vpc-test1"] = false
 	testutil.RequireAWSError(t, createTGWRoute(svc, rtbID, "10.30.0.0/16", testTGW),
@@ -161,7 +114,7 @@ func describedRoute(t *testing.T, svc *RouteTableServiceImpl, rtbID, dest string
 
 func TestDescribeRouteTables_TransitGatewayRouteStateAndFilter(t *testing.T) {
 	t.Parallel()
-	svc, l, _, rtbID := tgwService(t)
+	svc, l, rtbID := tgwService(t)
 	other := createTestRtb(t, svc)
 	require.NoError(t, createTGWRoute(svc, rtbID, tgwRouted, testTGW))
 	require.NoError(t, createTGWRoute(svc, other, tgwRouted, otherTGW))
@@ -191,7 +144,7 @@ func TestDescribeRouteTables_TransitGatewayRouteStateAndFilter(t *testing.T) {
 
 func TestReplaceRoute_ToAndFromTransitGateway(t *testing.T) {
 	t.Parallel()
-	svc, _, a, rtbID := tgwService(t)
+	svc, _, rtbID := tgwService(t)
 	_, err := svc.CreateRoute(t.Context(), &ec2.CreateRouteInput{
 		RouteTableId: aws.String(rtbID), DestinationCidrBlock: aws.String("0.0.0.0/0"), GatewayId: aws.String("igw-test1"),
 	}, testAccountID)
@@ -212,75 +165,4 @@ func TestReplaceRoute_ToAndFromTransitGateway(t *testing.T) {
 	r = storedRoute(t, svc, rtbID, "0.0.0.0/0")
 	assert.Empty(t, r.TransitGatewayId)
 	assert.Equal(t, "igw-test1", r.GatewayId)
-	assert.Equal(t, a.calls.Load(), a.dones.Load())
-}
-
-func TestCountTransitGatewayRoutes(t *testing.T) {
-	t.Parallel()
-	_, _, empty := testutil.StartTestJetStream(t)
-	n, err := CountTransitGatewayRoutes(t.Context(), empty)
-	require.NoError(t, err)
-	assert.Zero(t, n, "a missing bucket holds no route")
-
-	svc, _, _, rtbID := tgwService(t)
-	js := testutil.NewJetStream(t, svc.natsConn)
-	n, err = CountTransitGatewayRoutes(t.Context(), js)
-	require.NoError(t, err)
-	assert.Zero(t, n)
-
-	require.NoError(t, createTGWRoute(svc, rtbID, tgwRouted, testTGW))
-	require.NoError(t, createTGWRoute(svc, rtbID, "10.21.0.0/16", otherTGW))
-	n, err = CountTransitGatewayRoutes(t.Context(), js)
-	require.NoError(t, err)
-	assert.Equal(t, 2, n)
-}
-
-// olderRouteRecord and olderRouteTable are the records as a daemon before
-// Transit Gateway routes encodes them.
-type olderRouteRecord struct {
-	DestinationCidrBlock    string `json:"destination_cidr_block"`
-	GatewayId               string `json:"gateway_id,omitempty"`
-	NatGatewayId            string `json:"nat_gateway_id,omitempty"`
-	VpcPeeringConnectionId  string `json:"vpc_peering_connection_id,omitempty"`
-	DestinationPrefixListId string `json:"destination_prefix_list_id,omitempty"`
-	State                   string `json:"state"`
-	Origin                  string `json:"origin"`
-}
-
-type olderRouteTable struct {
-	RouteTableId string              `json:"route_table_id"`
-	VpcId        string              `json:"vpc_id"`
-	AccountID    string              `json:"account_id"`
-	IsMain       bool                `json:"is_main"`
-	Routes       []olderRouteRecord  `json:"routes"`
-	Associations []AssociationRecord `json:"associations"`
-	Tags         map[string]string   `json:"tags"`
-	CreatedAt    time.Time           `json:"created_at"`
-}
-
-// An older writer's rewrite drops the route's gateway, so the drain must
-// count such routes before any older daemon returns.
-func TestTransitGatewayRoute_OlderWriterDropsIt(t *testing.T) {
-	t.Parallel()
-	svc, _, _, rtbID := tgwService(t)
-	js := testutil.NewJetStream(t, svc.natsConn)
-	require.NoError(t, createTGWRoute(svc, rtbID, tgwRouted, testTGW))
-	n, err := CountTransitGatewayRoutes(t.Context(), js)
-	require.NoError(t, err)
-	require.Equal(t, 1, n)
-
-	key := kvstore.AccountKey(testAccountID, rtbID)
-	entry, err := svc.rtbKV.Get(t.Context(), key)
-	require.NoError(t, err)
-	var older olderRouteTable
-	require.NoError(t, json.Unmarshal(entry.Value(), &older))
-	data, err := json.Marshal(older)
-	require.NoError(t, err)
-	_, err = svc.rtbKV.Update(t.Context(), key, data, entry.Revision())
-	require.NoError(t, err)
-
-	assert.Empty(t, storedRoute(t, svc, rtbID, tgwRouted).TransitGatewayId)
-	n, err = CountTransitGatewayRoutes(t.Context(), js)
-	require.NoError(t, err)
-	assert.Zero(t, n)
 }

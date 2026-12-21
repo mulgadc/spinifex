@@ -367,7 +367,7 @@ assert_bastion_s3_endpoint() {
 }
 
 # The workbook's aws_vpc_endpoint needs the S3 service, which the cluster
-# offers only once every node reaches the endpoint feature level.
+# offers only while every node reports gateway endpoints ready.
 require_s3_endpoint_service() {
     local deadline=$((SECONDS + ${SPINIFEX_VPCE_ACTIVATION_TIMEOUT_S:-120})) names left
     local want="com.amazonaws.${CLUSTER_REGION}.s3"
@@ -383,7 +383,7 @@ require_s3_endpoint_service() {
         [ $((deadline - SECONDS)) -gt 5 ] || break
         sleep 5
     done
-    log "  the cluster does not offer ${want} (last answer: ${names:-none}); check spx admin cluster status for a node below feature level 2"
+    log "  the cluster does not offer ${want} (last answer: ${names:-none}); check spx admin cluster status for a node whose gateway endpoints are not ready"
     return 1
 }
 

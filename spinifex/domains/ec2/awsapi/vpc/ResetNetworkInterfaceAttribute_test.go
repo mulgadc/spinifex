@@ -100,7 +100,6 @@ func TestResetNetworkInterfaceAttribute(t *testing.T) {
 // A reset after the check was disabled writes the default back.
 func TestResetNetworkInterfaceAttribute_RestoresSourceDestCheck(t *testing.T) {
 	svc, nc := serveENIDescribes(t)
-	svc.SetInterfaceRouteAdmission(func(context.Context) (func(), bool, error) { return func() {}, true, nil })
 	ctx := t.Context()
 	vpc, err := svc.CreateVpc(ctx, &ec2.CreateVpcInput{CidrBlock: aws.String("10.0.0.0/16")}, testAccountID)
 	require.NoError(t, err)

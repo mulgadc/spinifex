@@ -30,20 +30,7 @@ func EdgeGateway(rec *RouteTableRecord) string {
 
 // associateGateway associates a table with the internet gateway of its VPC,
 // so traffic that enters the VPC through the gateway follows the table.
-// Below the feature level it answers Unsupported, as a release without them did.
 func (s *RouteTableServiceImpl) associateGateway(ctx context.Context, accountID, rtbID, igwID string) (*ec2.AssociateRouteTableOutput, error) {
-	if s.vpceAdmit == nil {
-		return nil, errors.New(awserrors.ErrorUnsupported)
-	}
-	done, ok, err := s.vpceAdmit(ctx)
-	defer done()
-	if err != nil {
-		slog.ErrorContext(ctx, "AssociateRouteTable: feature level read failed", "err", err)
-		return nil, errors.New(awserrors.ErrorServerInternal)
-	}
-	if !ok {
-		return nil, errors.New(awserrors.ErrorUnsupported)
-	}
 	record, err := s.getRouteTable(ctx, accountID, rtbID)
 	if err != nil {
 		return nil, err

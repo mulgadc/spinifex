@@ -12,8 +12,26 @@ const mockGetCredentials = vi.fn<() => SessionCredentials | null>()
 const mockStsSend = vi.fn()
 const mockSignedFetch = vi.fn<(opts: SignedFetchOptions) => Promise<unknown>>()
 
+// The hosted session account, or null for no hosted session.
+interface HostedFixture {
+  account: string | null
+}
+
+const hosted = vi.hoisted((): HostedFixture => ({ account: null }))
+
 vi.mock("@/lib/auth", () => ({
   getCredentials: () => mockGetCredentials(),
+}))
+
+vi.mock("@/lib/hosted-session", () => ({
+  getHostedSession: () =>
+    hosted.account === null
+      ? null
+      : {
+          account: hosted.account,
+          arn: `arn:aws:sts::${hosted.account}:assumed-role/operator/session`,
+          expiration: "2026-12-14T23:00:00Z",
+        },
 }))
 
 vi.mock("@/lib/sts", () => ({
@@ -64,6 +82,7 @@ describe("useAdmin", () => {
     mockGetCredentials.mockReset()
     mockStsSend.mockReset()
     mockSignedFetch.mockReset()
+    hosted.account = null
   })
 
   it("marks the admin account and fetches the version", async () => {
@@ -117,6 +136,73 @@ describe("useAdmin", () => {
     })
 
     expect(result.current.isAdmin).toBeFalsy()
+    expect(mockSignedFetch).not.toHaveBeenCalled()
+  })
+
+  it("takes admin from the gateway identity of a hosted session", async () => {
+    mockGetCredentials.mockReturnValue(null)
+    hosted.account = "000000000001"
+    mockStsSend.mockResolvedValue({
+      Account: "000000000001",
+      Arn: "arn:aws:sts::000000000001:assumed-role/operator/session",
+    })
+    mockSignedFetch.mockResolvedValue(versionInfo)
+
+    const { result } = renderUseAdmin()
+
+    await waitFor(() => {
+      expect(result.current.isAdmin).toBeTruthy()
+    })
+
+    expect(result.current.hostedOperator).toBeTruthy()
+    expect(mockStsSend).toHaveBeenCalledOnce()
+    expect(mockSignedFetch).toHaveBeenCalledWith({ action: "GetVersion" })
+  })
+
+  it("keeps a hosted session non-admin when the gateway names another account", async () => {
+    mockGetCredentials.mockReturnValue(null)
+    hosted.account = "000000000002"
+    mockStsSend.mockResolvedValue({
+      Account: "000000000002",
+      Arn: "arn:aws:sts::000000000002:assumed-role/tenant/session",
+    })
+
+    const { queryClient, result } = renderUseAdmin()
+
+    await waitFor(() => {
+      expect(
+        queryClient.getQueryState(callerIdentityQueryOptions.queryKey)?.status,
+      ).toBe("success")
+    })
+
+    expect(result.current.isAdmin).toBeFalsy()
+    expect(mockSignedFetch).not.toHaveBeenCalled()
+  })
+
+  it("reports a denied version read once", async () => {
+    mockGetCredentials.mockReturnValue(null)
+    hosted.account = "000000000001"
+    const denied = new Error("not authorized")
+    denied.name = "AccessDenied"
+    mockSignedFetch.mockRejectedValue(denied)
+
+    const { result } = renderUseAdmin()
+
+    await waitFor(() => {
+      expect(result.current.versionError).toBe(denied)
+    })
+
+    expect(result.current.version).toBeNull()
+    expect(mockSignedFetch).toHaveBeenCalledOnce()
+  })
+
+  it("skips the version for a hosted session in another account", () => {
+    mockGetCredentials.mockReturnValue(null)
+    hosted.account = "000000000002"
+
+    const { result } = renderUseAdmin()
+
+    expect(result.current.hostedOperator).toBeFalsy()
     expect(mockSignedFetch).not.toHaveBeenCalled()
   })
 

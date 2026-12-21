@@ -21,13 +21,13 @@ import {
   planesLabel,
   type TopologyDevice,
 } from "@/lib/node-topology"
-import { requireAdmin } from "@/lib/require-admin"
+import { requireNodeViews } from "@/lib/require-admin"
 import { cn } from "@/lib/utils"
 import { adminNodesQueryOptions } from "@/queries/admin"
 import { type NICFacts, nodeFactsQueryOptions } from "@/queries/nodes"
 
 export const Route = createFileRoute("/_auth/nodes/topology")({
-  beforeLoad: requireAdmin,
+  beforeLoad: requireNodeViews,
   head: () => ({
     meta: [{ title: "Topology | Nodes" }],
   }),

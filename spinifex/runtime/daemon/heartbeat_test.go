@@ -10,7 +10,6 @@ import (
 
 	clusterv1 "github.com/mulgadc/spinifex/contracts/cluster/v1"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
-	"github.com/mulgadc/spinifex/spinifex/foundation/release/featurelevel"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/cache"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/vm"
 	"github.com/nats-io/nats-server/v2/server"
@@ -39,7 +38,8 @@ func TestBuildHeartbeat(t *testing.T) {
 	}
 
 	h := d.buildHeartbeat()
-	assert.Equal(t, featurelevel.GatewayEndpoints-1, h.FeatureLevel, "without its vpcd's report, a node holds below the gateway-endpoint level")
+	assert.False(t, h.GatewayEndpointsReady, "without its vpcd's report, a node is not ready")
+	assert.Equal(t, buildVersion, h.Build)
 
 	assert.Equal(t, "test-node", h.Node)
 	assert.Equal(t, uint64(5), h.Epoch)

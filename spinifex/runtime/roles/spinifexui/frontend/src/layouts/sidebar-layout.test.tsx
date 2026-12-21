@@ -6,11 +6,27 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 
 import { SidebarLayout } from "./sidebar-layout"
 
+const { mockNavigate, mockEndHostedSession, mockGetHostedSession } = vi.hoisted(
+  () => ({
+    mockNavigate: vi.fn(),
+    mockEndHostedSession: vi.fn(),
+    mockGetHostedSession: vi.fn(),
+  }),
+)
+
 vi.mock("@tanstack/react-router", async (importOriginal) => {
   const { mockRouter } = await import("@/test/router")
 
-  return { ...(await mockRouter(importOriginal)), useLocation: () => "/" }
+  return {
+    ...(await mockRouter(importOriginal, { navigate: mockNavigate })),
+    useLocation: () => "/",
+  }
 })
+
+vi.mock("@/lib/hosted-session", () => ({
+  endHostedSession: (): unknown => mockEndHostedSession(),
+  getHostedSession: (): unknown => mockGetHostedSession(),
+}))
 
 vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ clear: vi.fn() }),
@@ -132,5 +148,70 @@ describe("SidebarLayout", () => {
     await user.click(screen.getByRole("button", { name: "General" }))
 
     expect(screen.queryByRole("link", { name: "Dashboard" })).toBeNull()
+  })
+
+  describe("sign out", () => {
+    beforeEach(() => {
+      mockUseAdmin.mockReturnValue({ isAdmin: false })
+      mockIsOchreEnabled.mockReturnValue(false)
+      mockNavigate.mockReset()
+      mockEndHostedSession.mockReset()
+    })
+
+    it("ends a hosted session on the server before the login page", async () => {
+      mockGetHostedSession.mockReturnValue({ account: "000000000000" })
+      mockEndHostedSession.mockResolvedValue(true)
+      const user = userEvent.setup()
+
+      renderSidebar()
+      await user.click(screen.getByRole("button", { name: "Sign out" }))
+
+      expect(mockEndHostedSession).toHaveBeenCalledOnce()
+      expect(mockEndHostedSession.mock.invocationCallOrder[0]).toBeLessThan(
+        mockNavigate.mock.invocationCallOrder[0] ?? 0,
+      )
+      expect(mockNavigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: "/login",
+          search: { reason: "signed-out" },
+        }),
+      )
+    })
+
+    it("keeps the session and allows a retry when the server refuses", async () => {
+      mockGetHostedSession.mockReturnValue({ account: "000000000000" })
+      mockEndHostedSession
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true)
+      const user = userEvent.setup()
+
+      renderSidebar()
+      await user.click(screen.getByRole("button", { name: "Sign out" }))
+
+      expect(mockNavigate).not.toHaveBeenCalled()
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Sign-out failed. Try again.",
+      )
+
+      await user.click(screen.getByRole("button", { name: "Sign out" }))
+
+      expect(mockEndHostedSession).toHaveBeenCalledTimes(2)
+      expect(mockNavigate).toHaveBeenCalledWith(
+        expect.objectContaining({ search: { reason: "signed-out" } }),
+      )
+    })
+
+    it("needs no server call for an access-key session", async () => {
+      mockGetHostedSession.mockReturnValue(null)
+      const user = userEvent.setup()
+
+      renderSidebar()
+      await user.click(screen.getByRole("button", { name: "Sign out" }))
+
+      expect(mockEndHostedSession).not.toHaveBeenCalled()
+      expect(mockNavigate).toHaveBeenCalledWith(
+        expect.objectContaining({ search: { reason: "signed-out" } }),
+      )
+    })
   })
 })

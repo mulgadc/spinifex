@@ -14,8 +14,13 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// FormatVersion is the only record layout this build reads or writes.
-const FormatVersion = 1
+// Record formats. FormatVersion is a mapping that acknowledges whole events;
+// FormatPartialBatch is one that reads ReportBatchItemFailures responses. A
+// reader that knows only FormatVersion refuses the other rather than ignore it.
+const (
+	FormatVersion      = 1
+	FormatPartialBatch = 2
+)
 
 // KVBucket holds every mapping, keyed by UUID; the UUID is global in AWS.
 const KVBucket = "lambda-event-source-mappings"
@@ -52,6 +57,9 @@ type Mapping struct {
 	StateTransitionReason string    `json:"stateTransitionReason"`
 	LastModified          time.Time `json:"lastModified"`
 }
+
+// ReportsBatchItemFailures reports whether the mapping uses partial batch responses.
+func (m Mapping) ReportsBatchItemFailures() bool { return m.FormatVersion == FormatPartialBatch }
 
 // Store reads and writes mappings in KVBucket.
 type Store struct {
@@ -231,8 +239,8 @@ func decode(b []byte) (Mapping, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return Mapping{}, fmt.Errorf("eventsource: decode: %w", err)
 	}
-	if m.FormatVersion != FormatVersion {
-		return Mapping{}, fmt.Errorf("eventsource: record format %d is not %d", m.FormatVersion, FormatVersion)
+	if m.FormatVersion != FormatVersion && m.FormatVersion != FormatPartialBatch {
+		return Mapping{}, fmt.Errorf("eventsource: record format %d is not %d or %d", m.FormatVersion, FormatVersion, FormatPartialBatch)
 	}
 	return m, nil
 }

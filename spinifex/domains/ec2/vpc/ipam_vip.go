@@ -19,13 +19,46 @@ var ErrInvalidVIPRequest = errors.New("invalid load balancer address request")
 // itself, so no single reservation can be chosen from it.
 var ErrIPAMInconsistent = errors.New("IPAM row inconsistent")
 
+// ErrVIPInUse means the requested load balancer address is already allocated
+// to another owner in the subnet.
+var ErrVIPInUse = errors.New("load balancer address already in use")
+
+// ErrVIPTokenHoldsOther means the mapping token already holds a different
+// address than the one requested.
+var ErrVIPTokenHoldsOther = errors.New("mapping already holds a different address")
+
+// ErrVIPNotUsable means the requested address is not a valid, usable address
+// of the subnet.
+var ErrVIPNotUsable = errors.New("requested load balancer address is not usable")
+
 // ReserveVIP returns the private load balancer address held by token in the
 // subnet, reserving the next free one if it holds none. The leader's row
 // decides; an unknown write result is an error the next call recovers from.
 func (m *IPAM) ReserveVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return m.reserveVIP(ctx, PurposeLBVIP, subnetId, cidrBlock, token, "")
+}
+
+// ReserveVIPAt reserves the named address for token. It returns the address
+// when token already holds it, and ErrVIPTokenHoldsOther when token holds
+// another. An address that is not usable in the subnet is ErrVIPNotUsable and
+// one held by another owner is ErrVIPInUse.
+func (m *IPAM) ReserveVIPAt(ctx context.Context, subnetId, cidrBlock, token, requested string) (string, error) {
+	if requested == "" {
+		return "", fmt.Errorf("%w: empty address", ErrVIPNotUsable)
+	}
+	return m.reserveVIP(ctx, PurposeLBVIP, subnetId, cidrBlock, token, requested)
+}
+
+func (m *IPAM) reserveVIP(ctx context.Context, purpose, subnetId, cidrBlock, token, requested string) (string, error) {
 	prefix, err := vipRequestPrefix(subnetId, cidrBlock, token)
 	if err != nil {
 		return "", err
+	}
+	if requested != "" {
+		addr, perr := netip.ParseAddr(requested)
+		if perr != nil || !addr.Is4() || addr.String() != requested || !isClaimableAddr(prefix, addr) {
+			return "", fmt.Errorf("%w: %q in subnet %s", ErrVIPNotUsable, requested, prefix)
+		}
 	}
 	for range ipamCASAttempts {
 		record, rev, err := m.leaderGet(ctx, subnetId)
@@ -38,16 +71,26 @@ func (m *IPAM) ReserveVIP(ctx context.Context, subnetId, cidrBlock, token string
 		if err := checkVIPRow(record, subnetId, prefix); err != nil {
 			return "", err
 		}
-		held, err := vipHeldBy(record, prefix, token)
-		if err != nil || held != "" {
-			return held, err
-		}
-
-		next, err := m.nextAvailableIP(record)
+		held, err := vipHeldBy(record, prefix, purpose, token)
 		if err != nil {
 			return "", err
 		}
-		record.Allocated = append(record.Allocated, IPEntry{IP: next, Purpose: PurposeLBVIP, OwnerID: token})
+		if held != "" && (requested == "" || held == requested) {
+			return held, nil
+		}
+		if held != "" {
+			return "", fmt.Errorf("%w: mapping %s holds %s, not %s", ErrVIPTokenHoldsOther, token, held, requested)
+		}
+
+		next := requested
+		if requested == "" {
+			if next, err = m.nextAvailableIP(record); err != nil {
+				return "", err
+			}
+		} else if slices.ContainsFunc(record.Allocated, func(e IPEntry) bool { return e.IP == requested }) {
+			return "", fmt.Errorf("%w: %s in subnet %s", ErrVIPInUse, requested, record.SubnetId)
+		}
+		record.Allocated = append(record.Allocated, IPEntry{IP: next, Purpose: purpose, OwnerID: token})
 		if rev == 0 {
 			_, err = m.store.Create(ctx, subnetId, record)
 		} else {
@@ -101,10 +144,10 @@ func checkVIPRow(record *IPAMRecord, subnetId string, prefix netip.Prefix) error
 // vipHeldBy returns the address token already holds, or "" if it holds none.
 // Two entries for the token, or one at an unusable or shared address, leave
 // no single answer, so they are refused rather than one of them chosen.
-func vipHeldBy(record *IPAMRecord, prefix netip.Prefix, token string) (string, error) {
+func vipHeldBy(record *IPAMRecord, prefix netip.Prefix, purpose, token string) (string, error) {
 	held, matches := "", 0
 	for _, entry := range record.Allocated {
-		if entry.Purpose != PurposeLBVIP || entry.OwnerID != token {
+		if entry.Purpose != purpose || entry.OwnerID != token {
 			continue
 		}
 		matches++
@@ -136,6 +179,10 @@ func vipHeldBy(record *IPAMRecord, prefix netip.Prefix, token string) (string, e
 // the subnet, by CAS at the leader's revision. Anything else at that address
 // is left alone, so a replayed or stale release cannot free a replacement.
 func (m *IPAM) ReleaseVIP(ctx context.Context, subnetId, ip, token string) error {
+	return m.releaseOwned(ctx, PurposeLBVIP, subnetId, ip, token)
+}
+
+func (m *IPAM) releaseOwned(ctx context.Context, purpose, subnetId, ip, token string) error {
 	if !validLiteralKVKey(subnetId) {
 		return fmt.Errorf("%w: subnet key %q is not a literal key", ErrInvalidVIPRequest, subnetId)
 	}
@@ -153,7 +200,7 @@ func (m *IPAM) ReleaseVIP(ctx context.Context, subnetId, ip, token string) error
 		if err != nil {
 			return err
 		}
-		i, err := vipEntryAt(record, subnetId, ip, token)
+		i, err := vipEntryAt(record, subnetId, ip, purpose, token)
 		if err != nil || i < 0 {
 			return err
 		}
@@ -170,10 +217,10 @@ func (m *IPAM) ReleaseVIP(ctx context.Context, subnetId, ip, token string) error
 	return fmt.Errorf("IPAM CAS exhausted for subnet %s after %d attempts", subnetId, ipamCASAttempts)
 }
 
-// vipEntryAt returns the index of token's lb-vip entry at ip, or -1 if token
+// vipEntryAt returns the index of token's entry of the purpose at ip, or -1 if token
 // does not hold ip. A row naming another subnet, or a second entry at ip, is
 // ambiguous ownership and refused rather than released.
-func vipEntryAt(record *IPAMRecord, subnetId, ip, token string) (int, error) {
+func vipEntryAt(record *IPAMRecord, subnetId, ip, purpose, token string) (int, error) {
 	if record.SubnetId != subnetId {
 		return -1, fmt.Errorf("%w: row for subnet %s names subnet %q", ErrIPAMInconsistent, subnetId, record.SubnetId)
 	}
@@ -183,7 +230,7 @@ func vipEntryAt(record *IPAMRecord, subnetId, ip, token string) (int, error) {
 			continue
 		}
 		atIP++
-		if entry.Purpose == PurposeLBVIP && entry.OwnerID == token {
+		if entry.Purpose == purpose && entry.OwnerID == token {
 			found = i
 		}
 	}
@@ -197,6 +244,10 @@ func vipEntryAt(record *IPAMRecord, subnetId, ip, token string) (int, error) {
 // subnet at the leader, or "" when it holds none. It never writes; a row that
 // contradicts the request or itself is ErrIPAMInconsistent.
 func (m *IPAM) LookupVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return m.lookupOwned(ctx, PurposeLBVIP, subnetId, cidrBlock, token)
+}
+
+func (m *IPAM) lookupOwned(ctx context.Context, purpose, subnetId, cidrBlock, token string) (string, error) {
 	prefix, err := vipRequestPrefix(subnetId, cidrBlock, token)
 	if err != nil {
 		return "", err
@@ -211,5 +262,101 @@ func (m *IPAM) LookupVIP(ctx context.Context, subnetId, cidrBlock, token string)
 	if err := checkVIPRow(record, subnetId, prefix); err != nil {
 		return "", err
 	}
-	return vipHeldBy(record, prefix, token)
+	return vipHeldBy(record, prefix, purpose, token)
+}
+
+// ReserveHealthSource returns the health check source address held by token in
+// the subnet, reserving the next free one if it holds none.
+func (m *IPAM) ReserveHealthSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return m.reserveVIP(ctx, PurposeNLBHealth, subnetId, cidrBlock, token, "")
+}
+
+// LookupHealthSource returns the health check source address token holds in
+// the subnet, or "" when it holds none. It never writes.
+func (m *IPAM) LookupHealthSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return m.lookupOwned(ctx, PurposeNLBHealth, subnetId, cidrBlock, token)
+}
+
+// ReleaseHealthSource frees the health check source address ip only while
+// token holds it in the subnet.
+func (m *IPAM) ReleaseHealthSource(ctx context.Context, subnetId, ip, token string) error {
+	return m.releaseOwned(ctx, PurposeNLBHealth, subnetId, ip, token)
+}
+
+// ReserveProbeSource returns the probe port address held by token in the
+// subnet, reserving the next free one if it holds none.
+func (m *IPAM) ReserveProbeSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return m.reserveVIP(ctx, PurposeNLBProbe, subnetId, cidrBlock, token, "")
+}
+
+// LookupProbeSource returns the probe port address token holds in the subnet,
+// or "" when it holds none. It never writes.
+func (m *IPAM) LookupProbeSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return m.lookupOwned(ctx, PurposeNLBProbe, subnetId, cidrBlock, token)
+}
+
+// ReleaseProbeSource frees the probe port address ip only while token holds it
+// in the subnet.
+func (m *IPAM) ReleaseProbeSource(ctx context.Context, subnetId, ip, token string) error {
+	return m.releaseOwned(ctx, PurposeNLBProbe, subnetId, ip, token)
+}
+
+// ReserveVIP reserves, or recovers, the private load balancer address of token
+// in the subnet.
+func (s *VPCServiceImpl) ReserveVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.ReserveVIP(ctx, subnetId, cidrBlock, token)
+}
+
+// ReserveVIPAt reserves the named private load balancer address for token in
+// the subnet.
+func (s *VPCServiceImpl) ReserveVIPAt(ctx context.Context, subnetId, cidrBlock, token, requested string) (string, error) {
+	return s.ipam.ReserveVIPAt(ctx, subnetId, cidrBlock, token, requested)
+}
+
+// LookupVIP returns the private load balancer address token holds in the
+// subnet, or "" when it holds none. It never writes.
+func (s *VPCServiceImpl) LookupVIP(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.LookupVIP(ctx, subnetId, cidrBlock, token)
+}
+
+// ReleaseVIP frees the load balancer address ip in the subnet only while token
+// holds it.
+func (s *VPCServiceImpl) ReleaseVIP(ctx context.Context, subnetId, ip, token string) error {
+	return s.ipam.ReleaseVIP(ctx, subnetId, ip, token)
+}
+
+// ReserveHealthSource reserves, or recovers, the health check source address of
+// token in the subnet.
+func (s *VPCServiceImpl) ReserveHealthSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.ReserveHealthSource(ctx, subnetId, cidrBlock, token)
+}
+
+// LookupHealthSource returns the health check source address token holds in the
+// subnet, or "" when it holds none. It never writes.
+func (s *VPCServiceImpl) LookupHealthSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.LookupHealthSource(ctx, subnetId, cidrBlock, token)
+}
+
+// ReleaseHealthSource frees the health check source address ip in the subnet
+// only while token holds it.
+func (s *VPCServiceImpl) ReleaseHealthSource(ctx context.Context, subnetId, ip, token string) error {
+	return s.ipam.ReleaseHealthSource(ctx, subnetId, ip, token)
+}
+
+// ReserveProbeSource reserves, or recovers, the probe port address of token in
+// the subnet.
+func (s *VPCServiceImpl) ReserveProbeSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.ReserveProbeSource(ctx, subnetId, cidrBlock, token)
+}
+
+// LookupProbeSource returns the probe port address token holds in the subnet,
+// or "" when it holds none. It never writes.
+func (s *VPCServiceImpl) LookupProbeSource(ctx context.Context, subnetId, cidrBlock, token string) (string, error) {
+	return s.ipam.LookupProbeSource(ctx, subnetId, cidrBlock, token)
+}
+
+// ReleaseProbeSource frees the probe port address ip in the subnet only while
+// token holds it.
+func (s *VPCServiceImpl) ReleaseProbeSource(ctx context.Context, subnetId, ip, token string) error {
+	return s.ipam.ReleaseProbeSource(ctx, subnetId, ip, token)
 }

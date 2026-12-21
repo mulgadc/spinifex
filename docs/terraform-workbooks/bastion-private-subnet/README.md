@@ -156,7 +156,7 @@ Also verify that the private security group egress allows only the VPC CIDR (`10
 ### InvalidServiceName on Apply
 
 The apply fails on `aws_vpc_endpoint.s3`, or the `aws_vpc_endpoint_service` data source finds no service, when the cluster does not offer the S3 gateway endpoint service yet.
-Check that `aws ec2 describe-vpc-endpoint-services --profile spinifex` lists `com.amazonaws.<region>.s3`. Use `spx admin cluster status` to find the node that has not reached feature level 2.
+Check that `aws ec2 describe-vpc-endpoint-services --profile spinifex` lists `com.amazonaws.<region>.s3`. Use `spx admin cluster status` to find the node whose gateway endpoints are not ready.
 
 ### Private Instance Cannot Reach S3
 

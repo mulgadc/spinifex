@@ -32,12 +32,18 @@ var ebsCmd = &cobra.Command{
 var ebsDumpCmd = &cobra.Command{
 	Use:   "dump <dir>",
 	Short: "Copy EBS volumes, and the objects and records they need, to a backup directory",
-	Long: `Copy the selected volumes to a backup directory. Each volume must be available,
-with no attachment, no lease and no dirty marker. The backup also holds every
-snapshot and volume prefix that a selected volume reads. --include and --exclude
-are the aws s3 sync filters on <account-id>/<volume-id>, applied in order; with
-no filter, every volume is selected. A later dump to the same directory copies
-only the objects that changed. Every node must use the viperblockd provider.`,
+	Long: `Copy the selected volumes to a backup directory. A volume can be attached and in
+use. The backup holds each volume as its newest map head in Predastore shows it
+when the dump reads that head; writes that the serving node has not yet sent to
+Predastore are not in it. Each volume must be available or in-use, and a volume
+with no map head is refused. The backup also holds every snapshot and volume
+prefix that a selected volume reads, and the restored volume is available with
+no attachment. --include and --exclude are the aws s3 sync filters on
+<account-id>/<volume-id>, applied in order; with no filter, every volume is
+selected. A later dump to the same directory copies only the objects that
+changed. A dump that succeeds replaces the previous backup in the directory and
+deletes the blobs that the new manifest does not name. Every node must use the
+viperblockd provider.`,
 	Args:          cobra.ExactArgs(1),
 	RunE:          runEBSDump,
 	SilenceUsage:  true,
@@ -68,7 +74,6 @@ func init() {
 	adminCmd.AddCommand(ebsCmd)
 	ebsCmd.AddCommand(ebsDumpCmd, ebsLoadCmd)
 	addFilterFlags(ebsDumpCmd.Flags(), &ebsDumpFilters)
-	ebsDumpCmd.Flags().Bool("prune", false, "Delete the blobs that the new manifest does not name")
 	ebsDumpCmd.Flags().Bool("dry-run", false, "List the volumes and objects to copy, then stop")
 	addFilterFlags(ebsLoadCmd.Flags(), &ebsLoadFilters)
 	ebsLoadCmd.Flags().Bool("dry-run", false, "Do the checks and list the writes, then stop")
@@ -78,7 +83,6 @@ func runEBSDump(cmd *cobra.Command, args []string) error {
 	filters := takeFilters(&ebsDumpFilters)
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	prune, _ := cmd.Flags().GetBool("prune")
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
 
 	env, err := openEBSCluster(ctx)
@@ -91,13 +95,15 @@ func runEBSDump(cmd *cobra.Command, args []string) error {
 		fingerprint = env.key.Fingerprint
 	}
 	res, err := ebsdump.Dump(ctx, env.cluster, ebsdump.DumpOptions{
-		Dir: args[0], Config: env.cfg, Filters: filters, Prune: prune, DryRun: dryRun,
+		Dir: args[0], Config: env.cfg, Filters: filters, DryRun: dryRun,
 		KeyFingerprint: fingerprint, ToolVersion: Version,
 	})
-	if err != nil {
-		return err
+	if res != nil {
+		if perr := printEBSDump(cmd.OutOrStdout(), res, dryRun); err == nil {
+			err = perr
+		}
 	}
-	return printEBSDump(cmd.OutOrStdout(), res, prune, dryRun)
+	return err
 }
 
 func runEBSLoad(cmd *cobra.Command, args []string) error {
@@ -196,7 +202,7 @@ func openEBSCluster(ctx context.Context) (*ebsCluster, error) {
 	}}, nil
 }
 
-func printEBSDump(w io.Writer, res *ebsdump.DumpResult, prune, dryRun bool) error {
+func printEBSDump(w io.Writer, res *ebsdump.DumpResult, dryRun bool) error {
 	if dryRun {
 		_, err := fmt.Fprintf(w, "Dry run: %d volumes, %d objects (%d bytes); %d objects (%d bytes) to copy. Nothing was written.\n",
 			res.Volumes, res.Objects, res.Bytes, res.Copied, res.CopiedBytes)
@@ -209,11 +215,7 @@ func printEBSDump(w io.Writer, res *ebsdump.DumpResult, prune, dryRun bool) erro
 	if res.Unnamed == 0 {
 		return nil
 	}
-	verb := "Kept"
-	if prune {
-		verb = "Pruned"
-	}
-	_, err := fmt.Fprintf(w, "%s %d blobs (%d bytes) that the manifest does not name.\n", verb, res.Unnamed, res.UnnamedBytes)
+	_, err := fmt.Fprintf(w, "Deleted %d blobs (%d bytes) that the manifest does not name.\n", res.Unnamed, res.UnnamedBytes)
 	return err
 }
 

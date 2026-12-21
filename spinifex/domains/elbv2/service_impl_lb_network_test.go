@@ -265,7 +265,7 @@ func TestSetSecurityGroups_RetainedOVNRecordRefusesApplianceChange(t *testing.T)
 	lb := newTestLB("ovnsgs000000001", "ovn-sgs")
 	lb.LoadBalancerArn = "arn:aws:elasticloadbalancing:us-east-1:" + testAccountID + ":loadbalancer/net/ovn-sgs/ovnsgs000000001"
 	lb.Type = LoadBalancerTypeNetwork
-	lb.Realization = "ovn"
+	lb.Realization = "retained"
 	lb.VpcId = vid
 	lb.SecurityGroups = []string{sgOrig}
 	lb.Subnets = []string{sub1}
@@ -291,7 +291,7 @@ func TestSetSecurityGroups_RetainedOVNRecordRefusesApplianceChange(t *testing.T)
 	got, err := svc.store.GetLoadBalancer(t.Context(), lb.LoadBalancerID)
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	assert.Equal(t, "ovn", got.Realization)
+	assert.Equal(t, "retained", got.Realization)
 	assert.Equal(t, []string{sgOrig}, got.SecurityGroups)
 	assert.Equal(t, []string{eniID}, got.ENIs)
 

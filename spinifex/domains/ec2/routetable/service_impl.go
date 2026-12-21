@@ -48,12 +48,9 @@ type RouteTableServiceImpl struct {
 	peering     PeeringLookup
 	endpoints   EndpointLookup
 	tgws        TransitGatewayLookup
-	tgwAdmit    Admission
 	enis        InterfaceLookup
 	instances   InstanceStateLookup
-	eniAdmit    Admission
 	vpceTargets EndpointTargets
-	vpceAdmit   Admission
 }
 
 // NewRouteTableServiceImplWithNATS creates a Route Table service with NATS JetStream for persistence.
@@ -935,27 +932,21 @@ func (s *RouteTableServiceImpl) CreateRoute(ctx context.Context, input *ec2.Crea
 		publish = func(*RouteTableRecord) {}
 
 	case input.TransitGatewayId != nil && *input.TransitGatewayId != "":
-		var done func()
-		route, done, err = s.transitGatewayRoute(ctx, accountID, record, destCidr, *input.TransitGatewayId)
-		defer done()
+		route, err = s.transitGatewayRoute(ctx, accountID, record, destCidr, *input.TransitGatewayId)
 		if err != nil {
 			return nil, err
 		}
 		publish = func(*RouteTableRecord) {}
 
 	case input.NetworkInterfaceId != nil && *input.NetworkInterfaceId != "":
-		var done func()
-		route, done, err = s.interfaceRoute(ctx, accountID, record, *input.NetworkInterfaceId)
-		defer done()
+		route, err = s.interfaceRoute(ctx, accountID, record, *input.NetworkInterfaceId)
 		if err != nil {
 			return nil, err
 		}
 		publish = func(*RouteTableRecord) {}
 
 	case input.VpcEndpointId != nil && *input.VpcEndpointId != "":
-		var done func()
-		route, done, err = s.endpointRoute(ctx, accountID, record, *input.VpcEndpointId)
-		defer done()
+		route, err = s.endpointRoute(ctx, accountID, record, *input.VpcEndpointId)
 		if err != nil {
 			return nil, err
 		}
@@ -1160,23 +1151,17 @@ func (s *RouteTableServiceImpl) ReplaceRoute(ctx context.Context, input *ec2.Rep
 			return nil, err
 		}
 	case input.TransitGatewayId != nil && *input.TransitGatewayId != "":
-		var done func()
-		replacement, done, err = s.transitGatewayRoute(ctx, accountID, record, destCidr, *input.TransitGatewayId)
-		defer done()
+		replacement, err = s.transitGatewayRoute(ctx, accountID, record, destCidr, *input.TransitGatewayId)
 		if err != nil {
 			return nil, err
 		}
 	case input.NetworkInterfaceId != nil && *input.NetworkInterfaceId != "":
-		var done func()
-		replacement, done, err = s.interfaceRoute(ctx, accountID, record, *input.NetworkInterfaceId)
-		defer done()
+		replacement, err = s.interfaceRoute(ctx, accountID, record, *input.NetworkInterfaceId)
 		if err != nil {
 			return nil, err
 		}
 	case input.VpcEndpointId != nil && *input.VpcEndpointId != "":
-		var done func()
-		replacement, done, err = s.endpointRoute(ctx, accountID, record, *input.VpcEndpointId)
-		defer done()
+		replacement, err = s.endpointRoute(ctx, accountID, record, *input.VpcEndpointId)
 		if err != nil {
 			return nil, err
 		}

@@ -83,11 +83,13 @@ On the guest's `br-imds` bridge, endpoint flows send it to the guest's `ime-*` p
 The proxy admits it only if the destination is an entry, the subnet's endpoint is in the same VPC, the source is the interface's primary address and the security groups allow the egress.
 It then relays the connection over mutual TLS to the gate's endpoint listener on port 8474 on the node the guest dialled, and every refusal resets the connection.
 Requests through an endpoint carry `aws:SourceVpce`, `aws:SourceVpc` and `aws:VpcSourceIp`, not the node's address, so an allow on `aws:SourceIp` does not match them.
-The service is offered once every node reports feature level 2.
-A node reports it only when its kernel passes the capture probe, its proxy can present the node certificate, and a gate accepts that certificate and a connection carrying an endpoint policy: its own on a node running Predastore, otherwise a peer's.
-Its vpcd must also run this release, and its own prefix-list entry must be its advertised address rather than its management bridge address.
-Until then `DescribeVpcEndpointServices` omits S3 and `CreateVpcEndpoint` refuses it.
-`spx admin cluster status` shows each node's level.
+The service is offered while every node reports its gateway endpoints ready.
+A node reports ready only when its kernel passes the capture probe, its proxy can present the node certificate, and a gate accepts that certificate and a connection carrying an endpoint policy: its own on a node running Predastore, otherwise a peer's.
+Its own prefix-list entry must also be its advertised address rather than its management bridge address.
+vpcd checks the gate on every pass, so a node whose gate listener stops reports not ready within one resync, and ready again after the listener returns.
+While any node is not ready, or has no current heartbeat, `DescribeVpcEndpointServices` omits S3, and `CreateVpcEndpoint` and `ModifyVpcEndpoint` refuse it.
+Endpoints that exist keep their routes and their policy, and `DeleteVpcEndpoints` still works.
+`spx admin cluster status` shows whether each node's gateway endpoints are ready.
 
 ### In the Console
 
@@ -96,7 +98,7 @@ The create panel asks for the VPC, the service and the route tables, and shows t
 Until the formation offers the service, the panel says so and cannot create an endpoint.
 An endpoint's panel shows its prefix list, its route tables and its policy, and its Topology tab draws it beside the gateways, with a line to each subnet whose route table sends traffic to it.
 The console offers the policy choice and **Edit policy** only while `DescribeVpcEndpointServices` lists the service with `VpcEndpointPolicySupported`.
-During a rollback the service can still be listed; a policy write is then refused, and the refusal shows beside the submit button with the draft kept.
+A policy write refused because a node is not ready shows beside the submit button with the draft kept.
 
 ### Endpoint Policies
 
@@ -114,25 +116,22 @@ A policy naming a user, role, service or federated principal is refused with `In
 So is a condition the gate could not enforce as written, such as an operand that does not parse or an unsupported key.
 
 After a policy change, the endpoint's open connections close within seconds, on vpcd's next pass, and at most after its 5-minute resync.
-Rolling back to level 1 needs every endpoint deleted, so no policy outlives it.
 
 ### Security Groups Naming the S3 Prefix List
 
-A security-group rule can name the S3 prefix list as its peer, in either direction, from feature level 2, the same level that offers the endpoint service.
-Until then a rule adding the list is refused with `InvalidPrefixListID.NotFound`, as any other prefix list always is.
-From level 2, `DescribePrefixLists`, `GetManagedPrefixListEntries` and the capture rules list each node at its advertised address.
+A security-group rule can name the S3 prefix list as its peer, in either direction, while every node reports its gateway endpoints ready, the same condition that offers the endpoint service.
+While a node is not ready a rule adding the list is refused with `InvalidPrefixListID.NotFound`, as any other prefix list always is. Rules that exist stay in force.
+`DescribePrefixLists`, `GetManagedPrefixListEntries` and the capture rules list each node at its advertised address.
 
 The rule matches an OVN address set `spx_pl_<id>`, so it governs S3 traffic by the public path as well as the proxy's check, and the proxy reads the same set.
 A security-group change creates the set empty if it is absent; vpcd's reconcile pass alone fills it, after the drift loop's debounce, so a new rule grants nothing for those seconds.
 Each vpcd reads the node set when it starts and fills the set from that copy.
 After a node joins, leaves or changes its advertised address, restart vpcd on every node; until then the set's members change whenever the reconcile lease moves to a vpcd holding a different copy.
 
-Rolling back to level 1 withdraws every prefix-list grant once each vpcd has read the rollback, and leaves the rules stored.
-Besides deleting every endpoint, the rollback then waits until every rule naming the prefix list is revoked and no ACL names the set; `RevokeSecurityGroupEgress` and `RevokeSecurityGroupIngress` still work during it, and nothing revokes a rule automatically.
-
 ### Formations Installed With v1.25.0 or Earlier
 
-A formation installed with v1.25.0 or earlier stays at level 1 after an upgrade, because its `predastore.toml` does not configure the gate's endpoint listener.
+On a formation installed with v1.25.0 or earlier, gateway endpoints are not ready after an upgrade, because its `predastore.toml` does not configure the gate's endpoint listener.
+Other features, such as Transit Gateways, are not affected.
 Upgrading does not change these files, so add the settings by hand on every node:
 
 1. In `/etc/spinifex/predastore/predastore.toml`, add `tls_ca = "/etc/spinifex/ca.pem"` to every `[[host]]` table.
@@ -151,7 +150,7 @@ Upgrading does not change these files, so add the settings by hand on every node
 7. Restart Predastore, vpcd and the daemon with `sudo systemctl restart spinifex-predastore spinifex-vpcd spinifex-daemon`.
    The daemon reads the `bind` values into the host firewall's peer set.
 
-Once every node is done, `spx admin cluster status` shows level 2.
+Once every node is done, `spx admin cluster status` shows every node's gateway endpoints ready.
 If `spinifex-predastore` fails to start after the change, remove the two settings and restart it; `journalctl -u spinifex-predastore` names the setting it rejected.
 
 ## Public Subnet

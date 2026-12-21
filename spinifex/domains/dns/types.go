@@ -28,11 +28,8 @@ const (
 	ActionUpsert Action = "upsert"
 	ActionDelete Action = "delete"
 	// ActionUpsertSet replaces the RRset for (Name, Type) with every address in
-	// Values, rather than the single record ActionUpsert is limited to. Used
-	// only by the service-endpoint record class, whose desired answer is every
-	// cluster node's own gateway address rather than one resource's address
-	// that is the same answer from anywhere. Existing classes (EC2/ELB/EKS/RDS)
-	// keep ActionUpsert's single-record semantics unchanged.
+	// Values. Service endpoints and OVN network load balancers (one address per
+	// zone) use it; other ELB, EKS, RDS and EC2 records use ActionUpsert.
 	ActionUpsertSet Action = "upsert_set"
 )
 

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -173,5 +174,58 @@ func TestViperblockChain_FollowsSnapshotsAndInheritedLayers(t *testing.T) {
 			_, err = chain.VolumeSnapshot(ctx, "vol-missing")
 			assert.Error(t, err)
 		})
+	}
+}
+
+// Verifies: Q-41.
+func TestViperblockChain_ReadsTheNewestHeadSet(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	chain := &ViperblockChain{
+		Backend: func(prefix string) (string, any) { return "file", file.FileConfig{VolumeName: prefix, BaseDir: root} },
+	}
+
+	newFileVolume(t, root, "vol-v1", "", nil)
+	_, _, err := chain.NewestHead(ctx, "vol-v1")
+	require.ErrorIs(t, err, ErrNoMapHead, "a format-1 volume has no map head")
+
+	vb, err := viperblock.New(&viperblock.VB{
+		VolumeName:      "vol-a",
+		VolumeSize:      8 << 20,
+		BaseDir:         filepath.Join(root, "local"),
+		WALSyncInterval: -1,
+		Cache:           viperblock.Cache{Config: viperblock.CacheConfig{Size: 0}},
+		LeaseEpoch:      5,
+	}, "file", file.FileConfig{VolumeName: "vol-a", VolumeSize: 8 << 20, BaseDir: root})
+	require.NoError(t, err)
+	t.Cleanup(vb.Detach)
+	require.NoError(t, vb.Backend.Init())
+	require.NoError(t, vb.InitMapDeltaCtx(ctx, true))
+	require.NoError(t, vb.SaveState())
+	require.NoError(t, vb.OpenWAL(&vb.WAL, fmt.Sprintf("%s/vol-a/wal/chunks/wal.%08d.bin", vb.WAL.BaseDir, 0)))
+	require.NoError(t, vb.OpenWAL(&vb.BlockToObjectWAL, fmt.Sprintf("%s/vol-a/wal/blocks/blocks.%08d.bin", vb.BlockToObjectWAL.BaseDir, 0)))
+	for block := range uint64(2) {
+		data := make([]byte, vb.BlockSize)
+		_, err = rand.Read(data)
+		require.NoError(t, err)
+		require.NoError(t, vb.Write(block, data))
+		require.NoError(t, vb.DrainToBackendCtx(ctx))
+	}
+
+	headKey, head, err := chain.NewestHead(ctx, "vol-a")
+	require.NoError(t, err)
+	mapKeys, err := chain.MapObjects("vol-a", headKey, head)
+	require.NoError(t, err)
+	objects := make([][]byte, 0, len(mapKeys))
+	for _, k := range mapKeys {
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(k)))
+		require.NoError(t, err, "the head names %s", k)
+		objects = append(objects, data)
+	}
+	chunks, err := chain.MapChunks("vol-a", headKey, head, objects)
+	require.NoError(t, err)
+	require.Len(t, chunks, 2, "one chunk for each drained block")
+	for _, k := range chunks {
+		assert.FileExists(t, filepath.Join(root, filepath.FromSlash(k)))
 	}
 }

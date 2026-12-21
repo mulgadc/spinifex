@@ -77,7 +77,7 @@ func TestEntries_MatchTheDNSAddresses(t *testing.T) {
 
 func newService(nodes map[string]config.Config) *ServiceImpl {
 	cc := cluster(nodes)
-	return NewServiceImpl(region, "", func() *config.ClusterConfig { return cc })
+	return NewServiceImpl(region, func() *config.ClusterConfig { return cc })
 }
 
 func TestDescribeManagedPrefixLists_RendersTheAWSManagedShape(t *testing.T) {
@@ -145,33 +145,25 @@ func TestGetManagedPrefixListEntries(t *testing.T) {
 
 func mustAddr(s string) netip.Addr { return netip.MustParseAddr(s) }
 
-// While gossiped holds, the reads drop this node's bridge address and list
-// only what every node derives from the node set.
-func TestReads_UseTheGossipedDerivationWhenSet(t *testing.T) {
+// The reads list only what every node derives from the node set, so a node
+// whose service address is a wildcard adds no entry.
+func TestReads_UseTheGossipedDerivation(t *testing.T) {
 	cc := cluster(map[string]config.Config{
 		"n1": node("", "0.0.0.0:8443"),
 		"n2": node("10.0.0.10", ""),
 	})
-	s := NewServiceImpl(region, config.DefaultMgmtBridgeIP, func() *config.ClusterConfig { return cc })
-	gossiped := false
-	s.SetGossiped(func(context.Context) bool { return gossiped })
-	read := func() []string {
-		out, err := s.GetManagedPrefixListEntries(context.Background(), &ec2.GetManagedPrefixListEntriesInput{PrefixListId: aws.String(ID(region))}, "000000000001")
-		require.NoError(t, err)
-		var cidrs []string
-		for _, e := range out.Entries {
-			cidrs = append(cidrs, *e.Cidr)
-		}
-		described, err := s.DescribePrefixLists(context.Background(), &ec2.DescribePrefixListsInput{}, "000000000001")
-		require.NoError(t, err)
-		require.Len(t, described.PrefixLists, 1)
-		assert.ElementsMatch(t, cidrs, aws.StringValueSlice(described.PrefixLists[0].Cidrs))
-		return cidrs
+	s := NewServiceImpl(region, func() *config.ClusterConfig { return cc })
+	out, err := s.GetManagedPrefixListEntries(context.Background(), &ec2.GetManagedPrefixListEntriesInput{PrefixListId: aws.String(ID(region))}, "000000000001")
+	require.NoError(t, err)
+	var cidrs []string
+	for _, e := range out.Entries {
+		cidrs = append(cidrs, *e.Cidr)
 	}
-
-	assert.ElementsMatch(t, []string{"10.0.0.10/32", config.DefaultMgmtBridgeIP + "/32"}, read())
-	gossiped = true
-	assert.Equal(t, []string{"10.0.0.10/32"}, read())
+	assert.Equal(t, []string{"10.0.0.10/32"}, cidrs)
+	described, err := s.DescribePrefixLists(context.Background(), &ec2.DescribePrefixListsInput{}, "000000000001")
+	require.NoError(t, err)
+	require.Len(t, described.PrefixLists, 1)
+	assert.Equal(t, cidrs, aws.StringValueSlice(described.PrefixLists[0].Cidrs))
 }
 
 // The one-list reads still refuse a MaxResults outside their range and a token

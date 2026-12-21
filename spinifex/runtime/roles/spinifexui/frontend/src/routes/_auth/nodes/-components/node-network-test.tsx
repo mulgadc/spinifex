@@ -16,11 +16,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { getCredentials } from "@/lib/auth"
 import { formatLinkSpeed, PLANE_LABELS, PLANE_ORDER } from "@/lib/node-topology"
 import {
   type NetworkTest,
   type NetworkTestRun,
+  networkTestQueryOptions,
   networkTestsQueryOptions,
+  recentNetworkTestsQueryOptions,
   type NodeFacts,
   type Plane,
   startNetworkTest,
@@ -34,6 +37,9 @@ interface NodeNetworkTestProps {
   node: string
   facts: NodeFacts | undefined
   peers: readonly string[]
+  // The test a hosted sign-in started; the panel keeps it across tabs.
+  startedId: string | null
+  onStarted: (testId: string) => void
 }
 
 function Choice({
@@ -78,7 +84,13 @@ function Choice({
 
 // Runs iperf between this node and its peers over one plane. Both directions
 // are measured, one after the other, so neither run shares the link.
-export function NodeNetworkTest({ node, facts, peers }: NodeNetworkTestProps) {
+export function NodeNetworkTest({
+  node,
+  facts,
+  peers,
+  startedId,
+  onStarted,
+}: NodeNetworkTestProps) {
   const queryClient = useQueryClient()
 
   const planes = PLANE_ORDER.filter((plane) =>
@@ -94,12 +106,36 @@ export function NodeNetworkTest({ node, facts, peers }: NodeNetworkTestProps) {
   const [streams, setStreams] = useState("4")
   const [confirmWAN, setConfirmWAN] = useState(false)
 
-  const { data } = useQuery(networkTestsQueryOptions)
+  // A hosted sign-in reads the bounded history, or only the test it started
+  // when the gateway refuses that; the key session lists the recent tests.
+  const hosted = getCredentials() === null
+
+  const list = useQuery(
+    hosted ? recentNetworkTestsQueryOptions : networkTestsQueryOptions,
+  )
+
+  const fallback = hosted && list.isError && startedId !== null
+
+  const started = useQuery({
+    ...networkTestQueryOptions(startedId ?? ""),
+    enabled: fallback,
+  })
+
+  const data = shownTests(fallback, list.data, started.data)
 
   const start = useMutation({
     mutationFn: startNetworkTest,
-    onSuccess: async () => {
+    onSuccess: async (test) => {
       setConfirmWAN(false)
+
+      if (hosted) {
+        queryClient.setQueryData(
+          networkTestQueryOptions(test.testId).queryKey,
+          { tests: [test] },
+        )
+        onStarted(test.testId)
+      }
+
       await queryClient.invalidateQueries({
         queryKey: networkTestsQueryOptions.queryKey,
       })
@@ -181,6 +217,18 @@ export function NodeNetworkTest({ node, facts, peers }: NodeNetworkTestProps) {
             {start.isError && (
               <ErrorBanner error={start.error} msg="The test did not start." />
             )}
+            {hosted && list.isError && (
+              <ErrorBanner
+                error={list.error}
+                msg="The test history did not load."
+              />
+            )}
+            {hosted && started.isError && (
+              <ErrorBanner
+                error={started.error}
+                msg="The test status did not load."
+              />
+            )}
             <div>
               <Button
                 disabled={
@@ -217,6 +265,16 @@ export function NodeNetworkTest({ node, facts, peers }: NodeNetworkTestProps) {
       />
     </>
   )
+}
+
+// A refused history keeps its last answer, so the started test wins then. The
+// started test also shows while the history has no answer yet.
+function shownTests<T>(
+  fallback: boolean,
+  list?: T,
+  started?: T,
+): T | undefined {
+  return fallback ? started : (list ?? started)
 }
 
 function TestResults({ test }: { test: NetworkTest }) {

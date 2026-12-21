@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -27,6 +28,9 @@ type webIdentityClaims struct {
 
 	// AuthorizedParty is the OIDC azp claim; when present it is the effective audience.
 	AuthorizedParty string `json:"azp,omitempty"`
+
+	// Methods is the raw OIDC amr claim; verifiedMethods decides if it is usable.
+	Methods json.RawMessage `json:"amr,omitempty"`
 }
 
 // AssumeRoleWithWebIdentity exchanges an OIDC ID token (typically a K8s ServiceAccount
@@ -97,6 +101,7 @@ func (s *STSServiceImpl) AssumeRoleWithWebIdentity(input *sts.AssumeRoleWithWebI
 		subject:               claims.Subject,
 		audience:              audience,
 		rawAudience:           []string(claims.Audience),
+		methods:               verified.methods,
 		external:              verified.external,
 	}
 	if err := evalTrustPolicyForWebIdentity(aws.StringValue(role.AssumeRolePolicyDocument), identity); err != nil {

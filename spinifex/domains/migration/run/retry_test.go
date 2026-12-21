@@ -223,7 +223,7 @@ func TestARetryQueuesTheNextGenerationOnceAndTheDaemonAppliesIt(t *testing.T) {
 	require.Equal(t, ApplyFailed, m.ApplyState)
 	assert.Equal(t, &RetryPermit{AccountID: testAccount, MigrationID: testMigID, Role: applyRole, Gen: 1, State: PermitReady, FailedEpoch: 1}, h.permit())
 
-	svc, tofu := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	rec, st := h.revisions()
 	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole))
 	assert.Equal(t, PermitRequested, h.permit().State)
@@ -244,7 +244,6 @@ func TestARetryQueuesTheNextGenerationOnceAndTheDaemonAppliesIt(t *testing.T) {
 	assert.Equal(t, StatusSucceeded, m.Status)
 	assert.Equal(t, int64(2), m.ClaimEpoch)
 	assert.Equal(t, []string{"init", "plan", "init", "plan", "apply"}, w.commands())
-	assert.Zero(t, tofu.count(), "the gateway runs no command")
 	require.ErrorIs(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole), ErrRefused)
 }
 
@@ -283,7 +282,7 @@ func TestARetryOfAPermitIsRefusedUnlessReadyAndTheRoleHolds(t *testing.T) {
 				fe = 0
 			}
 			h.putPermit(RetryPermit{Gen: 1, State: tc.state, FailedEpoch: fe})
-			svc, _ := newService(t, h, "gw-1")
+			svc := newService(t, h, "gw-1")
 			err := svc.RetryMigration(t.Context(), principal, testMigID, tc.delegate(h))
 			require.Error(t, err)
 			if tc.want != nil {
@@ -319,7 +318,7 @@ func TestRetryCostIsFixedAsTheRecordAndPlanGrow(t *testing.T) {
 			}
 			h.putPermit(RetryPermit{Gen: 1, State: PermitReady, FailedEpoch: 1})
 			rec := &recordingKV{KeyValue: h.kv}
-			svc, _ := newService(t, h, "gw-1")
+			svc := newService(t, h, "gw-1")
 			svc.Store = &Store{KV: rec, Objects: failObjects{t}, Bucket: h.store.Bucket}
 
 			require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole))
@@ -359,7 +358,7 @@ func TestRetryReturnsWhileTheDaemonConsumeIsBlocked(t *testing.T) {
 		<-done
 	}()
 
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole))
 	<-kv.blocked
 	assert.Equal(t, PermitRequested, h.permit().State, "the obligation is recorded")
@@ -407,7 +406,7 @@ func TestAStalePermitPublisherCannotRequeueALaterGeneration(t *testing.T) {
 		b, _ := applyExecutor(t, h, "node-b")
 		scanAndJoin(t.Context(), b)
 		require.Equal(t, PermitReady, h.permit().State)
-		svc, _ := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole))
 		scanAndJoin(t.Context(), b)
 		require.Equal(t, int64(2), h.record().ApplyGen)
@@ -422,7 +421,7 @@ func TestAStalePermitPublisherCannotRequeueALaterGeneration(t *testing.T) {
 		h := newHarness(t)
 		failedRoleJob(h, 2, 5)
 		h.putPermit(RetryPermit{Gen: 2, State: PermitReady, FailedEpoch: 3})
-		svc, _ := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole))
 		rec, _ := h.revisions()
 
@@ -475,7 +474,7 @@ func TestARetryOfAPlanThatCreatesARestoredAddressIsRefusedAgain(t *testing.T) {
 	intent := *h.record().Intent
 	model := newTofuModel(dest, w, resWeb)
 	model.planLines = []string{planLine(resWeb, "create")}
-	svc, tofu := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	applies := func() int { return len(slices.DeleteFunc(w.commands(), func(c string) bool { return c != "apply" })) }
 	require.Equal(t, 1, applies(), "generation 1 applied once")
 
@@ -497,6 +496,5 @@ func TestARetryOfAPlanThatCreatesARestoredAddressIsRefusedAgain(t *testing.T) {
 	}
 	assert.Equal(t, 1, applies(), "no generation after the first runs apply")
 	assert.Equal(t, 1, dest.createCount(resWeb.addr()))
-	assert.Zero(t, tofu.count(), "the gateway runs no command")
 }
 

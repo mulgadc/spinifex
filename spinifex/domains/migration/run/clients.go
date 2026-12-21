@@ -30,7 +30,7 @@ func (c Clients) AWS(rec connect.Record) AWSClients {
 	}
 }
 
-// Local opens the clients of the Spinifex endpoints as the caller.
+// Local opens the clients of the Spinifex endpoints with the credentials lc.
 func (c Clients) Local(lc localCredentials) LocalClients {
 	cfg := localConfigOf(c.Config, lc)
 	return LocalClients{

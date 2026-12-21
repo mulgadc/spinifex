@@ -74,7 +74,7 @@ func TestAStartBindingDoesNotGrowWithTheAssessment(t *testing.T) {
 	require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-2", AccountID: testAccount, ConnectionID: "conn-1",
 		Status: StatusSucceeded, Map: &discover.Map{Resources: resources}, Summary: &discover.Summary{Verdict: discover.VerdictReady},
 		Sizes: &JobSizes{RecordBytes: recordFixed, ProjectBytes: 1}}))
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	role := roleWithARNBytes(maxRoleARNBytes)
 
 	_, err := startWithRole(t, svc, "asmt-1", "tok-small", role)
@@ -96,7 +96,7 @@ func TestAStartBindingDoesNotGrowWithTheAssessment(t *testing.T) {
 func TestAnUnchangedStartReplayReturnsTheSameJob(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 
 	id, err := startWithRole(t, svc, "asmt-1", "tok", testRole)
 	require.NoError(t, err)
@@ -133,7 +133,7 @@ func TestAChangedStartReplayIsAMismatch(t *testing.T) {
 			require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-2", AccountID: testAccount, ConnectionID: "conn-1",
 				Status: StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{Verdict: discover.VerdictReady},
 				Sizes: &JobSizes{RecordBytes: recordFixed, ProjectBytes: 1}}))
-			svc, _ := newService(t, h, "gw-1")
+			svc := newService(t, h, "gw-1")
 			_, err := startWithRole(t, svc, "asmt-1", "tok", testRole)
 			require.NoError(t, err)
 			before := h.jobKeys()
@@ -146,7 +146,7 @@ func TestAChangedStartReplayIsAMismatch(t *testing.T) {
 	t.Run("token without a role", func(t *testing.T) {
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, _ := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		_, err := h.store.ClaimToken(t.Context(), testAccount, "tok", "mig-1")
 		require.NoError(t, err)
 		before := h.jobKeys()
@@ -163,7 +163,7 @@ func TestAChangedStartReplayIsAMismatch(t *testing.T) {
 func TestAStartBoundBeforeAStopIsMadeUnderItsOriginalID(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	role := testRole
 	role.SessionName = roleSessionName("mig-0a0b0c0d0e0f")
 	b := StartBinding{AccountID: testAccount, AssessmentID: "asmt-1", MigrationID: "mig-0a0b0c0d0e0f", Role: role}
@@ -226,7 +226,7 @@ func TestAStartBoundBeforeAStopIsMadeUnderItsOriginalID(t *testing.T) {
 func TestConcurrentFirstStartsBindOneRole(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	const n = 8
 	ids := make([]string, n)
 	errs := make([]error, n)
@@ -260,7 +260,7 @@ func TestConcurrentFirstStartsBindOneRole(t *testing.T) {
 func TestMaterialiseOnASealedAccountWritesNothing(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	role := testRole
 	role.SessionName = roleSessionName("mig-0a0b0c0d0e0f")
 	b := StartBinding{AccountID: testAccount, AssessmentID: "asmt-1", MigrationID: "mig-0a0b0c0d0e0f", Role: role}

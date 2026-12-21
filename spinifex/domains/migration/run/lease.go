@@ -70,9 +70,12 @@ type copyPlan struct {
 
 func ms(t time.Time) int64 { return t.UnixMilli() }
 
-// canClaim says whether an executor of zone may claim m at now.
+// canClaim says whether an executor of zone may claim m at now. A record
+// with no role is never claimed.
 func (m *Migration) canClaim(now time.Time, zone string) error {
 	switch {
+	case m.Role == nil:
+		return fmt.Errorf("%w: no role", errNotClaimable)
 	case m.DeleteRequested:
 		return fmt.Errorf("%w: delete requested", errNotClaimable)
 	case m.CopyState == CopyRequested:

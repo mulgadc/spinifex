@@ -280,7 +280,7 @@ func TestTheDaemonClaimsAndAppliesACopiedRoleJob(t *testing.T) {
 // not claimed for apply, and an executor without workers claims nothing.
 func TestOnlyACopiedRoleJobIsClaimedForApply(t *testing.T) {
 	cases := map[string]func(*harness){
-		"no role": func(h *harness) { copiedRecord(h) },
+		"no role": func(h *harness) { copiedRecord(h, func(m *Migration) { m.Role = nil }) },
 		"copy not done": func(h *harness) {
 			copiedRoleJob(h, func(m *Migration) {
 				m.CopyState, m.ClaimNode, m.ClaimEpoch = CopyCopying, "node-b", 1
@@ -503,56 +503,6 @@ func TestALaterGenerationAfterAnApplyEffectIsHeld(t *testing.T) {
 		assert.Equal(t, int64(2), m.ApplyGen)
 		assert.Equal(t, []string{"init", "plan", "apply"}, w.commands())
 	})
-}
-
-// No reader of this build takes the daemon sentinel as its own node, even
-// on a gateway whose node ID is the sentinel.
-func TestNoGatewayTakesTheDaemonSentinelAsItsNode(t *testing.T) {
-	h := newHarness(t)
-	completeAssessment(t, h)
-	svc, tofu := newService(t, h, ApplyNodeDaemon)
-	copiedRoleJob(h, func(m *Migration) {
-		m.ApplyNode, m.ApplyStarted, m.ApplyState, m.ApplyGen = ApplyNodeDaemon, true, ApplyFailed, 1
-		m.Status, m.Phase = StatusFailed, PhasePlan
-	})
-	m := h.record()
-	require.ErrorIs(t, svc.applyHere(m), ErrRefused)
-
-	for _, rec := range []func(*Migration){
-		func(m *Migration) { m.Status, m.Phase = StatusRunning, PhasePlan },
-		func(m *Migration) { m.Status, m.Phase = StatusRunning, PhaseCopy },
-	} {
-		_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(cur *Migration) error { rec(cur); return nil })
-		require.NoError(t, err)
-		cur := h.record()
-		before, _ := h.revisions()
-		svc.dispatchApply(t.Context(), *cur, true)
-		svc.dispatchApply(t.Context(), *cur, false)
-		svc.startApply(t.Context(), *cur)
-		after, _ := h.revisions()
-		assert.Equal(t, before, after, "phase %s: the gateway writes nothing", cur.Phase)
-	}
-	assert.Zero(t, tofu.count())
-	svc.results = &resultsWriter{jobs: map[string]*resultsJob{}}
-	rev, _ := h.revisions()
-	svc.followRecord(t.Context(), h.record(), rev)
-	assert.Empty(t, svc.results.jobs, "no results snapshot for a daemon apply")
-}
-
-// An older gateway refuses the retry of a job that the daemon claimed: its
-// check sees an apply that started on another node, for any real node ID.
-func TestAnOlderGatewayRefusesTheRetryOfADaemonApply(t *testing.T) {
-	h := newHarness(t)
-	e, _ := applyExecutor(t, h, "node-a")
-	copiedRoleJob(h)
-	scanAndJoin(t.Context(), e)
-	m := h.record()
-	olderApplyHere := func(m *Migration, node string) bool { return m.ApplyStarted && m.ApplyNode != node }
-	for _, node := range []string{"node-a", "gw-1", "", "node-b"} {
-		assert.True(t, olderApplyHere(m, node), "node %q refuses", node)
-		svc, _ := newService(t, h, node)
-		require.ErrorIs(t, svc.applyHere(m), ErrRefused, "node %q refuses", node)
-	}
 }
 
 // Every record write of an apply proves the claim in its compare-and-swap,

@@ -146,7 +146,8 @@ func (f *fakeRoles) set(fn func(*fakeRoles)) {
 }
 
 func (h *harness) bound(m *Migration) {
-	m.Role = &RoleBinding{RoleARN: "arn:aws:iam::" + testAccount + ":role/migration", RoleID: "AROAMIGRATION", SessionName: "spinifex-" + testMigID}
+	role := applyRole
+	m.Role = &role
 }
 
 func newBoundHarness(t *testing.T) *harness {
@@ -226,7 +227,6 @@ func TestBoundCopyWithTheIssuerDownStaysRetryable(t *testing.T) {
 			ex.Scan(t.Context())
 
 			assert.Equal(t, 0, h.targetEffects())
-			assert.Equal(t, int64(0), h.continued.Load(), "a bound job never acts as the caller")
 			m := h.record()
 			assert.Equal(t, CopyClaimed, m.CopyState, "the job is not failed")
 			assert.NotEqual(t, StatusFailed, m.Status)
@@ -252,7 +252,6 @@ func TestBoundCopyDeniedRoleCreatesNoVolume(t *testing.T) {
 	require.Equal(t, CopyFailed, m.CopyState)
 	assert.Contains(t, m.StatusMessage, "UnauthorizedOperation")
 	assert.Equal(t, 0, h.vols.createdCount())
-	assert.Equal(t, int64(0), h.continued.Load())
 	for _, k := range h.signers() {
 		assert.True(t, strings.HasPrefix(k, "ASIAROLE"), "target call signed with %s", k)
 	}
@@ -279,7 +278,6 @@ func TestBoundCopyReadsTheSourceWithTheAWSConnection(t *testing.T) {
 	for _, k := range signers {
 		assert.True(t, strings.HasPrefix(k, "ASIAROLE"), "target call signed with %s", k)
 	}
-	assert.Equal(t, int64(0), h.continued.Load())
 }
 
 func TestBoundCopyFailureRetainsTheTargetData(t *testing.T) {
@@ -395,22 +393,22 @@ func TestBoundCopyRenewsBeforeTheSessionEnds(t *testing.T) {
 	assert.Contains(t, h.signers(), "ASIAROLE2", "later calls use the new session")
 }
 
-func TestUnboundCopyActsAsTheCaller(t *testing.T) {
+// A record with no role is never claimed: it stays requested and no call
+// reaches either account.
+func TestARecordWithNoRoleIsNotClaimed(t *testing.T) {
 	h := newHarness(t)
-	h.roles = newFakeRoles(h.clock)
-	h.request()
+	h.request(func(m *Migration) { m.Role = nil })
+	rev := h.revision()
 	h.executor("node-a").Scan(t.Context())
 
 	m := h.record()
-	require.Equal(t, CopyCopied, m.CopyState, m.StatusMessage)
-	assert.Equal(t, int64(1), h.continued.Load())
+	assert.Equal(t, CopyRequested, m.CopyState)
+	assert.Equal(t, rev, h.revision(), "the scan writes nothing")
+	assert.Equal(t, 0, h.targetEffects())
+	assert.Zero(t, h.aws.snapshotCalls())
 	h.roles.mu.Lock()
 	assert.Equal(t, 0, h.roles.issued)
 	h.roles.mu.Unlock()
-	assert.Empty(t, h.roles.revokes())
-	for _, k := range h.signers() {
-		assert.Equal(t, "AKIA", k)
-	}
 }
 
 // A revoke that hangs past its bound does not hold the copy exit, so a stop

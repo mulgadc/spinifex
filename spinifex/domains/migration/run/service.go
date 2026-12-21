@@ -65,10 +65,9 @@ type Service struct {
 	Connections Connections
 	AWS         AWSSessions
 	Local       LocalSessions
-	Tofu        Runner
 	Config      Config
 	Now         func() time.Time
-	// NodeID names this gateway. A migration records it as the node that applies.
+	// NodeID names this node.
 	NodeID string
 	// Seals proves an account deletion before this node removes its work directory.
 	Seals SealProver
@@ -81,21 +80,10 @@ type Service struct {
 	Admissions accounttermination.Admitter
 
 	mu sync.Mutex
-	// held are the caller sessions that this process opened for its applies.
-	held map[string]localCredentials
-	// applyCtx bounds the applies. Drain cancels it, so each OpenTofu run gets SIGTERM.
-	applyCtx    context.Context
-	applyCancel context.CancelCauseFunc
-	draining    bool
-	applies     sync.WaitGroup
 	// accounts are the running jobs of each account, so a seal stops them.
 	accounts map[string]*accountJobs
 	// dirs are the project directories with a run in this process.
 	dirs map[string]struct{}
-	// results writes the results snapshots of the migrations that this gateway applies.
-	results *resultsWriter
-	// resultsEvery overrides the time between two snapshots of a migration.
-	resultsEvery time.Duration
 }
 
 // admit takes the account's migration admission for one write or job.

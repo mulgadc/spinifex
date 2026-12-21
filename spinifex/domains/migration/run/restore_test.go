@@ -491,7 +491,7 @@ func TestTheDaemonPathNeverImportsFromTheRecord(t *testing.T) {
 	assert.Equal(t, ApplyDone, h.record().ApplyState)
 	assert.Equal(t, []string{"init", "plan", "apply"}, wB.commands())
 	for _, files := range model.projects() {
-		assert.NotContains(t, files, recoveredImportsFile)
+		assert.NotContains(t, files, "recovered-imports.tf")
 	}
 }
 
@@ -540,7 +540,7 @@ func TestASameNameRoleReplacementMakesNoImportOrMutation(t *testing.T) {
 			assert.Equal(t, IntentSettled, m.Intent.State)
 			assert.Equal(t, 1, dest.createCount(resRole.addr()))
 			for _, files := range model.projects() {
-				assert.NotContains(t, files, recoveredImportsFile)
+				assert.NotContains(t, files, "recovered-imports.tf")
 			}
 			require.NotEmpty(t, ids.keys)
 			for _, k := range ids.keys {
@@ -617,7 +617,7 @@ func TestAnIdentityReadTimeoutAfterPlanFailsWithNoOpenIntent(t *testing.T) {
 	assert.Equal(t, IntentSettled, m.Intent.State)
 	assert.Equal(t, PermitReady, h.permit().State)
 
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole))
 	scanAndJoin(t.Context(), e)
 	scanAndJoin(t.Context(), e)

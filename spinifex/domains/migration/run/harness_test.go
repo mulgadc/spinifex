@@ -551,13 +551,10 @@ func (s signedLocal) PutObject(ctx context.Context, in *s3.PutObjectInput, o ...
 	return s.fakeLocal.PutObject(ctx, in, o...)
 }
 
-// fakeSessions continues the caller's identity and counts the calls.
-type fakeSessions struct{ n *atomic.Int64 }
+// fakeSessions continues the caller's identity.
+type fakeSessions struct{}
 
-func (f fakeSessions) ContinueSession(string, string, string, string) (*v1sts.Credentials, error) {
-	if f.n != nil {
-		f.n.Add(1)
-	}
+func (fakeSessions) ContinueSession(string, string, string, string) (*v1sts.Credentials, error) {
 	return &v1sts.Credentials{AccessKeyId: awsv1.String("AKIA"), SecretAccessKey: awsv1.String("s"), SessionToken: awsv1.String("t"),
 		Expiration: awsv1.Time(time.Now().Add(time.Hour))}, nil
 }
@@ -582,10 +579,8 @@ type harness struct {
 	loc   *fakeLocal
 	quota fakeQuota
 	plan  generate.Project
-	// roles is the passed-role issuer; nil leaves the executor without one.
+	// roles is the passed-role issuer of the executor.
 	roles *fakeRoles
-	// continued counts the caller sessions that the executor opened.
-	continued atomic.Int64
 	// generated counts the calls of the project generator.
 	generated atomic.Int64
 	// placed counts the calls of the placement check.
@@ -602,6 +597,7 @@ func newHarness(t *testing.T) *harness {
 		exp:  &fakeExports{failNode: map[string]error{}, targets: map[string]*memTarget{}},
 		aws:  &fakeAWS{snaps: map[string]bool{}, blocks: map[int32][]byte{}, buckets: map[string]map[string][]byte{}},
 		loc:  &fakeLocal{dryRunErr: &smithy.GenericAPIError{Code: "DryRunOperation"}, images: map[string]fakeImage{}, objects: map[string]map[string][]byte{}}}
+	h.roles = newFakeRoles(h.clock)
 	for i := range 4 {
 		h.aws.blocks[int32(i*2)] = bytes.Repeat([]byte{byte(i + 1)}, testBlock)
 	}
@@ -629,11 +625,7 @@ func (h *harness) daemonGate(node string) *accounttermination.Gate {
 
 // executor builds the executor of one node.
 func (h *harness) executor(node string) *Executor {
-	var roles RoleSessions
-	if h.roles != nil {
-		roles = h.roles
-	}
-	return &Executor{Store: h.store, Connections: fakeConnections{}, Local: fakeSessions{n: &h.continued}, Roles: roles,
+	return &Executor{Store: h.store, Connections: fakeConnections{}, Roles: h.roles,
 		Clients: fakeClients{aws: h.aws, loc: h.loc, roles: h.roles},
 		Volumes: h.vols, Exports: nodeExports{f: h.exp, node: node}, Quota: h.quota,
 		Dial: func(_ context.Context, uri string) (BlockConn, error) {
@@ -658,12 +650,13 @@ func (h *harness) executor(node string) *Executor {
 		Admissions: h.daemonGate(node)}
 }
 
-// request records a migration that waits for an executor.
+// request records a migration with a role that waits for an executor.
 func (h *harness) request(mutate ...func(*Migration)) {
 	h.t.Helper()
 	m := &Migration{MigrationID: testMigID, AccountID: testAccount, AssessmentID: "asmt-1", ConnectionID: "conn-1",
-		Status: StatusRunning, Phase: PhaseCopy, CopyState: CopyRequested, ApplyNode: "gw-1",
+		Status: StatusRunning, Phase: PhaseCopy, CopyState: CopyRequested,
 		Principal: &Principal{AccountID: testAccount, PrincipalType: "user", UserName: "u"}, Applied: []AppliedResource{}}
+	h.bound(m)
 	for _, fn := range mutate {
 		fn(m)
 	}

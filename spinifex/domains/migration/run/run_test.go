@@ -321,3 +321,68 @@ func TestPageRefusesATokenPastTheIndexHead(t *testing.T) {
 	require.ErrorIs(t, err, ErrRefused)
 	assert.Equal(t, 1, counted.gets, "the request reads only the index head")
 }
+
+// planRecorder is the record of one apply, kept in memory.
+type planRecorder struct{ m Migration }
+
+func (r *planRecorder) update(fn func(*Migration))     { fn(&r.m) }
+func (r *planRecorder) flushNow(context.Context) error { return nil }
+
+// planScript answers init and apply with nothing and plan with its lines.
+type planScript struct {
+	plan []string
+	cmds []string
+}
+
+func (s *planScript) Run(_ context.Context, _ string, _ []string, line func(string), args ...string) error {
+	s.cmds = append(s.cmds, args[0])
+	if args[0] == "plan" {
+		for _, l := range s.plan {
+			line(l)
+		}
+	}
+	return nil
+}
+
+// The plan guards refuse a plan that cannot be shown to keep every resource
+// or that creates a resource again, and then no apply runs.
+func TestThePlanGuardsRefuseBeforeTheApply(t *testing.T) {
+	web := `{"type":"planned_change","change":{"resource":{"addr":"aws_instance.web","resource_type":"aws_instance","resource_name":"web"},"action":"%s"}}`
+	summary := func(remove int) string {
+		return fmt.Sprintf(`{"type":"change_summary","changes":{"add":1,"remove":%d,"operation":"plan"}}`, remove)
+	}
+	applied := []AppliedResource{{Address: "aws_instance.web", Kind: "aws_instance", Name: "web", Action: "create", State: "applied"}}
+	for name, tc := range map[string]struct {
+		plan  []string
+		prior []AppliedResource
+		kept  []string
+		want  string
+	}{
+		"clean":                 {plan: []string{fmt.Sprintf(web, "create"), summary(0)}},
+		"replace":               {plan: []string{fmt.Sprintf(web, "replace"), summary(0)}, want: "delete or replace 1 resource(s) [aws_instance.web]"},
+		"delete":                {plan: []string{fmt.Sprintf(web, "delete"), summary(1)}, want: "delete or replace 1 resource(s)"},
+		"removal in summary":    {plan: []string{fmt.Sprintf(web, "create"), summary(2)}, want: "delete or replace 2 resource(s) []"},
+		"no summary":            {plan: []string{fmt.Sprintf(web, "create")}, want: "gave no summary"},
+		"summary with no count": {plan: []string{fmt.Sprintf(web, "create"), `{"type":"change_summary","changes":{"add":1,"operation":"plan"}}`}, want: "gave no summary"},
+		"applied create":        {plan: []string{fmt.Sprintf(web, "create"), summary(0)}, prior: applied, want: "create [aws_instance.web] again"},
+		"applied noop":          {plan: []string{fmt.Sprintf(web, "noop"), summary(0)}, prior: applied},
+		"kept create":           {plan: []string{fmt.Sprintf(web, "create"), summary(0)}, kept: []string{"aws_instance.web"}, want: "the restored state holds them"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &planScript{plan: tc.plan}
+			r := &planRecorder{}
+			err := tofuRun{r: r, tofu: s, id: testMigID, prior: tc.prior, kept: tc.kept}.run(t.Context(), &generate.Project{})
+			if tc.want == "" {
+				require.NoError(t, err)
+				assert.Equal(t, []string{"init", "plan", "apply"}, s.cmds)
+				assert.Equal(t, PhaseApply, r.m.Phase)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.Contains(t, err.Error(), "no resource is changed")
+			assert.Equal(t, []string{"init", "plan"}, s.cmds, "no apply runs")
+			assert.Empty(t, r.m.Phase)
+		})
+	}
+}

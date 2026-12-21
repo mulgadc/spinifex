@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	ec2v1 "github.com/aws/aws-sdk-go/service/ec2"
@@ -100,7 +99,7 @@ type AWSClients struct {
 	S3 func(location string) datacopy.ObjectSource
 }
 
-// LocalClients calls the Spinifex endpoints as the caller of the migration.
+// LocalClients calls the Spinifex endpoints with the role session of the migration.
 type LocalClients struct {
 	EC2 LocalEC2
 	S3  LocalS3
@@ -118,7 +117,6 @@ type ClientFactory interface {
 type Executor struct {
 	Store       *Store
 	Connections Connections
-	Local       LocalSessions
 	Clients     ClientFactory
 	Volumes     VolumeService
 	Exports     Exports
@@ -590,20 +588,12 @@ func (e *Executor) generateProject(a *Assessment, accountID, id string) (*genera
 // run connects the clients, stores the copy plan and copies.
 func (t *task) run() error {
 	m := t.snapshot()
-	var lc localCredentials
-	var err error
-	if m.Role != nil {
-		if lc, err = t.openRole(*m.Role); err != nil {
-			return err
-		}
-	} else {
-		if m.Principal == nil {
-			return errors.New("the record names no caller")
-		}
-		lc, err = mintLocal(t.e.Local, *m.Principal)
-		if err != nil {
-			return fmt.Errorf("open the caller session: %w", err)
-		}
+	if m.Role == nil {
+		return errors.New("the record names no role")
+	}
+	lc, err := t.openRole(*m.Role)
+	if err != nil {
+		return err
 	}
 	rec, err := t.e.Connections.Get(t.ctx, t.accountID, m.ConnectionID)
 	if err != nil {
@@ -741,16 +731,4 @@ func (t *task) finishStopped() {
 	if err != nil && !errors.Is(err, errLostClaim) {
 		slog.WarnContext(t.base, "migration copy: write stopped", "migrationId", t.id, "err", err)
 	}
-}
-
-// mintLocal opens a Spinifex session that continues the caller's identity.
-func mintLocal(sessions LocalSessions, p Principal) (localCredentials, error) {
-	c, err := sessions.ContinueSession(p.AccountID, p.PrincipalType, p.UserName, p.RoleARN)
-	if err != nil {
-		return localCredentials{}, err
-	}
-	return localCredentials{cred: aws.Credentials{
-		AccessKeyID: aws.ToString(c.AccessKeyId), SecretAccessKey: aws.ToString(c.SecretAccessKey),
-		SessionToken: aws.ToString(c.SessionToken), CanExpire: true, Expires: aws.ToTime(c.Expiration), Source: "spinifex-migration",
-	}}, nil
 }

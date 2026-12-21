@@ -58,7 +58,7 @@ func (h *harness) revision() uint64 {
 func TestOnlyTheOwnersSealClosesTheProducers(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 
 	require.ErrorIs(t, h.seal("op-0", 3), accounttermination.ErrOperationMismatch)
 	require.ErrorIs(t, h.seal("op-1", 2), accounttermination.ErrOperationMismatch)
@@ -76,7 +76,7 @@ func TestOnlyTheOwnersSealClosesTheProducers(t *testing.T) {
 func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 	t.Run("StartAssessment", func(t *testing.T) {
 		h := newHarness(t)
-		svc, _ := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		require.NoError(t, h.seal("op-1", 3))
 		_, err := svc.StartAssessment(t.Context(), principal, "conn-1", "", "tok")
 		require.ErrorIs(t, err, accounttermination.ErrSealed)
@@ -86,7 +86,7 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 	t.Run("StartMigration", func(t *testing.T) {
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, _ := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		require.NoError(t, h.seal("op-1", 3))
 		_, err := roleStart(t.Context(), svc, principal, "asmt-1", "tok")
 		require.ErrorIs(t, err, accounttermination.ErrSealed)
@@ -96,14 +96,13 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 	t.Run("RetryMigration", func(t *testing.T) {
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, tofu := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		copiedRecord(h, func(m *Migration) { m.Status, m.Phase = StatusFailed, PhaseApply })
 		rev := h.revision()
 		require.NoError(t, h.seal("op-1", 3))
 		err := svc.RetryMigration(t.Context(), principal, testMigID, nil)
 		require.ErrorIs(t, err, accounttermination.ErrSealed)
 		assert.Equal(t, rev, h.revision())
-		assert.Equal(t, 0, tofu.count())
 	})
 	t.Run("executor claim", func(t *testing.T) {
 		h := newHarness(t)
@@ -115,38 +114,16 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		assert.Equal(t, CopyRequested, h.record().CopyState)
 		assert.Equal(t, 0, h.vols.createdCount())
 	})
-	t.Run("apply claim", func(t *testing.T) {
-		h := newHarness(t)
-		completeAssessment(t, h)
-		svc, tofu := newService(t, h, "gw-1")
-		svc.hold(testAccount, testMigID, "", localCredentials{})
-		copiedRecord(h)
-		rev := h.revision()
-		require.NoError(t, h.seal("op-1", 3))
-		svc.scanApplies(t.Context(), true)
-		assert.Equal(t, rev, h.revision())
-		assert.False(t, h.record().ApplyStarted)
-		assert.Equal(t, 0, tofu.count())
-	})
-	t.Run("lost apply end", func(t *testing.T) {
-		h := newHarness(t)
-		svc, _ := newService(t, h, "gw-1")
-		copiedRecord(h, func(m *Migration) { m.Phase = PhaseApply })
-		rev := h.revision()
-		require.NoError(t, h.seal("op-1", 3))
-		svc.scanApplies(t.Context(), true)
-		assert.Equal(t, rev, h.revision())
-		assert.Equal(t, StatusRunning, h.record().Status)
-	})
 	t.Run("status and results", func(t *testing.T) {
 		h := newHarness(t)
-		svc, _ := newService(t, h, "gw-1")
-		svc.results = &resultsWriter{store: h.store, now: h.clock.Now, interval: time.Hour, ctx: t.Context(),
+		svc := newService(t, h, "gw-1")
+		w := &resultsWriter{store: h.store, now: h.clock.Now, interval: time.Hour, ctx: t.Context(),
 			jobs: map[string]*resultsJob{}, admit: svc.admit}
 		h.request(func(m *Migration) { m.Status = StatusSucceeded })
 		require.NoError(t, h.kv.Delete(t.Context(), migrationStatusKey(testAccount, testMigID)))
 		require.NoError(t, h.seal("op-1", 3))
 		svc.followRecord(t.Context(), h.record(), h.revision())
+		w.note(h.record(), h.revision())
 		assert.Never(t, func() bool {
 			_, err := h.store.GetMigrationStatus(t.Context(), testAccount, testMigID)
 			return err == nil
@@ -203,7 +180,7 @@ func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
 func TestACancelledStartWritesNothing(t *testing.T) {
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := roleStart(ctx, svc, principal, "asmt-1", "tok")

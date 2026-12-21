@@ -365,43 +365,6 @@ func TestADrainWaitsForAStalledCopy(t *testing.T) {
 	assert.True(t, r.Done, "blocked: %v", r.Blocked)
 }
 
-// An apply that runs across the seal holds the drain until the gateway stops
-// it for the account.
-func TestADrainWaitsForAStoppedApply(t *testing.T) {
-	applying := make(chan struct{})
-	tf := &fnTofu{fn: func(ctx context.Context, _ string, handle func(string), args []string) error {
-		switch args[0] {
-		case "plan":
-			handle(cleanPlan)
-		case "apply":
-			close(applying)
-			<-ctx.Done()
-			return ctx.Err()
-		}
-		return nil
-	}}
-	h, svc, _ := partialApplyFixture(t, nil, false, tf)
-	gate := svc.Admissions.(*accounttermination.Gate)
-	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, nil))
-	<-applying
-	require.NoError(t, h.seal("op-1", 3))
-	h.evicted(gate)
-
-	r := h.drain()
-	require.Len(t, r.Blocked, 1)
-	assert.Equal(t, BlockDraining, r.Blocked[0].Reason)
-
-	svc.StopAccount(testAccount)
-	m := waitFor(t, h, "the apply ends", func(m *Migration) bool { return m.Status != StatusRunning })
-	assert.Equal(t, msgAccountClosed, m.StatusMessage)
-	assert.True(t, m.DeleteRequested, "the apply's end keeps the delete request")
-	require.Eventually(t, func() bool { return len(h.keys(accounttermination.AdmissionFilter(testAccount))) == 0 },
-		10*time.Second, 10*time.Millisecond)
-	require.NoError(t, gate.Beat(t.Context()))
-	r = h.drain()
-	assert.True(t, r.Done, "blocked: %v", r.Blocked)
-}
-
 // A record that cannot be read holds the drain.
 func TestAnUnreadableRecordHoldsTheDrain(t *testing.T) {
 	h := newHarness(t)

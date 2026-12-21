@@ -239,7 +239,7 @@ func TestALostReplyCreateOnADeadNodeIsHeldWithZeroRepeatedCreates(t *testing.T) 
 	assert.Zero(t, h.roles.givenOut(), "no session")
 	assert.Empty(t, model.projects(), "no worker got a project")
 	assert.Equal(t, PermitIdle, h.permit().State, "no permit")
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	require.ErrorIs(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole), ErrRefused)
 
 	rec, st := h.revisions()

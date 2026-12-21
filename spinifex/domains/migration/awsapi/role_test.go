@@ -71,15 +71,6 @@ func (callerSessions) ContinueSession(string, string, string, string) (*v1sts.Cr
 		Expiration: awsv1.Time(time.Now().Add(time.Hour))}, nil
 }
 
-type planTofu struct{}
-
-func (planTofu) Run(_ context.Context, _ string, _ []string, handle func(string), args ...string) error {
-	if args[0] == "plan" {
-		handle(`{"type":"change_summary","changes":{"add":0,"remove":0,"operation":"plan"}}`)
-	}
-	return nil
-}
-
 // countingResolver is the real IAM resolver with a read count, an outage and
 // a hook that runs between the PassRole read and the trust read.
 type countingResolver struct {
@@ -154,7 +145,7 @@ func newRoleFixture(t *testing.T) *roleFixture {
 		Role: migrationv1.RoleGateway, Now: time.Now}
 	f := &roleFixture{t: t, kv: kv, iam: iamSvc, policy: allowAll,
 		roles: &countingResolver{inner: iamdomain.NewRoleResolver(iamSvc)},
-		jobs: &run.Service{Store: store, Connections: activeConnection{}, Local: callerSessions{}, Tofu: planTofu{}, NodeID: "gw-1",
+		jobs: &run.Service{Store: store, Connections: activeConnection{}, Local: callerSessions{}, NodeID: "gw-1",
 			Background: t.Context(), Config: run.Config{Region: "ap-southeast-2", WorkDir: t.TempDir()}, Admissions: gate}}
 	require.NoError(t, store.PutAssessment(t.Context(), &run.Assessment{AssessmentID: "asmt-1", AccountID: roleAccount, ConnectionID: "conn-1",
 		Status: run.StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{Verdict: discover.VerdictReady},

@@ -170,7 +170,7 @@ func TestWatcherScanRepairsStatus(t *testing.T) {
 	require.NoError(t, err)
 
 	svc := &Service{Store: st, NodeID: "gw-other", Admissions: gate}
-	svc.scanApplies(ctx, false)
+	svc.scanStatus(ctx)
 
 	_, err = st.GetMigrationStatus(ctx, testAccount, "mig-1")
 	require.NoError(t, err)
@@ -253,34 +253,25 @@ func (c *stepClock) now() time.Time {
 	return c.t
 }
 
-// Only the apply node writes snapshots, a burst of changes writes one
-// snapshot per interval, and a final change writes at once.
+// A burst of changes writes one snapshot per interval, and a final change
+// writes at once.
 func TestResultsSnapshotsAreThrottled(t *testing.T) {
 	st, _, objs, gate := statusStoreGate(t)
 	ctx := t.Context()
 	clk := &stepClock{t: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
-	svc := func(node string) *Service {
-		s := &Service{Store: st, NodeID: node, Admissions: gate}
-		s.results = &resultsWriter{store: st, now: clk.now, interval: time.Hour, ctx: ctx, jobs: map[string]*resultsJob{}, admit: s.admit}
-		return s
-	}
-	apply, other := svc("gw-1"), svc("gw-2")
+	svc := &Service{Store: st, NodeID: "node-a", Admissions: gate}
+	w := &resultsWriter{store: st, now: clk.now, interval: time.Hour, ctx: ctx, jobs: map[string]*resultsJob{}, admit: svc.admit}
 	m := bigMigration("mig-1", 10)
 	require.NoError(t, st.CreateMigration(ctx, m))
 
 	for rev := uint64(100); rev < 110; rev++ {
-		other.followRecord(ctx, m, rev)
-	}
-	assert.Zero(t, objs.snapshots(), "a gateway that does not apply writes no snapshot")
-
-	for rev := uint64(100); rev < 110; rev++ {
-		apply.followRecord(ctx, m, rev)
+		w.note(m, rev)
 	}
 	require.Eventually(t, func() bool { return objs.snapshots() == 1 }, 5*time.Second, 10*time.Millisecond)
 	assert.Never(t, func() bool { return objs.snapshots() > 1 }, 200*time.Millisecond, 10*time.Millisecond, "a burst writes one snapshot")
 
 	m.Status = StatusSucceeded
-	apply.followRecord(ctx, m, 200)
+	w.note(m, 200)
 	require.Eventually(t, func() bool {
 		s, err := st.GetMigrationStatus(ctx, testAccount, "mig-1")
 		return err == nil && s.ResultsRevision == 200

@@ -23,7 +23,7 @@ func planned(zone string) *copyPlan {
 }
 
 func TestClaimRefusedWhileLeaseLiveAndAllowedAfterGrace(t *testing.T) {
-	m := &Migration{CopyState: CopyRequested}
+	m := &Migration{CopyState: CopyRequested, Role: &applyRole}
 	require.NoError(t, m.canClaim(t0, "az1"))
 	m.claim("node-a", t0)
 	assert.Equal(t, int64(1), m.ClaimEpoch)
@@ -42,11 +42,13 @@ func TestClaimRefusedWhileLeaseLiveAndAllowedAfterGrace(t *testing.T) {
 
 func TestClaimRefusedForTerminalDeletedOrForeignRecords(t *testing.T) {
 	for name, m := range map[string]*Migration{
-		"prototype record": {},
-		"copied":           {CopyState: CopyCopied},
-		"failed":           {CopyState: CopyFailed},
-		"delete requested": {CopyState: CopyRequested, DeleteRequested: true},
-		"other zone":       {CopyState: CopyRequested, PlanStored: true, Volumes: []VolumeCopy{{CopyItem: generate.CopyItem{AZ: "az2"}}}},
+		"prototype record": {Role: &applyRole},
+		"no role":          {CopyState: CopyRequested},
+		"copied":           {CopyState: CopyCopied, Role: &applyRole},
+		"failed":           {CopyState: CopyFailed, Role: &applyRole},
+		"delete requested": {CopyState: CopyRequested, DeleteRequested: true, Role: &applyRole},
+		"other zone": {CopyState: CopyRequested, PlanStored: true, Role: &applyRole,
+			Volumes: []VolumeCopy{{CopyItem: generate.CopyItem{AZ: "az2"}}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.ErrorIs(t, m.canClaim(t0.Add(24*time.Hour), "az1"), errNotClaimable)
@@ -83,7 +85,7 @@ func TestCopiedNeedsAStoredPlan(t *testing.T) {
 }
 
 func TestTakeoverKeepsAStoredPlanAndFailsRunningBuckets(t *testing.T) {
-	m := &Migration{CopyState: CopyRequested}
+	m := &Migration{CopyState: CopyRequested, Role: &applyRole}
 	m.claim("node-a", t0)
 	require.NoError(t, m.startCopying(planned("az1")))
 	m.Buckets[0].Status = StatusRunning

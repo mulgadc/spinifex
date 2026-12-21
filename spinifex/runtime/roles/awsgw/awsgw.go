@@ -893,8 +893,8 @@ type gatewayServer interface {
 
 var _ gatewayServer = (*http.Server)(nil)
 
-// serveUntilStopped serves until a stop signal, then drains, closes the
-// listener and records the migration exit. It returns after that exit, bounded
+// serveUntilStopped serves until a stop signal, then closes the listener and
+// records the migration exit. It returns after that exit, bounded
 // by wait, so the caller's NATS connection is still open while it is written.
 func serveUntilStopped(server gatewayServer, stop <-chan os.Signal, deps migrationawsapi.Deps, wait time.Duration) error {
 	done := make(chan struct{})
@@ -902,7 +902,6 @@ func serveUntilStopped(server gatewayServer, stop <-chan os.Signal, deps migrati
 		defer close(done)
 		sig := <-stop
 		slog.Info("AWS Gateway stopping", "signal", sig.String())
-		drainMigrations(deps, migrationDrainTimeout)
 		_ = server.Close()
 		exitMigrations(deps)
 	}()

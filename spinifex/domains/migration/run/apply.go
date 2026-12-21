@@ -411,8 +411,7 @@ func (t *applyTask) run() error {
 	w := t.e.Workers.Open(runID, WorkerHooks{Issue: t.issue, Live: t.live, Revoke: t.revoke})
 	t.runner = &WorkerRunner{Worker: w, Region: t.e.Region}
 	steps := tofuRun{r: t, tofu: guardedRunner{next: t.runner, before: t.live},
-		dir: dir, id: t.id, prior: m.Applied, started: m.Started, beforeApply: t.openIntent, onCreate: t.onCreate,
-		restored: true}
+		dir: dir, id: t.id, prior: m.Applied, beforeApply: t.openIntent, onCreate: t.onCreate}
 	if rs != nil {
 		t.runner.State = rs.state
 		steps.kept = rs.addrs

@@ -169,7 +169,7 @@ func migrationRegistration(ctx context.Context, js jetstream.JetStream, masterKe
 	}
 	deps.Jobs = jobs
 	followSeals(ctx, svc, jobs)
-	go jobs.RunApplyWatcher(ctx)
+	go jobs.RunStatusFollower(ctx)
 	return deps
 }
 
@@ -280,7 +280,6 @@ func migrationJobs(ctx context.Context, js jetstream.JetStream, svc *connect.Ser
 		AWS:         cache,
 		Local:       env.STS,
 		NodeID:      env.NodeID,
-		Tofu:        &run.ExecRunner{},
 		Background:  ctx,
 		Config: run.Config{
 			Region: env.Region,
@@ -296,7 +295,8 @@ func migrationJobs(ctx context.Context, js jetstream.JetStream, svc *connect.Ser
 	}, nil
 }
 
-// migrationWorkDir is where the generated projects are applied.
+// migrationWorkDir is where earlier gateways applied the generated projects.
+// The account retirement removes what is left there.
 func migrationWorkDir(baseDir string) string {
 	if d := os.Getenv("SPINIFEX_BASE_DIR"); d != "" {
 		return filepath.Join(d, "migration")
@@ -305,21 +305,4 @@ func migrationWorkDir(baseDir string) string {
 		return filepath.Join(baseDir, "migration")
 	}
 	return ""
-}
-
-// migrationDrainTimeout is how long a stopping gateway waits for the applies to stop OpenTofu.
-// It is shorter than TimeoutStopSec of the unit.
-const migrationDrainTimeout = 110 * time.Second
-
-// drainMigrations stops the applies and waits for OpenTofu to write its state.
-func drainMigrations(deps migrationawsapi.Deps, limit time.Duration) {
-	d, ok := deps.Jobs.(interface{ Drain(context.Context) error })
-	if !ok {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
-	defer cancel()
-	if err := d.Drain(ctx); err != nil {
-		slog.Warn("AWS migration applies did not stop in time", "err", err)
-	}
 }

@@ -337,7 +337,6 @@ func (d *Daemon) buildMigrationExecutor(ctx context.Context) (*run.Executor, err
 		Store: &run.Store{KV: kv, Bucket: d.config.Predastore.Bucket, Objects: objectstore.NewS3ObjectStoreFromConfig(
 			netaddr.DialTarget(d.config.Predastore.Host), d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey)},
 		Connections: conns,
-		Local:       sts,
 		Clients:     run.Clients{Config: cfg, Sessions: cache},
 		Volumes:     migrationVolumes{d.volumeService},
 		Exports:     &migrationExports{provider: d.ebsProvider, nodeID: d.node},

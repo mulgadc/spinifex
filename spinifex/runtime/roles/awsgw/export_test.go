@@ -35,8 +35,3 @@ type MigrationEnv = migrationEnv
 func MigrationSetupForTest(ctx context.Context, js jetstream.JetStream, masterKey []byte, env MigrationEnv) (migrationawsapi.Deps, []dispatch.Registration) {
 	return migrationSetup(ctx, js, masterKey, true, env)
 }
-
-// DrainMigrationsForTest runs the migration part of the gateway stop path.
-func DrainMigrationsForTest(deps migrationawsapi.Deps, limit time.Duration) {
-	drainMigrations(deps, limit)
-}

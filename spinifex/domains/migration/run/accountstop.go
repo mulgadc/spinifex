@@ -57,8 +57,8 @@ func (s *Service) track(parent context.Context, accountID string) (context.Conte
 	}
 }
 
-// StopAccount stops each assessment and apply of the account in this process
-// and every later one. An OpenTofu run gets SIGTERM and writes its state.
+// StopAccount stops each assessment of the account in this process and every
+// later one.
 func (s *Service) StopAccount(accountID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -78,11 +78,8 @@ func (s *Service) StopAccount(accountID string) {
 
 // stoppedMessage is the status message of a job that ended with err in ctx.
 func stoppedMessage(ctx context.Context, err error) string {
-	switch {
-	case errors.Is(context.Cause(ctx), errAccountClosed):
+	if errors.Is(context.Cause(ctx), errAccountClosed) {
 		return msgAccountClosed
-	case errors.Is(context.Cause(ctx), errGatewayStop):
-		return "The gateway stopped during apply. Retry the migration."
 	}
 	return err.Error()
 }

@@ -174,9 +174,8 @@ func (f *restartFixture) createAttempts() int {
 	return strings.Count(string(raw), "create\n")
 }
 
-// migrationGateway is one gateway process: its migration wiring and its signed pipeline.
+// migrationGateway is one gateway process: its signed pipeline.
 type migrationGateway struct {
-	deps   migrationawsapi.Deps
 	app    http.Handler
 	cancel context.CancelFunc
 	nc     *nats.Conn
@@ -210,14 +209,13 @@ func (f *restartFixture) start() *migrationGateway {
 	r := chi.NewRouter()
 	r.Use(gw.SigV4AuthMiddleware())
 	r.HandleFunc("/*", gw.Request)
-	g := &migrationGateway{deps: deps, app: r, cancel: cancel, nc: nc}
+	g := &migrationGateway{app: r, cancel: cancel, nc: nc}
 	t.Cleanup(func() { g.stop() })
 	return g
 }
 
-// stop runs the gateway stop path, then ends the process context and connection.
+// stop ends the process context and connection.
 func (g *migrationGateway) stop() {
-	awsgw.DrainMigrationsForTest(g.deps, 30*time.Second)
 	g.cancel()
 	g.nc.Close()
 }
@@ -418,7 +416,7 @@ func TestMigrationGatewayRestartLeavesTheDaemonApplyInFlight(t *testing.T) {
 		// stop ends the first gateway; a lost process also loses its connection first.
 		stop func(g *migrationGateway)
 	}{
-		{name: "drained stop", stop: func(g *migrationGateway) { g.stop() }},
+		{name: "clean stop", stop: func(g *migrationGateway) { g.stop() }},
 		{name: "lost process", stop: func(g *migrationGateway) { g.nc.Close(); g.stop() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

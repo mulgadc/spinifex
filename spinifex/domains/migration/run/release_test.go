@@ -40,7 +40,7 @@ func TestAHeldGenerationWithoutAnOpenIntentReleasesToFailed(t *testing.T) {
 		assert.Equal(t, PermitReady, h.permit().State)
 		assert.Contains(t, h.roles.revokes(), testAccount+"/"+testMigID+"/1")
 
-		svc, _ := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole))
 		w.step = nil
 		scanAndJoin(t.Context(), e)
@@ -119,7 +119,7 @@ func TestACheckpointHoldIsNeverReleased(t *testing.T) {
 			assert.Equal(t, []uint64{rec, st}, []uint64{gotRec, gotSt})
 			assert.Equal(t, ApplyHeld, h.record().ApplyState)
 			assert.Equal(t, PermitIdle, h.permit().State)
-			svc, _ := newService(t, h, "gw-1")
+			svc := newService(t, h, "gw-1")
 			require.ErrorIs(t, svc.RetryMigration(t.Context(), principal, testMigID, sameRole), ErrRefused)
 		})
 	}

@@ -38,7 +38,7 @@ CREATE TABLE public.chunks (
 
 CREATE INDEX ON public.chunks USING hnsw (embedding vector_cosine_ops);
 
-CREATE ROLE "<role-name>" LOGIN;
+CREATE ROLE "<role-name>";
 GRANT USAGE ON SCHEMA public TO "<role-name>";
 GRANT SELECT, INSERT, DELETE ON public.chunks TO "<role-name>";
 ```
@@ -107,7 +107,7 @@ Do not add `credentialsSecretArn`. Spinifex refuses it. Only `VECTOR` knowledge 
 
 ## Step 4. Create the knowledge base
 
-The AWS CLI and the SDKs reject this request before they send it, because they require `credentialsSecretArn`. Turn off parameter validation in the SDK:
+The AWS CLI and the SDKs that check required members, such as boto3 and the Go SDK, reject this request before they send it, because they require `credentialsSecretArn`. Turn off parameter validation in the SDK:
 
 ```python
 import json, boto3
@@ -138,7 +138,18 @@ aws bedrock-agent start-ingestion-job --knowledge-base-id <kb-id> --data-source-
 
 `--data-deletion-policy` is `DELETE` (the default) or `RETAIN`.
 
-## Step 6. Delete a data source or knowledge base
+## Step 6. Query the knowledge base
+
+After the ingestion job completes, retrieve the best matching chunks (not yet verified on a live cluster):
+
+```bash
+aws bedrock-agent-runtime retrieve --knowledge-base-id <kb-id> \
+  --retrieval-query '{"text":"<question>"}'
+```
+
+To get an answer from a model instead, use `aws bedrock-agent-runtime retrieve-and-generate` with the same knowledge base ID (not yet verified).
+
+## Step 7. Delete a data source or knowledge base
 
 > [!WARNING]
 > With the `DELETE` policy, deleting a data source removes its rows from your table. Use `RETAIN` to keep the rows.
@@ -149,7 +160,7 @@ aws bedrock-agent delete-data-source --knowledge-base-id <kb-id> --data-source-i
 
 The record moves to `DELETING` and the call returns at once. A background task removes the rows of that data source only, then removes the record. It never drops your table, your database or your instance. A new ingestion job on a `DELETING` data source returns `ConflictException`.
 
-## Step 7. Remove the old vector appliance (upgrades only)
+## Step 8. Remove the old vector appliance (upgrades only)
 
 Older Spinifex versions ran a shared vector database named `ochre-vector-pg`. Spinifex no longer uses it and does not remove it. An operator removes the items below. Knowledge bases that used the appliance must be created again on your own instance.
 
@@ -208,9 +219,13 @@ The instance uses an old RDS image. Launch a new instance from a current image, 
 
 The `resourceArn` must be `arn:aws:rds:<region>:<account-id>:db:<db-instance-id>` for an instance in your account and region.
 
+### ValidationException: the role cannot be assumed by Bedrock
+
+The execution role does not trust `bedrock.amazonaws.com`. Correct the trust policy in Step 2.
+
 ### AccessDeniedException: the knowledge base execution role cannot be authorized
 
-The execution role does not allow one of the actions in Step 2 on the instance ARN, or it does not trust `bedrock.amazonaws.com`. The caller also needs `iam:PassRole`. Correct the policy and try again.
+The execution role does not allow one of the actions in Step 2 on the instance ARN, or the caller does not have `iam:PassRole` on the role. Correct the policy and try again.
 
 ### ValidationException: credentialsSecretArn is not supported
 

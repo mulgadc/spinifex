@@ -137,9 +137,24 @@ type e2ePasses struct {
 	n      int
 	// listed counts the Lists that returned, the first being the startup inventory.
 	listed int
+	// hold, when set, blocks every List until it is closed; waiting counts the
+	// Lists blocked on it.
+	hold    chan struct{}
+	waiting int
 }
 
 func (p *e2ePasses) List(ctx context.Context) ([]eventsource.Entry, error) {
+	if p.hold != nil {
+		p.mu.Lock()
+		p.waiting++
+		p.mu.Unlock()
+		p.change.fire()
+		select {
+		case <-p.hold:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	entries, err := p.esmStore.List(ctx)
 	p.mu.Lock()
 	p.n++
@@ -155,6 +170,12 @@ func (p *e2ePasses) count() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.n
+}
+
+func (p *e2ePasses) blocked() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waiting > 0
 }
 
 func (p *e2ePasses) inventoried() bool {
@@ -226,12 +247,22 @@ func e2eLambda(h http.Handler, endpoint string, cred *credentials.Credentials) *
 // worker holds its receive and becomes Disabled after the result. A message
 // sent while disabled is not received, invoked or deleted by the poller. A
 // signed resume of the same mapping delivers and deletes that message.
+// requireServiceException expects the 500 ServiceException a write gets while
+// the mapping runtime has not captured its startup inventory.
+func requireServiceException(t *testing.T, err error) {
+	t.Helper()
+	var rf awserr.RequestFailure
+	require.ErrorAs(t, err, &rf)
+	require.Equal(t, http.StatusInternalServerError, rf.StatusCode())
+	require.Equal(t, "ServiceException", rf.Code())
+}
+
 func TestESM_SignedPauseAndResumeThroughTheGateway(t *testing.T) {
 	ctx := t.Context()
 	s := newE2EStack(t)
 	inner, err := s.runtime.store(ctx)
 	require.NoError(t, err)
-	passes := &e2ePasses{esmStore: inner}
+	passes := &e2ePasses{esmStore: inner, hold: make(chan struct{})}
 	s.runtime.store = func(context.Context) (esmStore, error) { return passes, nil }
 	sessions := &e2eSessions{lambdaEnvironmentRoleIssuer: s.runtime.sessions, open: map[string]bool{}}
 	s.runtime.sessions = sessions
@@ -243,6 +274,35 @@ func TestESM_SignedPauseAndResumeThroughTheGateway(t *testing.T) {
 	fns := e2eLambda(s.tap, s.endpoint, s.cred)
 	url := s.createQueue(t, producer, "in")
 	s.start(t)
+	awaitEvent(t, "the startup inventory to begin", &passes.change, passes.blocked)
+
+	// Before the first inventory completes a write is refused and stores nothing.
+	seed := eventsource.Mapping{
+		FormatVersion: eventsource.FormatVersion, UUID: "0b1c2d3e-0000-4000-8000-000000000001", AccountID: e2eAccount,
+		Region: "ap-southeast-2", FunctionName: "f", EventSourceARN: esmQueueARN, BatchSize: 1,
+		State: eventsource.StateEnabled, StateTransitionReason: eventsource.ReasonUserInitiated,
+	}
+	require.NoError(t, inner.(*eventsource.Store).Create(ctx, seed))
+	_, seedRev, err := inner.Get(ctx, seed.UUID)
+	require.NoError(t, err)
+	_, err = fns.CreateEventSourceMappingWithContext(ctx, &lambda.CreateEventSourceMappingInput{
+		FunctionName: aws.String("f"), EventSourceArn: aws.String(esmQueueARN), BatchSize: aws.Int64(1),
+	})
+	requireServiceException(t, err)
+	_, err = fns.UpdateEventSourceMappingWithContext(ctx, &lambda.UpdateEventSourceMappingInput{
+		UUID: aws.String(seed.UUID), Enabled: aws.Bool(false),
+	})
+	requireServiceException(t, err)
+	entries, err := inner.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a refused create stores no record")
+	stored, rev, err := inner.Get(ctx, seed.UUID)
+	require.NoError(t, err)
+	require.Equal(t, seed, stored, "a refused update leaves the record unchanged")
+	require.Equal(t, seedRev, rev)
+	require.NoError(t, inner.Remove(ctx, seed.UUID, seedRev))
+
+	close(passes.hold)
 	awaitEvent(t, "the startup inventory", &passes.change, passes.inventoried)
 	require.Eventually(t, s.runtime.ready.Load, 60*time.Second, 5*time.Millisecond, "the runtime never became ready for writes")
 

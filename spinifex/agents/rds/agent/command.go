@@ -101,6 +101,10 @@ const completedCommandMemory = 64
 // is refused at once rather than queued behind work its issuer will not outlive.
 const serialQueueDepth = 16
 
+// How many vector commands may wait behind the one running. Its own bound, so a
+// backlog of vector work never uses up the engine lane's room, or the reverse.
+const vectorQueueDepth = 8
+
 // The budget for a type the control plane does not issue. Such a command is
 // answered as unsupported before it could use any of it.
 const fallbackCommandBudget = 30 * time.Second
@@ -125,7 +129,10 @@ type commander struct {
 	cp       controlPlane
 	id       identity
 	registry commandRegistry
-	wait     time.Duration
+	// The handlers of the vector lane, kept apart so an engine type sent on that
+	// lane is refused rather than run beside the engine lane.
+	vectorRegistry commandRegistry
+	wait           time.Duration
 	// The wait after a failed poll, pollErrorBackoff unless a test shortens it.
 	pollBackoff time.Duration
 	// The control plane's budget per type, capped by the remaining budget the
@@ -133,6 +140,7 @@ type commander struct {
 	// compared: the guest clock is not trusted against the host's.
 	budget func(commandType string) time.Duration
 	serial chan queuedCommand
+	vector chan queuedCommand
 
 	mu sync.Mutex
 	// Cleared only once a poll has carried them, so a failed poll re-delivers
@@ -160,6 +168,7 @@ func newCommander(cp controlPlane, registry commandRegistry, wait time.Duration)
 		pollBackoff: pollErrorBackoff,
 		budget:      controlPlaneBudget,
 		serial:      make(chan queuedCommand, serialQueueDepth),
+		vector:      make(chan queuedCommand, vectorQueueDepth),
 		inFlight:    make(map[string]struct{}),
 	}
 }
@@ -174,6 +183,7 @@ func controlPlaneBudget(commandType string) time.Duration {
 func (c *commander) Run(ctx context.Context) {
 	defer c.running.Wait()
 	c.running.Go(func() { c.serveSerial(ctx) })
+	c.running.Go(func() { c.serveVector(ctx) })
 	for {
 		if ctx.Err() != nil {
 			return
@@ -248,6 +258,19 @@ func (c *commander) dispatch(ctx context.Context, cmd rdsinstance.Command) {
 	c.mu.Unlock()
 
 	q := queuedCommand{cmd: cmd, deadline: time.Now().Add(c.budgetFor(cmd))}
+	switch cmd.Lane {
+	case rdsinstance.CommandLaneVector:
+		select {
+		case c.vector <- q:
+		default:
+			c.finish(cmd, failedReply(cmd, "the agent is busy; too many vector commands are waiting"))
+		}
+		return
+	case "":
+	default:
+		c.finish(cmd, failedReply(cmd, fmt.Sprintf("unsupported command lane %q", cmd.Lane)))
+		return
+	}
 	if outOfBand(cmd.Type) {
 		c.running.Go(func() { c.runQueued(ctx, q) })
 		return
@@ -264,6 +287,9 @@ func (c *commander) dispatch(ctx context.Context, cmd rdsinstance.Command) {
 // issuer will not wait out.
 func (c *commander) budgetFor(cmd rdsinstance.Command) time.Duration {
 	budget := c.budget(cmd.Type)
+	if cmd.Lane == rdsinstance.CommandLaneVector {
+		budget = rdsinstance.VectorCommandBudget()
+	}
 	if cmd.RemainingBudgetMs > 0 {
 		budget = min(budget, time.Duration(cmd.RemainingBudgetMs)*time.Millisecond)
 	}
@@ -276,6 +302,17 @@ func (c *commander) serveSerial(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case q := <-c.serial:
+			c.runQueued(ctx, q)
+		}
+	}
+}
+
+func (c *commander) serveVector(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case q := <-c.vector:
 			c.runQueued(ctx, q)
 		}
 	}
@@ -313,7 +350,11 @@ func (c *commander) finish(cmd rdsinstance.Command, reply rdsinstance.CommandRep
 // Every command gets a reply: the issuer is blocked on this command ID, so a
 // silent drop costs it a full timeout.
 func (c *commander) execute(ctx context.Context, cmd rdsinstance.Command) rdsinstance.CommandReply {
-	handler, ok := c.registry[cmd.Type]
+	registry := c.registry
+	if cmd.Lane == rdsinstance.CommandLaneVector {
+		registry = c.vectorRegistry
+	}
+	handler, ok := registry[cmd.Type]
 	if !ok {
 		slog.Warn("rds-agent: unsupported command", "commandID", cmd.CommandID, "type", cmd.Type)
 		return failedReply(cmd, fmt.Sprintf("unsupported command type %q", cmd.Type))

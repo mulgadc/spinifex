@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -109,4 +110,39 @@ func TestIssueCommand_StampsEachCopyWithTheBudgetLeft(t *testing.T) {
 				"copy %d was stamped with as much budget as the copy before it", i)
 		}
 	}
+}
+
+// Over the limit the request fails before anything reaches the bus.
+func TestIssueVectorCommand_AnOversizeRequestFailsBeforePublish(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+
+	big := strings.Repeat("x", MaxVectorRequestBytes)
+	_, err := h.svc.issueVectorCommand(t.Context(), testAccountID, testDBID, "vector-probe", []Parameter{{Name: "Rows", Value: big}})
+	require.ErrorIs(t, err, ErrVectorRequestTooLarge)
+	require.NoError(t, h.nc.Flush())
+	assert.Empty(t, h.agent.received(), "an oversize request was published")
+}
+
+// A request that fits goes out tagged for the vector lane.
+func TestIssueVectorCommand_PublishesOnTheVectorLane(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+
+	_, err := h.svc.issueVectorCommand(t.Context(), testAccountID, testDBID, "vector-probe", nil)
+	require.NoError(t, err)
+
+	issued := h.agent.received()
+	require.Len(t, issued, 1)
+	assert.Equal(t, CommandLaneVector, issued[0].Lane)
+	assert.Equal(t, "vector-probe", issued[0].Type)
+}
+
+// An engine command carries no lane, so an older agent reads it unchanged.
+func TestIssueCommand_CarriesNoLane(t *testing.T) {
+	t.Parallel()
+	h := newLifecycleHarness(t, false)
+
+	require.NoError(t, h.svc.setMasterPassword(t.Context(), testAccountID, testDBID, "postgres", "n3w-pw"))
+	assert.Empty(t, h.agent.received()[0].Lane)
 }

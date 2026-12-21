@@ -141,6 +141,9 @@ type Command struct {
 	// duration rather than a deadline, so the guest needs no clock agreement with
 	// the host; zero means the issuer predates the field.
 	RemainingBudgetMs int64 `json:"remainingBudgetMs,omitempty" locationName:"RemainingBudgetMs"`
+	// Which of the agent's lanes runs this command. Empty is the engine lane, so a
+	// platform that predates the field keeps working.
+	Lane string `json:"lane,omitempty" locationName:"Lane"`
 }
 
 // CommandReply is the agent's result for a command from an earlier poll, carried on the next poll

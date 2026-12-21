@@ -107,9 +107,12 @@ func (d *DaemonWorkDirs) tidy(dir string) {
 }
 
 // WorkDirPresent reads whether this node holds the account's apply work
-// directory. A directory with an entry that is not a project or a run
-// marker is an error.
+// directory. A node with no Root never applies, so it holds none. An entry
+// that is not a project or a run marker is an error.
 func (d *DaemonWorkDirs) WorkDirPresent(ctx context.Context, accountID string) (bool, error) {
+	if d.Root == "" {
+		return false, ctx.Err()
+	}
 	present, err := d.service().WorkDirPresent(ctx, accountID)
 	if err != nil || !present {
 		return present, err
@@ -175,9 +178,12 @@ func runMarkers(mig *os.Root) ([]string, error) {
 }
 
 // RetireWorkDir cleans the private state of each run of the account, then
-// removes the account's apply work directory. A failed clean stops the
-// retirement and keeps its marker.
+// removes its apply work directory. A failed clean stops the retirement and
+// keeps its marker. A node with no Root has nothing to retire.
 func (d *DaemonWorkDirs) RetireWorkDir(ctx context.Context, accountID, operationID string, fence uint64) error {
+	if d.Root == "" {
+		return ctx.Err()
+	}
 	return d.service().retireWorkDir(ctx, accountID, operationID, fence,
 		func(ctx context.Context, mig *os.Root, prove func() error) error {
 			ids, err := runMarkers(mig)

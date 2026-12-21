@@ -38,6 +38,10 @@ func (d *Daemon) migrationApplyDirs() *run.DaemonWorkDirs {
 
 // wireDaemonApply gives the executor the apply of jobs with a role.
 func (d *Daemon) wireDaemonApply(ex *run.Executor, masterKey, caPEM []byte, cfg run.Config) error {
+	dirs := d.migrationApplyDirs()
+	if dirs.Root == "" {
+		return fmt.Errorf("%w: base_dir is not set, so there is no apply work root", errMigrationCopyUnavailable)
+	}
 	seal, err := run.SealFromMasterKey(masterKey)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errMigrationCopyUnavailable, err)
@@ -47,7 +51,7 @@ func (d *Daemon) wireDaemonApply(ex *run.Executor, masterKey, caPEM []byte, cfg 
 		return fmt.Errorf("%w: %w", errMigrationCopyUnavailable, err)
 	}
 	ex.Workers = migrationApplyWorkers{launcher: d.migrationWorkers(), caPEM: caPEM, endpoints: endpoints}
-	ex.WorkDirs = d.migrationApplyDirs()
+	ex.WorkDirs = dirs
 	ex.Seal = seal
 	ex.Identities = run.SignedIdentities{Config: cfg}
 	return nil

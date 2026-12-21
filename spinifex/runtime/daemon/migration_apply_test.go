@@ -72,10 +72,22 @@ func TestTheDaemonApplyIsWired(t *testing.T) {
 
 // A node endpoint with no host and port wires no apply.
 func TestTheDaemonApplyNeedsTheRelayEndpoints(t *testing.T) {
-	d := &Daemon{config: &config.Config{Migration: config.MigrationConfig{Enabled: true}}}
+	d := &Daemon{config: &config.Config{BaseDir: t.TempDir(), Migration: config.MigrationConfig{Enabled: true}}}
 	ex := &run.Executor{}
 	err := d.wireDaemonApply(ex, bytes.Repeat([]byte{9}, masterkey.MasterKeySize), nil,
 		run.Config{Endpoints: generate.Endpoints{EC2: "https://10.0.0.5:9999"}})
 	require.ErrorIs(t, err, errMigrationCopyUnavailable)
 	assert.Nil(t, ex.Workers)
+}
+
+// A daemon with no base_dir has no apply work root, so it wires no apply.
+func TestTheDaemonApplyNeedsABaseDir(t *testing.T) {
+	d := &Daemon{config: &config.Config{Migration: config.MigrationConfig{Enabled: true}}, migrationWorkerHost: &stopLog{}}
+	ex := &run.Executor{}
+	err := d.wireDaemonApply(ex, bytes.Repeat([]byte{9}, masterkey.MasterKeySize), nil,
+		run.Config{Endpoints: generate.Endpoints{EC2: "https://10.0.0.5:9999", S3: "https://10.0.0.5:8443"}})
+	require.ErrorIs(t, err, errMigrationCopyUnavailable)
+	assert.ErrorContains(t, err, "base_dir")
+	assert.Nil(t, ex.Workers)
+	assert.Nil(t, ex.WorkDirs)
 }

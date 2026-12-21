@@ -261,3 +261,5 @@ The execution role was deleted before the delete of the knowledge base was compl
 ### The data source stays in DELETING because of a foreign key
 
 Another table has a foreign key onto the knowledge base table. The key cascades, sets null or sets default when a row is deleted. Spinifex refuses to remove the rows of the data source while such a key exists, because the delete would change the other table. No row is deleted, and the data source stays in `DELETING`. Drop the foreign key, or change it to `NO ACTION` or `RESTRICT`. Spinifex then tries again and the delete completes.
+
+The same refusal applies to an ingestion job that replaces the rows of a document that is already stored. The document is listed as failed with the reason `cascade-refused`, and its earlier rows stay. A first ingestion of a document is not refused. The key can be on the knowledge base table, on one of its partitions or on a table that inherits from it.

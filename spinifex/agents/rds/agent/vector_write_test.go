@@ -125,7 +125,6 @@ func TestPostgresKBWriteScript_DeletesOnlyInsideReplaceAndKeepOnBothKeys(t *test
 		assert.Contains(t, guarded, "AND", name)
 	}
 	assert.Contains(t, block(`\if :complete`), "NOT IN", "the keep delete removes only rows outside the keep list")
-	assert.Less(t, strings.Index(script, `\if :complete`), strings.Index(script, "NOT IN"))
 
 	lock := strings.Index(script, "pg_advisory_xact_lock")
 	require.Positive(t, lock, "two keep checks of one object must run one after the other")
@@ -235,4 +234,40 @@ func TestKnowledgeBaseRowsDocument_AKeepRequestStagesTheKeyListAndRowsStageRows(
 	document, err = knowledgeBaseRowsDocument(kbWriteRequest(true))
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(string(document), "[{"), "rows stay one object per row")
+}
+
+// A write that replaces or keeps removes rows, and a foreign key that cascades,
+// sets null or sets default onto the chunk table, a partition or a child would
+// change rows of another table. The script locks the table and looks for such a
+// key, through the inheritance tree, before any insert or delete.
+func TestPostgresKBWriteScript_RefusesBeforeAnyInsertOrDeleteWhenAnotherTableCascadesFromTheChunkTable(t *testing.T) {
+	t.Parallel()
+	script := postgresKBWriteChunksScript
+	begin := strings.Index(script, "BEGIN;")
+	lock := strings.Index(script, `LOCK TABLE :"schema".:"tbl" IN ROW EXCLUSIVE MODE;`)
+	lookup := strings.Index(script, "pg_inherits")
+	refuse := strings.Index(script, `\if :refuse`)
+	require.True(t, begin >= 0 && lock > begin && lookup > lock && refuse > lookup)
+	assert.Contains(t, script, "confdeltype IN ('c', 'n', 'd')")
+	assert.Contains(t, script, "c.confrelid IN (SELECT oid FROM under_chunk)")
+	assert.Less(t, refuse, strings.Index(script, "DELETE FROM"), "no delete comes before the refusal check")
+	assert.Less(t, refuse, strings.Index(script, "INSERT INTO"), "no insert comes before the refusal check")
+	assert.Less(t, strings.Index(script, `\if :chk`), lock, "a plain write takes no table lock")
+
+	otherwise := strings.Index(script[refuse:], `\else`) + refuse
+	assert.Contains(t, script[refuse:otherwise], "cascade-refused")
+	assert.NotContains(t, script[refuse:otherwise], "DELETE")
+	assert.NotContains(t, script[refuse:otherwise], "INSERT")
+}
+
+func TestPostgresEngine_WriteKnowledgeBaseChunks_ACascadeRefusalIsAReasonThatKeepsTheDetail(t *testing.T) {
+	t.Parallel()
+	runner := &recordingRunner{out: "cascade-refused: another table has a foreign key onto the knowledge base table that cascades, sets null or sets default on delete\n"}
+
+	written, err := newScriptedTestEngine(t, runner.run).WriteKnowledgeBaseChunks(context.Background(), kbWriteRequest(true))
+
+	assert.Zero(t, written)
+	reason := reasonOf(t, err)
+	assert.Equal(t, "cascade-refused", reason.Code)
+	assert.Contains(t, reason.Detail, "foreign key")
 }

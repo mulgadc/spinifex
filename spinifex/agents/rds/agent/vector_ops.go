@@ -172,6 +172,22 @@ func (e *postgresEngine) CheckKnowledgeBaseSchema(ctx context.Context, req rdsv1
 	return &rdsv1.KnowledgeBaseReasonError{Code: code, Detail: detail}
 }
 
+// Looks for a foreign key whose delete action is CASCADE, SET NULL or SET DEFAULT
+// onto the chunk table or onto any table under it (partitions and inheritance
+// children). The caller locks the table first, so no key appears afterwards.
+const postgresKBCascadeLookup = `WITH RECURSIVE under_chunk(oid) AS (
+  SELECT to_regclass(format('%I.%I', :'schema', :'tbl'))
+  UNION
+  SELECT i.inhrelid FROM pg_inherits AS i JOIN under_chunk AS u ON i.inhparent = u.oid
+)
+SELECT EXISTS (
+  SELECT 1 FROM pg_constraint AS c
+  WHERE c.contype = 'f' AND c.confdeltype IN ('c', 'n', 'd')
+    AND c.confrelid IN (SELECT oid FROM under_chunk)) AS cascading \gset
+`
+
+const kbCascadeRefusedVerdict = `\set verdict 'cascade-refused: another table has a foreign key onto the knowledge base table that cascades, sets null or sets default on delete'`
+
 // The rows arrive as one JSON document in a file only the engine's OS user can
 // read, because a request is too large for an environment variable. psql reads
 // the file into a variable, and jsonb_populate_recordset turns it into rows of
@@ -187,12 +203,33 @@ const postgresKBWriteChunksScript = postgresKBRolePrelude + `\getenv dsid KB_DAT
 \getenv objkey KB_OBJECT_KEY
 \getenv replace KB_REPLACE
 \getenv keep KB_KEEP
-SELECT :'replace' = 'true' AS rep, :'keep' = 'true' AS kp \gset
+SELECT :'replace' = 'true' AS rep, :'keep' = 'true' AS kp, :'replace' = 'true' OR :'keep' = 'true' AS chk \gset
 \if :pass
 SET ROLE :"role";
 \set rows ` + "`cat \"$KB_ROWS_FILE\"`" + `
 BEGIN;
 SELECT pg_advisory_xact_lock(hashtextextended(:'dsid' || chr(31) || :'objkey', 0)) \gset
+\set refuse f
+\if :chk
+LOCK TABLE :"schema".:"tbl" IN ROW EXCLUSIVE MODE;
+` + postgresKBCascadeLookup + `\if :cascading
+\if :kp
+SELECT EXISTS (
+  SELECT 1 FROM :"schema".:"tbl"
+  WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'
+    AND (:"meta"::jsonb ->> '` + rdsv1.KBMetadataSourceKey + `') = :'objkey'
+    AND :"pk"::text NOT IN (SELECT jsonb_array_elements_text(:'rows'::jsonb))) AS refuse \gset
+\else
+SELECT EXISTS (
+  SELECT 1 FROM :"schema".:"tbl"
+  WHERE (:"meta"::jsonb ->> '` + rdsv1.KBMetadataDataSourceID + `') = :'dsid'
+    AND (:"meta"::jsonb ->> '` + rdsv1.KBMetadataSourceKey + `') = :'objkey') AS refuse \gset
+\endif
+\endif
+\endif
+\if :refuse
+` + kbCascadeRefusedVerdict + `
+\else
 \if :kp
 SELECT count(*) = jsonb_array_length(:'rows'::jsonb) AS complete
   FROM :"schema".:"tbl"
@@ -224,6 +261,7 @@ WITH ins AS (
   RETURNING 1
 )
 SELECT 'ok: ' || count(*) AS verdict FROM ins \gset
+\endif
 \endif
 COMMIT;
 \endif
@@ -369,12 +407,9 @@ const postgresKBRemoveSourceScript = postgresKBRolePrelude + `\getenv dsid KB_DA
 \if :pass
 SET ROLE :"role";
 BEGIN;
-SELECT EXISTS (
-  SELECT 1 FROM pg_constraint AS c
-  WHERE c.contype = 'f' AND c.confdeltype IN ('c', 'n', 'd')
-    AND c.confrelid = to_regclass(format('%I.%I', :'schema', :'tbl'))) AS cascading \gset
-\if :cascading
-\set verdict 'cascade-refused: another table has a foreign key onto the knowledge base table that cascades, sets null or sets default on delete'
+LOCK TABLE :"schema".:"tbl" IN ROW EXCLUSIVE MODE;
+` + postgresKBCascadeLookup + `\if :cascading
+` + kbCascadeRefusedVerdict + `
 \else
 WITH gone AS (
   DELETE FROM :"schema".:"tbl"

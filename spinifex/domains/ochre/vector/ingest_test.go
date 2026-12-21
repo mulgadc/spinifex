@@ -993,3 +993,26 @@ func TestRunJob_EveryReplaceFailingFailsTheJob(t *testing.T) {
 	assert.Equal(t, JobStateFailed, got.State)
 	assert.Zero(t, got.DocumentsDone)
 }
+
+// A refused write leaves the document failed with the reason, and the rows the
+// object had stay.
+func TestRunJob_ACascadeRefusedReplaceMarksTheDocumentFailedWithTheReason(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, store, _ := newIngestTestSetup(t)
+	ctx := context.Background()
+
+	putObject(t, store, ingestPrefix+"good.txt", "a document that is written")
+	putObject(t, store, ingestPrefix+"held.txt", "a document another table depends on")
+	backend.failReplaceDocumentFor = map[string]error{ingestAccountA + "/idx-one/" + ingestPrefix + "held.txt": errors.New("cascade-refused: another table has a foreign key onto the knowledge base table")}
+
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "ds-1")
+	require.NoError(t, err)
+	require.NoError(t, svc.RunJob(ctx, *job))
+
+	got, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.DocumentsDone)
+	require.Len(t, got.FailedDocuments, 1)
+	assert.Equal(t, ingestPrefix+"held.txt", got.FailedDocuments[0].SourceKey)
+	assert.Contains(t, got.FailedDocuments[0].Reason, "cascade-refused")
+}

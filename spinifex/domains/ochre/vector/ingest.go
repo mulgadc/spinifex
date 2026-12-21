@@ -357,7 +357,10 @@ func (s *IngestService) RunJob(ctx context.Context, job JobRecord) error {
 			rec.DocumentsTotal = len(keys)
 			rec.DocumentsDone = done
 			rec.FailedDocuments = failedDocs
-		}); updErr != nil {
+		}); errors.Is(updErr, ErrJobSuperseded) {
+			// Another run owns the job now: write nothing more.
+			return updErr
+		} else if updErr != nil {
 			slog.WarnContext(ctx, "ochrevector: persist mid-run ingest progress failed", "job", job.ID, "key", key, "err", updErr)
 		}
 	}

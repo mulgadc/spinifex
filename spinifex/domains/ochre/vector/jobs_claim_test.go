@@ -116,3 +116,33 @@ func TestRunJob_TwoWorkersOnOneJobRunItOnce(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, JobStateReady, rec.State)
 }
+
+func TestRunJob_ASupersededRunWritesNothingMoreOnceItNoticesTheLoss(t *testing.T) {
+	t.Parallel()
+	svc, _, backend, store, embedder := newIngestTestSetup(t)
+	ctx := context.Background()
+	first, second := ingestPrefix+"doc1.txt", ingestPrefix+"doc2.txt"
+	putObject(t, store, first, "the quick brown fox jumps over the lazy dog")
+	putObject(t, store, second, "pack my box with five dozen liquor jugs")
+	job, err := svc.StartIngest(ctx, ingestAccountA, "idx-one", testSource(), "")
+	require.NoError(t, err)
+	embedder.beforeEmbed = func(callNum int) {
+		if callNum != 1 {
+			return
+		}
+		assert.NoError(t, svc.Jobs.store.Mutate(ctx, jobKey(ingestAccountA, job.ID), func(rec *JobRecord) (bool, error) {
+			rec.Owner = "another-run"
+			return true, nil
+		}))
+	}
+
+	err = svc.RunJob(ctx, *job)
+
+	require.ErrorIs(t, err, ErrJobSuperseded)
+	assert.Equal(t, 1, backend.replaceDocumentCallCount(ingestAccountA, "idx-one", first), "the document in flight finishes")
+	assert.Zero(t, backend.replaceDocumentCallCount(ingestAccountA, "idx-one", second), "no document is written after the loss")
+	rec, err := svc.Jobs.Get(ctx, ingestAccountA, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "another-run", rec.Owner)
+	assert.Equal(t, JobStateRunning, rec.State)
+}

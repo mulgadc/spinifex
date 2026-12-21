@@ -3,6 +3,7 @@
 package bedrock
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -266,6 +267,41 @@ GRANT SELECT, INSERT, DELETE ON public.chunks TO %q;`, dimensions, roleName, rol
 			}
 		}
 		assert.True(t, found, "no retrieved chunk carries %s from %s", code, docKey)
+	})
+
+	// The SDK's RetrievalFilter has no members, so the filtered requests are sent raw.
+	retrieveWith := func(t *testing.T, filter string) []string {
+		t.Helper()
+		body := fmt.Sprintf(`{"retrievalQuery":{"text":%q},"retrievalConfiguration":{"vectorSearchConfiguration":{"numberOfResults":5,"filter":%s}}}`, question, filter)
+		status, raw := harness.PostBedrockAgentRuntimeJSON(t, f.Env, f.AWS, "/knowledgebases/"+kbID+"/retrieve", body)
+		require.Equal(t, 200, status, "filtered retrieve: %s", raw)
+		var out bedrockagentruntime.RetrieveOutput
+		require.NoError(t, json.Unmarshal(raw, &out))
+		var uris []string
+		for _, r := range out.RetrievalResults {
+			if r.Location != nil && r.Location.S3Location != nil {
+				uris = append(uris, aws.StringValue(r.Location.S3Location.Uri))
+			}
+		}
+		return uris
+	}
+	returnsDoc := func(uris []string) bool {
+		for _, uri := range uris {
+			if strings.HasSuffix(uri, docKey) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("a notEquals filter on a key the document lacks returns it", func(t *testing.T) {
+		assert.True(t, returnsDoc(retrieveWith(t, `{"notEquals":{"key":"year","value":"2024"}}`)))
+	})
+	t.Run("an equals filter on the stamped source key returns the document", func(t *testing.T) {
+		assert.True(t, returnsDoc(retrieveWith(t, fmt.Sprintf(`{"equals":{"key":"sourceKey","value":%q}}`, docKey))))
+	})
+	t.Run("an equals filter of the wrong type returns nothing", func(t *testing.T) {
+		assert.Empty(t, retrieveWith(t, `{"equals":{"key":"sourceKey","value":2024}}`), "a number never equals the string source key")
 	})
 
 	t.Run("retrieve-and-generate cites the document", func(t *testing.T) {

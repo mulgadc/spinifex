@@ -267,7 +267,7 @@ func TestClaim_NATGatewayAddressFollowsTheChassis(t *testing.T) {
 	fake, store, a, b := setup(t)
 	ip, err := a.alloc.Allocate(context.Background(), external.AllocateRequest{PoolName: pool, Purpose: purposeEIP, AllocationID: "eipalloc-nat"})
 	require.NoError(t, err)
-	require.NoError(t, NewGatewayBinder(store, []string{pool}).BindGateway(context.Background(), ip.String(), "vpc-1"))
+	require.NoError(t, NewGatewayBinder(store, []string{pool}).BindGateway(context.Background(), ip.String(), "vpc-1", ""))
 	b.gateway["vpc-1"] = true
 
 	res, err := b.alloc.ClaimLocalAddresses(context.Background())

@@ -50,6 +50,9 @@ type IntentState struct {
 	// IdlePorts maps a public-IP guest LSP to its instance when that instance is
 	// stopped or terminated. Its port has no tap, so the datapath probe skips it.
 	IdlePorts map[string]string
+	// NLBPublic holds the public load balancer addresses whose rows are in,
+	// by address.
+	NLBPublic map[string]NLBPublicSpec
 	// TopologyIncomplete is non-nil when a topology record was skipped because
 	// it did not decode or a field did not parse. Intent then lacks a resource
 	// that exists, so no path may remove or replace live state against it.
@@ -117,6 +120,7 @@ func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ strin
 		IGWs:          make(map[string]external.IGWSpec),
 		EIPs:          make(map[string]policy.EIPSpec),
 		NATGWs:        make(map[string]policy.NATGWSpec),
+		NLBPublic:     make(map[string]NLBPublicSpec),
 		IGWRoutes:     make(map[string]SubnetEgressIntent),
 		NATGWRoutes:   make(map[string]SubnetEgressIntent),
 		DropGates:     make(map[string]SubnetEgressIntent),
@@ -156,6 +160,9 @@ func LoadIntentFromKV(ctx context.Context, js jetstream.JetStream, localAZ strin
 		return IntentState{}, err
 	}
 	if err := loadNATGWs(ctx, js, localVPCs, intent.Subnets, routeTables, intent.NATGWs, skips); err != nil {
+		return IntentState{}, err
+	}
+	if err := loadNLBPublic(ctx, js, localVPCs, intent.NLBPublic, skips); err != nil {
 		return IntentState{}, err
 	}
 	loadSubnetEgressRoutes(localVPCs, intent.Subnets, routeTables, intent.IGWRoutes, intent.NATGWRoutes)

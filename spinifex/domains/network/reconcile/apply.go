@@ -994,10 +994,18 @@ func (r *reconciler) hostBindSpecs(intent IntentState) []policy.EIPSpec {
 		}
 		seen[gw.PublicIP] = struct{}{}
 		specs = append(specs, policy.EIPSpec{
-			VPCID:      gw.VPCID,
-			ExternalIP: gw.PublicIP,
-			NATGateway: true,
+			VPCID:       gw.VPCID,
+			ExternalIP:  gw.PublicIP,
+			GatewayHeld: true,
 		})
+	}
+	// A public load balancer address is held by the gateway in the same way.
+	for _, ip := range slices.Sorted(maps.Keys(intent.NLBPublic)) {
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		specs = append(specs, policy.EIPSpec{VPCID: intent.NLBPublic[ip].VPCID, ExternalIP: ip, GatewayHeld: true})
 	}
 	return specs
 }
@@ -1216,20 +1224,29 @@ func (r *reconciler) applyNATGWs(ctx context.Context, intent IntentState, _ Actu
 				"natgw_id", spec.NATGatewayID, "subnet_cidr", spec.SubnetCIDR, "err", err)
 			res.fail(classNATGW, spec.NATGatewayID, err)
 		}
-		r.bindGatewayVPC(ctx, spec)
+		r.bindGatewayVPC(ctx, spec.PublicIP, spec.VPCID, "", "natgw_id", spec.NATGatewayID)
 	}
 }
 
-// bindGatewayVPC tells the address pool which VPC's gateway answers on a NAT
-// gateway's address. Logged rather than failed: the OVN rule is already in and
-// is what forwards, and the next pass writes it again.
-func (r *reconciler) bindGatewayVPC(ctx context.Context, spec policy.NATGWSpec) {
-	if r.bindGateway == nil || spec.PublicIP == "" || spec.VPCID == "" {
+// applyNLBPublic records the VPC of each public load balancer address with its
+// pool, so the provider delivers the address to the VPC's gateway chassis.
+func (r *reconciler) applyNLBPublic(ctx context.Context, intent IntentState) {
+	for _, ip := range slices.Sorted(maps.Keys(intent.NLBPublic)) {
+		spec := intent.NLBPublic[ip]
+		r.bindGatewayVPC(ctx, ip, spec.VPCID, spec.Owner, "nlb_id", spec.LoadBalancerID)
+	}
+}
+
+// bindGatewayVPC tells the address pool which VPC's gateway answers on a
+// gateway-held address. A non-empty owner must still hold the address. Logged
+// rather than failed: the next pass writes it again.
+func (r *reconciler) bindGatewayVPC(ctx context.Context, publicIP, vpcID, owner, idKey, id string) {
+	if r.bindGateway == nil || publicIP == "" || vpcID == "" {
 		return
 	}
-	if err := r.bindGateway(ctx, spec.PublicIP, spec.VPCID); err != nil {
-		slog.Warn("reconcile/apply: recording the NAT gateway's VPC with its pool failed",
-			"natgw_id", spec.NATGatewayID, "public_ip", spec.PublicIP, "vpc_id", spec.VPCID, "err", err)
+	if err := r.bindGateway(ctx, publicIP, vpcID, owner); err != nil {
+		slog.Warn("reconcile/apply: recording the gateway VPC of an address with its pool failed",
+			idKey, id, "public_ip", publicIP, "vpc_id", vpcID, "err", err)
 	}
 }
 

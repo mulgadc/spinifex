@@ -155,11 +155,12 @@ type Config struct {
 	DatapathIP policy.DatapathResolver
 
 	// BindGatewayVPC records which VPC's gateway answers on an external IP. A
-	// NAT gateway's address is never attached to an ENI, so on OCI nothing else
-	// says which node it has to be delivered to, and the answer is the gateway
-	// chassis this pass is what decides. Optional: nil is every environment
-	// where an address is on the wire from any node.
-	BindGatewayVPC func(ctx context.Context, externalIP, vpcID string) error
+	// NAT gateway's or load balancer's address is never attached to an ENI, so
+	// on OCI nothing else says which node it has to be delivered to, and the
+	// answer is the gateway chassis this pass is what decides. A non-empty
+	// owner is the allocation ID the address must still carry. Optional: nil
+	// is every environment where an address is on the wire from any node.
+	BindGatewayVPC func(ctx context.Context, externalIP, vpcID, owner string) error
 
 	// PeeringRoutes converges peering route policies. Optional: nil builds one
 	// on OVN.
@@ -199,7 +200,7 @@ type reconciler struct {
 	localPorts   func(ctx context.Context) (map[string]struct{}, error)
 	markAttached func(ctx context.Context, recordKey, vpcID string) error
 	datapathIP   policy.DatapathResolver
-	bindGateway  func(ctx context.Context, externalIP, vpcID string) error
+	bindGateway  func(ctx context.Context, externalIP, vpcID, owner string) error
 
 	peeringRoutes        policy.PeeringRouteManager
 	flowsBarrier         func() error
@@ -459,6 +460,7 @@ func (r *reconciler) applyStages(ctx context.Context, intent IntentState, actual
 		return
 	}
 	r.applyNATGWs(ctx, intent, actual, res)
+	r.applyNLBPublic(ctx, intent)
 	r.applyIGWRoutes(ctx, intent, actual, res)
 	r.applyNATGWRoutes(ctx, intent, actual, res)
 	deliver := r.applyPeeringLinks(ctx, intent, actual, res)

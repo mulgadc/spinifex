@@ -27,10 +27,10 @@ type EIPSpec struct {
 	LogicalIP  string
 	PortName   string
 	MAC        string
-	// NATGateway marks an address belonging to a NAT gateway rather than an
-	// ENI. It has no port to locate it by, so the VPC's gateway chassis is what
-	// says which node's host state it belongs in.
-	NATGateway bool
+	// GatewayHeld marks an address that the VPC gateway holds, as for a NAT
+	// gateway or a load balancer, rather than an ENI. It has no port to locate
+	// it by, so the gateway chassis says which node's host state it is in.
+	GatewayHeld bool
 }
 
 // NATGWSpec is a NAT Gateway SNAT rule keyed by (snat, SubnetCIDR).
@@ -695,7 +695,7 @@ func (m *natManager) PruneOrphanEIPs(ctx context.Context, live LiveEIPs) (int, e
 // signal, and tearing down a live address on a guess is worse than leaving a
 // stale route the next pass can still remove.
 func (m *natManager) foreignToThisChassis(eip EIPSpec) bool {
-	if eip.NATGateway {
+	if eip.GatewayHeld {
 		return m.gatewayElsewhere(eip)
 	}
 	// A guest EIP is located by its port, never by the gateway chassis: asking
@@ -719,7 +719,7 @@ func (m *natManager) foreignToThisChassis(eip EIPSpec) bool {
 // it — and where the address shares the nodes' own subnet, as on OCI, it
 // outranks the connected route and swallows node-to-node traffic.
 func (m *natManager) gatewayElsewhere(eip EIPSpec) bool {
-	if !eip.NATGateway || m.hostBinder == nil || m.hostBinder.GatewayElsewhere == nil || eip.VPCID == "" {
+	if !eip.GatewayHeld || m.hostBinder == nil || m.hostBinder.GatewayElsewhere == nil || eip.VPCID == "" {
 		return false
 	}
 	elsewhere, err := m.hostBinder.GatewayElsewhere(eip.VPCID)
@@ -877,7 +877,7 @@ func (m *natManager) bindNATGatewayHost(ctx context.Context, gw NATGWSpec) error
 	if gw.PublicIP == "" {
 		return nil
 	}
-	return m.bindHostEIP(ctx, EIPSpec{VPCID: gw.VPCID, ExternalIP: gw.PublicIP, NATGateway: true})
+	return m.bindHostEIP(ctx, EIPSpec{VPCID: gw.VPCID, ExternalIP: gw.PublicIP, GatewayHeld: true})
 }
 
 func (m *natManager) DeleteNATGateway(ctx context.Context, vpcID, subnetCIDR string) error {

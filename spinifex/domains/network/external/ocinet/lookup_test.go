@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external/ocinet"
 )
 
@@ -73,7 +74,7 @@ func TestBindGatewayRecordsTheVPCOnTheBinding(t *testing.T) {
 	store := ocinet.NewMemStore()
 	seedBinding(t, store, "oci-pool", "203.0.113.9", "10.200.0.183")
 
-	require.NoError(t, ocinet.NewLookup(store, []string{"oci-pool"}).BindGateway(ctx, "203.0.113.9", "vpc-1"))
+	require.NoError(t, ocinet.NewLookup(store, []string{"oci-pool"}).BindGateway(ctx, "203.0.113.9", "vpc-1", ""))
 
 	rec, err := store.Get(ctx, "oci-pool")
 	require.NoError(t, err)
@@ -88,9 +89,9 @@ func TestBindGatewayClearsTheVPC(t *testing.T) {
 	store := ocinet.NewMemStore()
 	seedBinding(t, store, "oci-pool", "203.0.113.9", "10.200.0.183")
 	l := ocinet.NewLookup(store, []string{"oci-pool"})
-	require.NoError(t, l.BindGateway(ctx, "203.0.113.9", "vpc-1"))
+	require.NoError(t, l.BindGateway(ctx, "203.0.113.9", "vpc-1", ""))
 
-	require.NoError(t, l.BindGateway(ctx, "203.0.113.9", ""))
+	require.NoError(t, l.BindGateway(ctx, "203.0.113.9", "", ""))
 
 	rec, err := store.Get(ctx, "oci-pool")
 	require.NoError(t, err)
@@ -104,5 +105,27 @@ func TestBindGatewayIgnoresAnUnboundAddress(t *testing.T) {
 	store := ocinet.NewMemStore()
 	seedBinding(t, store, "oci-pool", "203.0.113.9", "10.200.0.183")
 
-	require.NoError(t, ocinet.NewLookup(store, []string{"oci-pool"}).BindGateway(ctx, "72.52.77.240", "vpc-1"))
+	require.NoError(t, ocinet.NewLookup(store, []string{"oci-pool"}).BindGateway(ctx, "72.52.77.240", "vpc-1", ""))
+}
+
+// A bind that names an owner the binding no longer carries writes nothing.
+func TestBindGatewayRefusesAnotherOwner(t *testing.T) {
+	ctx := context.Background()
+	store := ocinet.NewMemStore()
+	require.NoError(t, store.Mutate(ctx, "oci-pool", func(rec *ocinet.Record) (bool, error) {
+		rec.Bindings["203.0.113.9"] = ocinet.Binding{PrivateAddr: "10.200.0.183", AllocationID: "eipalloc-b"}
+		return true, nil
+	}))
+	l := ocinet.NewLookup(store, []string{"oci-pool"})
+
+	err := l.BindGateway(ctx, "203.0.113.9", "vpc-1", "eipalloc-a")
+	require.ErrorIs(t, err, external.ErrOwnerChanged)
+	rec, err := store.Get(ctx, "oci-pool")
+	require.NoError(t, err)
+	assert.Empty(t, rec.Bindings["203.0.113.9"].GatewayVPCID)
+
+	require.NoError(t, l.BindGateway(ctx, "203.0.113.9", "vpc-1", "eipalloc-b"))
+	rec, err = store.Get(ctx, "oci-pool")
+	require.NoError(t, err)
+	assert.Equal(t, "vpc-1", rec.Bindings["203.0.113.9"].GatewayVPCID)
 }

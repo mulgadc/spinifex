@@ -183,17 +183,18 @@ func (r *nlbIntentReconciler) reservePublicVIPs(ctx context.Context, lb *LoadBal
 			return fmt.Errorf("subnet %s has no public address", m.SubnetID)
 		}
 		if addr.AllocationID != "" {
-			m.PublicVIP = addr.PublicIP
+			m.PublicVIP, m.PublicOwner = addr.PublicIP, addr.AllocationID
 			continue
 		}
 		if r.svc.publicPool == nil {
 			return errors.New("no public address source")
 		}
-		ip, err := r.svc.publicPool.AllocateOwnedIP(ctx, addr.Pool, ec2vpc.PurposeNLBPublic, nlbPublicToken(lb.LoadBalancerID, m.SubnetID))
+		token := nlbPublicToken(lb.LoadBalancerID, m.SubnetID)
+		ip, err := r.svc.publicPool.AllocateOwnedIP(ctx, addr.Pool, ec2vpc.PurposeNLBPublic, token)
 		if err != nil {
 			return fmt.Errorf("reserve public address in %s: %w", m.SubnetID, err)
 		}
-		m.PublicVIP = ip
+		m.PublicVIP, m.PublicOwner = ip, token
 	}
 	return nil
 }

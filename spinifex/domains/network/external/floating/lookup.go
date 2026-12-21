@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 )
 
@@ -22,14 +23,19 @@ func NewGatewayBinder(store Store, pools []string) *GatewayBinder {
 }
 
 // BindGateway records vpcID against externalIP in whichever pool holds it.
-// Idempotent: an unchanged VPC is not a write.
-func (g *GatewayBinder) BindGateway(ctx context.Context, externalIP, vpcID string) error {
+// Idempotent: an unchanged VPC is not a write. A non-empty owner must be the
+// allocation ID of the binding; otherwise the bind writes nothing and fails
+// with external.ErrOwnerChanged.
+func (g *GatewayBinder) BindGateway(ctx context.Context, externalIP, vpcID, owner string) error {
 	if g == nil || externalIP == "" {
 		return nil
 	}
 	for _, pool := range g.pools {
 		err := g.store.Mutate(ctx, pool, func(rec *Record) (bool, error) {
 			b, ok := rec.Bindings[externalIP]
+			if ok && owner != "" && b.AllocationID != owner {
+				return false, fmt.Errorf("%s %s: %w", externalIP, b.AllocationID, external.ErrOwnerChanged)
+			}
 			if !ok || b.GatewayVPCID == vpcID {
 				return false, nil
 			}

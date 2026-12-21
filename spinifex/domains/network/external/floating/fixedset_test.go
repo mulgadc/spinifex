@@ -275,10 +275,10 @@ func TestFixedSet_PassPausedAcrossAGatewayVPCChangeDoesNotMove(t *testing.T) {
 	ip, err := a.alloc.Allocate(context.Background(), external.AllocateRequest{PoolName: pool, Purpose: purposeEIP, AllocationID: "eipalloc-nat"})
 	require.NoError(t, err)
 	binder := NewGatewayBinder(store, []string{pool})
-	require.NoError(t, binder.BindGateway(context.Background(), ip.String(), "vpc-1"))
+	require.NoError(t, binder.BindGateway(context.Background(), ip.String(), "vpc-1", ""))
 	b.gateway["vpc-1"] = true
 	fake.onList = func() {
-		require.NoError(t, binder.BindGateway(context.Background(), ip.String(), "vpc-2"))
+		require.NoError(t, binder.BindGateway(context.Background(), ip.String(), "vpc-2", ""))
 	}
 
 	res, err := b.alloc.ClaimLocalAddresses(context.Background())

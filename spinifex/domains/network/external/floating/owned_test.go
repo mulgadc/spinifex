@@ -44,3 +44,30 @@ func TestCreatingPool_DoesNotOwnByToken(t *testing.T) {
 	_, err := a.alloc.AllocateOwned(t.Context(), external.AllocateRequest{PoolName: pool, Purpose: "nlb-public", AllocationID: "nlb-a-subnet-1"})
 	require.Error(t, err)
 }
+
+// A gateway bind that names the owner it read is refused, and writes nothing,
+// once the address was released and given to another owner.
+func TestGatewayBind_RefusedAfterReleaseAndReallocation(t *testing.T) {
+	_, store, a, _ := fixedSetup(t, 1)
+	ctx := t.Context()
+	binder := NewGatewayBinder(store, []string{pool})
+	const token = "nlb-a-subnet-1"
+	ip, err := a.alloc.AllocateOwned(ctx, external.AllocateRequest{PoolName: pool, Purpose: "nlb-public", AllocationID: token})
+	require.NoError(t, err)
+	require.NoError(t, binder.BindGateway(ctx, ip.String(), "vpc-a", token))
+	assert.Equal(t, "vpc-a", store.binding(t, ip).GatewayVPCID)
+
+	require.NoError(t, a.alloc.Release(ctx, pool, ip, ""))
+	again, err := a.alloc.Allocate(ctx, external.AllocateRequest{PoolName: pool, Purpose: purposeEIP, AllocationID: "eipalloc-b"})
+	require.NoError(t, err)
+	require.Equal(t, ip, again)
+	before := store.binding(t, ip)
+
+	err = binder.BindGateway(ctx, ip.String(), "vpc-a", token)
+	require.ErrorIs(t, err, external.ErrOwnerChanged)
+	assert.Equal(t, before, store.binding(t, ip), "the refused bind changes nothing")
+	assert.Empty(t, store.binding(t, ip).GatewayVPCID)
+
+	require.NoError(t, binder.BindGateway(ctx, ip.String(), "vpc-b", "eipalloc-b"), "the current owner binds")
+	assert.Equal(t, "vpc-b", store.binding(t, ip).GatewayVPCID)
+}

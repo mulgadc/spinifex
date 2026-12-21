@@ -263,6 +263,7 @@ func TestCreateLoadBalancer_InternetFacingOwnsOnePoolAddress(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, in.Mappings, 1)
 	assert.Equal(t, ip, in.Mappings[0].PublicVIP)
+	assert.Equal(t, nlbPublicToken(rec.LoadBalancerID, e.subnetA), in.Mappings[0].PublicOwner, "the pool token owns the address")
 	assert.NotEmpty(t, in.Mappings[0].PrivateVIP)
 
 	desc, err := e.svc.DescribeLoadBalancers(t.Context(), &elbv2.DescribeLoadBalancersInput{
@@ -304,6 +305,7 @@ func TestCreateLoadBalancer_ElasticIPIsDescribedWithItsAllocation(t *testing.T) 
 	in, ok := e.intent(t, rec.LoadBalancerID)
 	require.True(t, ok)
 	assert.Equal(t, ip, in.Mappings[0].PublicVIP)
+	assert.Equal(t, allocID, in.Mappings[0].PublicOwner, "the allocation owns the address")
 	assert.Empty(t, e.poolAddress(t, rec.LoadBalancerID, e.subnetA), "an Elastic IP mapping takes no pool address")
 
 	again, err := e.createNLB("eip-public", allocID)

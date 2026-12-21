@@ -493,3 +493,37 @@ func TestESM_DeniedReceiptDeleteRedeliversAndPauses(t *testing.T) {
 	_, err = producer.DeleteQueueWithContext(ctx, &sqs.DeleteQueueInput{QueueUrl: aws.String(url)})
 	require.NoError(t, err)
 }
+
+// A mapping held Disabling after a restart refuses the public delete and stays
+// Disabling.
+func TestESM_SignedDeleteRefusesAMappingHeldDisabling(t *testing.T) {
+	ctx := t.Context()
+	s := newE2EStack(t)
+	inner, err := s.runtime.store(ctx)
+	require.NoError(t, err)
+	passes := &e2ePasses{esmStore: inner}
+	s.runtime.store = func(context.Context) (esmStore, error) { return passes, nil }
+	held := eventsource.Mapping{
+		FormatVersion: eventsource.FormatVersion, UUID: "0b1c2d3e-0000-4000-8000-000000000002", AccountID: e2eAccount,
+		Region: "ap-southeast-2", FunctionName: "f", EventSourceARN: esmQueueARN, BatchSize: 1,
+		State: eventsource.StateDisabling, StateTransitionReason: eventsource.ReasonUserInitiated,
+	}
+	require.NoError(t, inner.(*eventsource.Store).Create(ctx, held))
+	fns := e2eLambda(s.tap, s.endpoint, s.cred)
+	s.start(t)
+	awaitEvent(t, "the startup inventory", &passes.change, passes.inventoried)
+	require.Eventually(t, s.runtime.ready.Load, 60*time.Second, 5*time.Millisecond, "the runtime never became ready for writes")
+
+	_, err = fns.DeleteEventSourceMappingWithContext(ctx, &lambda.DeleteEventSourceMappingInput{UUID: aws.String(held.UUID)})
+	var rf awserr.RequestFailure
+	require.ErrorAs(t, err, &rf)
+	require.Equal(t, http.StatusBadRequest, rf.StatusCode())
+	require.Equal(t, lambda.ErrCodeResourceInUseException, rf.Code())
+
+	got, err := fns.GetEventSourceMappingWithContext(ctx, &lambda.GetEventSourceMappingInput{UUID: aws.String(held.UUID)})
+	require.NoError(t, err)
+	require.Equal(t, "Disabling", aws.StringValue(got.State))
+	stored, _, err := inner.Get(ctx, held.UUID)
+	require.NoError(t, err)
+	require.Equal(t, eventsource.StateDisabling, stored.State)
+}

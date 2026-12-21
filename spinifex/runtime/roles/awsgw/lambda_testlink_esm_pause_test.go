@@ -485,11 +485,6 @@ func TestESM_InheritedMappingsStayDisabling(t *testing.T) {
 		require.Equal(t, esmStopUnconfirmed, m.StateTransitionReason, id)
 	}
 	require.Equal(t, eventsource.StateDisabled, mappingState(t, store, "new").State)
-
-	setState(t, store, "old-disabling", eventsource.StateDeleting)
-	r.reconcile(ctx, workers)
-	_, _, err := store.Get(ctx, "old-disabling")
-	require.ErrorIs(t, err, eventsource.ErrNotFound, "delete still removes a mapping held Disabling")
 }
 
 // The tracker set on the worker's context reaches the relay through the

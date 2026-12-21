@@ -498,7 +498,6 @@ func TestARetryOfAPlanThatCreatesARestoredAddressIsRefusedAgain(t *testing.T) {
 	assert.Equal(t, 1, dest.createCount(resWeb.addr()))
 }
 
-
 // legacyJob records a job that an earlier gateway started with no role and
 // failed in its apply, with its results snapshot.
 func legacyJob(t *testing.T, h *harness, acct, id string) {

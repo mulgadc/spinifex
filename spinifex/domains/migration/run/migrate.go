@@ -330,12 +330,12 @@ type applyRecorder interface {
 
 // tofuRun is the OpenTofu command sequence of one apply, with its guards.
 type tofuRun struct {
-	r       applyRecorder
-	tofu    Runner
-	dir     string
-	env     []string
-	id      string
-	prior   []AppliedResource
+	r     applyRecorder
+	tofu  Runner
+	dir   string
+	env   []string
+	id    string
+	prior []AppliedResource
 	// beforeApply runs after the plan guards and before the apply. Nil skips it.
 	beforeApply func(ctx context.Context, actions map[string]string) error
 	// onCreate gets each create address that reached apply_start. Nil skips it.

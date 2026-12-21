@@ -583,7 +583,9 @@ func TestRetryOfAJobWithNoRoleIsRefusedAndTheJobStaysReadable(t *testing.T) {
 
 	raw, err := f.callRaw(f.deps(), "DescribeMigrations", `{"MigrationIds":["`+id+`"]}`)
 	require.NoError(t, err)
-	var described struct{ Migrations []map[string]any }
+	var described struct {
+		Migrations []map[string]any `json:"Migrations"`
+	}
 	require.NoError(t, json.Unmarshal(raw, &described))
 	require.Len(t, described.Migrations, 1)
 	assert.Equal(t, id, described.Migrations[0]["MigrationId"])
@@ -591,7 +593,9 @@ func TestRetryOfAJobWithNoRoleIsRefusedAndTheJobStaysReadable(t *testing.T) {
 
 	raw, err = f.callRaw(f.deps(), "GetMigrationResults", `{"MigrationId":"`+id+`"}`)
 	require.NoError(t, err)
-	var results struct{ Applied []map[string]any }
+	var results struct {
+		Applied []map[string]any `json:"Applied"`
+	}
 	require.NoError(t, json.Unmarshal(raw, &results))
 	require.Len(t, results.Applied, 1)
 	assert.Equal(t, "aws_vpc.main", results.Applied[0]["Address"])

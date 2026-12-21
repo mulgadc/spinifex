@@ -74,5 +74,5 @@ func (d *Daemon) ochreRoleGates(ctx context.Context, js jetstream.JetStream, mas
 	factory := roleStoreFactory(stsSvc, func(accessKey, secretKey, sessionToken string) objectstore.ObjectStore {
 		return objectstore.NewS3ObjectStoreWithSession(host, region, accessKey, secretKey, sessionToken)
 	})
-	return factory, policyauth.New(iamSvc).RoleAuthorizer()
+	return factory, policyauth.New(iamSvc).AssumingRoleAuthorizer(stsSvc)
 }

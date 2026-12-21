@@ -6,16 +6,19 @@ package daemon
 
 import (
 	"context"
-	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	rdsv1 "github.com/mulgadc/spinifex/contracts/rds/v1"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
+	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/policyauth"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -209,4 +212,25 @@ func TestRunOchreIngestScheduler_FinishesADeleteOnItsTick(t *testing.T) {
 		return err == nil && rec == nil
 	}, 10*time.Second, 20*time.Millisecond)
 	assert.Positive(t, agent.removes.Load(), "the rows were removed through the customer's agent")
+}
+
+func TestNewOchreServing_ARoleBedrockCanNoLongerAssumeDeniesTheQuery(t *testing.T) {
+	t.Parallel()
+	_, _, js := testutil.StartTestJetStream(t)
+	registry := ochrevector.NewRegistry(js)
+	reserveServingIndex(t, registry)
+	agent := &servingAgent{}
+	assumer := &fakeAssumer{err: errors.New("AccessDenied")}
+
+	serving := newOchreServing(ochreServingDeps{
+		JS: js, Registry: registry, Jobs: ochrevector.NewJobStore(js), Agent: agent, Region: "us-east-1",
+		Authorizer: policyauth.New(nil).AssumingRoleAuthorizer(assumer),
+	})
+
+	_, err := serving.backend.Query(context.Background(), servingAccount, servingIndex, []float32{1, 2}, 3, nil)
+
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorAccessDeniedException), "got %v", err)
+	assert.Equal(t, servingRoleArn, assumer.got.RoleARN, "the role was assumed before anything was sent")
+	assert.Zero(t, agent.queries, "a refused role never reaches the agent")
 }

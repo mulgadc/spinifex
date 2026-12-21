@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/sts"
 	"github.com/mulgadc/bluebottle/pkg/auth"
 	"github.com/mulgadc/bluebottle/pkg/iampolicy"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
@@ -238,6 +240,47 @@ func (e *Evaluator) RoleAuthorizer() func(ctx context.Context, accountID, roleAr
 			PrincipalType:     stsdomain.PrincipalTypeAssumedRole,
 			UnderlyingRoleARN: roleArn,
 			AssumedRoleARN:    fmt.Sprintf("arn:aws:sts::%s:assumed-role/%s/%s", accountID, roleName, knowledgeBaseSessionName),
+		}
+		err = e.Evaluate(principal, action, []string{resourceArn}, iampolicy.ConditionKeys{
+			iampolicy.KeyPrincipalAccount: accountID,
+		})
+		if _, ok := errors.AsType[*DenialError](err); ok {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException,
+				"the knowledge base execution role is not authorized to perform %s on %s", action, resourceArn)
+		}
+		return err
+	}
+}
+
+// RoleAssumer issues a Bedrock session on a knowledge base execution role.
+type RoleAssumer interface {
+	AssumeRoleForBedrockKnowledgeBase(ctx context.Context, req stsdomain.BedrockKnowledgeBaseSessionRequest) (*sts.AssumeRoleOutput, error)
+}
+
+var _ RoleAssumer = (*stsdomain.STSServiceImpl)(nil)
+
+// AssumingRoleAuthorizer is RoleAuthorizer for an operation that runs after the
+// knowledge base exists. It first assumes the role, so a role that was deleted,
+// moved to another account or stripped of its Bedrock trust is refused, then
+// checks the policy as the session the assumption returned. A refusal is an
+// AccessDeniedException.
+func (e *Evaluator) AssumingRoleAuthorizer(assumer RoleAssumer) func(ctx context.Context, accountID, roleArn, action, resourceArn string) error {
+	return func(ctx context.Context, accountID, roleArn, action, resourceArn string) error {
+		if assumer == nil {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException, "the knowledge base execution role cannot be assumed")
+		}
+		out, err := assumer.AssumeRoleForBedrockKnowledgeBase(ctx, stsdomain.BedrockKnowledgeBaseSessionRequest{
+			AccountID: accountID, RoleARN: roleArn, SessionID: knowledgeBaseSessionName,
+		})
+		if err != nil || out == nil || out.AssumedRoleUser == nil || aws.StringValue(out.AssumedRoleUser.Arn) == "" {
+			return awserrors.Errorf(awserrors.ErrorAccessDeniedException, "the knowledge base execution role cannot be assumed by Bedrock")
+		}
+		principal := credential.Principal{
+			Identity:          knowledgeBaseSessionName,
+			AccountID:         accountID,
+			PrincipalType:     stsdomain.PrincipalTypeAssumedRole,
+			UnderlyingRoleARN: roleArn,
+			AssumedRoleARN:    aws.StringValue(out.AssumedRoleUser.Arn),
 		}
 		err = e.Evaluate(principal, action, []string{resourceArn}, iampolicy.ConditionKeys{
 			iampolicy.KeyPrincipalAccount: accountID,

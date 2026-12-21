@@ -2,11 +2,15 @@ package policyauth_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/sts"
 	"github.com/mulgadc/spinifex/internal/testkit/gwfix"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/policyauth"
 	"github.com/stretchr/testify/assert"
@@ -64,4 +68,53 @@ func TestRoleAuthorizer_WithoutAnIAMServiceFailsClosed(t *testing.T) {
 	t.Parallel()
 	err := policyauth.New(nil).RoleAuthorizer()(context.Background(), "111111111111", kbRoleArn, "rds-data:ExecuteStatement", kbInstance)
 	require.Error(t, err)
+}
+
+type fakeAssumer struct {
+	calls int
+	err   error
+}
+
+func (f *fakeAssumer) AssumeRoleForBedrockKnowledgeBase(_ context.Context, req stsdomain.BedrockKnowledgeBaseSessionRequest) (*sts.AssumeRoleOutput, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &sts.AssumeRoleOutput{AssumedRoleUser: &sts.AssumedRoleUser{
+		Arn: aws.String("arn:aws:sts::" + req.AccountID + ":assumed-role/kb-role/" + req.SessionID),
+	}}, nil
+}
+
+func TestAssumingRoleAuthorizer_RefusesARoleBedrockCannotAssume(t *testing.T) {
+	t.Parallel()
+	var resolved string
+	assumer := &fakeAssumer{err: errors.New(awserrors.ErrorAccessDenied)}
+	authorize := policyauth.New(roleAllowing(&resolved, "*"), policyauth.WithRetryBase(time.Millisecond)).AssumingRoleAuthorizer(assumer)
+
+	err := authorize(context.Background(), "111111111111", kbRoleArn, "rds-data:ExecuteStatement", kbInstance)
+
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorAccessDeniedException), "got %v", err)
+	assert.Equal(t, 1, assumer.calls)
+	assert.Empty(t, resolved, "no policy is read for a role that cannot be assumed")
+}
+
+func TestAssumingRoleAuthorizer_AllowsWhatTheAssumedRolePolicyAllows(t *testing.T) {
+	t.Parallel()
+	var resolved string
+	assumer := &fakeAssumer{}
+	authorize := policyauth.New(roleAllowing(&resolved, "rds-data:ExecuteStatement"), policyauth.WithRetryBase(time.Millisecond)).AssumingRoleAuthorizer(assumer)
+
+	require.NoError(t, authorize(context.Background(), "111111111111", kbRoleArn, "rds-data:ExecuteStatement", kbInstance))
+	err := authorize(context.Background(), "111111111111", kbRoleArn, "rds-data:BatchExecuteStatement", kbInstance)
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorAccessDeniedException), "got %v", err)
+	assert.Equal(t, 2, assumer.calls)
+}
+
+func TestAssumingRoleAuthorizer_WithoutAnAssumerDenies(t *testing.T) {
+	t.Parallel()
+	err := policyauth.New(nil).AssumingRoleAuthorizer(nil)(context.Background(), "111111111111", kbRoleArn, "rds-data:ExecuteStatement", kbInstance)
+	require.Error(t, err)
+	assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorAccessDeniedException), "got %v", err)
 }

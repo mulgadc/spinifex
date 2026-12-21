@@ -61,7 +61,9 @@ func loadNLBPublic(ctx context.Context, js jetstream.JetStream, localVPCs map[st
 			continue
 		}
 		for _, m := range in.Mappings {
-			if m.PublicVIP == "" || !validAddr(m.PublicVIP) {
+			// An address with no owner to check is never bound: a stale pass
+			// could mark a reallocated address.
+			if m.PublicVIP == "" || m.PublicOwner == "" || !validAddr(m.PublicVIP) {
 				continue
 			}
 			out[m.PublicVIP] = NLBPublicSpec{VPCID: in.VpcID, LoadBalancerID: in.LoadBalancerID, Owner: m.PublicOwner}

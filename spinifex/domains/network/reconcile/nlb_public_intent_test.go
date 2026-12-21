@@ -25,8 +25,8 @@ func appliedNLB(id string, absent bool) networkv1.NLBApplied {
 }
 
 // Verifies: ADR-0020:S3
-// Only an applied public address of a load balancer that is not deleting is
-// bound to its gateway VPC with its owner and held by the gateway host.
+// Only an applied public address with an owner, of a load balancer that is
+// not deleting, is bound to its gateway VPC and held by the gateway host.
 func TestADR0020S3_AppliedPublicVIPIsBoundToItsGatewayVPC(t *testing.T) {
 	t.Parallel()
 	js := startKV(t)
@@ -39,12 +39,14 @@ func TestADR0020S3_AppliedPublicVIPIsBoundToItsGatewayVPC(t *testing.T) {
 		"nlb-deleting":  mustJSON(t, publicNLB("nlb-deleting", "198.51.100.3", "eipalloc-3", true)),
 		"nlb-absent":    mustJSON(t, publicNLB("nlb-absent", "198.51.100.4", "eipalloc-4", false)),
 		"nlb-internal":  mustJSON(t, publicNLB("nlb-internal", "", "", false)),
+		"nlb-no-owner":  mustJSON(t, publicNLB("nlb-no-owner", "198.51.100.5", "", false)),
 	})
 	testutil.SeedKV(t, js, networkv1.NLBAppliedBucket, map[string][]byte{
 		"nlb-applied":  mustJSON(t, appliedNLB("nlb-applied", false)),
 		"nlb-deleting": mustJSON(t, appliedNLB("nlb-deleting", false)),
 		"nlb-absent":   mustJSON(t, appliedNLB("nlb-absent", true)),
 		"nlb-internal": mustJSON(t, appliedNLB("nlb-internal", false)),
+		"nlb-no-owner": mustJSON(t, appliedNLB("nlb-no-owner", false)),
 	})
 
 	intent, err := LoadIntentFromKV(t.Context(), js, "")

@@ -87,8 +87,26 @@ type DataSourceRecord struct {
 	Description     string     `json:"description,omitempty"`
 	Status          string     `json:"status"`
 	Source          SourceSpec `json:"source"`
-	CreatedAt       time.Time  `json:"createdAt"`
-	UpdatedAt       time.Time  `json:"updatedAt"`
+	// DataDeletionPolicy says whether deleting the data source removes its rows
+	// from the store. Empty reads as DELETE, as on AWS.
+	DataDeletionPolicy string    `json:"dataDeletionPolicy,omitempty"`
+	CreatedAt          time.Time `json:"createdAt"`
+	UpdatedAt          time.Time `json:"updatedAt"`
+}
+
+// The values DataDeletionPolicy takes.
+const (
+	DataDeletionPolicyDelete = "DELETE"
+	DataDeletionPolicyRetain = "RETAIN"
+)
+
+// EffectiveDataDeletionPolicy is the stored policy, or DELETE for a record that
+// holds none.
+func (r DataSourceRecord) EffectiveDataDeletionPolicy() string {
+	if r.DataDeletionPolicy == "" {
+		return DataDeletionPolicyDelete
+	}
+	return r.DataDeletionPolicy
 }
 
 // KBStore persists KBRecords in the ochre-kb JetStream KV bucket, mirroring

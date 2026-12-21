@@ -666,3 +666,71 @@ func TestCreateKnowledgeBase_BindsTheIndexToTheCustomerStore(t *testing.T) {
 	assert.NotEmpty(t, vector.createIndexReq.Store.Instance)
 	assert.NotEmpty(t, vector.createIndexReq.Store.Table)
 }
+
+func TestCreateDataSource_StoresAndEchoesTheDataDeletionPolicy(t *testing.T) {
+	for _, tc := range []struct{ name, given, want string }{
+		{"defaults to DELETE", "", "DELETE"},
+		{"DELETE", "DELETE", "DELETE"},
+		{"RETAIN", "RETAIN", "RETAIN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kb, ds := newBedrockAgentTestStores(t)
+			ctx := context.Background()
+			require.NoError(t, kb.Create(ctx, bedrockAgentTestAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: "idx-1", Status: ochrevector.StateReady}))
+			input := createDataSourceInput(nil)
+			if tc.given != "" {
+				input.DataDeletionPolicy = aws.String(tc.given)
+			}
+
+			out, err := CreateDataSource(ctx, bedrockAgentTestAccount, "us-east-1", kb, ds, input)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, aws.StringValue(out.DataSource.DataDeletionPolicy))
+
+			id := aws.StringValue(out.DataSource.DataSourceId)
+			rec, err := ds.Get(ctx, bedrockAgentTestAccount, id)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, rec.DataDeletionPolicy, "the default is stored, not left to the reader")
+
+			got, err := GetDataSource(ctx, bedrockAgentTestAccount, "us-east-1", ds, &bedrockagent.GetDataSourceInput{
+				KnowledgeBaseId: aws.String("kb-1"), DataSourceId: aws.String(id),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, aws.StringValue(got.DataSource.DataDeletionPolicy))
+		})
+	}
+}
+
+func TestCreateDataSource_RefusesAnyOtherDataDeletionPolicy(t *testing.T) {
+	for _, policy := range []string{"delete", "KEEP", "RETAIN ", "ALL"} {
+		t.Run(policy, func(t *testing.T) {
+			kb, ds := newBedrockAgentTestStores(t)
+			ctx := context.Background()
+			require.NoError(t, kb.Create(ctx, bedrockAgentTestAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: "idx-1", Status: ochrevector.StateReady}))
+			input := createDataSourceInput(nil)
+			input.DataDeletionPolicy = aws.String(policy)
+
+			_, err := CreateDataSource(ctx, bedrockAgentTestAccount, "us-east-1", kb, ds, input)
+
+			require.Error(t, err)
+			assert.True(t, awserrors.IsErrorCode(err, awserrors.ErrorValidationException), "got %v", err)
+			recs, listErr := ds.List(ctx, bedrockAgentTestAccount)
+			require.NoError(t, listErr)
+			assert.Empty(t, recs, "a refused create stores nothing")
+		})
+	}
+}
+
+// A record written before the policy existed reads as DELETE, as on AWS.
+func TestGetDataSource_ARecordWithNoPolicyReadsAsDelete(t *testing.T) {
+	kb, ds := newBedrockAgentTestStores(t)
+	ctx := context.Background()
+	require.NoError(t, kb.Create(ctx, bedrockAgentTestAccount, ochrevector.KBRecord{ID: "kb-1", IndexID: "idx-1", Status: ochrevector.StateReady}))
+	require.NoError(t, ds.Create(ctx, bedrockAgentTestAccount, ochrevector.DataSourceRecord{ID: "ds-old", KnowledgeBaseID: "kb-1", Name: "old", Status: ochrevector.StateReady}))
+
+	got, err := GetDataSource(ctx, bedrockAgentTestAccount, "us-east-1", ds, &bedrockagent.GetDataSourceInput{
+		KnowledgeBaseId: aws.String("kb-1"), DataSourceId: aws.String("ds-old"),
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "DELETE", aws.StringValue(got.DataSource.DataDeletionPolicy))
+}

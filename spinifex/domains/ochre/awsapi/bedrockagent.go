@@ -560,8 +560,9 @@ func dataSourceRecordToOutput(rec ochrevector.DataSourceRecord) *bedrockagent.Da
 				InclusionPrefixes: inclusionPrefixes,
 			},
 		},
-		DataSourceId:    aws.String(rec.ID),
-		Description:     nonEmptyStringPtr(rec.Description),
+		DataDeletionPolicy: aws.String(rec.EffectiveDataDeletionPolicy()),
+		DataSourceId:       aws.String(rec.ID),
+		Description:        nonEmptyStringPtr(rec.Description),
 		KnowledgeBaseId: aws.String(rec.KnowledgeBaseID),
 		Name:            aws.String(rec.Name),
 		Status:          aws.String(dataSourceStatusToAWS(rec.Status)),
@@ -591,6 +592,14 @@ func CreateDataSource(ctx context.Context, accountID, region string, kb *ochreve
 	}
 	if kbRec == nil {
 		return nil, errKBNotFound(kbID)
+	}
+	policy := aws.StringValue(input.DataDeletionPolicy)
+	switch policy {
+	case "":
+		policy = ochrevector.DataDeletionPolicyDelete
+	case ochrevector.DataDeletionPolicyDelete, ochrevector.DataDeletionPolicyRetain:
+	default:
+		return nil, awserrors.Errorf(awserrors.ErrorValidationException, "bedrock-agent: dataDeletionPolicy must be DELETE or RETAIN")
 	}
 
 	dsConfig := input.DataSourceConfiguration
@@ -627,6 +636,7 @@ func CreateDataSource(ctx context.Context, accountID, region string, kb *ochreve
 		Name:            aws.StringValue(input.Name),
 		Description:     aws.StringValue(input.Description),
 		Status:          ochrevector.StateReady,
+		DataDeletionPolicy: policy,
 		Source: ochrevector.SourceSpec{
 			Bucket:         bucketNameFromS3ARN(bucketArn),
 			Prefix:         prefix,

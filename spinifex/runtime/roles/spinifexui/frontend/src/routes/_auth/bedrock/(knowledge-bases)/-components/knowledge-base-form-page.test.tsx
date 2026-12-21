@@ -177,6 +177,22 @@ describe("KnowledgeBaseFormPage", () => {
     expect(screen.getByLabelText("Dimensions")).toHaveValue(768)
   })
 
+  it("shows an AWS CLI create command built from the RDS fields", async () => {
+    const user = userEvent.setup()
+    renderCreate()
+
+    await fillRequired(user)
+    await user.click(screen.getByRole("button", { name: /AWS CLI/ }))
+
+    const text = screen.getByRole("code").textContent
+    expect(text).toContain("parameter_validation = false")
+    expect(text).toContain("aws bedrock-agent create-knowledge-base")
+    expect(text).toContain("--cli-input-json")
+    expect(text).toContain(DB_ARN)
+    expect(text).toContain('"type":"RDS"')
+    expect(text).not.toContain("credentialsSecretArn")
+  })
+
   it("closes the panel on cancel", async () => {
     const user = userEvent.setup()
     const onClose = renderCreate()

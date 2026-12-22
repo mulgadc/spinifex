@@ -92,7 +92,12 @@ Losing a node then takes out at most one server, the ALB stops sending it traffi
 | `ssm_endpoint` | `https://ssm.<region>.services.internal:9999` | SSM endpoint the web servers call |
 | `ca_cert_file` | the copy on a Spinifex node | Spinifex CA certificate the web servers trust |
 
-If you run OpenTofu on a computer that is not a Spinifex node, copy `/etc/spinifex/ca.pem` from a node and set `ca_cert_file` to its path.
+The web servers read `ssm_endpoint` and `ca_cert_file` on their first boot only, so choose both before the first apply:
+
+- If you run OpenTofu on a computer that is not a Spinifex node, copy `/etc/spinifex/ca.pem` from a node and set `ca_cert_file` to its path.
+- If the cluster was first installed with a release that did not have SSM, its certificate may not include the `ssm` name. Set `ssm_endpoint` to `https://<node_ip>:9999` instead.
+
+If you deployed an earlier version of this workbook, its web servers have no `/api/status`. [Recreate the web servers](#recreate-the-web-servers) to add it.
 
 A spread placement group on Spinifex spreads across nodes, so `server_count` can be at most the number of nodes in the cluster.
 
@@ -319,14 +324,19 @@ The `error` field names the cause:
 
 - `AccessDeniedException`: the instance role cannot read the parameters.
 - `EndpointConnectionError`: the server cannot reach the SSM endpoint.
-- `SSLError`: the server does not trust the endpoint's certificate. A cluster first installed with an earlier release may have a certificate without the `ssm` name, so use a node's IP address instead.
+- `SSLError`: the server does not trust the endpoint's certificate. Set `ssm_endpoint` to a node's IP address, as described under [Variables](#overview), then recreate the web servers.
 
-Changing the endpoint changes the user data, which cloud-init reads at first boot only, so recreate the servers with it:
+### Recreate the Web Servers
+
+A change to the endpoint, the CA certificate or the service reaches a web server only when it is created.
+Replace each server and leave the VPC, the load balancer and the parameters in place:
 
 ```bash
-tofu destroy
-tofu apply -var ssm_endpoint=https://<node_ip>:9999
+tofu apply -replace='aws_instance.nginx[0]' -replace='aws_instance.nginx[1]'
 ```
+
+Add one `-replace` for each further server, and pass the same `-var` options as in your first apply.
+The site is unavailable until the new servers pass their health checks.
 
 ### Spread Launch Fails With InsufficientInstanceCapacity
 

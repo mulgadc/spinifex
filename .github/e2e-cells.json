@@ -300,7 +300,6 @@
     "arch": "x86_64",
     "runner": "ci-multi",
     "extra": "",
-    "suite": "kvquorum",
-    "timeout_minutes": 55
+    "suite": "kvquorum"
   }
 ]

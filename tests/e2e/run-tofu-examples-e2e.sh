@@ -976,25 +976,27 @@ rt_capture() {
     log "  backup round trip: copy the bucket before the dump"
     rt_copy_bucket "$RT_DIR/s3-copy" || { rt_fail "copy of bucket ${RT_BUCKET}"; return 1; }
 
-    log "  backup round trip: stop ${iid} and detach its root volume"
+    log "  backup round trip: find the root volume of ${iid}"
     RT_VOL=$(aws ec2 describe-instances --instance-ids "$iid" \
         --query 'Reservations[0].Instances[0].[RootDeviceName, BlockDeviceMappings]' --output json |
         jq -r '.[0] as $root | .[1][] | select(.DeviceName == $root) | .Ebs.VolumeId')
     [ -n "$RT_VOL" ] || { rt_fail "cannot find the root volume of ${iid}"; return 1; }
+    read -r RT_SIZE RT_SNAP < <(aws ec2 describe-volumes --volume-ids "$RT_VOL" \
+        --query 'Volumes[0].[Size, SnapshotId]' --output text)
+    log "  backup round trip: root volume ${RT_VOL}, ${RT_SIZE} GiB, snapshot ${RT_SNAP}"
+
+    log "  backup round trip: spx admin ebs dump while ${RT_VOL} is attached"
+    rt_spx spx admin ebs dump "$RT_DIR/ebs" --exclude '*' --include "*/${RT_VOL}" ||
+        { rt_fail "spx admin ebs dump"; return 1; }
+    cp "$RT_DIR/ebs/manifest.json" "$RT_DIR/ebs-manifest.json"
+
+    log "  backup round trip: stop ${iid} and detach its root volume"
     aws ec2 stop-instances --instance-ids "$iid" >/dev/null &&
         aws ec2 wait instance-stopped --instance-ids "$iid" ||
         { rt_fail "stop of ${iid}"; return 1; }
     aws ec2 detach-volume --volume-id "$RT_VOL" >/dev/null &&
         aws ec2 wait volume-available --volume-ids "$RT_VOL" ||
         { rt_fail "detach of root volume ${RT_VOL}"; return 1; }
-    read -r RT_SIZE RT_SNAP < <(aws ec2 describe-volumes --volume-ids "$RT_VOL" \
-        --query 'Volumes[0].[Size, SnapshotId]' --output text)
-    log "  backup round trip: root volume ${RT_VOL}, ${RT_SIZE} GiB, snapshot ${RT_SNAP}"
-
-    log "  backup round trip: spx admin ebs dump"
-    rt_spx spx admin ebs dump "$RT_DIR/ebs" --exclude '*' --include "*/${RT_VOL}" ||
-        { rt_fail "spx admin ebs dump"; return 1; }
-    cp "$RT_DIR/ebs/manifest.json" "$RT_DIR/ebs-manifest.json"
 
     log "  backup round trip: spx admin s3 dump"
     rt_spx rt_spx_s3 dump "s3://${RT_BUCKET}" -o "$RT_DIR/s3.tar.zst" ||

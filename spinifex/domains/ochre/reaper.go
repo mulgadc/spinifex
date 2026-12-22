@@ -149,7 +149,7 @@ func reaperScrapesMetrics(rec EndpointRecord) bool {
 		return true
 	}
 	for _, m := range rec.Members {
-		if m.Family == FamilyMeta {
+		if m.servingEngine() == engineVLLM {
 			return true
 		}
 	}

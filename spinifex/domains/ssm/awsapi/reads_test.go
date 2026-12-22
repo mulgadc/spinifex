@@ -190,3 +190,15 @@ func TestDescribeParameters(t *testing.T) {
 	assert.Equal(t, "1 validation error detected: Value 'Bogus' at 'filters.1.member.key' failed to satisfy constraint: Member must satisfy enum value set: [Name, KeyId, Type]", r.message)
 	assert.Contains(t, a.asked, "DescribeParameters *")
 }
+
+// A policy names a path without a trailing slash, so a request that adds one
+// must be authorized on the same ARN or a Deny on the path does not match.
+func TestGetParametersByPathAuthorizesTheNormalizedPath(t *testing.T) {
+	a := newApp(t)
+	a.call(t, "PutParameter", map[string]any{"Name": "/app/secret", "Type": "String", "Value": "v"})
+	for _, path := range []string{"/app", "/app/"} {
+		a.asked = nil
+		a.call(t, "GetParametersByPath", map[string]any{"Path": path})
+		assert.Equal(t, []string{"GetParametersByPath arn:aws:ssm:ap-southeast-2:111122223333:parameter/app"}, a.asked, path)
+	}
+}

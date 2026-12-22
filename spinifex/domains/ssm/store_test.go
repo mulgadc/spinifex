@@ -721,3 +721,21 @@ func TestReaperRemovesEveryRegion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, refs)
 }
+
+// A crash between a version write and its history write leaves a version
+// record no parameter names. Closing the account must still remove it.
+func TestReaperRemovesOrphanedVersionRecords(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "/app/a", "1")
+	require.NoError(t, f.store.versions.Set(ctx, "v."+acct+"."+region+".lost.orphan", &Parameter{Name: "/app/b", Value: "customer data"}))
+
+	r, err := OpenReaper(ctx, f.js)
+	require.NoError(t, err)
+	refs, err := r.Parameters(ctx, acct)
+	require.NoError(t, err)
+	for _, ref := range refs {
+		require.NoError(t, r.Delete(ctx, acct, ref.Region, ref.Name))
+	}
+	assert.Empty(t, f.keys(t, "v."+acct+"."))
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -281,4 +282,33 @@ func TestNilStoreIsAnInternalError(t *testing.T) {
 	err := reg.Dispatch(httptest.NewRecorder(), dispatch.Invocation{Request: r, AccountID: testAccount, Region: testRegion})
 	code, _ := awserrors.ResolveErrorCode(err)
 	assert.Equal(t, awserrors.ErrorSSMInternalServerError, code, "%v", errors.Unwrap(err))
+}
+
+// Inputs this version does not support, or that AWS refuses, fail with a code
+// and store nothing.
+func TestPutRefusalsStoreNothing(t *testing.T) {
+	a := newApp(t)
+	expiration := `[{"Type":"Expiration","Version":"1.0","Attributes":{"Timestamp":"2020-01-01T00:00:00Z"}}]`
+	for name, tc := range map[string]struct {
+		edit map[string]any
+		code string
+	}{
+		"policies":              {map[string]any{"Policies": expiration}, "InvalidPolicyTypeException"},
+		"advanced tier":         {map[string]any{"Tier": "Advanced"}, "ValidationException"},
+		"large and intelligent": {map[string]any{"Tier": "Intelligent-Tiering", "Value": strings.Repeat("x", 4097)}, "ValidationException"},
+		"image data type":       {map[string]any{"DataType": "aws:ec2:image"}, "ValidationException"},
+		"unknown data type":     {map[string]any{"DataType": "bogus"}, "ValidationException"},
+		"value too long":        {map[string]any{"Value": strings.Repeat("x", 4097)}, "ValidationException"},
+		"empty value":           {map[string]any{"Value": ""}, "ValidationException"},
+		"trailing slash":        {map[string]any{"Name": "/p/"}, "ValidationException"},
+		"empty level":           {map[string]any{"Name": "/p//q"}, "ValidationException"},
+		"system tag":            {map[string]any{"Tags": []any{map[string]any{"Key": "aws:x", "Value": "v"}}}, "ValidationException"},
+	} {
+		req := map[string]any{"Name": "/p", "Type": "String", "Value": "v"}
+		maps.Copy(req, tc.edit)
+		r := a.call(t, "PutParameter", req)
+		assert.Equal(t, tc.code, r.errorType, name)
+		assert.Empty(t, a.call(t, "DescribeParameters", map[string]any{}).body["Parameters"], name)
+		a.call(t, "DeleteParameter", map[string]any{"Name": req["Name"]})
+	}
 }

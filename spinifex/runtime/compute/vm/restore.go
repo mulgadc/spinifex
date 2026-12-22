@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/service/ec2"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/nbd"
 	"github.com/mulgadc/spinifex/spinifex/runtime/compute/qmp"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
@@ -253,7 +254,7 @@ func (m *Manager) classifyRestoredInstances() []*VM {
 				continue
 			}
 			instance.chargeReturned.Store(false)
-			if !finishing && !reconnects {
+			if !finishing && !reconnects && instancetypes.OpensVolume(instance.InstanceType) {
 				m.deps.Resources.BindExport(instance.ID)
 			}
 		}

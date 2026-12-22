@@ -17,6 +17,14 @@ func IsSystemType(name string) bool {
 	return strings.HasPrefix(name, "sys.")
 }
 
+// LoadBalancerType is the instance type of every load balancer VM, and of no
+// other guest.
+const LoadBalancerType = "sys.micro"
+
+// OpensVolume reports whether a guest of this type opens a volume. A load
+// balancer VM boots from the bundled kernel and initramfs and opens none.
+func OpensVolume(name string) bool { return name != LoadBalancerType }
+
 // SpecForSystemType returns the vCPU and memory (GB) footprint of a sys.* type.
 // ok is false for unknown or non-system types.
 func SpecForSystemType(name string) (vcpu int, memGB float64, ok bool) {

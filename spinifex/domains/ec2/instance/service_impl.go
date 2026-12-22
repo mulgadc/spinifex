@@ -2641,8 +2641,8 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 
 	if input.InstanceType != nil && input.InstanceType.Value != nil {
 		newType := *input.InstanceType.Value
-		if newType == "" {
-			slog.ErrorContext(ctx, "ModifyInstanceAttribute: empty instance type value", "instanceId", instanceID)
+		if newType == "" || instancetypes.IsSystemType(newType) {
+			slog.ErrorContext(ctx, "ModifyInstanceAttribute: instance type value is empty or internal", "instanceId", instanceID, "newType", newType)
 			return nil, errors.New(awserrors.ErrorInvalidInstanceAttributeValue)
 		}
 		if instance.Instance == nil {
@@ -3143,7 +3143,7 @@ func (s *InstanceServiceImpl) StartStoppedInstance(ctx context.Context, input *S
 	// Refuse a start this node cannot place before the claim changes the
 	// record's intent. Allocate after the claim still decides, and its undo
 	// covers capacity that goes in between.
-	if it, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]; !ok || s.resourceMgr.CanAllocate(it, 1) < 1 {
+	if it, ok := s.startType(instance); !ok || s.resourceMgr.CanAllocate(it, 1) < 1 {
 		// A start with no root volume fails on that, not on capacity.
 		if s.missingRootRequest(instance) {
 			return nil, noRootVolumeError(instance)
@@ -3238,6 +3238,16 @@ func (s *InstanceServiceImpl) capacityRefusal(ctx context.Context, instance *vm.
 	return &UnsealedWritesError{InstanceID: instance.ID, Volumes: held}
 }
 
+// startType is the type a stopped instance starts on, if this node offers it. The
+// load balancer type is charged no volume slot, so only a direct-boot guest has it.
+func (s *InstanceServiceImpl) startType(instance *vm.VM) (*ec2.InstanceTypeInfo, bool) {
+	if !instancetypes.OpensVolume(instance.InstanceType) && !instance.DirectBoot {
+		return nil, false
+	}
+	it, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]
+	return it, ok
+}
+
 // launchClaimedInstance runs an instance this node has already won the right
 // to run, and is the whole of the launch both claims share.
 //
@@ -3272,7 +3282,7 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 		return err
 	}
 
-	instanceType, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]
+	instanceType, ok := s.startType(instance)
 	if !ok {
 		slog.ErrorContext(ctx, "launchClaimedInstance: instance type not available on this node",
 			"instanceId", instance.ID, "instanceType", instance.InstanceType)

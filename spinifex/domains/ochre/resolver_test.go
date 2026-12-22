@@ -586,3 +586,34 @@ func TestDynamicEndpointResolver_IsLiveTrustsRecordsWithoutMembers(t *testing.T)
 
 	assert.True(t, r.isLive(context.Background(), rec, resolverTestModel, rec.BaseURL))
 }
+
+func TestDynamicEndpointResolver_LivenessProbesTheMembersEngineRoute(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		member MemberEndpoint
+		want   string
+	}{
+		{"vLLM", MemberEndpoint{Family: FamilyMeta, Engine: engineVLLM}, "/v1/models"},
+		{"TEI", MemberEndpoint{Family: FamilyTEI, Engine: engineTEI}, "/health"},
+		{"vLLM record predating engine", MemberEndpoint{Family: FamilyMeta}, "/v1/models"},
+		{"TEI record predating engine", MemberEndpoint{Family: FamilyTEI}, "/health"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var probed atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				probed.Store(req.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			r := NewDynamicEndpointResolver(&fakeEndpointService{}, nil, 0)
+			rec := EndpointRecord{State: StateReady, Members: map[string]MemberEndpoint{resolverTestModel: tt.member}}
+
+			assert.True(t, r.isLive(t.Context(), rec, resolverTestModel, srv.URL))
+			assert.Equal(t, tt.want, probed.Load())
+		})
+	}
+}

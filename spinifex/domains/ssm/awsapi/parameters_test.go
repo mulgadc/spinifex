@@ -39,10 +39,11 @@ type app struct {
 	url    string
 	denied map[string]bool
 	store  awsapi.Parameters
-	// inspect, when set, sees each request's context once it is answered.
-	inspect func(context.Context)
 	reg    dispatch.Registration
 	asked  []string
+
+	// inspect, when set, sees each request's context once it is answered.
+	inspect func(context.Context)
 }
 
 func newApp(t *testing.T) *app {

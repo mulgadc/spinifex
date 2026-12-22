@@ -518,7 +518,7 @@ func (s *Store) retry(ctx context.Context, attempt func() error) error {
 		}
 		pause := time.Duration(i+1) * retryPause
 		select {
-		case <-time.After(pause/2 + mrand.N(pause)):
+		case <-time.After(pause/2 + mrand.N(pause)): //nolint:gosec // jitter, not cryptographic
 		case <-ctx.Done():
 			return ctx.Err()
 		}

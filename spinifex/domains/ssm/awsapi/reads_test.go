@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
@@ -249,6 +250,7 @@ func TestDescribeParametersPagesByTen(t *testing.T) {
 
 type countingHistory struct {
 	awsapi.Parameters
+
 	limits []int
 }
 
@@ -261,10 +263,13 @@ func (c *countingHistory) History(ctx context.Context, account, region, name str
 func TestGetParameterHistoryPages(t *testing.T) {
 	a := newApp(t)
 	for i := range 3 {
-		a.put(t, map[string]any{"Name": "/h", "Type": "String", "Value": fmt.Sprint(i), "Overwrite": true})
+		a.put(t, map[string]any{"Name": "/h", "Type": "String", "Value": strconv.Itoa(i), "Overwrite": true})
 	}
 	var store *countingHistory
-	a.wrap(func(p awsapi.Parameters) awsapi.Parameters { store = &countingHistory{Parameters: p}; return store })
+	a.wrap(func(p awsapi.Parameters) awsapi.Parameters {
+		store = &countingHistory{Parameters: p}
+		return store
+	})
 	req := map[string]any{"Name": "/h", "MaxResults": 2}
 	r := a.call(t, awsapi.OpGetParameterHistory, req)
 	require.Len(t, r.body["Parameters"], 2)

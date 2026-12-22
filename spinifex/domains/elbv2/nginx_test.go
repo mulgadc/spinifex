@@ -124,8 +124,11 @@ func TestGenerateNLBStream_TCPUDP(t *testing.T) {
 	// Two server blocks on the same port: one TCP, one UDP.
 	assert.Contains(t, config, "listen 5000;")
 	assert.Contains(t, config, "listen 5000 udp;")
-	assert.Equal(t, 2, strings.Count(config, "listen 5000"))
-	assert.Equal(t, 1, strings.Count(config, "proxy_half_close on;"), "only the TCP block half-closes")
+	blocks := strings.Split(config, "listen 5000")
+	require.Len(t, blocks, 3)
+	assert.Contains(t, blocks[1], "proxy_half_close on;", "the TCP block")
+	assert.True(t, strings.HasPrefix(blocks[2], " udp;"), "the second block is UDP")
+	assert.NotContains(t, blocks[2], "proxy_half_close", "the UDP block")
 }
 
 func TestGenerateNLBStream_SkipsDrainingAndNoIP(t *testing.T) {

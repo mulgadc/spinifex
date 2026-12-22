@@ -76,6 +76,7 @@ func TestAdmit(t *testing.T) {
 		{name: "an older build refuses", own: "v1.26.9", recorded: "v1.27.0", refuse: true},
 		{name: "an older build refuses by its commit count", own: "v1.27.0", recorded: "v1.27.0-1-gabc1234", refuse: true},
 		{name: "a build tag does not lift an older build", own: "v1.26.9-dirty.ff00", recorded: "v1.27.0-dirty.aa00", refuse: true},
+		{name: "a bare dirty tag does not lift an older build", own: "v1.27.0-dirty", recorded: "v1.28.0", refuse: true},
 		{name: "dev starts with no record", own: "dev"},
 		{name: "dev starts beside a record and leaves it", own: "dev", recorded: "v1.27.0"},
 		{name: "an untagged checkout starts and is not recorded", own: "72f2ee9-dirty.fedfd15dd"},

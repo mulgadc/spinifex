@@ -1372,7 +1372,9 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 			slog.ErrorContext(ctx, "StartInstance: failed to allocate resources", "id", command.ID, "err", err)
 			return errors.New(awserrors.ErrorInsufficientInstanceCapacity)
 		}
-		s.resourceMgr.BindExport(instance.ID)
+		if instancetypes.OpensVolume(instance.InstanceType) {
+			s.resourceMgr.BindExport(instance.ID)
+		}
 		if !s.vmMgr.ChargeTaken(instance) {
 			s.resourceMgr.Deallocate(instanceType)
 			slog.WarnContext(ctx, "StartInstance: refused, a terminate took the instance", "instanceId", command.ID)
@@ -3140,10 +3142,18 @@ func (s *InstanceServiceImpl) StartStoppedInstance(ctx context.Context, input *S
 		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", input.InstanceID)
 	}
 
+	// The load balancer type is charged no volume slot, so an instance with a volume
+	// starts on no node with it. A change of its type lets it start.
+	if !instancetypes.OpensVolume(instance.InstanceType) && !instance.DirectBoot {
+		slog.WarnContext(ctx, "StartStoppedInstance: an instance with a volume cannot start on an internal type",
+			"instanceId", instance.ID, "instanceType", instance.InstanceType)
+		return nil, errors.New(awserrors.ErrorInsufficientInstanceCapacity)
+	}
+
 	// Refuse a start this node cannot place before the claim changes the
 	// record's intent. Allocate after the claim still decides, and its undo
 	// covers capacity that goes in between.
-	if it, ok := s.startType(instance); !ok || s.resourceMgr.CanAllocate(it, 1) < 1 {
+	if it, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]; !ok || s.resourceMgr.CanAllocate(it, 1) < 1 {
 		// A start with no root volume fails on that, not on capacity.
 		if s.missingRootRequest(instance) {
 			return nil, noRootVolumeError(instance)
@@ -3238,16 +3248,6 @@ func (s *InstanceServiceImpl) capacityRefusal(ctx context.Context, instance *vm.
 	return &UnsealedWritesError{InstanceID: instance.ID, Volumes: held}
 }
 
-// startType is the type a stopped instance starts on, if this node offers it. The
-// load balancer type is charged no volume slot, so only a direct-boot guest has it.
-func (s *InstanceServiceImpl) startType(instance *vm.VM) (*ec2.InstanceTypeInfo, bool) {
-	if !instancetypes.OpensVolume(instance.InstanceType) && !instance.DirectBoot {
-		return nil, false
-	}
-	it, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]
-	return it, ok
-}
-
 // launchClaimedInstance runs an instance this node has already won the right
 // to run, and is the whole of the launch both claims share.
 //
@@ -3282,7 +3282,7 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 		return err
 	}
 
-	instanceType, ok := s.startType(instance)
+	instanceType, ok := s.resourceMgr.InstanceTypes()[instance.InstanceType]
 	if !ok {
 		slog.ErrorContext(ctx, "launchClaimedInstance: instance type not available on this node",
 			"instanceId", instance.ID, "instanceType", instance.InstanceType)
@@ -3294,7 +3294,9 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 		undo()
 		return s.capacityRefusal(ctx, instance)
 	}
-	s.resourceMgr.BindExport(instance.ID)
+	if instancetypes.OpensVolume(instance.InstanceType) {
+		s.resourceMgr.BindExport(instance.ID)
+	}
 
 	// Add to local map + clear the stop intent before launch.
 	instance.DesiredState = vm.DesiredRunning

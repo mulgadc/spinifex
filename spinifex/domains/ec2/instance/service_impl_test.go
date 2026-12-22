@@ -3221,6 +3221,27 @@ func TestStartStoppedInstance_RefusesTheLoadBalancerTypeWithAVolume(t *testing.T
 	assert.Contains(t, store.Stopped, id, "the instance stays, so its type can be changed")
 }
 
+// A load balancer VM recovered from a lost host holds no volume charge, so its launch
+// must not take the unbound charge of another one. A guest with a volume binds its own.
+func TestRecoverInstance_BindsNoExportForALoadBalancerVM(t *testing.T) {
+	for typeName, want := range map[string][]string{"sys.micro": nil, "t3.micro": {"i-recover"}} {
+		t.Run(typeName, func(t *testing.T) {
+			t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+			prov := &fakeResourceCapacityProvider{instanceTypes: map[string]*ec2.InstanceTypeInfo{
+				typeName: {InstanceType: aws.String(typeName)},
+			}}
+			mgr := vm.NewManager()
+			mgr.SetDeps(vm.Deps{VolumeMounter: refusingMounter{}}) // the launch stops at the mount
+			svc := &InstanceServiceImpl{resourceMgr: prov, vmMgr: mgr}
+			instance := &vm.VM{ID: "i-recover", AccountID: "acc", InstanceType: typeName, DirectBoot: true, Instance: &ec2.Instance{}}
+
+			require.Error(t, svc.RecoverInstance(context.Background(), instance, func() {}))
+			require.Len(t, prov.allocated, 1, "the recovery reached the allocation")
+			assert.Equal(t, want, prov.boundExports)
+		})
+	}
+}
+
 // A UEFI instance with no variable store pointer is refused before anything is
 // stamped or claimed, so the record handed back is the one that was claimed.
 func TestStartStoppedInstance_UEFIInstanceWithoutAPointerIsRefused(t *testing.T) {

@@ -207,10 +207,9 @@ type Registration struct {
 	// ErrorNamespaces overrides ErrorNamespace for individual codes, e.g. to
 	// send a framework error under "com.amazon.coral.service". JSON 1.0 only.
 	ErrorNamespaces map[string]string
-	// ModelErrorCodes are the error codes the service's model defines, sent as
-	// the JSON 1.1 error type exactly as given, as AWS does for a code such as
-	// SSM's ParameterNotFound. A code absent from it is a framework error and
-	// takes the Exception suffix when it lacks one. JSON 1.1 only.
+	// ModelErrorCodes are the error codes the service's model defines, sent
+	// as the JSON 1.1 error type exactly as given, as AWS does for a code
+	// such as SSM's ParameterNotFound.
 	ModelErrorCodes []string
 	Inventory       Inventory
 }

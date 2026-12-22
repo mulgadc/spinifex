@@ -850,29 +850,7 @@ var errorLookupByService = withNeutralValidationMessages(map[string]map[string]E
 	"rds": {
 		ErrorOperationNotSupported: {HTTPCode: 400, Message: "The specified RDS action is not supported in the RDS v1 API."},
 	},
-	// SSM sends ParameterNotFound with an empty message. It was tried against
-	// real AWS in ap-southeast-2 on 2026-12-19:
-	//
-	//	aws ssm get-parameter --region ap-southeast-2 --name /test/missing
-	//
-	// failed with:
-	//
-	//	An error occurred (ParameterNotFound) when calling the GetParameter operation:
-	//
-	// and delete-parameter on a missing name failed the same way on
-	// 2026-12-18. The other actions that return it are assumed to match,
-	// provisionally until characterised against AWS.
-	//
-	// InvalidResourceId and TooManyTagsError come with an empty message too,
-	// as the tag actions returned them on 2026-12-19:
-	//
-	//	aws ssm list-tags-for-resource --region ap-southeast-2 --resource-type Parameter --resource-id /test/missing
-	//	aws ssm add-tags-to-resource --region ap-southeast-2 --resource-type Parameter --resource-id /test/t --tags Key=k1,Value=v ... Key=k50,Value=v
-	//
-	// failed with "An error occurred (InvalidResourceId) when calling the
-	// ListTagsForResource operation:" and "An error occurred
-	// (TooManyTagsError) when calling the AddTagsToResource operation:", the
-	// second on a parameter already carrying three tags.
+	// SSM sends ParameterNotFound with an empty message.
 	"ssm": {
 		ErrorSSMParameterNotFound: {HTTPCode: 400, Message: ""},
 		ErrorSSMInvalidResourceID: {HTTPCode: 400, Message: ""},
@@ -1530,9 +1508,7 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorPreconditionFailedException:       {HTTPCode: 412, Message: "The RevisionId provided does not match the latest RevisionId for the Lambda function or alias."},
 
 	// SSM Parameter Store. Statuses and messages are the SSM API reference's
-	// descriptions of each error. ParameterMaxVersionLimitExceeded keeps the
-	// description's first two sentences; a handler names the parameter and
-	// version through Errorf, as AWS's message does.
+	// descriptions of each error.
 	ErrorSSMParameterNotFound:                  {HTTPCode: 400, Message: "The parameter couldn't be found. Verify the name and try again."},
 	ErrorSSMParameterAlreadyExists:             {HTTPCode: 400, Message: "The parameter already exists. To overwrite this value, set the overwrite option in the request to true."},
 	ErrorSSMParameterVersionNotFound:           {HTTPCode: 400, Message: "The specified parameter version wasn't found. Verify the parameter name and version, and try again."},

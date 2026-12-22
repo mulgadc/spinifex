@@ -19,10 +19,6 @@ type ParameterStore interface {
 var _ ParameterStore = (*ssm.Reaper)(nil)
 
 // SSMReapers returns the parameter reaper.
-//
-// SSM has no NATS surface: the gateway serves it from the parameter bucket
-// directly, so this reaper reads the same bucket. Platform stage: nothing
-// else holds a parameter, and a parameter holds nothing.
 func SSMReapers(store ParameterStore) []Reaper {
 	return []Reaper{&parameterReaper{store: store}}
 }

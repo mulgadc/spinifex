@@ -50,22 +50,7 @@ type putParameterOutput struct {
 }
 
 // check returns the shape constraints the request breaks, in the order AWS
-// reports them. That order was captured from real AWS in ap-southeast-2 on
-// 2026-12-18 (account shown as 111122223333):
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/order --value v --type Bogus --tier Bogus --description "$(printf '%01025d' 0)"
-//
-// failed with:
-//
-//	3 validation errors detected: Value 'Bogus' at 'tier' failed to satisfy constraint: Member must satisfy enum value set: [Advanced, Intelligent-Tiering, Standard]; Value '000…000' at 'description' failed to satisfy constraint: Member must have length less than or equal to 1024; Value 'Bogus' at 'type' failed to satisfy constraint: Member must satisfy enum value set: [SecureString, StringList, String]
-//
-// The order is neither the request's nor alphabetical. It is the order a
-// 16-bucket Java HashMap holds the members' names in, which also gives the
-// value-before-key order AWS reports within a tag; see ssm.ValidationError.
-// That accounts for every order captured, but it is an inference, not
-// documentation. Members in one bucket keep the model's member order,
-// provisionally until characterised against AWS: only value and
-// allowedPattern, which no CLI request can break together, depend on it.
+// reports them.
 func (in putParameterInput) check() ([]ssm.Tag, error) {
 	var vs []ssm.Violation
 	vs = enumViolations(vs, in.Tier, "tier", "Advanced", "Intelligent-Tiering", "Standard")
@@ -235,35 +220,7 @@ func versionNotFound(name string, sel ssm.Selector) error {
 
 // toParameterJSON renders p as SSM's Parameter. Selector repeats the version
 // or label the name selected, as ":1" or ":prod", and Name is the parameter's
-// name even when the request gave its ARN. Both were captured from real AWS
-// in ap-southeast-2 on 2026-12-18 (account shown as 111122223333):
-//
-//	aws ssm get-parameter --region ap-southeast-2 --name /test/sel:1
-//	aws ssm get-parameter --region ap-southeast-2 --name arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/sel
-//
-// returned "Name": "/test/sel" with "Selector": ":1", and "Name": "/test/sel"
-// with no Selector.
-//
-// For a root name, which SSM finds with or without its leading slash, Name is
-// the form the request asked for, not the form the parameter was created
-// with, so the handlers pass the requested name in p.Name. That was captured
-// from real AWS in ap-southeast-2 on 2026-12-19:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name test-x --type String --value v
-//	aws ssm get-parameter --region ap-southeast-2 --name test-x --query Parameter.Name
-//	aws ssm get-parameter --region ap-southeast-2 --name /test-x --query Parameter.Name
-//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Name,Values=/test-x --query 'Parameters[].Name'
-//
-// returned "test-x", "/test-x" and ["test-x"]: DescribeParameters keeps the
-// created form. GetParameters echoes too:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name test-y --type String --value v
-//	aws ssm get-parameters --region ap-southeast-2 --names /test-y --query 'Parameters[].Name'
-//	aws ssm get-parameters --region ap-southeast-2 --names test-y '/test/bad#'
-//
-// returned ["/test-y"], then test-y with "InvalidParameters": ["/test/bad#"]:
-// a name with a bad character is listed as invalid rather than failing the
-// request.
+// name even when the request gave its ARN.
 func toParameterJSON(inv dispatch.Invocation, p ssm.Parameter, sel ssm.Selector) parameterJSON {
 	out := parameterJSON{
 		ARN:              parameterARN(inv, p.Name),

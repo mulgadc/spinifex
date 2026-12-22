@@ -12,16 +12,11 @@ import (
 )
 
 // maxNameLength is the longest name SSM accepts, counted together with the
-// ARN that precedes it: the 45 characters of
-// arn:aws:ssm:us-east-2:111122223333:parameter/ count towards it.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
+// ARN that precedes it.
 const maxNameLength = 1011
 
 // maxHierarchyLevels is the most slash-separated parts a name may have: 15
 // levels above the parameter's own, which is how AWS counts its limit of 15.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
 const maxHierarchyLevels = 16
 
 // maxLabelLength is the longest label SSM attaches.
@@ -31,8 +26,6 @@ const maxLabelLength = 100
 
 // maxTagKeyLength and maxTagValueLength bound a tag's key and value, counted
 // in characters. A key is at least one character; a value may be empty.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Tag.html.
 const (
 	maxTagKeyLength   = 128
 	maxTagValueLength = 256
@@ -41,8 +34,6 @@ const (
 // tagPatternText is the pattern the SSM reference gives both a tag's key and
 // its value: letters, whitespace, numbers and _ . : / = + - @. AWS quotes it
 // verbatim when a tag fails it.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Tag.html.
 const tagPatternText = `^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$`
 
 var tagPattern = regexp.MustCompile(tagPatternText)
@@ -56,60 +47,15 @@ type Tag struct {
 }
 
 // ValidationError is a request that fails the constraints of the SSM API's
-// shapes. AWS answers it with ValidationException and the message Error
-// returns, naming every value that failed, where it sits in the request and
-// the constraint it broke.
-//
-// The message was captured from put-parameter against real AWS in
-// ap-southeast-2 on 2026-12-18:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags 'Key=k#,Value=v'
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags "Key=$(printf '%0129d' 0),Value=v"
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags "Key=k,Value=$(printf '%0257d' 0)"
-//
-// failed with, in turn (the long values shortened here):
-//
-//	1 validation error detected: Value 'k#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$
-//	1 validation error detected: Value '000…000' at 'tags.1.member.key' failed to satisfy constraint: Member must have length less than or equal to 128
-//	1 validation error detected: Value '000…000' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256
-//
-// and a delete-parameter afterwards found nothing. A second run the same day
-// showed how several failures are reported:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags "Key=k#,Value=$(printf '%0257d' 0)"
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags "Key=k,Value=$(printf '%0256d' 0)#"
-//	aws ssm remove-tags-from-resource --region ap-southeast-2 --resource-type Parameter --resource-id /test/badtag --tag-keys 'k#'
-//
-// failed with, in turn:
-//
-//	2 validation errors detected: Value '000…000' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256; Value 'k#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$
-//	2 validation errors detected: Value '000…000#' at 'tags.1.member.value' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$; Value '000…000#' at 'tags.1.member.value' failed to satisfy constraint: Member must have length less than or equal to 256
-//	1 validation error detected: Value at 'tagKeys' failed to satisfy constraint: Member must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$]
-//
-// A third run showed failures in different tags reported in request order:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/badtag --type String --value v --tags 'Key=a#,Value=v' 'Key=b#,Value=v'
-//
-// failed with:
-//
-//	2 validation errors detected: Value 'a#' at 'tags.1.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$; Value 'b#' at 'tags.2.member.key' failed to satisfy constraint: Member must satisfy regular expression pattern: ^([\p{L}\p{Z}\p{N}_.:/=+\-@]*)$
-//
-// So tags are reported in request order; within a tag, its value before its
-// key; on one value, a pattern failure before a length failure; and a bad
-// TagKeys entry as one failure of the whole list, with no value quoted. Each
-// order was seen in one run.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/CommonErrors.html.
+// shapes. AWS lists every failure at once: tags in request order, and within a
+// tag its value before its key.
 type ValidationError struct {
 	Violations []Violation
 }
 
 // Violation is one value that failed one constraint. Constraint is the text
 // that follows "Member must", or with Predicate set the text that follows
-// "Member ", as in AWS's "Member is not a valid resourceType". OmitValue
-// leaves the value out of the message, as AWS does for a list whose members
-// failed; Null reports a required member the request left out as "Value
-// null", provisionally until characterised against AWS.
+// "Member ", as in AWS's "Member is not a valid resourceType".
 type Violation struct {
 	Value      string
 	Location   string
@@ -142,11 +88,7 @@ func (e *ValidationError) Error() string {
 	return head + strings.Join(parts, "; ")
 }
 
-// Errors returned for a name SSM refuses. AWS answers ErrInvalidName and
-// ErrNameHasSpaces with a ValidationException and InvalidNameMessage, and
-// ErrNameNotFullyQualified with one and NotFullyQualifiedMessage; see
-// InvalidNameMessage. ErrHierarchyLevelLimitExceeded is provisionally
-// HierarchyLevelLimitExceededException until characterised against AWS.
+// Errors returned for a name SSM refuses.
 var (
 	ErrInvalidName                 = errors.New("parameter name is not valid")
 	ErrNameHasSpaces               = errors.New("parameter name contains spaces")
@@ -155,19 +97,7 @@ var (
 )
 
 // InvalidNameMessage and NotFullyQualifiedMessage are the messages AWS sends
-// with the ValidationException for a name it refuses. They were captured
-// from real AWS in ap-southeast-2 on 2026-12-19 (account shown as
-// 111122223333):
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name '/test/bad#' --type String --value v
-//	aws ssm get-parameter --region ap-southeast-2 --name '/test/a b'
-//	aws ssm put-parameter --region ap-southeast-2 --name arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/viaarn --type String --value v
-//
-// The first two failed with InvalidNameMessage, the third with
-// NotFullyQualifiedMessage. The ARN holds a colon, which no name may, so AWS
-// tests for the leading slash before it tests the characters. The message
-// for a reserved prefix, an empty name and an overlong name is assumed to be
-// InvalidNameMessage, provisionally until characterised against AWS.
+// with the ValidationException for a name it refuses.
 const (
 	InvalidNameMessage       = `Parameter name: can't be prefixed with "ssm" (case-insensitive). If formed as a path, it can consist of sub-paths divided by slash symbol; each sub-path can be formed as a mix of letters, numbers and the following 3 symbols .-_`
 	NotFullyQualifiedMessage = "Parameter name must be a fully qualified name."
@@ -191,8 +121,6 @@ func (e *NameError) Unwrap() error { return ErrInvalidName }
 // CheckName returns the name PutParameter would create, or the reason SSM
 // refuses it. SSM removes spaces at either end of a name and refuses any
 // between characters.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html.
 func CheckName(region, account, name string) (string, error) {
 	name = strings.Trim(name, " ")
 	path := strings.TrimPrefix(name, "/")
@@ -242,17 +170,7 @@ func CheckPath(path string) (string, error) {
 
 // ParseReference splits the name GetParameter takes into the parameter name
 // and the version or label it selects, given as name:version or name:label.
-// The name may also be the ARN of one of the caller's own parameters. A name
-// is checked only for its characters, not as CheckName checks it, because
-// reads reach names no caller can create, such as the reserved /aws/ public
-// parameters. A bad character is ErrInvalidName, as real AWS in
-// ap-southeast-2 answered on 2026-12-19:
-//
-//	aws ssm get-parameter --region ap-southeast-2 --name '/test/bad#'
-//
-// failed with a ValidationException and InvalidNameMessage.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParameter.html.
+// The name may also be the ARN of one of the caller's own parameters.
 func ParseReference(region, account, ref string) (string, Selector, error) {
 	name := strings.Trim(ref, " ")
 	if strings.Contains(name, " ") {
@@ -305,8 +223,6 @@ func selectorFor(s string) Selector {
 // CheckLabels splits labels into those SSM attaches and those it reports as
 // InvalidLabels: a label is 1 to 100 letters, digits, periods, hyphens or
 // underscores, and does not begin with a digit, aws or ssm.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-labels.html.
 func CheckLabels(labels []string) (valid, invalid []string) {
 	for _, l := range labels {
 		if validLabel(l) {
@@ -333,8 +249,6 @@ func validLabel(l string) bool {
 // CheckTags returns a *ValidationError naming every key and value that fails
 // the Tag shape's constraints, located as PutParameter and AddTagsToResource
 // locate them: tags.N.member.key and tags.N.member.value, N counting from 1.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Tag.html.
 func CheckTags(tags []Tag) error {
 	var vs []Violation
 	for i, t := range tags {
@@ -383,8 +297,6 @@ const tagKeysConstraint = "satisfy constraint: [Member must have length less tha
 // CheckTagKeys returns a *ValidationError if any key fails the constraints
 // RemoveTagsFromResource gives TagKeys, which are a tag key's. AWS reports
 // that as one failure of the whole list, with no value quoted.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_RemoveTagsFromResource.html.
 func CheckTagKeys(keys []string) error {
 	for _, k := range keys {
 		if len(appendTagViolations(nil, k, "", 1, maxTagKeyLength)) > 0 {

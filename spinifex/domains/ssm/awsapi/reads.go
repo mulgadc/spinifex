@@ -22,17 +22,7 @@ const (
 )
 
 // rangeViolations appends the violation of an integer member outside min and
-// max. The wording for a value over the maximum was captured from real AWS in
-// ap-southeast-2 on 2026-12-19:
-//
-//	aws ssm get-parameter-history --region ap-southeast-2 --name /test/l --max-results 51
-//
-// failed with:
-//
-//	1 validation error detected: Value '51' at 'maxResults' failed to satisfy constraint: Member must have value less than or equal to 50
-//
-// The wording for a value under the minimum is provisional until
-// characterised against AWS.
+// max.
 func rangeViolations(vs []ssm.Violation, value *int, location string, minValue, maxValue int) []ssm.Violation {
 	switch {
 	case value == nil:
@@ -45,17 +35,7 @@ func rangeViolations(vs []ssm.Violation, value *int, location string, minValue, 
 	return vs
 }
 
-// pageRequest returns the page a request asks for. A token this service did
-// not issue is InvalidNextToken, quoting the token, as captured from real AWS
-// in ap-southeast-2 on 2026-12-19:
-//
-//	aws ssm get-parameters-by-path --region ap-southeast-2 --path /test/p --next-token bogus
-//
-// failed with "The following token is invalid: bogus." Called without
-// MaxResults, AWS returned 10 of 12 parameters and a NextToken, so the
-// default page is the largest MaxResults allows; defaultByPathResults is
-// that, and the other actions' defaults are assumed to follow it,
-// provisionally until characterised against AWS.
+// pageRequest returns the page a request asks for.
 func pageRequest(op string, maxResults *int, fallback int, token string) (paging.Request, error) {
 	limit := fallback
 	if maxResults != nil {
@@ -86,17 +66,8 @@ type parametersPage struct {
 }
 
 // getParametersByPath returns the latest version of each parameter one level
-// under Path, or at any depth with Recursive, in name order. A Label filter
-// returns instead the version carrying one of its labels, as the user guide's
-// label example does, and leaves out a parameter with none. The version comes
-// without a Selector, as captured from real AWS in ap-southeast-2 on
-// 2026-12-19, with cur on version 1 of /test/p/01 and version 2 latest:
-//
-//	aws ssm get-parameters-by-path --region ap-southeast-2 --path /test/p --parameter-filters Key=Label,Values=cur
-//
-// returned only /test/p/01, at version 1 with "Value": "v01" and no Selector.
-// The request is authorized on the path's ARN: the reference warns that
-// access to a path reaches every parameter below it.
+// under Path, or at any depth with Recursive, in name order. It is authorized
+// on the path alone: access to a path reaches every parameter below it.
 func getParametersByPath(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in getParametersByPathInput
 	if err := decode(body, &in); err != nil {
@@ -208,7 +179,7 @@ type historyJSON struct {
 	LastModifiedDate float64      `json:"LastModifiedDate"`
 	LastModifiedUser string       `json:"LastModifiedUser"`
 	Name             string       `json:"Name"`
-	Policies         []struct{} `json:"Policies"`
+	Policies         []struct{}   `json:"Policies"`
 	Tier             string       `json:"Tier"`
 	Type             string       `json:"Type"`
 	Value            string       `json:"Value"`
@@ -221,17 +192,7 @@ type historyPage struct {
 }
 
 // getParameterHistory returns the retained versions of a parameter, oldest
-// first, as the reference's example lists them. Labels and Policies are sent
-// as empty arrays when a version has none, and a name carrying a version or
-// label selector names no parameter. All three were captured from real AWS in
-// ap-southeast-2 on 2026-12-19, with /test/l at two versions and only the
-// second labelled:
-//
-//	aws ssm get-parameter-history --region ap-southeast-2 --name /test/l
-//	aws ssm get-parameter-history --region ap-southeast-2 --name /test/l:1
-//
-// listed version 1 with "Labels": [] and "Policies": [], version 2 with
-// "Labels": ["ok"], then failed with ParameterNotFound and an empty message.
+// first, as the reference's example lists them.
 func getParameterHistory(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in getParameterHistoryInput
 	if err := decode(body, &in); err != nil {
@@ -305,7 +266,7 @@ type metadataJSON struct {
 	LastModifiedDate float64      `json:"LastModifiedDate"`
 	LastModifiedUser string       `json:"LastModifiedUser"`
 	Name             string       `json:"Name"`
-	Policies         []struct{} `json:"Policies"`
+	Policies         []struct{}   `json:"Policies"`
 	Tier             string       `json:"Tier"`
 	Type             string       `json:"Type"`
 	Version          int64        `json:"Version"`
@@ -317,13 +278,8 @@ type metadataPage struct {
 }
 
 // describeParameters lists the caller's parameters in the Region that every
-// filter matches, in name order. The deprecated Filters act as Equals
-// filters alongside ParameterFilters. Spinifex shares no parameters between
-// accounts, so Shared lists none; an account sharing none gets the same from
-// AWS, which returned no parameters for describe-parameters --shared in
-// ap-southeast-2 on 2026-12-19. Each listed parameter carries its ARN and
-// "Policies": [], as the same day's run showed. The request is authorized
-// without a resource, as DescribeParameters names none.
+// filter matches, in name order. The deprecated Filters act as Equals filters
+// alongside ParameterFilters.
 func describeParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in describeParametersInput
 	if err := decode(body, &in); err != nil {
@@ -392,14 +348,7 @@ func describeParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, 
 	return writeJSON(w, out)
 }
 
-// describeMatch reports whether p satisfies every filter. A tag filter with
-// no values matches a parameter carrying the tag key at all, as real AWS in
-// ap-southeast-2 showed on 2026-12-19: with /test/d/a tagged env=dev and
-// /test/d/sub/b untagged,
-//
-//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=tag:env --query 'Parameters[].Name'
-//
-// returned ["/test/d/a"].
+// describeMatch reports whether p satisfies every filter.
 func (d Deps) describeMatch(inv dispatch.Invocation, p ssm.Parameter, filters []stringFilter) (bool, error) {
 	var tags map[string]string
 	for _, f := range filters {

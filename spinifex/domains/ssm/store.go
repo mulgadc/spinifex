@@ -28,21 +28,12 @@ import (
 // their version records.
 const Bucket = "spinifex-ssm-parameters"
 
-// bucketHistory is how many NATS revisions the bucket keeps per key, not a
-// parameter's version history (see history). Every parameter version is a key
-// of its own (versionKey), written once and not updated, so no key ever
-// needs an older revision. Keeping one also means a deleted or overwritten
-// key leaves no old SecureString ciphertext behind in the stream. KV history
-// could not hold the versions anyway: NATS caps it at 64 per key
-// (jetstream.KeyValueMaxHistory), below maxParameterVersions.
-//
-// See https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/kv.go#L494.
+// bucketHistory is the NATS revisions kept per key, not a parameter's version
+// history. One revision leaves no overwritten SecureString in the stream.
 const bucketHistory = 1
 
 // maxParameterVersions is how many versions SSM retains per parameter before
 // a new one displaces the oldest. Each is a separate versionKey record.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-versions.html.
 const maxParameterVersions = 100
 
 // maxLabelsPerVersion is SSM's limit on labels attached to one version.
@@ -67,70 +58,21 @@ const purgeTimeout = 30 * time.Second
 const TypeSecureString = "SecureString"
 
 // defaultKeyID is the key a SecureString is encrypted under when PutParameter
-// names none: the AWS managed key with the aws/ssm alias. Spinifex has no KMS,
-// so every SecureString is sealed under the deployment master key and KeyID
-// only records the name AWS reports. That name was checked against real AWS
-// in ap-southeast-2 on 2026-12-18:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/secure --type SecureString --value s
-//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Name,Values=/test/secure --query 'Parameters[0].KeyId'
-//
-// printed "alias/aws/ssm".
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/userguide/secure-string-parameter-kms-encryption.html.
+// names none. Spinifex has no KMS: every SecureString is sealed under the
+// deployment master key, and this is only the name AWS reports.
 const defaultKeyID = "alias/aws/ssm"
 
 // TypeRequiredMessage is the message AWS sends with the ValidationException
-// for ErrParameterTypeRequired. It was captured from real AWS in
-// ap-southeast-2 on 2026-12-18:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/notype --value v
-//
-// failed with "ValidationException ... A parameter type is required when you
-// create a parameter." and created no parameter.
+// for ErrParameterTypeRequired.
 const TypeRequiredMessage = "A parameter type is required when you create a parameter."
 
 // KeyIDWithoutSecureStringMessage is the message AWS sends with the
-// ValidationException for ErrKeyIDWithoutSecureString. It was captured from
-// real AWS in ap-southeast-2 on 2026-12-18:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/plain --type String --value s --key-id alias/aws/ssm
-//
-// failed with "ValidationException ... KeyId is required for SecureString type
-// parameter only." and created no parameter, even though it names the
-// default key.
+// ValidationException for ErrKeyIDWithoutSecureString.
 const KeyIDWithoutSecureStringMessage = "KeyId is required for SecureString type parameter only."
 
 // InvalidKeyIDMessage is the message AWS sends with InvalidKeyId for a KeyId
 // that names no key. Parameter Store relays the error KMS returned, request
-// ID included. It was captured from real AWS in ap-southeast-2 on 2026-12-18
-// (account shown here as 111122223333, request ID left out):
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/secure2 --type SecureString --value s --key-id alias/does-not-exist
-//
-// failed with:
-//
-//	An error occurred (InvalidKeyId) when calling the PutParameter operation:
-//	Alias arn:aws:kms:ap-southeast-2:111122223333:alias/does-not-exist is not
-//	found. (Service: AWSKMS; Status Code: 400; Error Code: NotFoundException;
-//	Request ID: …; Proxy: null)
-//
-// and created no parameter. That is the form for an alias, given bare or as
-// an ARN. A key ID or key ARN gets KMS's "Key '<key ARN>' does not exist", a
-// bare ID expanded to this account and Region's key ARN. That was captured
-// on 2026-12-19:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/k --type SecureString --value v --key-id 1234abcd-12ab-34cd-56ef-1234567890ab
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/k --type SecureString --value v --key-id arn:aws:kms:ap-southeast-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab
-//
-// both failed with:
-//
-//	An error occurred (InvalidKeyId) when calling the PutParameter operation:
-//	Key 'arn:aws:kms:ap-southeast-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab'
-//	does not exist (Service: AWSKMS; Status Code: 400; Error Code:
-//	NotFoundException; Request ID: …; Proxy: null)
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html.
+// ID included.
 func InvalidKeyIDMessage(account, region, keyID, requestID string) string {
 	var head string
 	switch prefix := "arn:aws:kms:" + region + ":" + account + ":"; {
@@ -169,9 +111,8 @@ var (
 	// InvalidKeyId with InvalidKeyIDMessage.
 	ErrInvalidKeyID = errors.New("key id names no key")
 	// ErrTooManyTags is a parameter that would carry more than
-	// maxTagsPerParameter tags. AWS answers it with a different code per
-	// action: AddTagsToResource documents TooManyTagsError, and PutParameter
-	// answers a ValidationException with TooManyTagsOnPutMessage.
+	// maxTagsPerParameter tags; the tag actions and PutParameter each answer
+	// it with their own code.
 	ErrTooManyTags = errors.New("parameter has too many tags")
 	// ErrTagsWithOverwrite is a PutParameter carrying both Tags and
 	// Overwrite, which AWS refuses with a ValidationException and
@@ -226,54 +167,16 @@ var domainErrs = append([]error{
 }, decidedErrs...)
 
 // TagsWithOverwriteMessage is the message AWS sends with the
-// ValidationException for ErrTagsWithOverwrite. The AWS reference does not
-// document the refusal, so it was tried against real AWS in ap-southeast-2 on
-// 2026-12-18. The parameter did not exist before the first call:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/tags --type String --value v1 --overwrite --tags Key=k,Value=v
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/tags --type String --value v2 --overwrite --tags Key=k,Value=v
-//	aws ssm delete-parameter --region ap-southeast-2 --name /test/tags
-//
-// Both put-parameter calls failed with:
-//
-//	An error occurred (ValidationException) when calling the PutParameter
-//	operation: Invalid request: tags and overwrite can't be used together. To
-//	create a parameter with tags, please remove overwrite flag. To update tags
-//	for an existing parameter, please use AddTagsToResource or
-//	RemoveTagsFromResource.
-//
-// and delete-parameter failed with ParameterNotFound, so the first call
-// created nothing: AWS refuses the pair whether or not the parameter exists.
+// ValidationException for ErrTagsWithOverwrite.
 const TagsWithOverwriteMessage = "Invalid request: tags and overwrite can't be used together. To create a parameter with tags, please remove overwrite flag. To update tags for an existing parameter, please use AddTagsToResource or RemoveTagsFromResource."
 
 // TooManyTagsOnPutMessage is the message AWS sends with the
 // ValidationException for a PutParameter carrying more than
-// maxTagsPerParameter tags. The AWS reference states the 50-tag limit only for
-// AddTagsToResource, and PutParameter's Tags list allows 1000 entries, so it
-// was tried against real AWS in ap-southeast-2 on 2026-12-18:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/tags51 --type String --value v --tags $(for i in $(seq 1 51); do printf 'Key=k%d,Value=v ' $i; done)
-//
-// It failed with:
-//
-//	An error occurred (ValidationException) when calling the PutParameter
-//	operation: The parameter includes too many tags. A parameter can have a
-//	maximum of 50 tags.
-//
-// and a delete-parameter afterwards found nothing, so the call created no
-// parameter.
+// maxTagsPerParameter tags.
 const TooManyTagsOnPutMessage = "The parameter includes too many tags. A parameter can have a maximum of 50 tags."
 
 // Parameter is one version of a parameter as stored, with the fields of SSM's
-// ParameterHistory. A version record is written once and never changed;
-// labels move between versions, so they live in the history and are filled
-// in on read.
-//
-// The ARN, Selector and SourceResult
-// of the Parameter shape are derived from the request, not stored.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ParameterHistory.html
-// and https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_Parameter.html.
+// ParameterHistory.
 type Parameter struct {
 	Name             string    `json:"name"`
 	Version          int64     `json:"version"`
@@ -290,24 +193,7 @@ type Parameter struct {
 }
 
 // PutRequest is a validated-on-entry PutParameter. On an overwrite, an empty
-// field keeps the previous version's value. That was captured from real AWS
-// in ap-southeast-2 on 2026-12-19:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/inh --type String --value v1 --description d1 --allowed-pattern '^v.*'
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/inh --value v2 --overwrite
-//	aws ssm describe-parameters --region ap-southeast-2 --parameter-filters Key=Name,Values=/test/inh
-//
-// listed version 2 with "Description": "d1" and "AllowedPattern": "^v.*".
-// Description and AllowedPattern were the fields tried; DataType, Tier,
-// KeyId and Policies are assumed to be kept the same way.
-//
-// It carries every PutParameter request field. Tags apply only to a parameter
-// Put creates; an existing parameter is tagged through AddTags. Put checks the
-// tags itself, with CheckTags, so no caller can store one SSM refuses. Account,
-// Region and User are not request fields: they come from the authenticated
-// caller, never from the request body.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html.
+// field keeps the previous version's value.
 type PutRequest struct {
 	Account        string
 	Region         string
@@ -326,8 +212,6 @@ type PutRequest struct {
 // Selector picks a version by number or by label, as the name:version and
 // name:label forms of a GetParameter name do. The zero value selects the
 // latest version. Parsing the name into a Selector is the caller's.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParameter.html.
 type Selector struct {
 	Version int64
 	Label   string
@@ -335,18 +219,7 @@ type Selector struct {
 
 // history is a parameter's version history, as the SSM user guide calls it:
 // the versions it retains, oldest first, and the labels attached to each. A
-// new version past maxParameterVersions displaces the oldest from it. Every
-// write to a parameter is a compare-and-swap on its history, so the history
-// decides which versions exist.
-//
-// Latest is a copy of the newest version, so the history is also the
-// parameter's current state, as SQS's queue record (q.<account>.<id>) and
-// Lambda's function record (fn.<region>.<name>) are. GetParameter for the
-// latest version and a path read then take one record per parameter, not two.
-// The cost is that the latest value is stored twice: here and in its version
-// record, which History and selectors read.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-versions.html.
+// new version past maxParameterVersions displaces the oldest from it.
 type history struct {
 	// ID is random per create, so a recreated name shares no version record
 	// with the parameter deleted before it.
@@ -400,9 +273,7 @@ type Store struct {
 	histories *kvstore.Store[history]
 	versions  *kvstore.Store[Parameter]
 	// aead seals SecureString values under the deployment master key. Every
-	// Store over the bucket must hold the same key, or a reader gets
-	// ErrValueUndecryptable for what another wrote, so Open refuses to run
-	// without one, as acm.NewStore does.
+	// Store over the bucket must hold the same one to read the others' values.
 	aead cipher.AEAD
 	// purge removes every record under a KV key filter, leaving no marker.
 	purge func(ctx context.Context, filter string) error
@@ -413,9 +284,6 @@ type Store struct {
 }
 
 // Open opens or creates the bucket, refusing one that could lose records.
-// Parameters cannot be reconstructed, so a bucket that goes missing is an
-// error rather than one recreated empty. masterKey is the 32-byte deployment
-// key SecureString values are sealed under; Open refuses to run without it.
 func Open(ctx context.Context, js jetstream.JetStream, masterKey []byte) (*Store, error) {
 	if len(masterKey) == 0 {
 		return nil, errors.New("ssm store requires a master key to encrypt SecureString values at rest; none provided")
@@ -469,19 +337,7 @@ func openBucket(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 
 // segmentedName encodes a parameter name in the segmented key layout: one KV
 // key token for each level of the name's hierarchy, so /app/prod/db becomes
-// YXBw.cHJvZA.ZGI. NATS splits keys into tokens at each dot and filters them
-// with * for one token and > for any number at the end, so a path read such
-// as GetParametersByPath is a server-side filter (see pathFilter) rather than
-// a scan of every parameter.
-//
-// Each segment is base64url-encoded, because SSM names may hold dots, which
-// would otherwise make false levels, and an empty segment, as in /a//b,
-// becomes "=", which base64url never produces, because NATS refuses an empty
-// token. The leading slash is dropped first, because SSM treats /TestParam1
-// and TestParam1 as one parameter; CheckName refuses a name in a hierarchy
-// without one, so no two other names meet.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
+// YXBw.cHJvZA.ZGI.
 func segmentedName(name string) string {
 	segments := strings.Split(strings.TrimPrefix(name, "/"), "/")
 	for i, s := range segments {
@@ -504,20 +360,8 @@ func pathFilter(account, region, path string, recursive bool) string {
 	return prefix + "*"
 }
 
-// historyPrefix returns the key prefix under which an account's histories
-// in region live, for List to enumerate. Every key carries the region as well
-// as the account, because a parameter name is unique only within an AWS
-// Region: the same name in two Regions is two parameters.
-//
-// Keys put the record type first and the account after it, the order Route 53
-// (zone.<account>.<id>, domains/route53/store.go) and SQS
-// (q.<account>.<id>, domains/sqs/queue/store.go) already use. The cost is
-// that an account's parameters sit under two prefixes, p.<account>. and
-// v.<account>., so removing them when the account closes takes two prefix
-// deletes rather than one.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html
-// and https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
+// historyPrefix returns the key prefix under which an account's histories in
+// region live, for List to enumerate.
 func historyPrefix(account, region string) string {
 	return "p." + account + "." + region + "."
 }
@@ -526,12 +370,8 @@ func historyKey(account, region, name string) string {
 	return historyPrefix(account, region) + segmentedName(name)
 }
 
-// versionKey returns the key of one version record. It holds no part of the
-// parameter name: the history lists the ID of every version it retains, so
-// nothing needs to find a version from its name. Without the name there is no
-// hash to collide and the key stays short. The cost is that a record a crash
-// leaves behind cannot be traced to its parameter; nothing resolves it either,
-// so it is a leak rather than a fault.
+// versionKey returns the key of one version record, found through the ID its
+// history lists.
 func versionKey(account, region, parameterID, id string) string {
 	return versionPrefix(account, region, parameterID) + id
 }
@@ -549,9 +389,8 @@ func (s *Store) now() time.Time {
 }
 
 // Put creates the parameter, or with Overwrite adds a version to it. The
-// version record is written before the history that names it, so a crash
-// between them leaves a record nothing resolves rather than a history
-// pointing nowhere.
+// version is written before the history that names it, so a crash between them
+// leaves a record nothing resolves rather than a history pointing nowhere.
 func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 	if err := checkTagWrite(req.Tags); err != nil {
 		return Parameter{}, err
@@ -676,9 +515,7 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 
 // checkKeyID refuses a KeyId on a parameter of type typ other than
 // SecureString, and one naming any key but the aws/ssm default, bare or as
-// this account and Region's alias ARN; Spinifex has no other key. See
-// KeyIDWithoutSecureStringMessage and InvalidKeyIDMessage for what AWS
-// returned when tried.
+// this account and Region's alias ARN; Spinifex has no other key.
 func checkKeyID(req PutRequest, typ string) error {
 	switch {
 	case req.KeyID == "":
@@ -707,10 +544,8 @@ func matchAllowedPattern(pattern, value string) error {
 	return nil
 }
 
-// Get returns the version sel picks, with its labels. The latest version comes
-// from the history itself; an older one from its version record. A record
-// that vanished after its history was read was deleted or displaced
-// concurrently, and is reported as the parameter or the version not existing.
+// Get returns the version sel picks, with its labels. The latest version
+// comes from the history itself; an older one from its version record.
 func (s *Store) Get(ctx context.Context, account, region, name string, sel Selector) (Parameter, error) {
 	h, _, err := s.histories.LeaderGet(ctx, historyKey(account, region, name))
 	if errors.Is(err, kvstore.ErrNotFound) {
@@ -773,11 +608,7 @@ func (s *Store) List(ctx context.Context, account, region string) ([]Parameter, 
 
 // ListPath returns the latest version of each parameter under path, as
 // GetParametersByPath does: the path's direct children, or with recursive
-// every descendant. The segmented key layout lets NATS select the histories,
-// so only the parameters under path are read, and each one's latest version
-// comes from its history: a path read is one filtered pass over the bucket.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParametersByPath.html.
+// every descendant.
 func (s *Store) ListPath(ctx context.Context, account, region, path string, recursive bool) ([]Parameter, error) {
 	items, _, err := s.histories.Snapshot(ctx, pathFilter(account, region, path, recursive))
 	if err != nil {
@@ -792,22 +623,9 @@ func (s *Store) ListPath(ctx context.Context, account, region, path string, recu
 	return out, nil
 }
 
-// Delete removes the parameter. Once it returns no read resolves the parameter;
-// its version records are purged in the background, so a delete does not wait
-// for them. A failed purge is logged, and account termination removes the rest.
-//
-// A parameter of the same name can be created again at once, starting from
-// version 1. The DeleteParameter reference advises waiting at least 30 seconds
-// but does not say what happens sooner, so it was tried against real AWS in
-// ap-southeast-2 on 2026-12-18:
-//
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/recreate --type String --value v1
-//	aws ssm delete-parameter --region ap-southeast-2 --name /test/recreate
-//	aws ssm put-parameter --region ap-southeast-2 --name /test/recreate --type String --value v2
-//
-// Both put-parameter calls returned {"Version": 1, "Tier": "Standard"}.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_DeleteParameter.html.
+// Delete removes the parameter. Once it returns no read resolves the
+// parameter; its version records are purged in the background, so a delete
+// does not wait for them.
 func (s *Store) Delete(ctx context.Context, account, region, name string) error {
 	id, err := s.claim(ctx, account, region, name)
 	if err != nil {
@@ -835,10 +653,7 @@ func (s *Store) claim(ctx context.Context, account, region, name string) (string
 
 // Label attaches labels to version, or to the latest version when version is
 // zero, moving any of them from the version that held it. It returns the
-// version labelled. Label names are checked by the caller, which reports the
-// ones it refuses as LabelParameterVersion's InvalidLabels.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_LabelParameterVersion.html.
+// version labelled.
 func (s *Store) Label(ctx context.Context, account, region, name string, version int64, labels []string) (int64, error) {
 	var labelled int64
 	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
@@ -879,8 +694,6 @@ func (s *Store) Label(ctx context.Context, account, region, name string, version
 
 // Unlabel detaches labels from version. It returns the labels it removed and
 // those version did not carry, as UnlabelParameterVersion reports them.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_UnlabelParameterVersion.html.
 func (s *Store) Unlabel(ctx context.Context, account, region, name string, version int64, labels []string) (removed, invalid []string, err error) {
 	err = s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
 		removed, invalid = nil, nil
@@ -1026,8 +839,6 @@ func (s *Store) ListTags(ctx context.Context, account, region, name string) (map
 // AddTags adds tags to the parameter, replacing the value of any key it
 // already carries. It refuses with CheckTags's *ValidationError a tag SSM
 // rejects and with ErrTooManyTags a result past maxTagsPerParameter.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_AddTagsToResource.html.
 func (s *Store) AddTags(ctx context.Context, account, region, name string, tags []Tag) error {
 	if err := checkTagWrite(tags); err != nil {
 		return err
@@ -1052,8 +863,6 @@ func (s *Store) AddTags(ctx context.Context, account, region, name string, tags 
 // RemoveTags removes the tags with the given keys. A key the parameter does
 // not carry is not an error; a key SSM rejects is CheckTagKeys's
 // *ValidationError.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_RemoveTagsFromResource.html.
 func (s *Store) RemoveTags(ctx context.Context, account, region, name string, keys []string) error {
 	if err := CheckTagKeys(keys); err != nil {
 		return err
@@ -1069,13 +878,8 @@ func (s *Store) RemoveTags(ctx context.Context, account, region, name string, ke
 	return storeErrOrNil(err)
 }
 
-// seal encrypts a SecureString's value in place. As Parameter Store passes
-// the parameter's ARN to KMS as encryption context, the ARN is the AES-GCM
-// additional data, so a value opens only for the parameter it was written
-// for. The ciphertext is base64(nonce‖ciphertext‖tag), the format
-// iam.EncryptSecret uses.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/userguide/secure-string-parameter-kms-encryption.html#parameter-store-encryption-context.
+// seal encrypts a SecureString's value in place. The parameter's ARN is the
+// additional data, so a value opens only for the parameter it was written for.
 func (s *Store) seal(account, region string, p *Parameter) error {
 	if p.Type != TypeSecureString {
 		return nil
@@ -1092,8 +896,6 @@ func (s *Store) seal(account, region string, p *Parameter) error {
 // Decrypt returns p with its value in plaintext, as a read with
 // WithDecryption returns it. A parameter that is not a SecureString is
 // returned unchanged, as WithDecryption is ignored for String and StringList.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParameter.html.
 func (s *Store) Decrypt(account, region string, p Parameter) (Parameter, error) {
 	if p.Type != TypeSecureString {
 		return p, nil

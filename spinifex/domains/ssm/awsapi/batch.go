@@ -30,21 +30,8 @@ type getParametersOutput struct {
 	Parameters        []parameterJSON `json:"Parameters"`
 }
 
-// getParameters returns each parameter the names select, and lists every
-// name that selects none as invalid. Both lists are in alphabetical order,
-// as the reference says the results are; the request is authorized on every
-// named parameter at once. Both are sent even when empty. That and the order
-// were captured from real AWS in ap-southeast-2 on 2026-12-19, with /test/a
-// at version 1 (account shown as 111122223333):
-//
-//	aws ssm get-parameters --region ap-southeast-2 --names /test/a
-//	aws ssm get-parameters --region ap-southeast-2 --names /test/missing /test/a /test/a:9 /test/b
-//
-// returned /test/a with "InvalidParameters": [] for the first, and /test/a
-// with "InvalidParameters": ["/test/a:9", "/test/b", "/test/missing"] for
-// the second.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParameters.html.
+// getParameters returns each parameter the names select, and lists every name
+// that selects none as invalid.
 func getParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in namesInput
 	if err := decode(body, &in); err != nil {
@@ -111,19 +98,7 @@ type deleteNameInput struct {
 }
 
 // deleteParameter deletes one parameter. The name is the parameter's own,
-// never its ARN; spaces at either end are removed, as SSM removes them. An
-// ARN is refused with ARNNotSupportedMessage, as captured from real AWS in
-// ap-southeast-2 on 2026-12-19 (account shown as 111122223333):
-//
-//	aws ssm delete-parameter --region ap-southeast-2 --name arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/a
-//
-// failed with:
-//
-//	An error occurred (ValidationException) when calling the DeleteParameter
-//	operation: Parameter ARN is not supported for this operation.
-//
-// AWS's test for an ARN is not known; a name starting arn: is taken as one,
-// provisionally until characterised against AWS.
+// never its ARN; spaces at either end are removed, as SSM removes them.
 func deleteParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in deleteNameInput
 	if err := decode(body, &in); err != nil {
@@ -160,15 +135,7 @@ type deleteParametersOutput struct {
 }
 
 // deleteParameters deletes each named parameter and lists every name that
-// names none as invalid, both lists in alphabetical order. The order was
-// captured from real AWS in ap-southeast-2 on 2026-12-18:
-//
-//	aws ssm delete-parameters --region ap-southeast-2 --names /test/sel /test/order /test/notype
-//
-// with only /test/sel existing, returned DeletedParameters ["/test/sel"] and
-// InvalidParameters ["/test/notype", "/test/order"].
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_DeleteParameters.html.
+// names none as invalid, both lists in alphabetical order.
 func deleteParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in namesInput
 	if err := decode(body, &in); err != nil {

@@ -10,16 +10,7 @@ import (
 )
 
 // labelsViolations appends the violations of a Labels list: one to ten labels
-// of 1 to 100 characters. As for Names, a bad entry is one failure of the
-// whole list; that wording is provisional until characterised against AWS.
-// The wording for a list of the wrong size was captured from real AWS in
-// ap-southeast-2 on 2026-12-19:
-//
-//	aws ssm label-parameter-version --region ap-southeast-2 --name /test/l --labels a b c d e f g h i j k
-//
-// failed with:
-//
-//	1 validation error detected: Value '[a, b, c, d, e, f, g, h, i, j, k]' at 'labels' failed to satisfy constraint: Member must have length less than or equal to 10
+// of 1 to 100 characters.
 func labelsViolations(vs []ssm.Violation, labels *[]string) []ssm.Violation {
 	if labels == nil {
 		return append(vs, nullViolation("labels"))
@@ -42,26 +33,7 @@ func labelsViolations(vs []ssm.Violation, labels *[]string) []ssm.Violation {
 
 // labelInput is the LabelParameterVersion and UnlabelParameterVersion
 // request. Name is a parameter name: an ARN is refused with
-// ARNNotSupportedMessage, as DeleteParameter refuses one. That was captured
-// for LabelParameterVersion from real AWS in ap-southeast-2 on 2026-12-19
-// (account shown as 111122223333):
-//
-//	aws ssm label-parameter-version --region ap-southeast-2 --name arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/l --labels viaarn
-//
-// failed with:
-//
-//	An error occurred (ValidationException) when calling the
-//	LabelParameterVersion operation: Parameter ARN is not supported for this
-//	operation.
-//
-// UnlabelParameterVersion refuses one the same way:
-//
-//	aws ssm unlabel-parameter-version --region ap-southeast-2 --name arn:aws:ssm:ap-southeast-2:111122223333:parameter/test/p/01 --parameter-version 1 --labels cur
-//
-// failed with the same ValidationException and message.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_LabelParameterVersion.html
-// and https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_UnlabelParameterVersion.html.
+// ARNNotSupportedMessage, as DeleteParameter refuses one.
 type labelInput struct {
 	Labels           *[]string `json:"Labels"`
 	Name             *string   `json:"Name"`
@@ -102,14 +74,7 @@ type labelOutput struct {
 
 // labelParameterVersion attaches the valid labels to a version, the latest
 // when none is named, and reports the rest as InvalidLabels. InvalidLabels is
-// sent as an empty array when every label is valid. Both were captured from
-// real AWS in ap-southeast-2 on 2026-12-19, with /test/l at version 2:
-//
-//	aws ssm label-parameter-version --region ap-southeast-2 --name /test/l --labels prod
-//	aws ssm label-parameter-version --region ap-southeast-2 --name /test/l --labels 1bad awsx ok
-//
-// returned {"InvalidLabels": [], "ParameterVersion": 2}, then
-// {"InvalidLabels": ["1bad", "awsx"], "ParameterVersion": 2}.
+// sent as an empty array when every label is valid.
 func labelParameterVersion(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in labelInput
 	if err := decode(body, &in); err != nil {
@@ -140,14 +105,7 @@ type unlabelOutput struct {
 }
 
 // unlabelParameterVersion detaches labels from a version, reporting those it
-// did not carry as InvalidLabels. Captured from real AWS in ap-southeast-2 on
-// 2026-12-19, with prod on version 2:
-//
-//	aws ssm unlabel-parameter-version --region ap-southeast-2 --name /test/l --parameter-version 2 --labels prod nope
-//
-// returned {"RemovedLabels": ["prod"], "InvalidLabels": ["nope"]}. Either
-// list is sent as an empty array when it has nothing, provisionally until
-// characterised against AWS, as LabelParameterVersion sends InvalidLabels.
+// did not carry as InvalidLabels.
 func unlabelParameterVersion(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
 	var in labelInput
 	if err := decode(body, &in); err != nil {

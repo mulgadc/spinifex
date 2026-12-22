@@ -428,6 +428,45 @@ assert_nginx_alb() {
         log "  nginx-alb: targets healthy but no HTTP 200 after 300s"
         return 1
     }
+
+    # Every server reads its key from Parameter Store with its instance role.
+    wait_for_api_key "$ip" 1 || return 1
+
+    # A replaced key reaches the running servers, which keep their instances.
+    local before after
+    before=$(tofu output -json instance_ids)
+    if ! tofu apply -auto-approve "${apply_args[@]}" -replace=random_password.api_key >/dev/null; then
+        log "  nginx-alb: could not replace the API key"
+        return 1
+    fi
+    after=$(tofu output -json instance_ids)
+    if [ "$before" != "$after" ]; then
+        log "  nginx-alb: replacing the API key replaced instances: ${before} -> ${after}"
+        return 1
+    fi
+    wait_for_api_key "$ip" 2
+}
+
+# wait_for_api_key waits until every web server answers /api/status through the
+# load balancer with the given SecureString version accepted by the mock API.
+wait_for_api_key() {
+    local ip="$1" version="$2" want seen="" count=0 name deadline=$((SECONDS + 120))
+    want=$(tofu output -json instance_ids | grep -o 'i-[0-9a-f]*' | wc -l)
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        name=$(curl_public -s --max-time 5 "http://${ip}/api/status" |
+            grep '"api_status": 200, .*"api_key_type": "SecureString", "api_key_version": '"${version}"',' |
+            grep -o 'nginx-alb-[0-9]*')
+        case " ${seen} " in
+            *" ${name} "*) sleep 1 ;;
+            *) seen="${seen} ${name}"; count=$((count + 1)) ;;
+        esac
+        if [ "$count" -eq "$want" ]; then
+            log "  nginx-alb: all ${want} servers use version ${version} of the API key"
+            return 0
+        fi
+    done
+    log "  nginx-alb: ${count} of ${want} servers use version ${version} of the API key after 120s; last answer: $(curl_public -s --max-time 5 "http://${ip}/api/status")"
+    return 1
 }
 
 # dump_guest_apt shows cloud-init's result, apt's error lines and the boot log tail.
@@ -814,10 +853,10 @@ assert_eks_gitops_argocd() {
 # failed to echo back a field Terraform sent, which makes the provider unusable
 # while every individual API call still looks correct.
 #
-# Opt-in rather than universal: the four original workbooks were never written
+# Opt-in rather than universal: most original workbooks were never written
 # against this assertion, and a pre-existing diff in one of them would fail a
 # suite that is otherwise reporting on something else.
-CLEAN_PLAN_WORKBOOKS=" rds-quickstart bastion-private-subnet s3-webapp "
+CLEAN_PLAN_WORKBOOKS=" nginx-alb rds-quickstart bastion-private-subnet s3-webapp "
 
 assert_clean_plan() {
     local example="$1"

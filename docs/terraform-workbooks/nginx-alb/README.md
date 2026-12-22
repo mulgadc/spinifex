@@ -11,6 +11,8 @@ tags:
   - alb
   - vpc
   - placement-group
+  - ssm
+  - parameter-store
   - resiliency
   - workbook
 resources:
@@ -40,6 +42,10 @@ Deploy Nginx web servers behind an internet-facing Application Load Balancer on 
 This workbook provisions a VPC with two public subnets, an internet gateway, a route table, a security group, an SSH key pair, an Application Load Balancer (ALB) and two or more EC2 instances with cloud-init user-data that installs and starts Nginx.
 The web servers get public IPs so cloud-init can install Nginx, and the ALB reaches them over the VPC by their private addresses.
 
+Each web server also runs a small Python service at `/api/status`.
+It reads an API key from SSM Parameter Store with the instance's IAM role, calls a mock API with that key, and returns the result.
+No key or credential is written to the server.
+
 On a cluster of three or more nodes, a spread placement group puts each web server on a different node.
 Losing a node then takes out at most one server, the ALB stops sending it traffic, and Spinifex restarts the lost instances on the surviving nodes.
 [Step 6](#step-6-test-resiliency) shows how to watch that happen.
@@ -56,6 +62,7 @@ Losing a node then takes out at most one server, the ALB stops sending it traffi
 - Provisioning EC2 instances with cloud-init user-data
 - Spreading instances across nodes with a placement group
 - Generating SSH key pairs with the TLS provider
+- Storing a secret in SSM Parameter Store and reading it from an instance with an IAM role
 
 **What gets created**
 
@@ -70,6 +77,8 @@ Losing a node then takes out at most one server, the ALB stops sending it traffi
 | ALB | `nginx-alb` | Internet-facing Application Load Balancer on port 80 |
 | Target Group | `nginx-alb-tg` | HTTP health-checked group of every web server |
 | Listener | HTTP :80 | Forwards traffic to the target group |
+| SSM Parameters | `/nginx-alb/api-key`, `/nginx-alb/api-key-sha256`, `/nginx-alb/api-scopes` | The API key (`SecureString`), the digest the mock API checks it against (`String`) and its scopes (`StringList`) |
+| IAM Role | `nginx-alb-role` | Lets the web servers read the parameters under `/nginx-alb` and nothing else |
 
 **Variables**
 
@@ -80,6 +89,10 @@ Losing a node then takes out at most one server, the ALB stops sending it traffi
 | `placement_strategy` | none | `spread` puts each web server on a different node; `cluster` puts them all on one |
 | `region` | `ap-southeast-2` | Spinifex region |
 | `spinifex_endpoint` | `https://127.0.0.1:9999` | Spinifex AWS endpoint |
+| `ssm_endpoint` | `https://ssm.<region>.services.internal:9999` | SSM endpoint the web servers call |
+| `ca_cert_file` | the copy on a Spinifex node | Spinifex CA certificate the web servers trust |
+
+If you run OpenTofu on a computer that is not a Spinifex node, copy `/etc/spinifex/ca.pem` from a node and set `ca_cert_file` to its path.
 
 A spread placement group on Spinifex spreads across nodes, so `server_count` can be at most the number of nodes in the cluster.
 
@@ -181,6 +194,25 @@ curl http://$ALB_IP
 
 Open `http://$ALB_IP` in your browser and refresh to see the page alternate content served from each instance.
 
+Call the API status page, which each server answers with the key it read from Parameter Store:
+
+```bash
+curl http://$ALB_IP/api/status
+```
+
+```json
+{"server": "nginx-alb-2", "api_status": 200, "api_content": "Hello from the mock API", "api_key_type": "SecureString", "api_key_version": 1, "api_scopes": ["status:read", "content:read"]}
+```
+
+Replace the key, and within about 15 seconds the servers use the new version without a restart:
+
+```bash
+tofu apply -replace=random_password.api_key
+curl http://$ALB_IP/api/status
+```
+
+The key is also stored in the Terraform state, so protect the state file as you would the key.
+
 Each web server also has a public IP of its own, listed by `tofu output instance_public_ips`.
 The ALB reaches them by their private IPs, listed by `tofu output instance_private_ips`.
 
@@ -279,6 +311,21 @@ SSH to the web server by its public IP, from `tofu output instance_public_ips`, 
 ssh -i nginx-alb-demo.pem ubuntu@<instance_public_ip>
 sudo journalctl -u cloud-init --no-pager
 sudo systemctl status nginx
+```
+
+### API Status Returns 502
+
+The `error` field names the cause:
+
+- `AccessDeniedException`: the instance role cannot read the parameters.
+- `EndpointConnectionError`: the server cannot reach the SSM endpoint.
+- `SSLError`: the server does not trust the endpoint's certificate. A cluster first installed with an earlier release may have a certificate without the `ssm` name, so use a node's IP address instead.
+
+Changing the endpoint changes the user data, which cloud-init reads at first boot only, so recreate the servers with it:
+
+```bash
+tofu destroy
+tofu apply -var ssm_endpoint=https://<node_ip>:9999
 ```
 
 ### Spread Launch Fails With InsufficientInstanceCapacity

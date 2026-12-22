@@ -10,10 +10,15 @@
 # nginx baked into a custom AMI (or installed via a private repository
 # mirror), and a NAT Gateway would be unnecessary for this workload.
 #
+# Each server also runs a small Python service behind Nginx at /api/status. It
+# reads an API key from SSM Parameter Store with the instance's IAM role, calls
+# a mock API with that key, and returns the result.
+#
 # Demonstrates: VPC, public subnets, internet gateway, route tables,
 # security group, key pair, cloud-init user-data, EC2 instances with
 # auto-assigned public IPs, an optional placement group, ALB, target group,
-# and listener.
+# listener, SSM parameters (String, StringList and SecureString), and an
+# instance role that can read only those parameters.
 #
 # server_count sets how many web servers launch (default 2). Setting
 # placement_strategy = "spread" puts each one on a different Spinifex node,
@@ -33,7 +38,11 @@
 #     --output text
 #
 # Then:
-#   curl http://<alb_public_ip>    # Load-balanced Nginx (alternates between instances)
+#   curl http://<alb_public_ip>               # Load-balanced Nginx (alternates between instances)
+#   curl http://<alb_public_ip>/api/status    # Mock API call with the key from Parameter Store
+#
+# Replace the API key without touching the servers:
+#   tofu apply -replace=random_password.api_key
 #
 # Three servers, one per node:
 #   tofu apply -var server_count=3 -var placement_strategy=spread
@@ -53,6 +62,10 @@ terraform {
     local = {
       source  = "hashicorp/local"
       version = "2.9.1"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "3.9.1"
     }
   }
 }
@@ -99,6 +112,30 @@ variable "spinifex_endpoint" {
   description = "Spinifex AWS gateway endpoint"
 }
 
+variable "ssm_endpoint" {
+  type        = string
+  default     = ""
+  description = "SSM endpoint the web servers call. Empty uses the cluster's own name, https://ssm.<region>.services.internal:9999"
+}
+
+variable "ca_cert_file" {
+  type        = string
+  default     = ""
+  description = "Spinifex CA certificate the web servers trust. Empty uses the copy installed on a Spinifex node"
+}
+
+locals {
+  parameter_path = "/nginx-alb"
+  ssm_endpoint   = var.ssm_endpoint != "" ? var.ssm_endpoint : "https://ssm.${var.region}.services.internal:9999"
+
+  # Where Spinifex installs its CA on Debian and Ubuntu, then on Oracle Linux.
+  node_ca_files = [
+    "/usr/local/share/ca-certificates/spinifex-ca.crt",
+    "/etc/pki/ca-trust/source/anchors/spinifex-ca.crt",
+  ]
+  ca_cert_file = var.ca_cert_file != "" ? var.ca_cert_file : [for f in local.node_ca_files : f if fileexists(f)][0]
+}
+
 # ---------------------------------------------------------------------------
 # Provider — point the AWS provider at Spinifex
 # ---------------------------------------------------------------------------
@@ -111,6 +148,7 @@ provider "aws" {
     iam                    = var.spinifex_endpoint
     sts                    = var.spinifex_endpoint
     elasticloadbalancingv2 = var.spinifex_endpoint
+    ssm                    = var.spinifex_endpoint
   }
 
   skip_metadata_api_check = true
@@ -120,6 +158,8 @@ provider "aws" {
 # ---------------------------------------------------------------------------
 # Data sources
 # ---------------------------------------------------------------------------
+
+data "aws_caller_identity" "current" {}
 
 data "aws_availability_zones" "available" {
   state = "available"
@@ -282,6 +322,90 @@ resource "aws_placement_group" "web" {
 }
 
 # ---------------------------------------------------------------------------
+# SSM Parameter Store — the API key and the settings the web servers read.
+# The key is also in the Terraform state, so protect the state file.
+# ---------------------------------------------------------------------------
+
+resource "random_password" "api_key" {
+  length  = 40
+  special = false
+}
+
+resource "aws_ssm_parameter" "api_key" {
+  name        = "${local.parameter_path}/api-key"
+  description = "Key the web servers send to the API"
+  type        = "SecureString"
+  value       = random_password.api_key.result
+
+  tags = {
+    Name = "nginx-alb-api-key"
+  }
+}
+
+# The mock API checks each key against this digest, so it never stores the key.
+resource "aws_ssm_parameter" "api_key_sha256" {
+  name        = "${local.parameter_path}/api-key-sha256"
+  description = "SHA-256 digest of the key the API accepts"
+  type        = "String"
+  value       = sha256(random_password.api_key.result)
+
+  tags = {
+    Name = "nginx-alb-api-key-sha256"
+  }
+}
+
+resource "aws_ssm_parameter" "api_scopes" {
+  name        = "${local.parameter_path}/api-scopes"
+  description = "Scopes the web servers ask the API for"
+  type        = "StringList"
+  value       = "status:read,content:read"
+
+  tags = {
+    Name = "nginx-alb-api-scopes"
+  }
+}
+
+# ---------------------------------------------------------------------------
+# IAM Instance Role — may read the parameters above and nothing else
+# ---------------------------------------------------------------------------
+
+resource "aws_iam_role" "web" {
+  name = "nginx-alb-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "web_parameters" {
+  name = "read-parameters"
+  role = aws_iam_role.web.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid    = "ReadParameters"
+      Effect = "Allow"
+      Action = ["ssm:GetParametersByPath"]
+      Resource = [
+        "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter${local.parameter_path}",
+        "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter${local.parameter_path}/*",
+      ]
+    }]
+  })
+}
+
+resource "aws_iam_instance_profile" "web" {
+  name = "nginx-alb-profile"
+  role = aws_iam_role.web.name
+}
+
+# ---------------------------------------------------------------------------
 # EC2 Instances — Nginx servers with distinct landing pages, alternating
 # between the two public subnets
 # ---------------------------------------------------------------------------
@@ -296,13 +420,17 @@ resource "aws_instance" "nginx" {
   subnet_id              = count.index % 2 == 0 ? aws_subnet.public_a.id : aws_subnet.public_b.id
   vpc_security_group_ids = [aws_security_group.web.id]
   key_name               = aws_key_pair.nginx.key_name
+  iam_instance_profile   = aws_iam_instance_profile.web.name
+
+  # The role must be able to read the parameters before the service starts.
+  depends_on = [aws_iam_role_policy.web_parameters]
 
   user_data_base64 = base64encode(<<-USERDATA
     #!/bin/bash
     set -euo pipefail
 
     apt-get update -y
-    apt-get install -y nginx
+    apt-get install -y nginx python3-boto3
 
     INSTANCE_ID=$(cat /var/lib/cloud/data/instance-id 2>/dev/null || hostname)
     cat > /var/www/html/index.html <<HTML
@@ -313,12 +441,150 @@ resource "aws_instance" "nginx" {
       <h1>Hello from Spinifex!</h1>
       <p><strong>Instance:</strong> $INSTANCE_ID (Server ${count.index + 1})</p>
       <p>This Nginx server is behind an Application Load Balancer.</p>
+      <p>API status: <code id="api">loading</code></p>
+      <script>
+        fetch("/api/status").then(r => r.text()).then(t => {
+          document.getElementById("api").textContent = t;
+        });
+      </script>
       <hr>
       <p><small>Provisioned via cloud-init user-data.</small></p>
     </body>
     </html>
     HTML
 
+    mkdir -p /opt/api-status
+    echo ${filebase64(local.ca_cert_file)} | base64 -d > /opt/api-status/spinifex-ca.pem
+
+    # The AWS SDK reads its endpoint, region and CA from here, so the code
+    # below is the same as it is on AWS.
+    cat > /opt/api-status/env <<'ENVFILE'
+    AWS_ENDPOINT_URL_SSM=${local.ssm_endpoint}
+    AWS_DEFAULT_REGION=${var.region}
+    AWS_CA_BUNDLE=/opt/api-status/spinifex-ca.pem
+    PARAMETER_PATH=${local.parameter_path}
+    SERVER_NAME=nginx-alb-${count.index + 1}
+    ENVFILE
+
+    cat > /opt/api-status/app.py <<'PYEOF'
+    """Reads an API key from Parameter Store and calls a mock API with it."""
+
+    import hashlib
+    import hmac
+    import http.client
+    import json
+    import os
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import boto3
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    CACHE_SECONDS = 15
+    ssm = boto3.client("ssm")
+    lock = threading.Lock()
+    cache = {"expires": 0, "parameters": {}}
+
+
+    def parameters():
+        """Returns the parameters under the path, keyed by their last name."""
+        with lock:
+            if time.monotonic() >= cache["expires"]:
+                pages = ssm.get_paginator("get_parameters_by_path").paginate(
+                    Path=os.environ["PARAMETER_PATH"], WithDecryption=True
+                )
+                found = {p["Name"].rsplit("/", 1)[1]: p for page in pages for p in page["Parameters"]}
+                cache.update(expires=time.monotonic() + CACHE_SECONDS, parameters=found)
+            return cache["parameters"]
+
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, status, body):
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+
+    class MockAPI(Handler):
+        """Stands in for a third-party API that needs a key."""
+
+        def do_GET(self):
+            sent = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            digest = hashlib.sha256(sent.encode()).hexdigest()
+            if not hmac.compare_digest(digest, parameters()["api-key-sha256"]["Value"]):
+                self.reply(401, {"message": "invalid API key"})
+                return
+            self.reply(200, {"message": "Hello from the mock API"})
+
+
+    class Status(Handler):
+        def do_GET(self):
+            if self.path != "/api/status":
+                self.reply(404, {"error": "not found"})
+                return
+            try:
+                found = parameters()
+                key = found["api-key"]
+                api = http.client.HTTPConnection("127.0.0.1", 8081, timeout=5)
+                api.request("GET", "/", headers={"Authorization": "Bearer " + key["Value"]})
+                response = api.getresponse()
+                content = json.loads(response.read())
+                scopes = found["api-scopes"]["Value"].split(",")
+            except ClientError as err:
+                self.reply(502, {"error": err.response["Error"]["Code"]})
+                return
+            except (BotoCoreError, KeyError, OSError, ValueError, http.client.HTTPException) as err:
+                self.reply(502, {"error": type(err).__name__})
+                return
+            self.reply(200 if response.status == 200 else 502, {
+                "server": os.environ["SERVER_NAME"],
+                "api_status": response.status,
+                "api_content": content["message"],
+                "api_key_type": key["Type"],
+                "api_key_version": key["Version"],
+                "api_scopes": scopes,
+            })
+
+
+    mock = ThreadingHTTPServer(("127.0.0.1", 8081), MockAPI)
+    threading.Thread(target=mock.serve_forever, daemon=True).start()
+    ThreadingHTTPServer(("127.0.0.1", 8080), Status).serve_forever()
+    PYEOF
+
+    cat > /etc/systemd/system/api-status.service <<'UNIT'
+    [Unit]
+    Description=API status example
+    Wants=network-online.target
+    After=network-online.target
+
+    [Service]
+    EnvironmentFile=/opt/api-status/env
+    ExecStart=/usr/bin/python3 /opt/api-status/app.py
+    DynamicUser=yes
+    Restart=always
+
+    [Install]
+    WantedBy=multi-user.target
+    UNIT
+
+    cat > /etc/nginx/sites-available/default <<'NGINX'
+    server {
+        listen 80 default_server;
+        root /var/www/html;
+        index index.html;
+
+        location /api/ {
+            proxy_pass http://127.0.0.1:8080;
+        }
+    }
+    NGINX
+
+    systemctl daemon-reload
+    systemctl enable --now api-status
     systemctl enable nginx
     systemctl restart nginx
   USERDATA
@@ -434,6 +700,7 @@ output "note" {
         --output text
 
     Then: curl http://<that-ip>
+          curl http://<that-ip>/api/status
   EOT
 }
 
@@ -463,4 +730,16 @@ output "instance_public_ips" {
 
 output "placement_group" {
   value = one(aws_placement_group.web[*].name)
+}
+
+output "parameter_names" {
+  value = [
+    aws_ssm_parameter.api_key.name,
+    aws_ssm_parameter.api_key_sha256.name,
+    aws_ssm_parameter.api_scopes.name,
+  ]
+}
+
+output "api_key_version" {
+  value = aws_ssm_parameter.api_key.version
 }

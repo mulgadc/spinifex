@@ -962,7 +962,7 @@ rt_copy_bucket() {
 }
 
 rt_capture() {
-    local iid seed
+    local iid seed n vstate istate
     iid=$(tofu output -raw instance_id 2>/dev/null) && [ -n "$iid" ] ||
         { rt_fail "the workbook gives no instance_id output"; return 1; }
 
@@ -975,15 +975,23 @@ rt_capture() {
 
     log "  backup round trip: copy the bucket before the dump"
     rt_copy_bucket "$RT_DIR/s3-copy" || { rt_fail "copy of bucket ${RT_BUCKET}"; return 1; }
+    n=$(awk -F'\t' '$2 == "roundtrip/seed.bin" {print $1}' "$RT_DIR/s3-copy/index.tsv")
+    [ -n "$n" ] && jq -e '.ContentType == "application/x-roundtrip" and .Metadata.roundtrip == "seed"' \
+        "$RT_DIR/s3-copy/$n.head" >/dev/null ||
+        { rt_fail "the seed object in the copy lacks its content type or metadata"; return 1; }
 
     log "  backup round trip: find the root volume of ${iid}"
     RT_VOL=$(aws ec2 describe-instances --instance-ids "$iid" \
         --query 'Reservations[0].Instances[0].[RootDeviceName, BlockDeviceMappings]' --output json |
         jq -r '.[0] as $root | .[1][] | select(.DeviceName == $root) | .Ebs.VolumeId')
     [ -n "$RT_VOL" ] || { rt_fail "cannot find the root volume of ${iid}"; return 1; }
-    read -r RT_SIZE RT_SNAP < <(aws ec2 describe-volumes --volume-ids "$RT_VOL" \
-        --query 'Volumes[0].[Size, SnapshotId]' --output text)
+    read -r RT_SIZE RT_SNAP vstate < <(aws ec2 describe-volumes --volume-ids "$RT_VOL" \
+        --query 'Volumes[0].[Size, SnapshotId, State]' --output text)
     log "  backup round trip: root volume ${RT_VOL}, ${RT_SIZE} GiB, snapshot ${RT_SNAP}"
+    istate=$(aws ec2 describe-instances --instance-ids "$iid" \
+        --query 'Reservations[0].Instances[0].State.Name' --output text)
+    [ "$istate" = running ] && [ "$vstate" = in-use ] ||
+        { rt_fail "the dump needs ${iid} running and ${RT_VOL} in-use: got ${istate}, ${vstate}"; return 1; }
 
     log "  backup round trip: spx admin ebs dump while ${RT_VOL} is attached"
     rt_spx spx admin ebs dump "$RT_DIR/ebs" --exclude '*' --include "*/${RT_VOL}" ||
@@ -1092,10 +1100,16 @@ rt_cleanup() {
     # Only a bucket that this run's load created: otherwise no object is touched.
     if [ "$RT_S3_OWNED" -eq 1 ]; then
         while IFS=$'\t' read -r n key; do
-            rt_s3api delete-object --bucket "$RT_BUCKET" --key "$key" >/dev/null 2>&1 || true
+            out=$(rt_s3api delete-object --bucket "$RT_BUCKET" --key "$key" 2>&1) ||
+                rt_fail "cleanup cannot delete object ${key}: ${out}"
         done < "$RT_DIR/s3-copy/index.tsv"
-        rt_s3api delete-bucket --bucket "$RT_BUCKET" >/dev/null 2>&1 ||
-            log "  backup round trip: bucket ${RT_BUCKET} left in place: it holds objects this run did not restore"
+        if ! out=$(rt_s3api delete-bucket --bucket "$RT_BUCKET" 2>&1); then
+            if grep -q 'BucketNotEmpty' <<<"$out"; then
+                log "  backup round trip: bucket ${RT_BUCKET} left in place: it holds objects this run did not restore"
+            else
+                rt_fail "cleanup cannot delete bucket ${RT_BUCKET}: ${out}"
+            fi
+        fi
     elif [ -n "$RT_BUCKET" ]; then
         log "  backup round trip: bucket ${RT_BUCKET} not cleaned up: this run's load did not create it"
     fi

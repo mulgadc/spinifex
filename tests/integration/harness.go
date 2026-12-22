@@ -61,6 +61,8 @@ import (
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
 	route53awsapi "github.com/mulgadc/spinifex/spinifex/domains/route53/awsapi"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
+	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
+	ssmawsapi "github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/tagging"
 	taggingawsapi "github.com/mulgadc/spinifex/spinifex/domains/tagging/awsapi"
@@ -257,6 +259,9 @@ func startGateway(t *testing.T, collector *conformanceCollector, extra []awsdisp
 	})))
 	stsDeps := stsawsapi.Deps{STS: stsSvc, IAM: iamSvc}
 	require.NoError(t, services.Register(stsawsapi.NewRegistration(stsDeps)))
+	ssmStore, err := ssm.Open(t.Context(), js, masterKey)
+	require.NoError(t, err)
+	require.NoError(t, services.Register(ssmawsapi.NewRegistration(ssmawsapi.Deps{Parameters: ssmStore})))
 	require.NoError(t, services.Register(taggingawsapi.NewRegistration(taggingawsapi.Deps{Aggregator: tagging.NewAggregator()})))
 
 	cfg := gwfix.WithDeps(&pipeline.Config{

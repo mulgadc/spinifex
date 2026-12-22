@@ -104,6 +104,11 @@ func OperationNames() []string {
 	return slices.Sorted(maps.Keys(operations))
 }
 
+// OperationInventory classifies the operations for the AWS model coverage.
+func OperationInventory() dispatch.Inventory {
+	return dispatch.Inventory{Registered: OperationNames()}
+}
+
 // modelErrorCodes are the codes the SSM model defines, sent unchanged as the
 // error type rather than given the Exception suffix framework errors take.
 var modelErrorCodes = []string{
@@ -137,7 +142,7 @@ func NewRegistration(deps Deps) dispatch.Registration {
 		Errors:            dispatch.ErrorEnvelopeJSON,
 		InternalErrorCode: awserrors.ErrorSSMInternalServerError,
 		ModelErrorCodes:   modelErrorCodes,
-		Inventory:         dispatch.Inventory{Registered: OperationNames()},
+		Inventory:         OperationInventory(),
 	}
 }
 

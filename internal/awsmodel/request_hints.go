@@ -84,6 +84,7 @@ var conditionallyRequired = map[Service]map[string][]string{
 		"CreateCapacityProvider": {"autoScalingGroupProvider"},
 		"CreateService":          {"taskDefinition"},
 	},
+	SSM: {"PutParameter": {"Type"}},
 	RDS: {
 		"CreateDBInstance":                {"AllocatedStorage", "MasterUsername", "MasterUserPassword"},
 		"RestoreDBInstanceFromDBSnapshot": {"DBSnapshotIdentifier"},
@@ -287,6 +288,11 @@ func (g *requestGenerator) hint(path []pathStep) (string, bool) {
 		// GetAccessKeyInfo answers only for a key that exists.
 		if member == "AccessKeyId" && options.AccessKeyID != "" {
 			return options.AccessKeyID, true
+		}
+	case SSM:
+		// The model leaves the data types to its documentation.
+		if member == "DataType" {
+			return "text", true
 		}
 	case IAM, S3, SQS:
 		// These services use only the shared member hints below.

@@ -9,7 +9,7 @@ import (
 
 func TestServices(t *testing.T) {
 	t.Parallel()
-	want := []Service{ACM, EC2, ECR, ECS, EKS, ElasticLoadBalancingV2, IAM, RDS, Route53, S3, SQS, STS}
+	want := []Service{ACM, EC2, ECR, ECS, EKS, ElasticLoadBalancingV2, IAM, RDS, Route53, S3, SQS, SSM, STS}
 	if got := Services(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Services() = %v, want %v", got, want)
 	}
@@ -32,6 +32,7 @@ func TestLoadAllModels(t *testing.T) {
 		RDS:                    {"2014-10-31", 168, 816},
 		Route53:                {"2013-04-01", 71, 409},
 		S3:                     {"2006-03-01", 112, 710},
+		SSM:                    {"2014-11-06", 152, 1340},
 		STS:                    {"2011-06-15", 11, 101},
 	}
 

@@ -37,6 +37,7 @@ const (
 	Route53                Service = "route53"
 	S3                     Service = "s3"
 	SQS                    Service = "sqs"
+	SSM                    Service = "ssm"
 	STS                    Service = "sts"
 )
 

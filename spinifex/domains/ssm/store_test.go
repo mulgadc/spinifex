@@ -832,3 +832,76 @@ func TestDeleteDuringAnOverwrite(t *testing.T) {
 	require.Len(t, history, 1)
 	assert.Equal(t, "2", history[0].Value)
 }
+
+// A create that loses its race returns while the purge of its record is held.
+func TestS8_LosingPutReturnsBeforeItsRecordIsPurged(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	raced := false
+	f.store.Now = func() time.Time {
+		if !raced {
+			raced = true
+			f.put(t, "/app/a", "winner")
+		}
+		return f.now
+	}
+	release := make(chan struct{})
+	purge := f.store.purge
+	f.store.purge = func(ctx context.Context, filter string) error {
+		<-release
+		return purge(ctx, filter)
+	}
+
+	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/app/a", Type: "String", Value: "loser"})
+	require.ErrorIs(t, err, ErrParameterAlreadyExists,
+		"ADR-0003:S8: a request never waits for work whose cost scales with the resource")
+	require.Len(t, f.keysNow(t, "v."), 2, "the purge is still held")
+
+	close(release)
+	assert.Len(t, f.keys(t, "v."), 1)
+	p, err := f.get("/app/a", Selector{Version: 1})
+	require.NoError(t, err)
+	assert.Equal(t, "winner", p.Value)
+}
+
+// A page reads only its own versions: the others here cannot be decoded.
+func TestS8_HistoryPageReadsOnlyItsVersions(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "/app/a", "1")
+	first := f.keys(t, "v.")
+	for _, v := range []string{"2", "3", "4"} {
+		f.put(t, "/app/a", v)
+	}
+	for _, k := range f.keys(t, "v.") {
+		if !slices.Contains(first, k) {
+			_, err := f.kv.Put(ctx, k, []byte("not a version"))
+			require.NoError(t, err)
+		}
+	}
+
+	page, next, err := f.store.History(ctx, acct, region, "/app/a", 0, 1)
+	require.NoError(t, err, "ADR-0003:S8: a page does not read the versions after it")
+	require.Len(t, page, 1)
+	assert.Equal(t, "1", page[0].Value)
+	assert.EqualValues(t, 2, next)
+	_, _, err = f.store.History(ctx, acct, region, "/app/a", 0, 2)
+	require.Error(t, err, "the control: the second version is unreadable")
+}
+
+// A SecureString is limited in bytes, also when an overwrite inherits the type.
+func TestSecureStringLimitCountsBytes(t *testing.T) {
+	f := newFixture(t)
+	put := func(typ, value string) error {
+		_, err := f.store.Put(context.Background(), PutRequest{
+			Account: acct, Region: region, Name: "/s", Type: typ, Value: value, Overwrite: true,
+		})
+		return err
+	}
+	atLimit, over := strings.Repeat("\u00e9", 2048), strings.Repeat("\u00e9", 2049)
+	require.ErrorIs(t, put(TypeSecureString, over), ErrSecureValueTooLong)
+	assert.Empty(t, f.keys(t, ""))
+	require.NoError(t, put(TypeSecureString, atLimit))
+	require.ErrorIs(t, put("", over), ErrSecureValueTooLong)
+	f.put(t, "/plain", over)
+}

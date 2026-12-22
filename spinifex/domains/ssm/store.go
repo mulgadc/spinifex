@@ -118,6 +118,10 @@ var (
 	// maxTagsPerParameter tags; the tag actions and PutParameter each answer
 	// it with their own code.
 	ErrTooManyTags = errors.New("parameter has too many tags")
+	// ErrSecureValueTooLong is a SecureString value above 4096 bytes, the most
+	// that AWS encrypts in the Standard tier.
+	ErrSecureValueTooLong = errors.New("SecureString value is longer than 4096 bytes")
+
 	// ErrTagsWithOverwrite is a PutParameter carrying both Tags and
 	// Overwrite, which AWS refuses with a ValidationException and
 	// TagsWithOverwriteMessage, whether or not the parameter exists.
@@ -157,6 +161,7 @@ var decidedErrs = []error{
 	ErrPatternMismatch,
 	ErrKeyIDWithoutSecureString,
 	ErrInvalidKeyID,
+	ErrSecureValueTooLong,
 	ErrTooManyUpdates,
 }
 
@@ -421,6 +426,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 	id, newID := rand.Text(), rand.Text()
 	var (
 		vk      string
+		tried   []string
 		written Parameter
 		dropped []versionRef
 
@@ -447,15 +453,11 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 			dropped = []versionRef{h.Versions[0]}
 			h.Versions = h.Versions[1:]
 		}
-		// The parameter was deleted or created since the last attempt, so that
-		// attempt's record belongs to a parameter ID nothing will name.
+		// A parameter deleted or created since the last attempt has another ID,
+		// so that attempt's record is left to the cleanup below.
 		h.ID = cmp.Or(h.ID, newID)
-		if key := versionKey(req.Account, req.Region, h.ID, id); key != vk {
-			if vk != "" {
-				s.discard(ctx, vk)
-			}
-			vk = key
-		}
+		vk = versionKey(req.Account, req.Region, h.ID, id)
+		tried = append(tried, vk)
 		if err := s.versions.Set(ctx, vk, &next); err != nil {
 			return false, err
 		}
@@ -468,12 +470,14 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 		written, parameterID = next, h.ID
 		return true, nil
 	})
-	if err != nil {
-		// Only a decided failure removes the record: after an ambiguous one
-		// the history may have committed, and would then point at nothing.
-		if vk != "" && isAny(err, decidedErrs) {
-			s.discard(ctx, vk)
+	// Only a decided failure removes the last record: after an ambiguous one
+	// the history may have committed, and would then point at nothing.
+	for _, key := range slices.Compact(slices.Sorted(slices.Values(tried))) {
+		if key != vk || (err != nil && isAny(err, decidedErrs)) {
+			s.later(ctx, func(ctx context.Context) { s.discard(ctx, key) })
 		}
+	}
+	if err != nil {
 		return Parameter{}, storeErr(err)
 	}
 	for _, ref := range dropped {
@@ -556,7 +560,7 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 		if next.Type == "" {
 			return Parameter{}, ErrParameterTypeRequired
 		}
-		if err := checkKeyID(req, next.Type); err != nil {
+		if err := checkSecure(req, next.Type); err != nil {
 			return Parameter{}, err
 		}
 		if next.Type == TypeSecureString {
@@ -572,7 +576,7 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 	if next.Type != prev.Type && (next.Type == TypeSecureString || prev.Type == TypeSecureString) {
 		return Parameter{}, ErrHierarchyTypeMismatch
 	}
-	if err := checkKeyID(req, next.Type); err != nil {
+	if err := checkSecure(req, next.Type); err != nil {
 		return Parameter{}, err
 	}
 	next.Name = h.Name
@@ -581,6 +585,19 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 	next.Description = cmp.Or(next.Description, prev.Description)
 	next.AllowedPattern = cmp.Or(next.AllowedPattern, prev.AllowedPattern)
 	return next, matchAllowedPattern(next.AllowedPattern, next.Value)
+}
+
+// maxSecureValueBytes counts bytes, where the limit on every type counts
+// characters.
+const maxSecureValueBytes = 4096
+
+// checkSecure checks what depends on the type the version ends up with, which
+// an overwrite may inherit.
+func checkSecure(req PutRequest, typ string) error {
+	if typ == TypeSecureString && len(req.Value) > maxSecureValueBytes {
+		return ErrSecureValueTooLong
+	}
+	return checkKeyID(req, typ)
 }
 
 // checkKeyID refuses a KeyId on a parameter of type typ other than

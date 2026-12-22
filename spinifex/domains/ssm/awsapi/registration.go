@@ -219,15 +219,19 @@ func authorizeAll(inv dispatch.Invocation, action string, resources []string) er
 	return err
 }
 
-// decrypt opens a SecureString and names it and its version in the audit
-// record, which never holds the value. Any other type is returned as it is.
+// decrypt opens a SecureString and names it, its version and the caller in the
+// audit record, which never holds the value. Any other type is returned as it is.
 func (d Deps) decrypt(inv dispatch.Invocation, p ssm.Parameter) (ssm.Parameter, error) {
 	out, err := d.Parameters.Decrypt(inv.AccountID, inv.Region, p)
 	if err != nil {
 		return ssm.Parameter{}, storeError(err)
 	}
 	if p.Type == ssm.TypeSecureString {
-		audit.From(inv.Request.Context()).AddSecretARN(parameterARN(inv, p.Name) + ":" + strconv.FormatInt(p.Version, 10))
+		actor, err := inv.Actor()
+		if err != nil {
+			return ssm.Parameter{}, errors.New(awserrors.ErrorSSMInternalServerError)
+		}
+		audit.From(inv.Request.Context()).AddSecretARN(actor.CallerARN, parameterARN(inv, p.Name)+":"+strconv.FormatInt(p.Version, 10))
 	}
 	return out, nil
 }
@@ -274,6 +278,8 @@ func storeError(err error) error {
 		return validation(ssm.TooManyTagsOnPutMessage)
 	case errors.Is(err, ssm.ErrSystemTag):
 		return validation("Caller is an end user and not allowed to mutate system tags")
+	case errors.Is(err, ssm.ErrSecureValueTooLong):
+		return validation(valueTooLongMessage)
 	case errors.Is(err, ssm.ErrTagsWithOverwrite):
 		return validation(ssm.TagsWithOverwriteMessage)
 	case errors.Is(err, ssm.ErrKeyIDWithoutSecureString):

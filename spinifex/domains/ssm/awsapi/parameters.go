@@ -91,6 +91,8 @@ func (in putParameterInput) check() ([]ssm.Tag, error) {
 // maxValueLength is the longest Standard-tier value, in characters.
 const maxValueLength = 4096
 
+const valueTooLongMessage = "Standard tier parameters support a maximum parameter value of 4096 characters. To create a larger parameter value, upgrade the parameter to use the advanced-parameter tier. For more information, see https://docs.aws.amazon.com/systems-manager/latest/userguide/parameter-store-advanced-parameters.html"
+
 // checkSupported refuses what this service does not implement, so that no
 // parameter is stored with a property that is not honoured.
 func (in putParameterInput) checkSupported() error {
@@ -104,7 +106,7 @@ func (in putParameterInput) checkSupported() error {
 	case in.DataType != "" && in.DataType != "text":
 		return validation("The following data type is not supported: " + in.DataType + ". (Data type names are all lowercase.)")
 	case utf8.RuneCountInString(*in.Value) > maxValueLength:
-		return validation("Standard tier parameters support a maximum parameter value of 4096 characters. To create a larger parameter value, upgrade the parameter to use the advanced-parameter tier. For more information, see https://docs.aws.amazon.com/systems-manager/latest/userguide/parameter-store-advanced-parameters.html")
+		return validation(valueTooLongMessage)
 	}
 	return nil
 }

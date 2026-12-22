@@ -487,6 +487,12 @@ resource "aws_instance" "nginx" {
     cache = {"expires": 0, "parameters": {}}
 
 
+    def key_matches(key, found):
+        """Reports whether key is the one the API's digest describes."""
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        return hmac.compare_digest(digest, found["api-key-sha256"]["Value"])
+
+
     def parameters():
         """Returns the parameters under the path, keyed by their last name."""
         with lock:
@@ -495,7 +501,11 @@ resource "aws_instance" "nginx" {
                     Path=os.environ["PARAMETER_PATH"], WithDecryption=True
                 )
                 found = {p["Name"].rsplit("/", 1)[1]: p for page in pages for p in page["Parameters"]}
-                cache.update(expires=time.monotonic() + CACHE_SECONDS, parameters=found)
+                # A key replaced a moment before its digest does not match it
+                # yet, so keep the last pair that did.
+                if not cache["parameters"] or key_matches(found["api-key"]["Value"], found):
+                    cache["parameters"] = found
+                cache["expires"] = time.monotonic() + CACHE_SECONDS
             return cache["parameters"]
 
 
@@ -514,8 +524,7 @@ resource "aws_instance" "nginx" {
 
         def do_GET(self):
             sent = self.headers.get("Authorization", "").removeprefix("Bearer ")
-            digest = hashlib.sha256(sent.encode()).hexdigest()
-            if not hmac.compare_digest(digest, parameters()["api-key-sha256"]["Value"]):
+            if not key_matches(sent, parameters()):
                 self.reply(401, {"message": "invalid API key"})
                 return
             self.reply(200, {"message": "Hello from the mock API"})

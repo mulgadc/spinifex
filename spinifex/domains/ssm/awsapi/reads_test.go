@@ -93,6 +93,13 @@ func TestGetParametersByPathLabelFilter(t *testing.T) {
 
 func TestGetParametersByPathRefusesFilters(t *testing.T) {
 	a := newApp(t)
+	a.put(t, map[string]any{"Name": "/p/prod", "Type": "String", "Value": "v", "Tags": []map[string]any{{"Key": "env", "Value": "prod"}}})
+	a.put(t, map[string]any{"Name": "/p/dev", "Type": "String", "Value": "v", "Tags": []map[string]any{{"Key": "env", "Value": "dev"}}})
+	tagged := a.call(t, awsapi.OpGetParametersByPath, map[string]any{"Path": "/p",
+		"ParameterFilters": []map[string]any{{"Key": "tag:env", "Values": []string{"prod"}}}})
+	assert.Equal(t, "InvalidFilterKey", tagged.errorType, "an ignored filter would return the values it was meant to leave out")
+	assert.NotContains(t, tagged.body, "Parameters")
+
 	r := a.call(t, awsapi.OpGetParametersByPath, map[string]any{"Path": "/p",
 		"ParameterFilters": []map[string]any{{"Key": "Name", "Values": []string{"x"}}}})
 	assert.Equal(t, "InvalidFilterKey", r.errorType)
@@ -293,6 +300,7 @@ func TestDecryptionIsAudited(t *testing.T) {
 
 	a.call(t, awsapi.OpGetParameters, map[string]any{"Names": []string{"/s", "/plain"}, "WithDecryption": true})
 	assert.Contains(t, fields, "arn:aws:ssm:ap-southeast-2:111122223333:parameter/s:1")
+	assert.Contains(t, fields, testCaller, "the principal, which an expired session's key cannot name")
 	assert.NotContains(t, fmt.Sprint(fields), "hunter2")
 
 	a.call(t, awsapi.OpGetParameter, map[string]any{"Name": "/s"})

@@ -310,8 +310,16 @@ jobs:
             grub-common mtools busybox-static ovmf zstd \
             nbdkit nbdkit-plugin-dev pkg-config gcc
 
+      # The tag, as the tarball jobs pass it: in a Go workspace the computed
+      # version carries a -dirty tag.
       - name: Build spinifex binaries
-        run: cd spinifex && make build
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          cd spinifex
+          make build VERSION="$VERSION"
+          built=$(bin/spx version | awk '{print $2}')
+          [ "$built" = "$VERSION" ] || { echo "::error::spx reports $built, not $VERSION"; exit 1; }
 
       - name: Build viperblock
         run: cd viperblock && make build

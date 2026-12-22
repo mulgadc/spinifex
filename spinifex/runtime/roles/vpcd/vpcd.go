@@ -587,7 +587,7 @@ func launchService(cfg *Config) error {
 
 	// Read before anything applies a security group: a build below the
 	// formation's recorded release refuses to start.
-	if err := checkReleaseBuild(ctx, recordedBuild(js), releaseRetrySleep, cfg.Build, cfg.Cluster != nil && len(cfg.Cluster.Nodes) > 1); err != nil {
+	if err := checkReleaseBuild(ctx, recordedBuild(js), releaseRetrySleep, cfg.Build); err != nil {
 		slog.Error("vpcd: refusing to start", "err", err)
 		return err
 	}

@@ -36,31 +36,54 @@ func TestParse_TheBuildFormsInUseOrder(t *testing.T) {
 }
 
 func TestParse_ABuildWithNoReleaseVersionHasNoOrder(t *testing.T) {
-	for _, s := range []string{"dev", "", "abc1234", "v1.27.0-dirty", "v1.27.0-12-gabc1234-dirty", "1.27.0", "v1.27"} {
+	for _, s := range []string{"dev", "", "abc1234", "72f2ee9-dirty.fedfd15dd", "1.27.0", "v1.27", "v1.27.0-rc1"} {
 		_, ok := Parse(s)
 		assert.False(t, ok, "%q", s)
 	}
 }
 
+func TestSame_IgnoresOnlyTheBuildTag(t *testing.T) {
+	for _, tag := range []string{"", "-dev", "-dirty", "-dirty.6ace6eac8"} {
+		for _, build := range []string{"v1.29.0", "v1.28.0-44-g72f2ee9b4", "72f2ee9"} {
+			assert.True(t, Same(build, build+tag), "%s and %s", build, build+tag)
+			assert.True(t, Same(build+tag, build+"-dirty.0fedfd15d"), "%s and a changed tree", build+tag)
+		}
+	}
+	for _, p := range [][2]string{
+		{"v1.29.0", "v1.29.1"},
+		{"v1.29.0-dirty.ab", "v1.29.1-dirty.ab"},
+		{"v1.28.0-44-g72f2ee9b4", "v1.28.0-44-gb3b55b03c"},
+		{"v1.28.0", "v1.28.0-1-g72f2ee9b4"},
+		{"72f2ee9", "b3b55b0"},
+		{"72f2ee9", "v1.28.0"},
+		{"dev", "v1.28.0"},
+		{"", "v1.28.0"},
+	} {
+		assert.False(t, Same(p[0], p[1]), "%q and %q", p[0], p[1])
+	}
+}
+
 func TestAdmit(t *testing.T) {
 	cases := []struct {
-		name, own, recorded  string
-		multi, raise, refuse bool
+		name, own, recorded string
+		raise, refuse       bool
 	}{
 		{name: "first start records the build", own: "v1.27.0", raise: true},
-		{name: "a newer build raises the record", own: "v1.27.0-3-gabc1234", recorded: "v1.27.0", multi: true, raise: true},
-		{name: "the recorded build starts", own: "v1.27.0", recorded: "v1.27.0", multi: true},
-		{name: "a dirty tree at the recorded commit starts", own: "v1.27.0-3-gabc1234-dirty.ff00", recorded: "v1.27.0-3-gabc1234", multi: true},
-		{name: "an older build refuses", own: "v1.26.9", recorded: "v1.27.0", multi: true, refuse: true},
-		{name: "an older build refuses alone too", own: "v1.27.0", recorded: "v1.27.0-1-gabc1234", refuse: true},
-		{name: "dev refuses on two nodes", own: "dev", multi: true, refuse: true},
-		{name: "dev refuses beside a record", own: "dev", recorded: "v1.27.0", refuse: true},
-		{name: "dev starts alone with no record", own: "dev"},
+		{name: "a newer build raises the record", own: "v1.27.0-3-gabc1234", recorded: "v1.27.0", raise: true},
+		{name: "the recorded build starts", own: "v1.27.0", recorded: "v1.27.0"},
+		{name: "a dirty tree at the recorded commit starts", own: "v1.27.0-3-gabc1234-dirty.ff00", recorded: "v1.27.0-3-gabc1234"},
+		{name: "a clean build at a recorded dirty one starts", own: "v1.27.0", recorded: "v1.27.0-dirty.6ace6eac8"},
+		{name: "an older build refuses", own: "v1.26.9", recorded: "v1.27.0", refuse: true},
+		{name: "an older build refuses by its commit count", own: "v1.27.0", recorded: "v1.27.0-1-gabc1234", refuse: true},
+		{name: "a build tag does not lift an older build", own: "v1.26.9-dirty.ff00", recorded: "v1.27.0-dirty.aa00", refuse: true},
+		{name: "dev starts with no record", own: "dev"},
+		{name: "dev starts beside a record and leaves it", own: "dev", recorded: "v1.27.0"},
+		{name: "an untagged checkout starts and is not recorded", own: "72f2ee9-dirty.fedfd15dd"},
 		{name: "an unreadable record refuses", own: "v1.27.0", recorded: "garbage", refuse: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			raise, err := Admit(c.own, c.recorded, c.multi)
+			raise, err := Admit(c.own, c.recorded)
 			if c.refuse {
 				require.ErrorIs(t, err, ErrRefused)
 				return

@@ -15,9 +15,14 @@ func noSleep(context.Context, time.Duration) error { return nil }
 
 func TestCheckReleaseBuild_RefusesBelowTheRecord(t *testing.T) {
 	read := func(context.Context) (string, error) { return "v1.28.0", nil }
-	err := checkReleaseBuild(t.Context(), read, noSleep, "v1.27.0", true)
+	err := checkReleaseBuild(t.Context(), read, noSleep, "v1.27.0")
 	require.ErrorIs(t, err, releasebuild.ErrRefused)
 	assert.Contains(t, err.Error(), "v1.28.0")
+}
+
+func TestCheckReleaseBuild_StartsABuildWithNoVersionBesideARecord(t *testing.T) {
+	read := func(context.Context) (string, error) { return "v1.28.0", nil }
+	require.NoError(t, checkReleaseBuild(t.Context(), read, noSleep, "72f2ee9-dirty.fedfd15dd"))
 }
 
 func TestCheckReleaseBuild_StartsOnTheRecordedBuildAfterAnUnreadableRecord(t *testing.T) {
@@ -29,6 +34,6 @@ func TestCheckReleaseBuild_StartsOnTheRecordedBuildAfterAnUnreadableRecord(t *te
 		}
 		return "v1.27.0", nil
 	}
-	require.NoError(t, checkReleaseBuild(t.Context(), read, noSleep, "v1.27.0", true))
+	require.NoError(t, checkReleaseBuild(t.Context(), read, noSleep, "v1.27.0"))
 	assert.Equal(t, 2, reads)
 }

@@ -65,6 +65,7 @@ func TestGenerateNLBStream_TCP(t *testing.T) {
 	assert.Contains(t, config, "server 10.0.1.10:5432 max_fails=3 fail_timeout=30s;")
 	assert.Contains(t, config, "server 10.0.1.11:5432 max_fails=3 fail_timeout=30s;")
 	assert.Contains(t, config, "proxy_pass us_tg-db;")
+	assert.Contains(t, config, "proxy_half_close on;", "a client's half-close must not drop the reply")
 }
 
 func TestGenerateNLBStream_UDP(t *testing.T) {
@@ -81,6 +82,7 @@ func TestGenerateNLBStream_UDP(t *testing.T) {
 
 	assert.Contains(t, config, "listen 53 udp;")
 	assert.Contains(t, config, "proxy_responses 1;")
+	assert.NotContains(t, config, "proxy_half_close")
 	assert.Contains(t, config, "10.0.2.10:53")
 }
 
@@ -102,6 +104,7 @@ func TestGenerateNLBStream_TLS(t *testing.T) {
 	assert.Contains(t, config, "listen 443 ssl;")
 	assert.Contains(t, config, "ssl_certificate "+wantPath+";")
 	assert.Contains(t, config, "ssl_certificate_key "+wantPath+";")
+	assert.NotContains(t, config, "proxy_half_close")
 	require.Contains(t, certs, wantPath)
 	assert.Equal(t, "LEAF\nCHAIN\nKEY\n", certs[wantPath])
 }
@@ -122,6 +125,7 @@ func TestGenerateNLBStream_TCPUDP(t *testing.T) {
 	assert.Contains(t, config, "listen 5000;")
 	assert.Contains(t, config, "listen 5000 udp;")
 	assert.Equal(t, 2, strings.Count(config, "listen 5000"))
+	assert.Equal(t, 1, strings.Count(config, "proxy_half_close on;"), "only the TCP block half-closes")
 }
 
 func TestGenerateNLBStream_SkipsDrainingAndNoIP(t *testing.T) {

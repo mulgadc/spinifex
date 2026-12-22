@@ -42,7 +42,7 @@ type Record struct {
 	principalType string
 	authError     string
 	awsRequestID  string
-	callerARN string
+	callerARN     string
 	secretARNs    []string
 }
 

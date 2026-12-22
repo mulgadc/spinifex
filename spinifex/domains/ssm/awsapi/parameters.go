@@ -2,10 +2,12 @@ package awsapi
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
@@ -71,7 +73,7 @@ func (in putParameterInput) check() ([]ssm.Tag, error) {
 	if in.Name == nil {
 		vs = append(vs, nullViolation("name"))
 	} else {
-		vs = lengthViolations(vs, *in.Name, "name", 1, 2048)
+		vs = lengthViolations(vs, *in.Name, "name", 1, math.MaxInt)
 	}
 	if in.Policies != nil {
 		vs = lengthViolations(vs, *in.Policies, "policies", 1, 4096)
@@ -86,6 +88,8 @@ func (in putParameterInput) check() ([]ssm.Tag, error) {
 	vs = enumViolations(vs, in.Type, "type", "SecureString", "StringList", "String")
 	if in.Value == nil {
 		vs = append(vs, nullViolation("value"))
+	} else if *in.Value == "" {
+		vs = append(vs, ssm.Violation{Location: "value", OmitValue: true, Constraint: "have length greater than or equal to 1"})
 	}
 	vs = lengthViolations(vs, in.AllowedPattern, "allowedPattern", 0, 1024)
 	tags := make([]ssm.Tag, 0, len(in.Tags))
@@ -93,7 +97,31 @@ func (in putParameterInput) check() ([]ssm.Tag, error) {
 		vs = append(vs, ssm.TagViolations(i, t.Key, t.Value)...)
 		tags = append(tags, ssm.Tag{Key: deref(t.Key), Value: deref(t.Value)})
 	}
-	return tags, validationErr(vs)
+	if err := validationErr(vs); err != nil {
+		return nil, err
+	}
+	return tags, in.checkSupported()
+}
+
+// maxValueLength is the longest Standard-tier value, in characters.
+const maxValueLength = 4096
+
+// checkSupported refuses what this service does not implement, so that no
+// parameter is stored with a property that is not honoured.
+func (in putParameterInput) checkSupported() error {
+	switch {
+	case in.Policies != nil:
+		return awserrors.Errorf(awserrors.ErrorSSMInvalidPolicyTypeException, "Parameter policies are not supported.")
+	case in.Tier == "Advanced":
+		return validation("The Advanced parameter tier is not supported.")
+	case in.DataType == "aws:ec2:image", in.DataType == "aws:ssm:integration":
+		return validation("The data type " + in.DataType + " is not supported.")
+	case in.DataType != "" && in.DataType != "text":
+		return validation("The following data type is not supported: " + in.DataType + ". (Data type names are all lowercase.)")
+	case utf8.RuneCountInString(*in.Value) > maxValueLength:
+		return validation("Standard tier parameters support a maximum parameter value of 4096 characters. To create a larger parameter value, upgrade the parameter to use the advanced-parameter tier. For more information, see https://docs.aws.amazon.com/systems-manager/latest/userguide/parameter-store-advanced-parameters.html")
+	}
+	return nil
 }
 
 func putParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body []byte) error {
@@ -118,8 +146,8 @@ func putParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body [
 	}
 	p, err := d.Parameters.Put(inv.Request.Context(), ssm.PutRequest{
 		Account: inv.AccountID, Region: inv.Region, Name: name,
-		Type: in.Type, DataType: in.DataType, Tier: in.Tier, KeyID: deref(in.KeyID),
-		Description: in.Description, AllowedPattern: in.AllowedPattern, Policies: deref(in.Policies),
+		Type: in.Type, KeyID: deref(in.KeyID),
+		Description: in.Description, AllowedPattern: in.AllowedPattern,
 		Value: *in.Value, User: actor.CallerARN, Overwrite: in.Overwrite, Tags: tags,
 	})
 	if errors.Is(err, ssm.ErrInvalidKeyID) {
@@ -181,6 +209,9 @@ func getParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body [
 	}
 	ctx := inv.Request.Context()
 	p, err := d.Parameters.Get(ctx, inv.AccountID, inv.Region, name, sel)
+	if errors.Is(err, ssm.ErrParameterVersionNotFound) {
+		return versionNotFound(name, sel)
+	}
 	if err != nil {
 		return storeError(err)
 	}
@@ -191,6 +222,15 @@ func getParameter(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body [
 	}
 	p.Name = name
 	return writeJSON(w, getParameterOutput{Parameter: toParameterJSON(inv, p, sel)})
+}
+
+func versionNotFound(name string, sel ssm.Selector) error {
+	if sel.Label != "" {
+		return awserrors.Errorf(awserrors.ErrorSSMParameterVersionNotFound,
+			"Systems Manager could not find a version of %s that has the specified label, %s. Verify the parameter label and try again.", name, sel.Label)
+	}
+	return awserrors.Errorf(awserrors.ErrorSSMParameterVersionNotFound,
+		"Systems Manager could not find version %d of %s. Verify the version and try again.", sel.Version, name)
 }
 
 // toParameterJSON renders p as SSM's Parameter. Selector repeats the version

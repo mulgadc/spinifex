@@ -124,7 +124,7 @@ var modelErrorCodes = []string{
 	awserrors.ErrorSSMInvalidFilterKey,
 	awserrors.ErrorSSMInvalidFilterOption,
 	awserrors.ErrorSSMInvalidFilterValue,
-	awserrors.ErrorSSMInvalidResourceType,
+	awserrors.ErrorSSMInvalidPolicyTypeException,
 }
 
 // NewRegistration returns the public SSM JSON 1.1 registration.
@@ -224,6 +224,18 @@ func storeError(err error) error {
 	if ve, ok := errors.AsType[*ssm.ValidationError](err); ok {
 		return validation(ve.Error())
 	}
+	if ne, ok := errors.AsType[*ssm.NameError](err); ok {
+		switch {
+		case !ne.Denied:
+			return validation(ne.Message)
+		case ne.Message == "":
+			return errors.New(awserrors.ErrorAccessDeniedException)
+		}
+		return awserrors.Errorf(awserrors.ErrorAccessDeniedException, "%s", ne.Message)
+	}
+	if pe, ok := errors.AsType[*ssm.PatternMismatchError](err); ok {
+		return awserrors.Errorf(awserrors.ErrorSSMParameterPatternMismatchException, "%s", pe.Error())
+	}
 	switch {
 	case errors.Is(err, ssm.ErrParameterNotFound):
 		return errors.New(awserrors.ErrorSSMParameterNotFound)
@@ -241,6 +253,8 @@ func storeError(err error) error {
 		return errors.New(awserrors.ErrorSSMInvalidAllowedPatternException)
 	case errors.Is(err, ssm.ErrTooManyTags):
 		return validation(ssm.TooManyTagsOnPutMessage)
+	case errors.Is(err, ssm.ErrSystemTag):
+		return validation("Caller is an end user and not allowed to mutate system tags")
 	case errors.Is(err, ssm.ErrTagsWithOverwrite):
 		return validation(ssm.TagsWithOverwriteMessage)
 	case errors.Is(err, ssm.ErrKeyIDWithoutSecureString):

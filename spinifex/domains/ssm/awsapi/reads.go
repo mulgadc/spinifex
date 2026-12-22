@@ -1,7 +1,6 @@
 package awsapi
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -118,12 +117,9 @@ func getParametersByPath(d Deps, w http.ResponseWriter, inv dispatch.Invocation,
 	if err != nil {
 		return err
 	}
-	path, err := deletableName(*in.Path)
-	if errors.Is(err, ssm.ErrNameHasSpaces) {
-		return storeError(err)
-	}
+	path, err := ssm.CheckPath(*in.Path)
 	if err != nil {
-		path = "/"
+		return storeError(err)
 	}
 	page, err := pageRequest(OpGetParametersByPath, in.MaxResults, defaultByPathResults, in.NextToken)
 	if err != nil {
@@ -151,7 +147,10 @@ next:
 					continue next
 				}
 			case "Label":
-				labelled, ok := d.labelled(inv, p.Name, f.values)
+				labelled, ok, err := d.labelled(inv, p.Name, f.values)
+				if err != nil {
+					return storeError(err)
+				}
 				if !ok {
 					continue next
 				}
@@ -174,14 +173,17 @@ next:
 }
 
 // labelled returns the version of name carrying the first of labels it has.
-func (d Deps) labelled(inv dispatch.Invocation, name string, labels []string) (ssm.Parameter, bool) {
+func (d Deps) labelled(inv dispatch.Invocation, name string, labels []string) (ssm.Parameter, bool, error) {
 	for _, l := range labels {
 		p, err := d.Parameters.Get(inv.Request.Context(), inv.AccountID, inv.Region, name, ssm.Selector{Label: l})
 		if err == nil {
-			return p, true
+			return p, true, nil
+		}
+		if !errors.Is(err, ssm.ErrParameterNotFound) && !errors.Is(err, ssm.ErrParameterVersionNotFound) {
+			return ssm.Parameter{}, false, err
 		}
 	}
-	return ssm.Parameter{}, false
+	return ssm.Parameter{}, false, nil
 }
 
 // getParameterHistoryInput is the GetParameterHistory request.
@@ -192,15 +194,6 @@ type getParameterHistoryInput struct {
 	Name           *string `json:"Name"`
 	NextToken      string  `json:"NextToken"`
 	WithDecryption bool    `json:"WithDecryption"`
-}
-
-// policyJSON is SSM's ParameterInlinePolicy.
-//
-// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ParameterInlinePolicy.html.
-type policyJSON struct {
-	PolicyStatus string `json:"PolicyStatus"`
-	PolicyText   string `json:"PolicyText"`
-	PolicyType   string `json:"PolicyType"`
 }
 
 // historyJSON is SSM's ParameterHistory.
@@ -215,7 +208,7 @@ type historyJSON struct {
 	LastModifiedDate float64      `json:"LastModifiedDate"`
 	LastModifiedUser string       `json:"LastModifiedUser"`
 	Name             string       `json:"Name"`
-	Policies         []policyJSON `json:"Policies"`
+	Policies         []struct{} `json:"Policies"`
 	Tier             string       `json:"Tier"`
 	Type             string       `json:"Type"`
 	Value            string       `json:"Value"`
@@ -283,31 +276,10 @@ func getParameterHistory(d Deps, w http.ResponseWriter, inv dispatch.Invocation,
 		out.Parameters = append(out.Parameters, historyJSON{
 			AllowedPattern: p.AllowedPattern, DataType: p.DataType, Description: p.Description, KeyID: p.KeyID,
 			Labels: nonNil(p.Labels), LastModifiedDate: epochSeconds(p.LastModifiedDate), LastModifiedUser: p.LastModifiedUser,
-			Name: p.Name, Policies: policies(p.Policies), Tier: p.Tier, Type: p.Type, Value: p.Value, Version: p.Version,
+			Name: p.Name, Policies: []struct{}{}, Tier: p.Tier, Type: p.Type, Value: p.Value, Version: p.Version,
 		})
 	}
 	return writeJSON(w, out)
-}
-
-// policies renders a parameter's Policies, the JSON array PutParameter took,
-// as ParameterInlinePolicy objects: each policy's text and Type, with status
-// Pending. Policies are recorded but not enforced, so no policy ever leaves
-// Pending; that and the text's exact form are provisional until characterised
-// against AWS.
-func policies(raw string) []policyJSON {
-	out := []policyJSON{}
-	var list []json.RawMessage
-	if raw == "" || json.Unmarshal([]byte(raw), &list) != nil {
-		return out
-	}
-	for _, item := range list {
-		var head struct {
-			Type string `json:"Type"`
-		}
-		_ = json.Unmarshal(item, &head)
-		out = append(out, policyJSON{PolicyStatus: "Pending", PolicyText: string(item), PolicyType: head.Type})
-	}
-	return out
 }
 
 // describeParametersInput is the DescribeParameters request.
@@ -333,7 +305,7 @@ type metadataJSON struct {
 	LastModifiedDate float64      `json:"LastModifiedDate"`
 	LastModifiedUser string       `json:"LastModifiedUser"`
 	Name             string       `json:"Name"`
-	Policies         []policyJSON `json:"Policies"`
+	Policies         []struct{} `json:"Policies"`
 	Tier             string       `json:"Tier"`
 	Type             string       `json:"Type"`
 	Version          int64        `json:"Version"`
@@ -364,12 +336,22 @@ func describeParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, 
 	if err := validationErr(vs); err != nil {
 		return err
 	}
+	if len(in.Filters) > 0 && len(in.ParameterFilters) > 0 {
+		return validation("You can use either Filters or ParameterFilters in a single request.")
+	}
 	filters, err := checkFilters(in.ParameterFilters, describeFilters)
 	if err != nil {
 		return err
 	}
+	if err := checkDescribeFilters(filters); err != nil {
+		return err
+	}
 	for _, f := range in.Filters {
-		filters = append(filters, stringFilter{key: *f.Key, option: optionEquals, values: *f.Values})
+		option := optionEquals
+		if *f.Key == "Name" {
+			option = optionBeginsWith
+		}
+		filters = append(filters, stringFilter{key: *f.Key, option: option, values: *f.Values})
 	}
 	page, err := pageRequest(OpDescribeParameters, in.MaxResults, defaultDescribeResults, in.NextToken)
 	if err != nil {
@@ -403,7 +385,7 @@ func describeParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, 
 		out.Parameters = append(out.Parameters, metadataJSON{
 			AllowedPattern: p.AllowedPattern, ARN: parameterARN(inv, p.Name), DataType: p.DataType,
 			Description: p.Description, KeyID: p.KeyID, LastModifiedDate: epochSeconds(p.LastModifiedDate),
-			LastModifiedUser: p.LastModifiedUser, Name: p.Name, Policies: policies(p.Policies),
+			LastModifiedUser: p.LastModifiedUser, Name: p.Name, Policies: []struct{}{},
 			Tier: p.Tier, Type: p.Type, Version: p.Version,
 		})
 	}

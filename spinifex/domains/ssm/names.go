@@ -1,6 +1,7 @@
 package ssm
 
 import (
+	"cmp"
 	"errors"
 	"regexp"
 	"strconv"
@@ -17,12 +18,11 @@ import (
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
 const maxNameLength = 1011
 
-// maxHierarchyLevels is the deepest a name's hierarchy may go. Each
-// slash-separated part of a name is one level, so
-// /Level-1/L2/.../L14/parameter-name is the deepest name SSM allows.
+// maxHierarchyLevels is the most slash-separated parts a name may have: 15
+// levels above the parameter's own, which is how AWS counts its limit of 15.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/what-is-a-parameter.html.
-const maxHierarchyLevels = 15
+const maxHierarchyLevels = 16
 
 // maxLabelLength is the longest label SSM attaches.
 //
@@ -171,7 +171,22 @@ var (
 const (
 	InvalidNameMessage       = `Parameter name: can't be prefixed with "ssm" (case-insensitive). If formed as a path, it can consist of sub-paths divided by slash symbol; each sub-path can be formed as a mix of letters, numbers and the following 3 symbols .-_`
 	NotFullyQualifiedMessage = "Parameter name must be a fully qualified name."
+
+	reservedPrefixMessage = `Parameter name: can't be prefixed with "aws" or "ssm" (case-insensitive).`
+	trailingSlashMessage  = "Parameter name must not end with slash."
+	invalidPathMessage    = `The parameter doesn't meet the parameter name requirements. The parameter name must begin with a forward slash "/". It can't be prefixed with \"aws\" or \"ssm\" (case-insensitive). It must use only letters, numbers, or the following symbols: . (period), - (hyphen), _ (underscore). Special characters are not allowed. All sub-paths, if specified, must use the forward slash symbol "/". Valid example: /get/parameters2-/by1./path0_.`
 )
+
+// NameError is a name, path or ARN refused with a message of its own. Denied
+// is one AWS answers with AccessDeniedException, and may carry no message.
+type NameError struct {
+	Message string
+	Denied  bool
+}
+
+func (e *NameError) Error() string { return cmp.Or(e.Message, ErrInvalidName.Error()) }
+
+func (e *NameError) Unwrap() error { return ErrInvalidName }
 
 // CheckName returns the name PutParameter would create, or the reason SSM
 // refuses it. SSM removes spaces at either end of a name and refuses any
@@ -189,16 +204,40 @@ func CheckName(region, account, name string) (string, error) {
 	// InvalidNameMessage.
 	case !strings.HasPrefix(name, "/") && strings.Contains(path, "/"):
 		return "", ErrNameNotFullyQualified
-	case path == "", strings.ContainsFunc(name, invalidNameRune):
+	case path == "", strings.ContainsFunc(name, invalidNameRune), strings.Contains(name, "//"):
 		return "", ErrInvalidName
+	case strings.HasSuffix(name, "/"):
+		return "", &NameError{Message: trailingSlashMessage}
 	case hasReservedPrefix(path):
-		return "", ErrInvalidName
+		return "", reservedNameError(name, path)
 	case len(arn.FormatSSMParameter(region, account, name)) > maxNameLength:
-		return "", ErrInvalidName
+		return "", &NameError{Denied: true}
 	case strings.Count(path, "/")+1 > maxHierarchyLevels:
 		return "", ErrHierarchyLevelLimitExceeded
 	}
 	return name, nil
+}
+
+// reservedNameError is AWS's refusal of a name beginning aws or ssm, which
+// depends on whether the name is a path and on which of the two it is.
+func reservedNameError(name, path string) error {
+	switch {
+	case !strings.HasPrefix(name, "/"):
+		return &NameError{Message: reservedPrefixMessage}
+	case strings.EqualFold(path[:3], "aws"):
+		return &NameError{Message: "No access to reserved parameter name: " + path + ".", Denied: true}
+	}
+	return ErrInvalidName
+}
+
+// CheckPath returns the hierarchy a path names, without a trailing slash. The
+// caller authorizes on the result, so both spellings meet the same policy.
+func CheckPath(path string) (string, error) {
+	path = strings.Trim(path, " ")
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "//") || strings.ContainsFunc(path, invalidNameRune) {
+		return "", &NameError{Message: invalidPathMessage}
+	}
+	return cmp.Or(strings.TrimSuffix(path, "/"), "/"), nil
 }
 
 // ParseReference splits the name GetParameter takes into the parameter name
@@ -222,13 +261,16 @@ func ParseReference(region, account, ref string) (string, Selector, error) {
 	if strings.HasPrefix(name, "arn:") {
 		service, r, a, resource, ok := arn.Split(name)
 		rest, isParameter := strings.CutPrefix(resource, "parameter/")
-		if !ok || service != "ssm" || !isParameter {
+		switch {
+		case ok && service != "ssm":
+			return "", Selector{}, &NameError{Message: "Incorrect service in: " + name}
+		case !ok || !isParameter:
 			return "", Selector{}, ErrInvalidName
-		}
-		// Parameters shared from another account are not supported, so an
-		// ARN outside the caller's account and Region names nothing.
-		if r != region || a != account {
-			return "", Selector{}, ErrParameterNotFound
+		case r != region:
+			return "", Selector{}, &NameError{Message: "Incorrect region in: " + name}
+		case a != account:
+			// No parameter is shared between accounts, so no policy allows it.
+			return "", Selector{}, &NameError{Denied: true}
 		}
 		name = "/" + rest
 	}
@@ -239,7 +281,9 @@ func ParseReference(region, account, ref string) (string, Selector, error) {
 			return "", Selector{}, ErrParameterVersionNotFound
 		}
 	}
-	if strings.TrimPrefix(name, "/") == "" || strings.ContainsFunc(name, invalidNameRune) {
+	path := strings.TrimPrefix(name, "/")
+	if path == "" || strings.ContainsFunc(name, invalidNameRune) || strings.Contains(name, "//") ||
+		strings.HasSuffix(name, "/") || (path == name && strings.Contains(path, "/")) {
 		return "", Selector{}, ErrInvalidName
 	}
 	return name, sel, nil
@@ -297,6 +341,20 @@ func CheckTags(tags []Tag) error {
 		vs = append(vs, TagViolations(i, &t.Key, &t.Value)...)
 	}
 	return validationErr(vs)
+}
+
+// checkTagWrite is CheckTags for tags about to be stored, and refuses the
+// aws: keys only AWS itself writes.
+func checkTagWrite(tags []Tag) error {
+	if err := CheckTags(tags); err != nil {
+		return err
+	}
+	for _, t := range tags {
+		if strings.HasPrefix(strings.ToLower(t.Key), "aws:") {
+			return ErrSystemTag
+		}
+	}
+	return nil
 }
 
 // TagViolations returns the violations of the tag at index i of a request's

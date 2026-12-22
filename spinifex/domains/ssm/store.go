@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
@@ -56,6 +57,9 @@ const maxTagsPerParameter = 50
 
 // createAttempts bounds how often a write retries after losing a race.
 const createAttempts = 3
+
+// purgeTimeout bounds one background purge of a deleted parameter's versions.
+const purgeTimeout = 30 * time.Second
 
 // TypeSecureString is the parameter type whose value is stored encrypted.
 //
@@ -154,7 +158,8 @@ var (
 	// no Type; AWS answers ValidationException with TypeRequiredMessage.
 	ErrParameterTypeRequired = errors.New("parameter type is required on create")
 	ErrHierarchyTypeMismatch = errors.New("parameter type cannot be changed")
-	ErrInvalidAllowedPattern = errors.New("value does not match the allowed pattern")
+	ErrInvalidAllowedPattern = errors.New("allowed pattern does not compile")
+	ErrPatternMismatch       = errors.New("value does not match the allowed pattern")
 	// ErrKeyIDWithoutSecureString is a PutParameter naming a KeyId for a
 	// type other than SecureString; AWS answers ValidationException with
 	// KeyIDWithoutSecureStringMessage.
@@ -172,6 +177,8 @@ var (
 	// Overwrite, which AWS refuses with a ValidationException and
 	// TagsWithOverwriteMessage, whether or not the parameter exists.
 	ErrTagsWithOverwrite = errors.New("tags and overwrite cannot be used together")
+	// ErrSystemTag is a tag key in the aws: namespace, which no caller writes.
+	ErrSystemTag = errors.New("system tags cannot be written")
 	// ErrTooManyUpdates means every attempt lost its race to a concurrent
 	// writer; nothing was written.
 	ErrTooManyUpdates = errors.New("too many concurrent updates")
@@ -184,6 +191,16 @@ var (
 	ErrValueUndecryptable = errors.New("parameter value cannot be decrypted")
 )
 
+// PatternMismatchError is a value refused by the parameter's allowed pattern,
+// which on an overwrite may be the one it was created with.
+type PatternMismatchError struct{ Pattern string }
+
+func (e *PatternMismatchError) Error() string {
+	return "Parameter value, cannot be validated against allowedPattern: " + e.Pattern
+}
+
+func (e *PatternMismatchError) Unwrap() error { return ErrPatternMismatch }
+
 // decidedErrs are the Put failures known to have committed nothing, after
 // which the version record written for the attempt can safely be removed.
 var decidedErrs = []error{
@@ -192,6 +209,7 @@ var decidedErrs = []error{
 	ErrParameterTypeRequired,
 	ErrHierarchyTypeMismatch,
 	ErrInvalidAllowedPattern,
+	ErrPatternMismatch,
 	ErrKeyIDWithoutSecureString,
 	ErrInvalidKeyID,
 	ErrTooManyUpdates,
@@ -251,9 +269,7 @@ const TooManyTagsOnPutMessage = "The parameter includes too many tags. A paramet
 // labels move between versions, so they live in the history and are filled
 // in on read.
 //
-// Two differences from the AWS shapes are the API layer's to bridge.
-// Policies holds the JSON string PutParameter takes, where ParameterHistory
-// returns ParameterInlinePolicy objects. The ARN, Selector and SourceResult
+// The ARN, Selector and SourceResult
 // of the Parameter shape are derived from the request, not stored.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ParameterHistory.html
@@ -267,7 +283,6 @@ type Parameter struct {
 	KeyID            string    `json:"keyId,omitempty"`
 	Description      string    `json:"description,omitempty"`
 	AllowedPattern   string    `json:"allowedPattern,omitempty"`
-	Policies         string    `json:"policies,omitempty"`
 	Value            string    `json:"value"`
 	LastModifiedDate time.Time `json:"lastModifiedDate"`
 	LastModifiedUser string    `json:"lastModifiedUser"`
@@ -298,12 +313,9 @@ type PutRequest struct {
 	Region         string
 	Name           string
 	Type           string
-	DataType       string
-	Tier           string
 	KeyID          string
 	Description    string
 	AllowedPattern string
-	Policies       string
 	Value          string
 	// User is the caller's ARN, recorded as the version's LastModifiedUser.
 	User      string
@@ -336,6 +348,9 @@ type Selector struct {
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-paramstore-versions.html.
 type history struct {
+	// ID is random per create, so a recreated name shares no version record
+	// with the parameter deleted before it.
+	ID       string            `json:"id"`
 	Name     string            `json:"name"`
 	Latest   Parameter         `json:"latest"`
 	Versions []versionRef      `json:"versions"`
@@ -389,6 +404,10 @@ type Store struct {
 	// ErrValueUndecryptable for what another wrote, so Open refuses to run
 	// without one, as acm.NewStore does.
 	aead cipher.AEAD
+	// purge removes every record under a KV key filter, leaving no marker.
+	purge func(ctx context.Context, filter string) error
+	// purging counts the background purges Delete started.
+	purging sync.WaitGroup
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -435,7 +454,17 @@ func openBucket(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 		Attempts:    createAttempts,
 		Exhausted:   func(string, int) error { return ErrTooManyUpdates },
 	})
-	return &Store{histories: kvstore.On[history](b), versions: kvstore.On[Parameter](b)}, nil
+	stream, err := js.Stream(ctx, "KV_"+Bucket)
+	if err != nil {
+		return nil, fmt.Errorf("open the stream of %s: %w", Bucket, err)
+	}
+	return &Store{
+		histories: kvstore.On[history](b),
+		versions:  kvstore.On[Parameter](b),
+		purge: func(ctx context.Context, filter string) error {
+			return stream.Purge(ctx, jetstream.WithPurgeSubject("$KV."+Bucket+"."+filter))
+		},
+	}, nil
 }
 
 // segmentedName encodes a parameter name in the segmented key layout: one KV
@@ -503,8 +532,13 @@ func historyKey(account, region, name string) string {
 // hash to collide and the key stays short. The cost is that a record a crash
 // leaves behind cannot be traced to its parameter; nothing resolves it either,
 // so it is a leak rather than a fault.
-func versionKey(account, region, id string) string {
-	return "v." + account + "." + region + "." + id
+func versionKey(account, region, parameterID, id string) string {
+	return versionPrefix(account, region, parameterID) + id
+}
+
+// versionPrefix is what every version record of one parameter begins with.
+func versionPrefix(account, region, parameterID string) string {
+	return "v." + account + "." + region + "." + parameterID + "."
 }
 
 func (s *Store) now() time.Time {
@@ -519,7 +553,7 @@ func (s *Store) now() time.Time {
 // between them leaves a record nothing resolves rather than a history
 // pointing nowhere.
 func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
-	if err := CheckTags(req.Tags); err != nil {
+	if err := checkTagWrite(req.Tags); err != nil {
 		return Parameter{}, err
 	}
 	if len(req.Tags) > 0 && req.Overwrite {
@@ -528,14 +562,21 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 	if len(req.Tags) > maxTagsPerParameter {
 		return Parameter{}, ErrTooManyTags
 	}
-	id := rand.Text()
-	vk := versionKey(req.Account, req.Region, id)
+	id, newID := rand.Text(), rand.Text()
 	var (
+		vk      string
 		written Parameter
 		dropped []versionRef
+
+		parameterID string
 	)
 	err := s.histories.Upsert(ctx, historyKey(req.Account, req.Region, req.Name), func(h *history) (bool, error) {
 		dropped = nil
+		// A replay after a lost reply finds this call's own version committed.
+		if n := len(h.Versions); n > 0 && h.Versions[n-1].ID == id {
+			written = h.Latest
+			return false, nil
+		}
 		next, err := s.nextVersion(req, h)
 		if err != nil {
 			return false, err
@@ -550,8 +591,15 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 			dropped = []versionRef{h.Versions[0]}
 			h.Versions = h.Versions[1:]
 		}
-		// Safe to re-run: every attempt writes the same key, and nothing
-		// resolves it until this attempt's history commits.
+		// The parameter was deleted or created since the last attempt, so that
+		// attempt's record belongs to a parameter ID nothing will name.
+		h.ID = cmp.Or(h.ID, newID)
+		if key := versionKey(req.Account, req.Region, h.ID, id); key != vk {
+			if vk != "" {
+				s.discard(ctx, vk)
+			}
+			vk = key
+		}
 		if err := s.versions.Set(ctx, vk, &next); err != nil {
 			return false, err
 		}
@@ -561,19 +609,19 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 		h.Name = cmp.Or(h.Name, req.Name)
 		h.Latest = next
 		h.Versions = append(h.Versions, versionRef{Version: next.Version, ID: id})
-		written = next
+		written, parameterID = next, h.ID
 		return true, nil
 	})
 	if err != nil {
 		// Only a decided failure removes the record: after an ambiguous one
 		// the history may have committed, and would then point at nothing.
-		if isAny(err, decidedErrs) {
+		if vk != "" && isAny(err, decidedErrs) {
 			s.discard(ctx, vk)
 		}
 		return Parameter{}, storeErr(err)
 	}
 	for _, ref := range dropped {
-		s.discard(ctx, versionKey(req.Account, req.Region, ref.ID))
+		s.discard(ctx, versionKey(req.Account, req.Region, parameterID, ref.ID))
 	}
 	return written, nil
 }
@@ -586,12 +634,11 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 		Name:             req.Name,
 		Version:          1,
 		Type:             req.Type,
-		DataType:         req.DataType,
-		Tier:             req.Tier,
+		DataType:         "text",
+		Tier:             "Standard",
 		KeyID:            req.KeyID,
 		Description:      req.Description,
 		AllowedPattern:   req.AllowedPattern,
-		Policies:         req.Policies,
 		Value:            req.Value,
 		LastModifiedDate: s.now(),
 		LastModifiedUser: req.User,
@@ -600,8 +647,6 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 		if next.Type == "" {
 			return Parameter{}, ErrParameterTypeRequired
 		}
-		next.DataType = cmp.Or(next.DataType, "text")
-		next.Tier = cmp.Or(next.Tier, "Standard")
 		if err := checkKeyID(req, next.Type); err != nil {
 			return Parameter{}, err
 		}
@@ -614,21 +659,18 @@ func (s *Store) nextVersion(req PutRequest, h *history) (Parameter, error) {
 		return Parameter{}, ErrParameterAlreadyExists
 	}
 	prev := h.Latest
-	if next.Type != "" && next.Type != prev.Type {
+	next.Type = cmp.Or(next.Type, prev.Type)
+	if next.Type != prev.Type && (next.Type == TypeSecureString || prev.Type == TypeSecureString) {
 		return Parameter{}, ErrHierarchyTypeMismatch
 	}
-	if err := checkKeyID(req, prev.Type); err != nil {
+	if err := checkKeyID(req, next.Type); err != nil {
 		return Parameter{}, err
 	}
 	next.Name = h.Name
 	next.Version = prev.Version + 1
-	next.Type = prev.Type
-	next.DataType = cmp.Or(next.DataType, prev.DataType)
-	next.Tier = cmp.Or(next.Tier, prev.Tier)
 	next.KeyID = cmp.Or(next.KeyID, prev.KeyID)
 	next.Description = cmp.Or(next.Description, prev.Description)
 	next.AllowedPattern = cmp.Or(next.AllowedPattern, prev.AllowedPattern)
-	next.Policies = cmp.Or(next.Policies, prev.Policies)
 	return next, matchAllowedPattern(next.AllowedPattern, next.Value)
 }
 
@@ -660,7 +702,7 @@ func matchAllowedPattern(pattern, value string) error {
 		return fmt.Errorf("%w: %w", ErrInvalidAllowedPattern, err)
 	}
 	if !re.MatchString(value) {
-		return ErrInvalidAllowedPattern
+		return &PatternMismatchError{Pattern: pattern}
 	}
 	return nil
 }
@@ -684,7 +726,7 @@ func (s *Store) Get(ctx context.Context, account, region, name string, sel Selec
 	if ref.Version == h.Latest.Version {
 		return h.latest(), nil
 	}
-	p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, ref.ID))
+	p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, h.ID, ref.ID))
 	if errors.Is(err, kvstore.ErrNotFound) {
 		if sel == (Selector{}) {
 			return Parameter{}, ErrParameterNotFound
@@ -710,7 +752,7 @@ func (s *Store) History(ctx context.Context, account, region, name string) ([]Pa
 	}
 	out := make([]Parameter, 0, len(h.Versions))
 	for _, ref := range h.Versions {
-		p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, ref.ID))
+		p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, h.ID, ref.ID))
 		if errors.Is(err, kvstore.ErrNotFound) {
 			continue
 		}
@@ -750,9 +792,9 @@ func (s *Store) ListPath(ctx context.Context, account, region, path string, recu
 	return out, nil
 }
 
-// Delete removes the parameter. The history is claimed first, so once Delete
-// returns no read resolves the parameter; its version records are removed
-// after, and one that cannot be is logged rather than failing the delete.
+// Delete removes the parameter. Once it returns no read resolves the parameter;
+// its version records are purged in the background, so a delete does not wait
+// for them. A failed purge is logged, and account termination removes the rest.
 //
 // A parameter of the same name can be created again at once, starting from
 // version 1. The DeleteParameter reference advises waiting at least 30 seconds
@@ -767,17 +809,28 @@ func (s *Store) ListPath(ctx context.Context, account, region, path string, recu
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_DeleteParameter.html.
 func (s *Store) Delete(ctx context.Context, account, region, name string) error {
+	id, err := s.claim(ctx, account, region, name)
+	if err != nil {
+		return err
+	}
+	s.purging.Go(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), purgeTimeout)
+		defer cancel()
+		s.discard(ctx, versionPrefix(account, region, id)+">")
+	})
+	return nil
+}
+
+// claim removes the history and returns the parameter's ID.
+func (s *Store) claim(ctx context.Context, account, region, name string) (string, error) {
 	h, notFound, err := s.histories.Claim(ctx, historyKey(account, region, name))
 	if err != nil {
-		return storeErr(err)
+		return "", storeErr(err)
 	}
 	if notFound {
-		return ErrParameterNotFound
+		return "", ErrParameterNotFound
 	}
-	for _, ref := range h.Versions {
-		s.discard(ctx, versionKey(account, region, ref.ID))
-	}
-	return nil
+	return h.ID, nil
 }
 
 // Label attaches labels to version, or to the latest version when version is
@@ -873,7 +926,8 @@ func OpenReaper(ctx context.Context, js jetstream.JetStream) (*Reaper, error) {
 	return &Reaper{store: s}, nil
 }
 
-// ParameterRef names one parameter of an account.
+// ParameterRef names one parameter of an account. An empty Name stands for the
+// Region's version records that no parameter names.
 type ParameterRef struct {
 	Region string
 	Name   string
@@ -882,23 +936,77 @@ type ParameterRef struct {
 // Parameters lists every parameter the account holds, in every Region. The
 // Region is the key token after the account; see historyPrefix.
 func (r *Reaper) Parameters(ctx context.Context, account string) ([]ParameterRef, error) {
-	items, _, err := r.store.histories.Snapshot(ctx, "p."+account+".>")
+	out, orphans, err := r.inventory(ctx, account)
 	if err != nil {
-		return nil, storeErr(err)
+		return nil, err
 	}
-	out := make([]ParameterRef, 0, len(items))
-	for _, item := range items {
-		region, _, ok := strings.Cut(strings.TrimPrefix(item.Key, "p."+account+"."), ".")
-		if ok && item.Value.Name != "" {
-			out = append(out, ParameterRef{Region: region, Name: item.Value.Name})
-		}
+	for region := range orphans {
+		out = append(out, ParameterRef{Region: region})
 	}
 	return out, nil
 }
 
-// Delete removes one parameter, as Store.Delete does.
+// inventory lists the account's parameters, and per Region the IDs that own
+// version records but no parameter: what a crash or a failed purge left.
+func (r *Reaper) inventory(ctx context.Context, account string) ([]ParameterRef, map[string]map[string]bool, error) {
+	// Version keys first: a parameter created between the reads is then listed
+	// rather than taken for an orphan.
+	kv, err := r.store.versions.KV(ctx)
+	if err != nil {
+		return nil, nil, storeErr(err)
+	}
+	lister, err := kv.ListKeysFiltered(ctx, "v."+account+".>")
+	if err != nil {
+		return nil, nil, storeErr(err)
+	}
+	orphans := map[string]map[string]bool{}
+	for key := range lister.Keys() {
+		parts := strings.Split(key, ".")
+		if len(parts) != 5 {
+			return nil, nil, fmt.Errorf("%w: unexpected version key %s", ErrUnavailable, key)
+		}
+		if orphans[parts[2]] == nil {
+			orphans[parts[2]] = map[string]bool{}
+		}
+		orphans[parts[2]][parts[3]] = true
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, storeErr(err)
+	}
+	items, _, err := r.store.histories.Snapshot(ctx, "p."+account+".>")
+	if err != nil {
+		return nil, nil, storeErr(err)
+	}
+	refs := make([]ParameterRef, 0, len(items))
+	for _, item := range items {
+		region, _, _ := strings.Cut(strings.TrimPrefix(item.Key, "p."+account+"."), ".")
+		refs = append(refs, ParameterRef{Region: region, Name: item.Value.Name})
+		delete(orphans[region], item.Value.ID)
+	}
+	maps.DeleteFunc(orphans, func(_ string, ids map[string]bool) bool { return len(ids) == 0 })
+	return refs, orphans, nil
+}
+
+// Delete removes what a ParameterRef names and, unlike Store.Delete, waits for
+// the version records to go, so a teardown never reports done before they are.
 func (r *Reaper) Delete(ctx context.Context, account, region, name string) error {
-	return r.store.Delete(ctx, account, region, name)
+	if name == "" {
+		_, orphans, err := r.inventory(ctx, account)
+		if err != nil {
+			return err
+		}
+		for id := range orphans[region] {
+			if err := r.store.purge(ctx, versionPrefix(account, region, id)+">"); err != nil {
+				return storeErr(err)
+			}
+		}
+		return nil
+	}
+	id, err := r.store.claim(ctx, account, region, name)
+	if err != nil {
+		return err
+	}
+	return storeErrOrNil(r.store.purge(ctx, versionPrefix(account, region, id)+">"))
 }
 
 // ListTags returns the parameter's tags.
@@ -921,7 +1029,7 @@ func (s *Store) ListTags(ctx context.Context, account, region, name string) (map
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_AddTagsToResource.html.
 func (s *Store) AddTags(ctx context.Context, account, region, name string, tags []Tag) error {
-	if err := CheckTags(tags); err != nil {
+	if err := checkTagWrite(tags); err != nil {
 		return err
 	}
 	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
@@ -1009,11 +1117,11 @@ func encryptionContext(account, region, name string) []byte {
 	return []byte(arn.FormatSSMParameter(region, account, name))
 }
 
-// discard removes a version record no history names any longer. A failure only
-// leaks the record, so it is logged rather than returned: the write it
-// follows has already succeeded.
+// discard removes version records no history names any longer. A failure only
+// leaks them, so it is logged rather than returned: the write it follows has
+// already succeeded.
 func (s *Store) discard(ctx context.Context, key string) {
-	if err := s.versions.Delete(ctx, key); err != nil {
+	if err := s.purge(ctx, key); err != nil {
 		slog.WarnContext(ctx, "ssm: version record left behind", "key", key, "err", err)
 	}
 }

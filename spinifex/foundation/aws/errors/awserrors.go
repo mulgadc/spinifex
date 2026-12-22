@@ -676,7 +676,7 @@ var (
 	ErrorSSMInvalidFilterKey                   = "InvalidFilterKey"
 	ErrorSSMInvalidFilterOption                = "InvalidFilterOption"
 	ErrorSSMInvalidFilterValue                 = "InvalidFilterValue"
-	ErrorSSMInvalidResourceType                = "InvalidResourceType"
+	ErrorSSMInvalidPolicyTypeException         = "InvalidPolicyTypeException"
 )
 
 // ResolveErrorCode returns the first registered AWS error code in err's unwrap tree.
@@ -1534,14 +1534,14 @@ var ErrorLookup = map[string]ErrorMessage{
 	// description's first two sentences; a handler names the parameter and
 	// version through Errorf, as AWS's message does.
 	ErrorSSMParameterNotFound:                  {HTTPCode: 400, Message: "The parameter couldn't be found. Verify the name and try again."},
-	ErrorSSMParameterAlreadyExists:             {HTTPCode: 400, Message: "The parameter already exists. You can't create duplicate parameters."},
+	ErrorSSMParameterAlreadyExists:             {HTTPCode: 400, Message: "The parameter already exists. To overwrite this value, set the overwrite option in the request to true."},
 	ErrorSSMParameterVersionNotFound:           {HTTPCode: 400, Message: "The specified parameter version wasn't found. Verify the parameter name and version, and try again."},
 	ErrorSSMParameterMaxVersionLimitExceeded:   {HTTPCode: 400, Message: "Parameter Store retains the 100 most recently created versions of a parameter. After this number of versions has been created, Parameter Store deletes the oldest version when a new one is created."},
 	ErrorSSMParameterVersionLabelLimitExceeded: {HTTPCode: 400, Message: "A parameter version can have a maximum of ten labels."},
 	ErrorSSMParameterPatternMismatchException:  {HTTPCode: 400, Message: "The parameter name isn't valid."},
-	ErrorSSMHierarchyLevelLimitExceeded:        {HTTPCode: 400, Message: "A hierarchy can have a maximum of 15 levels. For more information, see About requirements and constraints for parameter names in the AWS Systems Manager User Guide."},
+	ErrorSSMHierarchyLevelLimitExceeded:        {HTTPCode: 400, Message: "Depth of the tree cannot exceed 15"},
 	ErrorSSMHierarchyTypeMismatch:              {HTTPCode: 400, Message: "Parameter Store doesn't support changing a parameter type in a hierarchy. For example, you can't change a parameter from a String type to a SecureString type. You must create a new, unique parameter."},
-	ErrorSSMInvalidAllowedPatternException:     {HTTPCode: 400, Message: "The request doesn't meet the regular expression requirement."},
+	ErrorSSMInvalidAllowedPatternException:     {HTTPCode: 400, Message: "The syntax of the allowedPattern parameter is invalid."},
 	ErrorSSMTooManyUpdates:                     {HTTPCode: 400, Message: "There are concurrent updates for a resource that supports one update at a time."},
 	ErrorSSMInternalServerError:                {HTTPCode: 500, Message: "An error occurred on the server side."},
 	ErrorSSMTooManyTagsError:                   {HTTPCode: 400, Message: "The Targets parameter includes too many tags. Remove one or more tags and try the command again."},
@@ -1551,7 +1551,7 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorSSMInvalidFilterKey:                   {HTTPCode: 400, Message: "The specified key isn't valid."},
 	ErrorSSMInvalidFilterOption:                {HTTPCode: 400, Message: "The specified filter option isn't valid. Valid options are Equals and BeginsWith. For Path filter, valid options are Recursive and OneLevel."},
 	ErrorSSMInvalidFilterValue:                 {HTTPCode: 400, Message: "The filter value isn't valid. Verify the value and try again."},
-	ErrorSSMInvalidResourceType:                {HTTPCode: 400, Message: "The resource type isn't valid. For example, if you are attempting to tag an EC2 instance, the instance must be a registered managed node."},
+	ErrorSSMInvalidPolicyTypeException:         {HTTPCode: 400, Message: "The policy type isn't supported. Parameter Store supports the following policy types: Expiration, ExpirationNotification, and NoChangeNotification."},
 
 	// Route 53.
 	ErrorNoSuchHostedZone:          {HTTPCode: 404, Message: "No hosted zone exists with the ID that you specified."},

@@ -15,9 +15,9 @@ import (
 // ParameterStringFilter's Key.
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ParameterStringFilter.html.
-const filterKeyPatternText = `^(tag:.+|Name|Type|KeyId|Path|Label|Tier|DataType)$`
+const filterKeyPatternText = `tag:.+|Name|Type|KeyId|Path|Label|Tier|DataType`
 
-var filterKeyPattern = regexp.MustCompile(filterKeyPatternText)
+var filterKeyPattern = regexp.MustCompile("^(" + filterKeyPatternText + ")$")
 
 // Filter options the reference names for ParameterStringFilter.
 const (
@@ -195,8 +195,12 @@ func describeFilterRules(key string) (keyOptions, bool) {
 		return keyOptions{listed: []string{optionBeginsWith, optionEquals, optionContains}, def: optionEquals}, true
 	case key == "Path":
 		return keyOptions{listed: []string{optionRecursive, optionOneLevel}, def: optionOneLevel}, true
-	case key == "Type", key == "KeyId", key == "Tier", key == "DataType", strings.HasPrefix(key, "tag:"):
+	case key == "Type", key == "KeyId":
 		return equalsOrBeginsWith, true
+	case key == "Tier", key == "DataType":
+		return keyOptions{listed: []string{optionEquals}, def: optionEquals}, true
+	case strings.HasPrefix(key, "tag:"):
+		return keyOptions{listed: []string{optionBeginsWith, optionEquals, optionContains}, def: optionEquals}, true
 	}
 	return keyOptions{}, false
 }
@@ -252,6 +256,43 @@ func checkFilters(filters []filterJSON, rules filterRules) ([]stringFilter, erro
 	return out, nil
 }
 
+// checkDescribeFilters refuses the values and combinations DescribeParameters
+// does not take, and drops the trailing slash of each path.
+func checkDescribeFilters(filters []stringFilter) error {
+	keys := map[string]bool{}
+	for _, f := range filters {
+		keys[f.key] = true
+		var allowed []string
+		switch f.key {
+		case "Path":
+			for i, v := range f.values {
+				path, err := ssm.CheckPath(v)
+				if err != nil {
+					return storeError(err)
+				}
+				f.values[i] = path
+			}
+		case "Type":
+			allowed = []string{"String", "StringList", "SecureString"}
+		case "Tier":
+			allowed = []string{"Standard", "Advanced", "Intelligent-Tiering"}
+		}
+		if allowed == nil || f.option != optionEquals {
+			continue
+		}
+		for _, v := range f.values {
+			if !slices.Contains(allowed, v) {
+				return awserrors.Errorf(awserrors.ErrorSSMInvalidFilterValue,
+					"The following filter value is not valid: %s. Valid values include: [%s].", v, strings.Join(allowed, ", "))
+			}
+		}
+	}
+	if keys["Path"] && keys["Name"] {
+		return validation("Path and Name filters cannot be used in the same request")
+	}
+	return nil
+}
+
 // matches reports whether s satisfies the filter's option for any of its
 // values.
 func (f stringFilter) matches(s string) bool {
@@ -273,11 +314,13 @@ func (f stringFilter) matches(s string) bool {
 // BeginsWith and Contains compare the created name as it is, provisionally
 // until characterised against AWS.
 func (f stringFilter) matchesName(name string) bool {
-	if f.option != optionEquals {
+	if f.option == optionContains {
 		return f.matches(name)
 	}
+	name = strings.TrimPrefix(name, "/")
 	return slices.ContainsFunc(f.values, func(v string) bool {
-		return strings.TrimPrefix(v, "/") == strings.TrimPrefix(name, "/")
+		v = strings.TrimPrefix(v, "/")
+		return name == v || f.option == optionBeginsWith && strings.HasPrefix(name, v)
 	})
 }
 

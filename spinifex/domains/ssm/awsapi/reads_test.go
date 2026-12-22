@@ -1,9 +1,11 @@
 package awsapi_test
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
+	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,5 +202,35 @@ func TestGetParametersByPathAuthorizesTheNormalizedPath(t *testing.T) {
 		a.asked = nil
 		a.call(t, "GetParametersByPath", map[string]any{"Path": path})
 		assert.Equal(t, []string{"GetParametersByPath arn:aws:ssm:ap-southeast-2:111122223333:parameter/app"}, a.asked, path)
+	}
+}
+
+type failingGets struct{ awsapi.Parameters }
+
+func (failingGets) Get(context.Context, string, string, string, ssm.Selector) (ssm.Parameter, error) {
+	return ssm.Parameter{}, ssm.ErrUnavailable
+}
+
+// A label that cannot be looked up is an error, not a parameter without one.
+func TestLabelFilterReportsAStoreFailure(t *testing.T) {
+	a := newApp(t)
+	seed(t, a, map[string]string{"/cfg/a": "String"})
+	a.wrap(func(p awsapi.Parameters) awsapi.Parameters { return failingGets{p} })
+	r := a.call(t, awsapi.OpGetParametersByPath, map[string]any{"Path": "/cfg",
+		"ParameterFilters": []map[string]any{{"Key": "Label", "Values": []string{"Current"}}}})
+	assert.Equal(t, "InternalServerError", r.errorType)
+}
+
+func TestDescribeParametersRefusesFilters(t *testing.T) {
+	a := newApp(t)
+	name := map[string]any{"Key": "Name", "Values": []string{"/a"}}
+	path := map[string]any{"Key": "Path", "Values": []string{"/a"}}
+	for want, req := range map[string]map[string]any{
+		"You can use either Filters or ParameterFilters in a single request.":                                         {"Filters": []any{name}, "ParameterFilters": []any{name}},
+		"Path and Name filters cannot be used in the same request":                                                    {"ParameterFilters": []any{name, path}},
+		"The following filter value is not valid: Bogus. Valid values include: [String, StringList, SecureString].":    {"ParameterFilters": []any{map[string]any{"Key": "Type", "Values": []string{"Bogus"}}}},
+		"The following filter option is not valid: BeginsWith. Valid options include: [Equals].":                       {"ParameterFilters": []any{map[string]any{"Key": "Tier", "Option": "BeginsWith", "Values": []string{"S"}}}},
+	} {
+		assert.Equal(t, want, a.call(t, awsapi.OpDescribeParameters, req).message)
 	}
 }

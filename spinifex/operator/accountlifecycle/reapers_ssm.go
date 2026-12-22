@@ -1,6 +1,7 @@
 package accountlifecycle
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -30,8 +31,11 @@ type parameterReaper struct {
 	store ParameterStore
 }
 
-func (r *parameterReaper) Kind() string { return "ssm-parameter" }
-func (r *parameterReaper) Stage() Stage { return StagePlatform }
+var _ finalRereader = (*parameterReaper)(nil)
+
+func (r *parameterReaper) Kind() string        { return "ssm-parameter" }
+func (r *parameterReaper) Stage() Stage        { return StagePlatform }
+func (r *parameterReaper) rereadBeforeDelete() {}
 
 // List names each parameter as <region>/<name>: a name is unique only within
 // a Region, and a Region holds no slash, so the first slash splits them back.
@@ -42,7 +46,7 @@ func (r *parameterReaper) List(ctx context.Context, accountID string) ([]Resourc
 	}
 	found := make([]Resource, 0, len(refs))
 	for _, ref := range refs {
-		found = append(found, Resource{Kind: r.Kind(), ID: ref.Region + "/" + ref.Name, Detail: ref.Name})
+		found = append(found, Resource{Kind: r.Kind(), ID: ref.Region + "/" + ref.Name, Detail: cmp.Or(ref.Name, "version records with no parameter")})
 	}
 	return found, nil
 }

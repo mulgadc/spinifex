@@ -136,7 +136,11 @@ func addTagsToResource(d Deps, w http.ResponseWriter, inv dispatch.Invocation, b
 			vs = append(vs, ssm.Violation{Location: "tags", OmitValue: true, Constraint: "have length less than or equal to 1000"})
 		}
 		for i, t := range *in.Tags {
-			vs = append(vs, ssm.TagViolations(i, t.Key, t.Value)...)
+			// AWS quotes the refused value on PutParameter but not on this action.
+			for _, v := range ssm.TagViolations(i, t.Key, t.Value) {
+				v.OmitValue = !v.Null
+				vs = append(vs, v)
+			}
 			tags = append(tags, ssm.Tag{Key: deref(t.Key), Value: deref(t.Value)})
 		}
 	}

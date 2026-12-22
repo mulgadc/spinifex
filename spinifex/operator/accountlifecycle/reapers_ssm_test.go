@@ -48,3 +48,19 @@ func TestParameterReaperTreatsAGoneParameterAsDone(t *testing.T) {
 	assert.NoError(t, r.Delete(context.Background(), "111122223333", Resource{Kind: "ssm-parameter", ID: "us-east-1/x"}, false))
 	assert.Error(t, r.Delete(context.Background(), "111122223333", Resource{Kind: "ssm-parameter", ID: "noregion"}, false))
 }
+
+// A write admitted before the quiesce can land after the platform stage
+// drained; the last read finds it and the account record is kept.
+func TestFinalRereadKeepsTheAccountForALateParameter(t *testing.T) {
+	store := &fakeParameters{}
+	accounts := newFakeAccounts()
+	engine := quietEngine(accounts, SSMReapers(store)...)
+	engine.OnStage = func(_ context.Context, stage StageResult) {
+		if stage.Stage == StagePlatform {
+			store.refs = []ssm.ParameterRef{{Region: "us-east-1", Name: "/late"}}
+		}
+	}
+	_, err := engine.Teardown(t.Context(), request())
+	require.ErrorIs(t, err, ErrResourcesStuck)
+	assert.False(t, accounts.deleted)
+}

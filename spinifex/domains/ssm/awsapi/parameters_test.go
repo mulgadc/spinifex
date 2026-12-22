@@ -37,6 +37,8 @@ const (
 type app struct {
 	url    string
 	denied map[string]bool
+	store  awsapi.Parameters
+	reg    dispatch.Registration
 	asked  []string
 }
 
@@ -47,9 +49,10 @@ func newApp(t *testing.T) *app {
 	store, err := ssm.Open(context.Background(), js, bytes.Repeat([]byte{7}, 32))
 	require.NoError(t, err)
 	a := &app{denied: map[string]bool{}}
-	reg := awsapi.NewRegistration(awsapi.Deps{Parameters: store})
+	a.store = store
+	a.wrap(func(p awsapi.Parameters) awsapi.Parameters { return p })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		err := reg.Dispatch(w, dispatch.Invocation{
+		err := a.reg.Dispatch(w, dispatch.Invocation{
 			Request: r, AccountID: testAccount, Region: testRegion, Service: awsapi.ServiceName,
 			Authorize: a.authorize,
 			Actor: func() (dispatch.Actor, error) {
@@ -57,12 +60,17 @@ func newApp(t *testing.T) *app {
 			},
 		})
 		if err != nil {
-			writeError(w, reg, err)
+			writeError(w, a.reg, err)
 		}
 	}))
 	t.Cleanup(srv.Close)
 	a.url = srv.URL
 	return a
+}
+
+// wrap serves fn's view of the store, for a test that needs a call to fail.
+func (a *app) wrap(fn func(awsapi.Parameters) awsapi.Parameters) {
+	a.reg = awsapi.NewRegistration(awsapi.Deps{Parameters: fn(a.store)})
 }
 
 func (a *app) authorize(_, action string, resources []string, _ iampolicy.ConditionKeys) error {
@@ -169,7 +177,7 @@ func TestGetBySelectorAndARN(t *testing.T) {
 	assert.NotContains(t, p, "Selector")
 
 	r = a.get(t, map[string]any{"Name": "arn:aws:ssm:ap-southeast-2:444455556666:parameter/app/x"})
-	assert.Equal(t, "ParameterNotFound", r.errorType, "another account's ARN names nothing")
+	assert.Equal(t, "AccessDeniedException", r.errorType, "no parameter is shared between accounts")
 }
 
 func TestSecureStringNeedsWithDecryption(t *testing.T) {

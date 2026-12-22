@@ -36,7 +36,10 @@ func TestCheckName(t *testing.T) {
 		{name: "SSM-testparameter", err: ErrInvalidName},
 		{name: "/aws/testparam1", err: ErrInvalidName},
 		{name: longest + "a", err: ErrInvalidName},
-		{name: "/Level-1/L2/L3/L4/L5/L6/L7/L8/L9/L10/L11/L12/L13/L14/L15/L16/parameter-name", err: ErrHierarchyLevelLimitExceeded},
+		{name: "/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/leaf", want: "/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/leaf"},
+		{name: "/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/leaf", err: ErrHierarchyLevelLimitExceeded},
+		{name: "/a/", err: ErrInvalidName},
+		{name: "/a//b", err: ErrInvalidName},
 	} {
 		got, err := CheckName("us-east-2", "111122223333", tc.name)
 		if tc.err != nil {
@@ -68,8 +71,10 @@ func TestParseReference(t *testing.T) {
 		{ref: ":3", err: ErrInvalidName},
 		{ref: "/test/bad#", err: ErrInvalidName},
 		{ref: "arn:aws:sqs:us-east-2:111122223333:queue", err: ErrInvalidName},
-		{ref: "arn:aws:ssm:us-east-2:999988887777:parameter/app/db", err: ErrParameterNotFound},
-		{ref: "arn:aws:ssm:us-west-2:111122223333:parameter/app/db", err: ErrParameterNotFound},
+		{ref: "app/db", err: ErrInvalidName},
+		{ref: "/app//db", err: ErrInvalidName},
+		{ref: "arn:aws:ssm:us-east-2:999988887777:parameter/app/db", err: ErrInvalidName},
+		{ref: "arn:aws:ssm:us-west-2:111122223333:parameter/app/db", err: ErrInvalidName},
 	} {
 		name, sel, err := ParseReference("us-east-2", "111122223333", tc.ref)
 		if tc.err != nil {

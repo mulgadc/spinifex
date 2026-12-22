@@ -93,7 +93,7 @@ func TestPutAndGet(t *testing.T) {
 	assert.Equal(t, []string{"p.111122223333.ap-southeast-2." + segmentedName("/app/db/host")}, f.keys(t, "p."))
 	vks := f.keys(t, "v.111122223333.ap-southeast-2.")
 	require.Len(t, vks, 1)
-	assert.Len(t, strings.Split(vks[0], "."), 4, "a version key holds no part of the name")
+	assert.Len(t, strings.Split(vks[0], "."), 5, "a version key holds no part of the name")
 
 	got, err := f.get("/app/db/host", Selector{})
 	require.NoError(t, err)
@@ -124,7 +124,7 @@ func TestPutRefusalsWriteNothing(t *testing.T) {
 	_, err := f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Value: "v"})
 	assert.ErrorIs(t, err, ErrParameterTypeRequired)
 	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Type: "String", Value: "abc", AllowedPattern: `^\d+$`})
-	assert.ErrorIs(t, err, ErrInvalidAllowedPattern)
+	assert.ErrorIs(t, err, ErrPatternMismatch)
 	assert.Empty(t, f.keys(t, ""))
 
 	f.put(t, "n", "v1")
@@ -139,7 +139,7 @@ func TestOverwriteInheritsFromLatest(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	_, err := f.store.Put(ctx, PutRequest{
-		Account: acct, Region: region, Name: "n", Type: "String", Value: "42", Description: "port", AllowedPattern: `^\d+$`, Tier: "Advanced",
+		Account: acct, Region: region, Name: "n", Type: "String", Value: "42", Description: "port", AllowedPattern: `^\d+$`,
 	})
 	require.NoError(t, err)
 
@@ -148,10 +148,9 @@ func TestOverwriteInheritsFromLatest(t *testing.T) {
 	assert.Equal(t, int64(2), p.Version)
 	assert.Equal(t, "String", p.Type)
 	assert.Equal(t, "port", p.Description)
-	assert.Equal(t, "Advanced", p.Tier)
 
 	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "n", Value: "abc", Overwrite: true})
-	assert.ErrorIs(t, err, ErrInvalidAllowedPattern, "the inherited pattern applies")
+	assert.ErrorIs(t, err, ErrPatternMismatch, "the inherited pattern applies")
 }
 
 func TestGetBySelector(t *testing.T) {
@@ -318,6 +317,7 @@ func TestDeleteRemovesEveryRecord(t *testing.T) {
 	f.put(t, "n", "v2")
 
 	require.NoError(t, f.store.Delete(ctx, acct, region, "n"))
+	f.store.purging.Wait()
 	assert.Empty(t, f.keys(t, ""))
 	_, err := f.get("n", Selector{})
 	assert.ErrorIs(t, err, ErrParameterNotFound)
@@ -720,6 +720,64 @@ func TestReaperRemovesEveryRegion(t *testing.T) {
 	refs, err = r.Parameters(ctx, acct)
 	require.NoError(t, err)
 	assert.Empty(t, refs)
+}
+
+// Verifies: ADR-0003:S8
+func TestS8_DeleteParameterReturnsBeforeItsVersionsArePurged(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.put(t, "/app/a", "1")
+	f.put(t, "/app/a", "2")
+	release := make(chan struct{})
+	purge := f.store.purge
+	f.store.purge = func(ctx context.Context, filter string) error {
+		<-release
+		return purge(ctx, filter)
+	}
+
+	require.NoError(t, f.store.Delete(ctx, acct, region, "/app/a"),
+		"ADR-0003:S8: a request never waits for work whose cost scales with the resource")
+	require.Len(t, f.keys(t, "v."), 2, "the purge is still held")
+	_, err := f.get("/app/a", Selector{Version: 1})
+	require.ErrorIs(t, err, ErrParameterNotFound)
+	again := f.put(t, "/app/a", "new")
+	assert.EqualValues(t, 1, again.Version)
+
+	close(release)
+	f.store.purging.Wait()
+	assert.Len(t, f.keys(t, "v."), 1, "the purge spares the parameter created since")
+	history, err := f.store.History(ctx, acct, region, "/app/a")
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	assert.Equal(t, "new", history[0].Value)
+}
+
+// A displaced version leaves no delete marker, or every overwrite past the
+// limit would grow the stream for good.
+func TestDisplacedVersionLeavesNoMarker(t *testing.T) {
+	f := newFixture(t)
+	for range maxParameterVersions + 5 {
+		f.put(t, "/app/a", "v")
+	}
+	stream, err := f.js.Stream(context.Background(), "KV_"+Bucket)
+	require.NoError(t, err)
+	info, err := stream.Info(context.Background())
+	require.NoError(t, err)
+	assert.EqualValues(t, maxParameterVersions+1, info.State.Msgs, "one history and the retained versions")
+}
+
+func TestTypeChange(t *testing.T) {
+	f := newFixture(t)
+	put := func(typ string) error {
+		_, err := f.store.Put(context.Background(), PutRequest{Account: acct, Region: region, Name: "/t", Type: typ, Value: "a,b", Overwrite: true})
+		return err
+	}
+	require.NoError(t, put("String"))
+	require.NoError(t, put("StringList"))
+	p, err := f.get("/t", Selector{})
+	require.NoError(t, err)
+	assert.Equal(t, "StringList", p.Type)
+	assert.ErrorIs(t, put(TypeSecureString), ErrHierarchyTypeMismatch)
 }
 
 // A crash between a version write and its history write leaves a version

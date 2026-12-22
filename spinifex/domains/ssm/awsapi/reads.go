@@ -13,12 +13,11 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 )
 
-// Page sizes used when a request names no MaxResults: the largest each action
-// accepts; see pageRequest.
+// Page sizes used when a request names no MaxResults.
 const (
 	defaultByPathResults   = 10
 	defaultHistoryResults  = 50
-	defaultDescribeResults = 50
+	defaultDescribeResults = 10
 )
 
 // rangeViolations appends the violation of an integer member outside min and

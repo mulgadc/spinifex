@@ -2,6 +2,7 @@ package awsapi_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -233,4 +234,14 @@ func TestDescribeParametersRefusesFilters(t *testing.T) {
 	} {
 		assert.Equal(t, want, a.call(t, awsapi.OpDescribeParameters, req).message)
 	}
+}
+
+func TestDescribeParametersPagesByTen(t *testing.T) {
+	a := newApp(t)
+	for i := range 11 {
+		a.put(t, map[string]any{"Name": fmt.Sprintf("/p/%02d", i), "Type": "String", "Value": "v"})
+	}
+	r := a.call(t, awsapi.OpDescribeParameters, map[string]any{})
+	assert.Len(t, r.body["Parameters"], 10)
+	assert.NotEmpty(t, r.body["NextToken"])
 }

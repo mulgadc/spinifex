@@ -17,12 +17,18 @@ type namesInput struct {
 	WithDecryption bool      `json:"WithDecryption"`
 }
 
+// check returns the names without repeats, since AWS answers a repeated name
+// once.
 func (in namesInput) check() ([]string, error) {
 	var names []string
 	if in.Names != nil {
 		names = *in.Names
 	}
-	return names, validationErr(namesViolations(nil, names, in.Names != nil))
+	if err := validationErr(namesViolations(nil, names, in.Names != nil)); err != nil {
+		return nil, err
+	}
+	slices.Sort(names)
+	return slices.Compact(names), nil
 }
 
 type getParametersOutput struct {

@@ -172,3 +172,17 @@ func TestRootNameReadsEchoTheRequestedForm(t *testing.T) {
 	assert.Equal(t, "test-x", r.body["Parameters"].([]any)[0].(map[string]any)["Name"])
 	assert.Equal(t, []string{"/test/bad#"}, names(t, r.body["InvalidParameters"]))
 }
+
+func TestRepeatedNamesAreAnsweredOnce(t *testing.T) {
+	a := newApp(t)
+	a.put(t, map[string]any{"Name": "/x", "Type": "String", "Value": "v"})
+	names := map[string]any{"Names": []string{"/x", "/none", "/x", "/none"}}
+
+	r := a.call(t, awsapi.OpGetParameters, names)
+	assert.Len(t, r.body["Parameters"], 1)
+	assert.Equal(t, []any{"/none"}, r.body["InvalidParameters"])
+
+	r = a.call(t, awsapi.OpDeleteParameters, names)
+	assert.Equal(t, []any{"/x"}, r.body["DeletedParameters"])
+	assert.Equal(t, []any{"/none"}, r.body["InvalidParameters"])
+}

@@ -6,10 +6,10 @@ Suites live in `tests/e2e/<name>/` and build to `tests/e2e/_bin/<name>.test`. Ev
 
 | Set | Suites |
 | --- | --- |
-| `E2E_SUITES_SINGLE` | `single iam cert eks ecs storagegrowth partialblock rds quota route53 uefistore storagefault` |
-| `E2E_SUITES_MULTI` | `multinode lb cert quota route53 kvquorum lbrecovery instancerecovery storagefault` |
-| `E2E_SUITES_NIGHTLY_SINGLE` | `single cert iam` |
-| `E2E_SUITES_NIGHTLY_MULTI` | `multinode cert lb` |
+| `E2E_SUITES_SINGLE` | `single iam cert eks ecs storagegrowth partialblock rds quota route53 ssm uefistore storagefault` |
+| `E2E_SUITES_MULTI` | `multinode lb cert quota route53 ssm kvquorum lbrecovery instancerecovery storagefault` |
+| `E2E_SUITES_NIGHTLY_SINGLE` | `single cert iam ssm` |
+| `E2E_SUITES_NIGHTLY_MULTI` | `multinode cert lb ssm` |
 
 The nightly permutation sets are deliberately narrower than the full ones: those cells have a ~35 minute budget and exist to prove every install / network / host-OS combination boots and serves. `eks`, `ecs`, `rds`, `storagefault`, `instancerecovery`, `lbrecovery` and `kvquorum` each get a dedicated cell instead.
 
@@ -205,6 +205,7 @@ The create/describe/connect path against a live cluster: a DB VM that actually b
 
 - **`quota`** — every enforced dimension refuses with the same `quotaExceeded` code; a launch is charged for every instance it asks for; one instance wider than the cap is refused.
 - **`route53`** — hosted zones as northstar serves them, on every node. `TestNorthstarServesZonesBeyondFirstListPage` writes 1,100 zone objects (more than one `ListObjectsV2` page), requires the last one to resolve on every node and the platform base zone to survive the sync, then requires the deleted zones to stop resolving.
+- **`ssm`** — Parameter Store through the SDK as a tenant account; it boots no guest. Versions, selectors, labels, `SecureString` with and without decryption, path reads with pages, filters, tags and batch calls. Each unsupported input fails with its code and stores nothing. A second account sees nothing, and an IAM `Deny` on a path holds with and without a trailing slash. On three nodes a write through each gateway is read through every other. Account termination leaves no KV record of the account.
 - **`gpu`** — device visible in the guest, driver access, launch.
 - **`bedrock`** — `ListFoundationModels`/`GetFoundationModel` against a running cluster. Wire-format parity is unit-tested, not here.
   - `TestConverseSelfHost` and `TestInvokeModelSelfHost` drive real inference through a self-hosted model. They skip unless `OCHRE_E2E_SELFHOST=1`, which needs a GPU host with the model's weights staged so the runtime can start its endpoint. `bedrock` is in none of the suite sets above.

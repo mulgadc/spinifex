@@ -45,7 +45,14 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
+// keys lists the keys left once every background cleanup has ended.
 func (f *fixture) keys(t *testing.T, prefix string) []string {
+	t.Helper()
+	f.store.purging.Wait()
+	return f.keysNow(t, prefix)
+}
+
+func (f *fixture) keysNow(t *testing.T, prefix string) []string {
 	t.Helper()
 	ks, err := f.kv.Keys(context.Background())
 	if errors.Is(err, jetstream.ErrNoKeysFound) {
@@ -189,7 +196,7 @@ func TestEachVersionIsItsOwnKey(t *testing.T) {
 	assert.Len(t, f.keys(t, "v."), 3)
 	assert.Len(t, f.keys(t, "p."), 1)
 
-	h, err := f.store.History(context.Background(), acct, region, "n")
+	h, _, err := f.store.History(context.Background(), acct, region, "n", 0, maxParameterVersions)
 	require.NoError(t, err)
 	require.Len(t, h, 3)
 	for i, p := range h {
@@ -317,7 +324,6 @@ func TestDeleteRemovesEveryRecord(t *testing.T) {
 	f.put(t, "n", "v2")
 
 	require.NoError(t, f.store.Delete(ctx, acct, region, "n"))
-	f.store.purging.Wait()
 	assert.Empty(t, f.keys(t, ""))
 	_, err := f.get("n", Selector{})
 	assert.ErrorIs(t, err, ErrParameterNotFound)
@@ -354,7 +360,7 @@ func TestConcurrentOverwrites(t *testing.T) {
 		assert.False(t, seen[versions[i]], "version %d granted twice", versions[i])
 		seen[versions[i]] = true
 	}
-	h, err := f.store.History(context.Background(), acct, region, "n")
+	h, _, err := f.store.History(context.Background(), acct, region, "n", 0, maxParameterVersions)
 	require.NoError(t, err)
 	assert.Len(t, h, len(seen)+1)
 	assert.Len(t, f.keys(t, "v."), len(h))
@@ -738,16 +744,15 @@ func TestS8_DeleteParameterReturnsBeforeItsVersionsArePurged(t *testing.T) {
 
 	require.NoError(t, f.store.Delete(ctx, acct, region, "/app/a"),
 		"ADR-0003:S8: a request never waits for work whose cost scales with the resource")
-	require.Len(t, f.keys(t, "v."), 2, "the purge is still held")
+	require.Len(t, f.keysNow(t, "v."), 2, "the purge is still held")
 	_, err := f.get("/app/a", Selector{Version: 1})
 	require.ErrorIs(t, err, ErrParameterNotFound)
 	again := f.put(t, "/app/a", "new")
 	assert.EqualValues(t, 1, again.Version)
 
 	close(release)
-	f.store.purging.Wait()
 	assert.Len(t, f.keys(t, "v."), 1, "the purge spares the parameter created since")
-	history, err := f.store.History(ctx, acct, region, "/app/a")
+	history, _, err := f.store.History(ctx, acct, region, "/app/a", 0, maxParameterVersions)
 	require.NoError(t, err)
 	require.Len(t, history, 1)
 	assert.Equal(t, "new", history[0].Value)
@@ -760,6 +765,7 @@ func TestDisplacedVersionLeavesNoMarker(t *testing.T) {
 	for range maxParameterVersions + 5 {
 		f.put(t, "/app/a", "v")
 	}
+	f.store.purging.Wait()
 	stream, err := f.js.Stream(context.Background(), "KV_"+Bucket)
 	require.NoError(t, err)
 	info, err := stream.Info(context.Background())
@@ -788,6 +794,8 @@ func TestReaperRemovesOrphanedVersionRecords(t *testing.T) {
 	ctx := context.Background()
 	f.put(t, "/app/a", "1")
 	require.NoError(t, f.store.versions.Set(ctx, "v."+acct+"."+region+".lost.orphan", &Parameter{Name: "/app/b", Value: "customer data"}))
+	f.put(t, "/app/secret-project", "1")
+	require.NoError(t, f.store.histories.Delete(ctx, historyKey(acct, region, "/app/secret-project")))
 
 	r, err := OpenReaper(ctx, f.js)
 	require.NoError(t, err)
@@ -796,5 +804,31 @@ func TestReaperRemovesOrphanedVersionRecords(t *testing.T) {
 	for _, ref := range refs {
 		require.NoError(t, r.Delete(ctx, acct, ref.Region, ref.Name))
 	}
-	assert.Empty(t, f.keys(t, "v."+acct+"."))
+	stream, err := f.js.Stream(ctx, "KV_"+Bucket)
+	require.NoError(t, err)
+	info, err := stream.Info(ctx, jetstream.WithSubjectFilter(">"))
+	require.NoError(t, err)
+	assert.Empty(t, info.State.Subjects, "a delete marker still spells a parameter's name")
+}
+
+// An overwrite that a delete overtakes creates a new parameter, and its first
+// attempt leaves no version record behind.
+func TestDeleteDuringAnOverwrite(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "/app/a", "1")
+	raced := false
+	f.store.Now = func() time.Time {
+		if !raced {
+			raced = true
+			require.NoError(t, f.store.Delete(context.Background(), acct, region, "/app/a"))
+		}
+		return f.now
+	}
+	p := f.put(t, "/app/a", "2")
+	assert.EqualValues(t, 1, p.Version)
+	assert.Len(t, f.keys(t, "v."), 1)
+	history, _, err := f.store.History(context.Background(), acct, region, "/app/a", 0, maxParameterVersions)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	assert.Equal(t, "2", history[0].Value)
 }

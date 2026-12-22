@@ -21,6 +21,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/audit"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/envelope"
 )
@@ -59,7 +60,7 @@ type Parameters interface {
 	Get(ctx context.Context, account, region, name string, sel ssm.Selector) (ssm.Parameter, error)
 	Decrypt(account, region string, p ssm.Parameter) (ssm.Parameter, error)
 	Delete(ctx context.Context, account, region, name string) error
-	History(ctx context.Context, account, region, name string) ([]ssm.Parameter, error)
+	History(ctx context.Context, account, region, name string, from int64, limit int) ([]ssm.Parameter, int64, error)
 	List(ctx context.Context, account, region string) ([]ssm.Parameter, error)
 	ListPath(ctx context.Context, account, region, path string, recursive bool) ([]ssm.Parameter, error)
 	Label(ctx context.Context, account, region, name string, version int64, labels []string) (int64, error)
@@ -211,6 +212,19 @@ func authorizeAll(inv dispatch.Invocation, action string, resources []string) er
 		return errors.New(awserrors.ErrorAccessDeniedException)
 	}
 	return err
+}
+
+// decrypt opens a SecureString and names it and its version in the audit
+// record, which never holds the value. Any other type is returned as it is.
+func (d Deps) decrypt(inv dispatch.Invocation, p ssm.Parameter) (ssm.Parameter, error) {
+	out, err := d.Parameters.Decrypt(inv.AccountID, inv.Region, p)
+	if err != nil {
+		return ssm.Parameter{}, storeError(err)
+	}
+	if p.Type == ssm.TypeSecureString {
+		audit.From(inv.Request.Context()).AddSecretARN(parameterARN(inv, p.Name) + ":" + strconv.FormatInt(p.Version, 10))
+	}
+	return out, nil
 }
 
 func parameterARN(inv dispatch.Invocation, name string) string {

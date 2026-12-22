@@ -42,7 +42,7 @@ func (r *parameterReaper) List(ctx context.Context, accountID string) ([]Resourc
 	}
 	found := make([]Resource, 0, len(refs))
 	for _, ref := range refs {
-		found = append(found, Resource{Kind: r.Kind(), ID: ref.Region + "/" + ref.Name, Detail: cmp.Or(ref.Name, "version records with no parameter")})
+		found = append(found, Resource{Kind: r.Kind(), ID: ref.Region + "/" + ref.Name, Detail: cmp.Or(ref.Name, "records with no parameter")})
 	}
 	return found, nil
 }

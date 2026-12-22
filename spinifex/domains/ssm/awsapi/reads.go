@@ -2,7 +2,6 @@ package awsapi
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -133,8 +132,8 @@ next:
 	out := parametersPage{NextToken: token, Parameters: make([]parameterJSON, 0, len(rows))}
 	for _, p := range rows {
 		if in.WithDecryption {
-			if p, err = d.Parameters.Decrypt(inv.AccountID, inv.Region, p); err != nil {
-				return storeError(err)
+			if p, err = d.decrypt(inv, p); err != nil {
+				return err
 			}
 		}
 		out.Parameters = append(out.Parameters, toParameterJSON(inv, p, ssm.Selector{}))
@@ -221,16 +220,25 @@ func getParameterHistory(d Deps, w http.ResponseWriter, inv dispatch.Invocation,
 	if err := authorize(inv, OpGetParameterHistory, parameterARN(inv, name)); err != nil {
 		return err
 	}
-	versions, err := d.Parameters.History(inv.Request.Context(), inv.AccountID, inv.Region, name)
+	var from int64
+	if page.From != "" {
+		if from, err = strconv.ParseInt(page.From, 10, 64); err != nil {
+			return awserrors.Errorf(awserrors.ErrorSSMInvalidNextToken, "The following token is invalid: %s.", in.NextToken)
+		}
+	}
+	rows, next, err := d.Parameters.History(inv.Request.Context(), inv.AccountID, inv.Region, name, from, page.Limit)
 	if err != nil {
 		return storeError(err)
 	}
-	rows, token := paging.Page(versions, func(p ssm.Parameter) string { return fmt.Sprintf("%020d", p.Version) }, page)
+	token := ""
+	if next != 0 {
+		token = paging.EncodeToken(OpGetParameterHistory, strconv.FormatInt(next, 10))
+	}
 	out := historyPage{NextToken: token, Parameters: make([]historyJSON, 0, len(rows))}
 	for _, p := range rows {
 		if in.WithDecryption {
-			if p, err = d.Parameters.Decrypt(inv.AccountID, inv.Region, p); err != nil {
-				return storeError(err)
+			if p, err = d.decrypt(inv, p); err != nil {
+				return err
 			}
 		}
 		out.Parameters = append(out.Parameters, historyJSON{

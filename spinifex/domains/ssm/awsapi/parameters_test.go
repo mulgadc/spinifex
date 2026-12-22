@@ -19,6 +19,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/audit"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/envelope"
 	"github.com/stretchr/testify/assert"
@@ -38,6 +39,8 @@ type app struct {
 	url    string
 	denied map[string]bool
 	store  awsapi.Parameters
+	// inspect, when set, sees each request's context once it is answered.
+	inspect func(context.Context)
 	reg    dispatch.Registration
 	asked  []string
 }
@@ -51,7 +54,7 @@ func newApp(t *testing.T) *app {
 	a := &app{denied: map[string]bool{}}
 	a.store = store
 	a.wrap(func(p awsapi.Parameters) awsapi.Parameters { return p })
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(audit.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		err := a.reg.Dispatch(w, dispatch.Invocation{
 			Request: r, AccountID: testAccount, Region: testRegion, Service: awsapi.ServiceName,
 			Authorize: a.authorize,
@@ -62,7 +65,10 @@ func newApp(t *testing.T) *app {
 		if err != nil {
 			writeError(w, a.reg, err)
 		}
-	}))
+		if a.inspect != nil {
+			a.inspect(r.Context())
+		}
+	})))
 	t.Cleanup(srv.Close)
 	a.url = srv.URL
 	return a

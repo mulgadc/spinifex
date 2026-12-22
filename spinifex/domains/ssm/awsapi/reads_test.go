@@ -8,6 +8,7 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
+	"github.com/mulgadc/spinifex/spinifex/ingress/aws/audit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -244,4 +245,51 @@ func TestDescribeParametersPagesByTen(t *testing.T) {
 	r := a.call(t, awsapi.OpDescribeParameters, map[string]any{})
 	assert.Len(t, r.body["Parameters"], 10)
 	assert.NotEmpty(t, r.body["NextToken"])
+}
+
+type countingHistory struct {
+	awsapi.Parameters
+	limits []int
+}
+
+func (c *countingHistory) History(ctx context.Context, account, region, name string, from int64, limit int) ([]ssm.Parameter, int64, error) {
+	c.limits = append(c.limits, limit)
+	return c.Parameters.History(ctx, account, region, name, from, limit)
+}
+
+// A history page asks the store for one page, whatever the parameter retains.
+func TestGetParameterHistoryPages(t *testing.T) {
+	a := newApp(t)
+	for i := range 3 {
+		a.put(t, map[string]any{"Name": "/h", "Type": "String", "Value": fmt.Sprint(i), "Overwrite": true})
+	}
+	var store *countingHistory
+	a.wrap(func(p awsapi.Parameters) awsapi.Parameters { store = &countingHistory{Parameters: p}; return store })
+	req := map[string]any{"Name": "/h", "MaxResults": 2}
+	r := a.call(t, awsapi.OpGetParameterHistory, req)
+	require.Len(t, r.body["Parameters"], 2)
+	req["NextToken"] = r.body["NextToken"]
+	r = a.call(t, awsapi.OpGetParameterHistory, req)
+	rows := r.body["Parameters"].([]any)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "2", rows[0].(map[string]any)["Value"])
+	assert.NotContains(t, r.body, "NextToken")
+	assert.Equal(t, []int{2, 2}, store.limits)
+}
+
+// The audit record names each secret returned in plaintext and its version,
+// never its value.
+func TestDecryptionIsAudited(t *testing.T) {
+	a := newApp(t)
+	a.put(t, map[string]any{"Name": "/s", "Type": "SecureString", "Value": "hunter2"})
+	a.put(t, map[string]any{"Name": "/plain", "Type": "String", "Value": "v"})
+	var fields []any
+	a.inspect = func(ctx context.Context) { fields = audit.From(ctx).Fields() }
+
+	a.call(t, awsapi.OpGetParameters, map[string]any{"Names": []string{"/s", "/plain"}, "WithDecryption": true})
+	assert.Contains(t, fields, "arn:aws:ssm:ap-southeast-2:111122223333:parameter/s:1")
+	assert.NotContains(t, fmt.Sprint(fields), "hunter2")
+
+	a.call(t, awsapi.OpGetParameter, map[string]any{"Name": "/s"})
+	assert.NotContains(t, fields, "secretARNs", "ciphertext is not a retrieval")
 }

@@ -8,7 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -89,22 +91,19 @@ func putString(t *testing.T, c *ssm.SSM, name, value string) {
 	require.NoError(t, err, "put-parameter %s", name)
 }
 
-// accountKeys lists the KV keys that hold an account's parameters and versions.
+// accountKeys lists every subject the stream holds for an account, including
+// the delete markers a key listing hides.
 func accountKeys(t *testing.T, env *harness.Env, account string) []string {
 	t.Helper()
 	js, err := jetstream.New(harness.DialClusterNATS(t, env))
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), liveTimeout)
 	defer cancel()
-	kv, err := js.KeyValue(ctx, "spinifex-ssm-parameters")
+	stream, err := js.Stream(ctx, "KV_spinifex-ssm-parameters")
 	require.NoError(t, err)
-	lister, err := kv.ListKeysFiltered(ctx, "p."+account+".>", "v."+account+".>")
+	info, err := stream.Info(ctx, jetstream.WithSubjectFilter("$KV.spinifex-ssm-parameters.*."+account+".>"))
 	require.NoError(t, err)
-	var keys []string
-	for k := range lister.Keys() {
-		keys = append(keys, k)
-	}
-	return keys
+	return slices.Collect(maps.Keys(info.State.Subjects))
 }
 
 func names(ps []*ssm.Parameter) []string {

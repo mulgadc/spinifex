@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	mrand "math/rand/v2"
 	"regexp"
 	"slices"
 	"strings"
@@ -47,9 +48,12 @@ const maxLabelsPerVersion = 10
 const maxTagsPerParameter = 50
 
 // createAttempts bounds how often a write retries after losing a race.
-const createAttempts = 3
+const createAttempts = 5
 
-// purgeTimeout bounds one background purge of a deleted parameter's versions.
+// retryPause is the first pause after a lost race; each later one is longer.
+const retryPause = 5 * time.Millisecond
+
+// purgeTimeout bounds one cleanup that runs outside a request.
 const purgeTimeout = 30 * time.Second
 
 // TypeSecureString is the parameter type whose value is stored encrypted.
@@ -277,7 +281,9 @@ type Store struct {
 	aead cipher.AEAD
 	// purge removes every record under a KV key filter, leaving no marker.
 	purge func(ctx context.Context, filter string) error
-	// purging counts the background purges Delete started.
+	// unmark removes the delete marker at key, unless a newer write replaced it.
+	unmark func(ctx context.Context, key string) error
+	// purging counts the cleanups running outside a request.
 	purging sync.WaitGroup
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
@@ -331,6 +337,17 @@ func openBucket(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 		versions:  kvstore.On[Parameter](b),
 		purge: func(ctx context.Context, filter string) error {
 			return stream.Purge(ctx, jetstream.WithPurgeSubject("$KV."+Bucket+"."+filter))
+		},
+		unmark: func(ctx context.Context, key string) error {
+			subject := "$KV." + Bucket + "." + key
+			msg, err := stream.GetLastMsgForSubject(ctx, subject)
+			if errors.Is(err, jetstream.ErrMsgNotFound) {
+				return nil
+			}
+			if err != nil || msg.Header.Get("KV-Operation") == "" {
+				return err
+			}
+			return stream.Purge(ctx, jetstream.WithPurgeSubject(subject), jetstream.WithPurgeSequence(msg.Sequence+1))
 		},
 	}, nil
 }
@@ -409,7 +426,7 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 
 		parameterID string
 	)
-	err := s.histories.Upsert(ctx, historyKey(req.Account, req.Region, req.Name), func(h *history) (bool, error) {
+	err := s.mutate(ctx, historyKey(req.Account, req.Region, req.Name), true, func(h *history) (bool, error) {
 		dropped = nil
 		// A replay after a lost reply finds this call's own version committed.
 		if n := len(h.Versions); n > 0 && h.Versions[n-1].ID == id {
@@ -460,9 +477,62 @@ func (s *Store) Put(ctx context.Context, req PutRequest) (Parameter, error) {
 		return Parameter{}, storeErr(err)
 	}
 	for _, ref := range dropped {
-		s.discard(ctx, versionKey(req.Account, req.Region, parameterID, ref.ID))
+		s.later(ctx, func(ctx context.Context) {
+			s.discard(ctx, versionKey(req.Account, req.Region, parameterID, ref.ID))
+		})
 	}
 	return written, nil
+}
+
+// mutate applies fn to the history at key and commits it by compare-and-swap,
+// starting from an empty one when create is set. It reads from the stream
+// leader, because fn may refuse the request before any write tests the read.
+func (s *Store) mutate(ctx context.Context, key string, create bool, fn func(*history) (bool, error)) error {
+	return s.retry(ctx, func() error {
+		h, rev, err := s.histories.LeaderGet(ctx, key)
+		if create && errors.Is(err, kvstore.ErrNotFound) {
+			h, rev, err = &history{}, 0, nil
+		}
+		if err != nil {
+			return err
+		}
+		changed, err := fn(h)
+		if err != nil || !changed {
+			return err
+		}
+		if rev == 0 {
+			_, err = s.histories.Create(ctx, key, h)
+		} else {
+			_, err = s.histories.CompareAndSet(ctx, key, h, rev)
+		}
+		return err
+	})
+}
+
+// retry runs attempt again, after a jittered pause, while it loses a race.
+func (s *Store) retry(ctx context.Context, attempt func() error) error {
+	for i := range createAttempts {
+		err := attempt()
+		if !errors.Is(err, kvstore.ErrExists) && !errors.Is(err, kvstore.ErrConflict) && !kvstore.IsRevisionConflict(err) {
+			return err
+		}
+		pause := time.Duration(i+1) * retryPause
+		select {
+		case <-time.After(pause/2 + mrand.N(pause)):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return ErrTooManyUpdates
+}
+
+// later runs cleanup outside the request that made it necessary.
+func (s *Store) later(ctx context.Context, cleanup func(context.Context)) {
+	s.purging.Go(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), purgeTimeout)
+		defer cancel()
+		cleanup(ctx)
+	})
 }
 
 // nextVersion builds the version req adds to h, inheriting from the latest
@@ -575,29 +645,35 @@ func (s *Store) Get(ctx context.Context, account, region, name string, sel Selec
 	return *p, nil
 }
 
-// History returns every retained version, oldest first. A version displaced
+// History returns up to limit retained versions from version from on, oldest
+// first, and the version the next page starts at, or zero. A version displaced
 // while the history is read is left out.
-func (s *Store) History(ctx context.Context, account, region, name string) ([]Parameter, error) {
+func (s *Store) History(ctx context.Context, account, region, name string, from int64, limit int) ([]Parameter, int64, error) {
 	h, _, err := s.histories.LeaderGet(ctx, historyKey(account, region, name))
 	if errors.Is(err, kvstore.ErrNotFound) {
-		return nil, ErrParameterNotFound
+		return nil, 0, ErrParameterNotFound
 	}
 	if err != nil {
-		return nil, storeErr(err)
+		return nil, 0, storeErr(err)
 	}
-	out := make([]Parameter, 0, len(h.Versions))
-	for _, ref := range h.Versions {
+	refs := slices.DeleteFunc(h.Versions, func(r versionRef) bool { return r.Version < from })
+	var next int64
+	if len(refs) > limit {
+		next, refs = refs[limit].Version, refs[:limit]
+	}
+	out := make([]Parameter, 0, len(refs))
+	for _, ref := range refs {
 		p, _, err := s.versions.LeaderGet(ctx, versionKey(account, region, h.ID, ref.ID))
 		if errors.Is(err, kvstore.ErrNotFound) {
 			continue
 		}
 		if err != nil {
-			return nil, storeErr(err)
+			return nil, 0, storeErr(err)
 		}
 		p.Labels = slices.Clone(ref.Labels)
 		out = append(out, *p)
 	}
-	return out, nil
+	return out, next, nil
 }
 
 // List returns the latest version of every parameter the account holds in
@@ -631,24 +707,31 @@ func (s *Store) Delete(ctx context.Context, account, region, name string) error 
 	if err != nil {
 		return err
 	}
-	s.purging.Go(func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), purgeTimeout)
-		defer cancel()
+	s.later(ctx, func(ctx context.Context) {
 		s.discard(ctx, versionPrefix(account, region, id)+">")
+		if err := s.unmark(ctx, historyKey(account, region, name)); err != nil {
+			slog.WarnContext(ctx, "ssm: delete marker left behind", "account", account, "err", err)
+		}
 	})
 	return nil
 }
 
 // claim removes the history and returns the parameter's ID.
 func (s *Store) claim(ctx context.Context, account, region, name string) (string, error) {
-	h, notFound, err := s.histories.Claim(ctx, historyKey(account, region, name))
-	if err != nil {
-		return "", storeErr(err)
-	}
-	if notFound {
+	var id string
+	key := historyKey(account, region, name)
+	err := s.retry(ctx, func() error {
+		h, rev, err := s.histories.LeaderGet(ctx, key)
+		if err != nil {
+			return err
+		}
+		id = h.ID
+		return s.histories.CompareAndDelete(ctx, key, rev)
+	})
+	if errors.Is(err, kvstore.ErrNotFound) {
 		return "", ErrParameterNotFound
 	}
-	return h.ID, nil
+	return id, storeErrOrNil(err)
 }
 
 // Label attaches labels to version, or to the latest version when version is
@@ -656,7 +739,7 @@ func (s *Store) claim(ctx context.Context, account, region, name string) (string
 // version labelled.
 func (s *Store) Label(ctx context.Context, account, region, name string, version int64, labels []string) (int64, error) {
 	var labelled int64
-	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
+	err := s.mutate(ctx, historyKey(account, region, name), false, func(h *history) (bool, error) {
 		i := len(h.Versions) - 1
 		if version != 0 {
 			i = h.index(version)
@@ -695,7 +778,7 @@ func (s *Store) Label(ctx context.Context, account, region, name string, version
 // Unlabel detaches labels from version. It returns the labels it removed and
 // those version did not carry, as UnlabelParameterVersion reports them.
 func (s *Store) Unlabel(ctx context.Context, account, region, name string, version int64, labels []string) (removed, invalid []string, err error) {
-	err = s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
+	err = s.mutate(ctx, historyKey(account, region, name), false, func(h *history) (bool, error) {
 		removed, invalid = nil, nil
 		i := h.index(version)
 		if i < 0 {
@@ -740,7 +823,7 @@ func OpenReaper(ctx context.Context, js jetstream.JetStream) (*Reaper, error) {
 }
 
 // ParameterRef names one parameter of an account. An empty Name stands for the
-// Region's version records that no parameter names.
+// Region's leftovers.
 type ParameterRef struct {
 	Region string
 	Name   string
@@ -749,42 +832,60 @@ type ParameterRef struct {
 // Parameters lists every parameter the account holds, in every Region. The
 // Region is the key token after the account; see historyPrefix.
 func (r *Reaper) Parameters(ctx context.Context, account string) ([]ParameterRef, error) {
-	out, orphans, err := r.inventory(ctx, account)
+	out, left, err := r.inventory(ctx, account)
 	if err != nil {
 		return nil, err
 	}
-	for region := range orphans {
+	for region := range left {
 		out = append(out, ParameterRef{Region: region})
 	}
 	return out, nil
 }
 
-// inventory lists the account's parameters, and per Region the IDs that own
-// version records but no parameter: what a crash or a failed purge left.
-func (r *Reaper) inventory(ctx context.Context, account string) ([]ParameterRef, map[string]map[string]bool, error) {
-	// Version keys first: a parameter created between the reads is then listed
-	// rather than taken for an orphan.
-	kv, err := r.store.versions.KV(ctx)
+// leftovers is what a crash or a failed cleanup left in one Region: the IDs
+// that own version records but no parameter, and the keys of delete markers,
+// which spell the names of deleted parameters.
+type leftovers struct {
+	ids     map[string]bool
+	markers []string
+}
+
+// inventory lists the account's parameters and, per Region, its leftovers.
+func (r *Reaper) inventory(ctx context.Context, account string) ([]ParameterRef, map[string]*leftovers, error) {
+	kv, err := r.store.histories.KV(ctx)
 	if err != nil {
 		return nil, nil, storeErr(err)
 	}
-	lister, err := kv.ListKeysFiltered(ctx, "v."+account+".>")
+	// Before the histories, so that a parameter created between the two reads
+	// is listed rather than taken for a leftover.
+	watcher, err := kv.WatchFiltered(ctx, []string{"v." + account + ".>", "p." + account + ".>"}, jetstream.MetaOnly())
 	if err != nil {
 		return nil, nil, storeErr(err)
 	}
-	orphans := map[string]map[string]bool{}
-	for key := range lister.Keys() {
-		parts := strings.Split(key, ".")
-		if len(parts) != 5 {
-			return nil, nil, fmt.Errorf("%w: unexpected version key %s", ErrUnavailable, key)
+	defer func() { _ = watcher.Stop() }()
+	left := map[string]*leftovers{}
+	in := func(region string) *leftovers {
+		if left[region] == nil {
+			left[region] = &leftovers{ids: map[string]bool{}}
 		}
-		if orphans[parts[2]] == nil {
-			orphans[parts[2]] = map[string]bool{}
-		}
-		orphans[parts[2]][parts[3]] = true
+		return left[region]
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, storeErr(err)
+	complete := false
+	for entry := range watcher.Updates() {
+		if entry == nil {
+			complete = true
+			break
+		}
+		parts := strings.SplitN(entry.Key(), ".", 5)
+		switch {
+		case entry.Operation() != jetstream.KeyValuePut:
+			in(parts[2]).markers = append(in(parts[2]).markers, entry.Key())
+		case parts[0] == "v":
+			in(parts[2]).ids[parts[3]] = true
+		}
+	}
+	if !complete {
+		return nil, nil, fmt.Errorf("%w: the listing ended early", ErrUnavailable)
 	}
 	items, _, err := r.store.histories.Snapshot(ctx, "p."+account+".>")
 	if err != nil {
@@ -794,32 +895,48 @@ func (r *Reaper) inventory(ctx context.Context, account string) ([]ParameterRef,
 	for _, item := range items {
 		region, _, _ := strings.Cut(strings.TrimPrefix(item.Key, "p."+account+"."), ".")
 		refs = append(refs, ParameterRef{Region: region, Name: item.Value.Name})
-		delete(orphans[region], item.Value.ID)
+		delete(in(region).ids, item.Value.ID)
 	}
-	maps.DeleteFunc(orphans, func(_ string, ids map[string]bool) bool { return len(ids) == 0 })
-	return refs, orphans, nil
+	maps.DeleteFunc(left, func(_ string, l *leftovers) bool { return len(l.ids)+len(l.markers) == 0 })
+	return refs, left, nil
 }
 
 // Delete removes what a ParameterRef names and, unlike Store.Delete, waits for
-// the version records to go, so a teardown never reports done before they are.
+// every record to go, so a teardown never reports done before they are.
 func (r *Reaper) Delete(ctx context.Context, account, region, name string) error {
 	if name == "" {
-		_, orphans, err := r.inventory(ctx, account)
-		if err != nil {
-			return err
-		}
-		for id := range orphans[region] {
-			if err := r.store.purge(ctx, versionPrefix(account, region, id)+">"); err != nil {
-				return storeErr(err)
-			}
-		}
-		return nil
+		return r.deleteLeftovers(ctx, account, region)
 	}
 	id, err := r.store.claim(ctx, account, region, name)
 	if err != nil {
 		return err
 	}
-	return storeErrOrNil(r.store.purge(ctx, versionPrefix(account, region, id)+">"))
+	if err := r.store.purge(ctx, versionPrefix(account, region, id)+">"); err != nil {
+		return storeErr(err)
+	}
+	return storeErrOrNil(r.store.unmark(ctx, historyKey(account, region, name)))
+}
+
+func (r *Reaper) deleteLeftovers(ctx context.Context, account, region string) error {
+	_, left, err := r.inventory(ctx, account)
+	if err != nil {
+		return err
+	}
+	l := left[region]
+	if l == nil {
+		return nil
+	}
+	for id := range l.ids {
+		if err := r.store.purge(ctx, versionPrefix(account, region, id)+">"); err != nil {
+			return storeErr(err)
+		}
+	}
+	for _, key := range l.markers {
+		if err := r.store.unmark(ctx, key); err != nil {
+			return storeErr(err)
+		}
+	}
+	return nil
 }
 
 // ListTags returns the parameter's tags.
@@ -843,7 +960,7 @@ func (s *Store) AddTags(ctx context.Context, account, region, name string, tags 
 	if err := checkTagWrite(tags); err != nil {
 		return err
 	}
-	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
+	err := s.mutate(ctx, historyKey(account, region, name), false, func(h *history) (bool, error) {
 		merged := tagMap(h.Tags, tags)
 		if len(merged) > maxTagsPerParameter {
 			return false, ErrTooManyTags
@@ -867,7 +984,7 @@ func (s *Store) RemoveTags(ctx context.Context, account, region, name string, ke
 	if err := CheckTagKeys(keys); err != nil {
 		return err
 	}
-	err := s.histories.Mutate(ctx, historyKey(account, region, name), func(h *history) (bool, error) {
+	err := s.mutate(ctx, historyKey(account, region, name), false, func(h *history) (bool, error) {
 		before := len(h.Tags)
 		maps.DeleteFunc(h.Tags, func(k, _ string) bool { return slices.Contains(keys, k) })
 		return len(h.Tags) != before, nil

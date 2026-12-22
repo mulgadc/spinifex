@@ -80,8 +80,8 @@ func getParameters(d Deps, w http.ResponseWriter, inv dispatch.Invocation, body 
 			return storeError(err)
 		}
 		if in.WithDecryption {
-			if p, err = d.Parameters.Decrypt(inv.AccountID, inv.Region, p); err != nil {
-				return storeError(err)
+			if p, err = d.decrypt(inv, p); err != nil {
+				return err
 			}
 		}
 		p.Name = t.name

@@ -76,14 +76,14 @@ func clusterConfigKV(t *testing.T) (*releasebuild.Store, jetstream.KeyValue) {
 // check is node's start check on build; its waits move the shared clock.
 func (b *beats) check(store *releasebuild.Store, node, build string, peers ...string) *buildCheck {
 	return &buildCheck{
-		own:       build,
-		peers:     peers,
-		store:     store,
-		readPeer:  b.read,
-		publish:   func() error { b.put(node, build); return nil },
-		now:       b.clock,
-		sleep:     func(_ context.Context, d time.Duration) error { b.advance(d); return nil },
-		interval:  time.Hour, // the check's own publishes are the test's
+		own:      build,
+		peers:    peers,
+		store:    store,
+		readPeer: b.read,
+		publish:  func() error { b.put(node, build); return nil },
+		now:      b.clock,
+		sleep:    func(_ context.Context, d time.Duration) error { b.advance(d); return nil },
+		interval: time.Hour, // the check's own publishes are the test's
 	}
 }
 

@@ -257,14 +257,14 @@ func (d *Daemon) checkReleaseBuild() error {
 	}
 	nodes := slices.Sorted(maps.Keys(d.clusterConfig.Nodes))
 	c := &buildCheck{
-		own:       buildVersion,
-		peers:     slices.DeleteFunc(nodes, func(n string) bool { return n == d.node }),
-		store:     store,
-		readPeer:  d.jsManager.ReadHeartbeatLeader,
-		publish:   func() error { return d.jsManager.WriteHeartbeat(d.baseHeartbeat()) },
-		now:       time.Now,
-		sleep:     startCheckSleep,
-		interval:  heartbeatInterval,
+		own:      buildVersion,
+		peers:    slices.DeleteFunc(nodes, func(n string) bool { return n == d.node }),
+		store:    store,
+		readPeer: d.jsManager.ReadHeartbeatLeader,
+		publish:  func() error { return d.jsManager.WriteHeartbeat(d.baseHeartbeat()) },
+		now:      time.Now,
+		sleep:    startCheckSleep,
+		interval: heartbeatInterval,
 	}
 	handoff, err := c.run(d.ctx)
 	if err != nil {

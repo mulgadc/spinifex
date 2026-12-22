@@ -803,3 +803,20 @@ func TestRecordQMPSuccess_ClearsFailureState(t *testing.T) {
 	assert.True(t, instance.Health.ImpairedSince.IsZero(), "success must clear ImpairedSince")
 	assert.False(t, instance.Health.LastQMPSuccess.IsZero(), "success must stamp LastQMPSuccess")
 }
+
+// A load balancer VM opens no volume and holds no charge, so its restart must not take
+// the unbound charge of another launch. A guest with a volume still binds its own.
+func TestChargeForRestart_BindsOnlyAGuestThatOpensAVolume(t *testing.T) {
+	for typeName, want := range map[string][]string{"sys.micro": nil, "sys.medium": {"i-1"}, "t3.micro": {"i-1"}} {
+		t.Run(typeName, func(t *testing.T) {
+			rc := newFakeResourceController()
+			m := NewManager()
+			m.SetDeps(Deps{Resources: rc})
+			crashed := &VM{ID: "i-1", InstanceType: typeName, Status: StatePending}
+			crashed.chargeReturned.Store(true)
+			assert.True(t, m.chargeForRestart(crashed))
+			bound, _ := rc.exportCalls()
+			assert.Equal(t, want, bound)
+		})
+	}
+}

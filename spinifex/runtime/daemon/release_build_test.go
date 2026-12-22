@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -75,15 +76,14 @@ func clusterConfigKV(t *testing.T) (*releasebuild.Store, jetstream.KeyValue) {
 // check is node's start check on build; its waits move the shared clock.
 func (b *beats) check(store *releasebuild.Store, node, build string, peers ...string) *buildCheck {
 	return &buildCheck{
-		own:       build,
-		peers:     peers,
-		multiNode: len(peers) > 0,
-		store:     store,
-		readPeer:  b.read,
-		publish:   func() error { b.put(node, build); return nil },
-		now:       b.clock,
-		sleep:     func(_ context.Context, d time.Duration) error { b.advance(d); return nil },
-		interval:  time.Hour, // the check's own publishes are the test's
+		own:      build,
+		peers:    peers,
+		store:    store,
+		readPeer: b.read,
+		publish:  func() error { b.put(node, build); return nil },
+		now:      b.clock,
+		sleep:    func(_ context.Context, d time.Duration) error { b.advance(d); return nil },
+		interval: time.Hour, // the check's own publishes are the test's
 	}
 }
 
@@ -264,15 +264,51 @@ func TestBuildCheck_TwoBuildsStartingTogetherDoNotBothStart(t *testing.T) {
 	assert.GreaterOrEqual(t, refused, 1, "two builds both started")
 }
 
-// A build with no release version starts only alone on a formation with no record.
-func TestBuildCheck_ABuildWithNoVersionRefusesOnAFormation(t *testing.T) {
+// A formation built from a checkout with no tags starts: every node runs one
+// build. It has no version to record, and it still fences older releases.
+func TestBuildCheck_AFormationOnOneUnversionedBuildStarts(t *testing.T) {
+	for _, build := range []string{"dev", "72f2ee9", "72f2ee9-dirty.fedfd15dd"} {
+		t.Run(build, func(t *testing.T) {
+			store, kv := clusterConfigKV(t)
+			b := newBeats()
+			nodes := []string{"n1", "n2", "n3"}
+			for i, n := range nodes {
+				peers := slices.Delete(slices.Clone(nodes), i, i+1)
+				require.NoError(t, b.check(store, n, build, peers...).start(t.Context()))
+			}
+			assert.Empty(t, recorded(t, store))
+			assert.Equal(t, releasebuild.FenceLevel, legacyLevel(t, kv))
+		})
+	}
+}
+
+// A build with no version is still a different build from a versioned peer.
+func TestBuildCheck_AnUnversionedBuildRefusesBesideAnotherBuild(t *testing.T) {
+	store, _ := clusterConfigKV(t)
+	require.NoError(t, store.Write(t.Context(), "v1.28.0", 0))
+	b := newBeats()
+	c := b.check(store, "n1", "72f2ee9", "n2")
+	c.readPeer = func(ctx context.Context, node string) (*Heartbeat, error) {
+		b.put("n2", "v1.28.0") // a running peer keeps beating
+		return b.read(ctx, node)
+	}
+
+	err := c.start(t.Context())
+	require.ErrorIs(t, err, errStartupPermanent)
+	assert.ErrorContains(t, err, "node n2 runs v1.28.0 but this node runs 72f2ee9")
+}
+
+// Nodes of one release installed from the ISO, the tarball and a dev release
+// carry different build tags, and start together without a wait.
+func TestBuildCheck_BuildTagsDoNotSeparateOneRelease(t *testing.T) {
 	store, _ := clusterConfigKV(t)
 	b := newBeats()
-	require.NoError(t, b.check(store, "n1", "dev").start(t.Context()))
-	assert.Empty(t, recorded(t, store), "an unversioned build records nothing")
-
-	err := b.check(store, "n1", "dev", "n2").start(t.Context())
-	require.ErrorIs(t, err, errStartupPermanent)
+	start := b.clock()
+	require.NoError(t, b.check(store, "n1", "v1.29.0", "n2", "n3").start(t.Context()))
+	require.NoError(t, b.check(store, "n2", "v1.29.0-dirty.6ace6eac8", "n1", "n3").start(t.Context()))
+	require.NoError(t, b.check(store, "n3", "v1.29.0-dev", "n1", "n2").start(t.Context()))
+	assert.Equal(t, start, b.clock(), "a build tag made a node wait for its peer")
+	assert.Equal(t, "v1.29.0", recorded(t, store))
 }
 
 // A lost swap starts the check again from the read.

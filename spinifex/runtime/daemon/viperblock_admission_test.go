@@ -368,3 +368,51 @@ func TestAdoptedGuestIsCountedWhenTheBudgetIsFull(t *testing.T) {
 	require.NoError(t, rm.allocateAdopted(micro))
 	assert.Equal(t, vcpu+2, rm.allocatedVCPU, "the adopted guest is counted")
 }
+
+func systemType(name string, vcpus, memMiB int64) *ec2.InstanceTypeInfo {
+	return &ec2.InstanceTypeInfo{InstanceType: aws.String(name),
+		VCpuInfo: &ec2.VCpuInfo{DefaultVCpus: aws.Int64(vcpus)}, MemoryInfo: &ec2.MemoryInfo{SizeInMiB: aws.Int64(memMiB)}}
+}
+
+// A load balancer VM boots from the bundled image and opens no volume, so neither a
+// launch nor a terminated one may take a slot from the guests that do.
+func TestViperblockGateDoesNotChargeALoadBalancerVM(t *testing.T) {
+	t.Parallel()
+	rm, micro := gatedRM(t, 3)
+	lb := systemType("sys.micro", 1, 256)
+
+	for range 5 {
+		require.NoError(t, rm.allocate(lb))
+	}
+	assert.Zero(t, rm.pendingExports(time.Now()))
+	assert.Equal(t, 3, rm.CanAllocate(micro, 20), "running load balancers hold no volume slot")
+
+	for range 5 {
+		rm.deallocate(lb)
+	}
+	assert.Equal(t, 3, rm.CanAllocate(micro, 20), "a terminated load balancer frees no slot it did not hold")
+}
+
+// A node with no volume slot left still takes a load balancer VM.
+func TestViperblockGateAdmitsALoadBalancerVMOnAFullNode(t *testing.T) {
+	t.Parallel()
+	rm, micro := gatedRM(t, 0)
+	lb, k3s := systemType("sys.micro", 1, 256), systemType("sys.medium", 2, 4096)
+
+	assert.Equal(t, 1, rm.CanAllocate(lb, 1))
+	require.NoError(t, rm.allocate(lb))
+	assert.Zero(t, rm.CanAllocate(micro, 1))
+	assert.Zero(t, rm.CanAllocate(k3s, 1), "a system VM with a root volume is still refused")
+}
+
+// A load balancer that outlives a daemon restart is adopted with no slot, so its
+// release does not free the slot of a guest that has a volume.
+func TestViperblockGateDoesNotCountAnAdoptedLoadBalancerVM(t *testing.T) {
+	t.Parallel()
+	rm, micro := gatedRM(t, 1)
+	lb := systemType("sys.micro", 1, 256)
+	require.NoError(t, rm.allocateAdopted(lb))
+	assert.Equal(t, 1, rm.CanAllocate(micro, 20))
+	rm.deallocate(lb)
+	assert.Equal(t, 1, rm.CanAllocate(micro, 20))
+}

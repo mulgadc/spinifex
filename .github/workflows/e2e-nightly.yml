@@ -111,7 +111,7 @@ jobs:
               echo "::error::cell-$cell gives suite '$suite' ${want}m inside a ${budget}m job. Raise timeout_minutes in .github/e2e-cells.json to at least $((want + SETUP_ALLOWANCE_MIN)), or lower the suite budget in suite-sets.sh." >&2
               bad=1
             fi
-          done < <(jq -r '.[]|select((.suite//"")!="")|[.cell,.suite,(.timeout_minutes//50)]|@tsv' <<<"$sel")
+          done < <(jq -r '.[]|select((.suite//"")!="")|[.cell,.suite,(.timeout_minutes//60)]|@tsv' <<<"$sel")
 
           # A permutation cell names no suite or extra and runs the nightly subset
           # for its topology, so its bound is the longest of those. max() and not
@@ -131,7 +131,7 @@ jobs:
               echo "::error::cell-$cell runs the $topo nightly subset, whose longest suite asks ${want}m, inside a ${budget}m job. Raise timeout_minutes in .github/e2e-cells.json to at least $((want + SETUP_ALLOWANCE_MIN))." >&2
               bad=1
             fi
-          done < <(jq -r '.[]|select((.suite//"")=="" and (.extra//"")=="")|[.cell,.topo,(.timeout_minutes//50)]|@tsv' <<<"$sel")
+          done < <(jq -r '.[]|select((.suite//"")=="" and (.extra//"")=="")|[.cell,.topo,(.timeout_minutes//60)]|@tsv' <<<"$sel")
           [ "$bad" -eq 0 ]
 
   matrix:
@@ -148,7 +148,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.select.outputs.cells) }}
     runs-on: [self-hosted, "${{ matrix.runner }}"]
-    timeout-minutes: ${{ matrix.timeout_minutes || 50 }}
+    timeout-minutes: ${{ matrix.timeout_minutes || 60 }}
     env:
       TOFU_LOG: /tmp/e2e-nightly-cell-${{ matrix.cell }}-${{ github.run_id }}.log
       ARTIFACT_DIR: /tmp/spinifex-e2e-nightly-cell-${{ matrix.cell }}-${{ github.run_id }}

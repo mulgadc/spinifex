@@ -723,6 +723,7 @@ func TestReaperRemovesEveryRegion(t *testing.T) {
 }
 
 // Verifies: ADR-0003:S8
+// A delete returns while the purge of its version records is still held.
 func TestS8_DeleteParameterReturnsBeforeItsVersionsArePurged(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

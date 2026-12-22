@@ -227,10 +227,10 @@ func TestDescribeParametersRefusesFilters(t *testing.T) {
 	name := map[string]any{"Key": "Name", "Values": []string{"/a"}}
 	path := map[string]any{"Key": "Path", "Values": []string{"/a"}}
 	for want, req := range map[string]map[string]any{
-		"You can use either Filters or ParameterFilters in a single request.":                                         {"Filters": []any{name}, "ParameterFilters": []any{name}},
-		"Path and Name filters cannot be used in the same request":                                                    {"ParameterFilters": []any{name, path}},
-		"The following filter value is not valid: Bogus. Valid values include: [String, StringList, SecureString].":    {"ParameterFilters": []any{map[string]any{"Key": "Type", "Values": []string{"Bogus"}}}},
-		"The following filter option is not valid: BeginsWith. Valid options include: [Equals].":                       {"ParameterFilters": []any{map[string]any{"Key": "Tier", "Option": "BeginsWith", "Values": []string{"S"}}}},
+		"You can use either Filters or ParameterFilters in a single request.":                                       {"Filters": []any{name}, "ParameterFilters": []any{name}},
+		"Path and Name filters cannot be used in the same request":                                                  {"ParameterFilters": []any{name, path}},
+		"The following filter value is not valid: Bogus. Valid values include: [String, StringList, SecureString].": {"ParameterFilters": []any{map[string]any{"Key": "Type", "Values": []string{"Bogus"}}}},
+		"The following filter option is not valid: BeginsWith. Valid options include: [Equals].":                    {"ParameterFilters": []any{map[string]any{"Key": "Tier", "Option": "BeginsWith", "Values": []string{"S"}}}},
 	} {
 		assert.Equal(t, want, a.call(t, awsapi.OpDescribeParameters, req).message)
 	}

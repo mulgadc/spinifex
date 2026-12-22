@@ -170,19 +170,19 @@ type getParameterHistoryInput struct {
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ParameterHistory.html.
 type historyJSON struct {
-	AllowedPattern   string       `json:"AllowedPattern,omitempty"`
-	DataType         string       `json:"DataType"`
-	Description      string       `json:"Description,omitempty"`
-	KeyID            string       `json:"KeyId,omitempty"`
-	Labels           []string     `json:"Labels"`
-	LastModifiedDate float64      `json:"LastModifiedDate"`
-	LastModifiedUser string       `json:"LastModifiedUser"`
-	Name             string       `json:"Name"`
-	Policies         []struct{}   `json:"Policies"`
-	Tier             string       `json:"Tier"`
-	Type             string       `json:"Type"`
-	Value            string       `json:"Value"`
-	Version          int64        `json:"Version"`
+	AllowedPattern   string     `json:"AllowedPattern,omitempty"`
+	DataType         string     `json:"DataType"`
+	Description      string     `json:"Description,omitempty"`
+	KeyID            string     `json:"KeyId,omitempty"`
+	Labels           []string   `json:"Labels"`
+	LastModifiedDate float64    `json:"LastModifiedDate"`
+	LastModifiedUser string     `json:"LastModifiedUser"`
+	Name             string     `json:"Name"`
+	Policies         []struct{} `json:"Policies"`
+	Tier             string     `json:"Tier"`
+	Type             string     `json:"Type"`
+	Value            string     `json:"Value"`
+	Version          int64      `json:"Version"`
 }
 
 type historyPage struct {
@@ -257,18 +257,18 @@ type describeParametersInput struct {
 //
 // See https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ParameterMetadata.html.
 type metadataJSON struct {
-	AllowedPattern   string       `json:"AllowedPattern,omitempty"`
-	ARN              string       `json:"ARN"`
-	DataType         string       `json:"DataType"`
-	Description      string       `json:"Description,omitempty"`
-	KeyID            string       `json:"KeyId,omitempty"`
-	LastModifiedDate float64      `json:"LastModifiedDate"`
-	LastModifiedUser string       `json:"LastModifiedUser"`
-	Name             string       `json:"Name"`
-	Policies         []struct{}   `json:"Policies"`
-	Tier             string       `json:"Tier"`
-	Type             string       `json:"Type"`
-	Version          int64        `json:"Version"`
+	AllowedPattern   string     `json:"AllowedPattern,omitempty"`
+	ARN              string     `json:"ARN"`
+	DataType         string     `json:"DataType"`
+	Description      string     `json:"Description,omitempty"`
+	KeyID            string     `json:"KeyId,omitempty"`
+	LastModifiedDate float64    `json:"LastModifiedDate"`
+	LastModifiedUser string     `json:"LastModifiedUser"`
+	Name             string     `json:"Name"`
+	Policies         []struct{} `json:"Policies"`
+	Tier             string     `json:"Tier"`
+	Type             string     `json:"Type"`
+	Version          int64      `json:"Version"`
 }
 
 type metadataPage struct {

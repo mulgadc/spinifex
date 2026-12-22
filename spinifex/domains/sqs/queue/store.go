@@ -12,6 +12,7 @@ import (
 
 	sqsjs "github.com/mulgadc/spinifex/spinifex/domains/sqs/message/jetstream"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -46,6 +47,13 @@ type kvOps interface {
 	update(ctx context.Context, key string, value []byte, rev uint64) (uint64, error)
 	delete(ctx context.Context, key string, rev uint64) error
 	keys(ctx context.Context, filter string) ([]string, error)
+	entries(ctx context.Context, filter string) ([]kvPair, error)
+}
+
+// kvPair is a listed key with its value as the listing saw it.
+type kvPair struct {
+	Key   string
+	Value []byte
 }
 
 type jsKV struct {
@@ -66,7 +74,7 @@ func (k jsKV) update(ctx context.Context, key string, value []byte, rev uint64) 
 }
 
 func (k jsKV) delete(ctx context.Context, key string, rev uint64) error {
-	return k.kv.Delete(ctx, key, jetstream.LastRevision(rev))
+	return k.kv.Purge(ctx, key, jetstream.LastRevision(rev))
 }
 
 // Store is the queue owner (ADR-0012:S1, S3). Every decision reads the
@@ -74,6 +82,8 @@ func (k jsKV) delete(ctx context.Context, key string, rev uint64) error {
 // stale read or an ambiguous write grants nothing.
 type Store struct {
 	kv kvOps
+	// watch is the bucket the cleanup loop watches for changes.
+	watch *kvstore.Bucket
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 	// MessageStreams and StateBuckets are the shard counts new queues are
@@ -88,7 +98,12 @@ func Open(ctx context.Context, js jetstream.JetStream, messageStreams, stateBuck
 	if err != nil {
 		return nil, err
 	}
-	return &Store{kv: jsKV{js: js, kv: kv}, MessageStreams: messageStreams, StateBuckets: stateBuckets}, nil
+	return &Store{
+		kv:             jsKV{js: js, kv: kv},
+		watch:          kvstore.NewOpenBucket(js, kv, kvstore.Config{Name: Bucket, AttachOnly: true}),
+		MessageStreams: messageStreams,
+		StateBuckets:   stateBuckets,
+	}, nil
 }
 
 func recordKey(account, queueID string) string { return "q." + account + "." + queueID }
@@ -311,6 +326,12 @@ func (s *Store) Resolve(ctx context.Context, account, region, name string) (Reco
 // resolve returns the record a bound name names, in any state, with its
 // revision.
 func (s *Store) resolve(ctx context.Context, account, region, name string) (Record, uint64, error) {
+	return s.resolveBinding(ctx, account, region, name, false)
+}
+
+// resolveBinding is resolve; withReserved also follows a reserved binding,
+// which names a deleting queue until the name is reused.
+func (s *Store) resolveBinding(ctx context.Context, account, region, name string, withReserved bool) (Record, uint64, error) {
 	if err := validIdentity(account, region); err != nil {
 		return Record{}, 0, err
 	}
@@ -323,7 +344,7 @@ func (s *Store) resolve(ctx context.Context, account, region, name string) (Reco
 		return Record{}, 0, ErrQueueDoesNotExist
 	case err != nil:
 		return Record{}, 0, err
-	case b.State != BindingBound:
+	case b.State != BindingBound && (!withReserved || b.State != BindingReserved):
 		return Record{}, 0, ErrQueueDoesNotExist
 	}
 	r, rev, err := s.readRecord(ctx, account, b.QueueID)

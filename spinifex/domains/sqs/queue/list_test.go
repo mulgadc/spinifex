@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -150,14 +151,14 @@ func TestListConcurrentCreateAndDelete(t *testing.T) {
 		_, err := create(f, n, nil)
 		require.NoError(t, err)
 	}
-	f.fault.onKeys = func(filter string) ([]string, error, bool) {
-		f.fault.onKeys = nil
-		keys, err := f.fault.real.keys(ctx, filter)
+	f.fault.onList = func(filter string) ([]kvPair, error, bool) {
+		f.fault.onList = nil
+		listed, err := f.fault.real.entries(ctx, filter)
 		require.NoError(t, err)
 		require.NoError(t, f.kv.Delete(ctx, bindingKey(acct, region, "b")))
 		_, err = create(f, "c", nil)
 		require.NoError(t, err)
-		return keys, nil, true
+		return listed, nil, true
 	}
 	r, err := list(f, ListRequest{})
 	require.NoError(t, err)
@@ -166,4 +167,41 @@ func TestListConcurrentCreateAndDelete(t *testing.T) {
 	r, err = list(f, ListRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"a", "c"}, queueNames(r))
+}
+
+// Reserved names are dropped from the listing itself, so a page costs no
+// leader read for each deleted queue.
+func TestListSkipsReservedNamesWithoutLeaderReads(t *testing.T) {
+	f := newCleanupFixture(t)
+	t0 := f.now
+	const n = 50
+	for i := range n {
+		name := fmt.Sprintf("old-%02d", i)
+		_, err := create(f.fixture, name, nil)
+		require.NoError(t, err)
+		_, err = markDeleting(f.fixture, name)
+		require.NoError(t, err)
+	}
+	c := f.cleaner(nil)
+	pass(t, c)
+	f.now = t0.Add(ReservationPeriod)
+	pass(t, c)
+	require.Empty(t, f.keys(t, "q."), "cleanup removed every record")
+	_, err := create(f.fixture, "zz-live", nil)
+	require.NoError(t, err)
+
+	var bindingReads atomic.Int32
+	f.fault.mu.Lock()
+	f.fault.onGet = func(key string) ([]byte, uint64, error, bool) {
+		if strings.HasPrefix(key, "n.") {
+			bindingReads.Add(1)
+		}
+		return nil, 0, nil, false
+	}
+	f.fault.mu.Unlock()
+	r, err := list(f.fixture, ListRequest{MaxResults: ptr(1)})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"zz-live"}, queueNames(r))
+	assert.Empty(t, r.NextToken)
+	assert.LessOrEqual(t, bindingReads.Load(), int32(2), "one leader read for the live name, not one per deleted name")
 }

@@ -301,3 +301,45 @@ func TestCall_PendingBytesAreBounded(t *testing.T) {
 		t.Fatalf("bytes held after completion = %d", held)
 	}
 }
+
+// settle runs one call through the relay with the worker posting res.
+func settle(t *testing.T, res Result, call func(r *Relay) error) error {
+	t.Helper()
+	r := &Relay{}
+	present(r)
+	done := make(chan error, 1)
+	go func() { done <- call(r) }()
+	w := takeOne(t, r, worker)
+	if _, err := r.Complete(worker, w.ID, res); err != nil {
+		t.Fatal(err)
+	}
+	return <-done
+}
+
+// DeleteQueue succeeds only on the empty acknowledgement; anything else, a
+// worker fault included, is a retryable queue unavailable, while an owner
+// sentinel keeps its meaning.
+func TestRelay_DeleteQueueAcknowledgement(t *testing.T) {
+	del := func(r *Relay) error {
+		return r.DeleteQueue(context.Background(), "123456789012", "ap-southeast-2", "orders")
+	}
+	for name, out := range map[string]string{
+		"empty":  "",
+		"null":   "null",
+		"record": `{"queueId":"q1","state":"deleting"}`,
+		"array":  "[]",
+	} {
+		if err := settle(t, Result{Output: []byte(out)}, del); !errors.Is(err, queue.ErrUnavailable) {
+			t.Fatalf("ack %s = %v; want queue unavailable", name, err)
+		}
+	}
+	if err := settle(t, Result{Error: &WireError{Kind: "fault"}}, del); !errors.Is(err, queue.ErrUnavailable) {
+		t.Fatalf("worker fault = %v; want queue unavailable", err)
+	}
+	if err := settle(t, Result{Error: &WireError{Kind: "queue.QueueDoesNotExist"}}, del); !errors.Is(err, queue.ErrQueueDoesNotExist) {
+		t.Fatalf("missing queue = %v", err)
+	}
+	if err := settle(t, Result{Output: []byte("{}")}, del); err != nil {
+		t.Fatalf("acknowledged = %v", err)
+	}
+}

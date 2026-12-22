@@ -6,6 +6,7 @@ package workerserve
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -19,6 +20,8 @@ import (
 	sqsjs "github.com/mulgadc/spinifex/spinifex/domains/sqs/message/jetstream"
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/queue"
 	"github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
+	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvsync"
 )
 
 const (
@@ -26,6 +29,10 @@ const (
 	markerBucket = "sqs_worker"
 	receiptKeyID = 1
 	markerKey    = "receipt-key.1"
+
+	// cleanupLeaseKey elects the one worker that cleans deleting queues.
+	cleanupLeaseKey = "sqs.queue-cleanup"
+	cleanupLeaseTTL = 15 * time.Second
 )
 
 var (
@@ -71,21 +78,27 @@ func CheckReceiptKey(ctx context.Context, js jetstream.JetStream, key []byte) er
 // OpenOwners opens the queue and message owners on the dedicated store with
 // the single-node layout, after binding the receipt key to that store.
 func OpenOwners(ctx context.Context, js jetstream.JetStream, receiptKey []byte) (relay.Owners, error) {
+	owners, _, err := openOwners(ctx, js, receiptKey)
+	return owners, err
+}
+
+// openOwners also returns the cleaner of deleting queues over the same owners.
+func openOwners(ctx context.Context, js jetstream.JetStream, receiptKey []byte) (relay.Owners, *queue.Cleaner, error) {
 	if err := CheckReceiptKey(ctx, js, receiptKey); err != nil {
-		return relay.Owners{}, err
+		return relay.Owners{}, nil, err
 	}
 	keys, err := message.NewReceiptKeys(receiptKeyID, map[uint32][]byte{receiptKeyID: receiptKey})
 	if err != nil {
-		return relay.Owners{}, err
+		return relay.Owners{}, nil, err
 	}
 	cfg := sqsjs.DefaultConfig(1)
 	qs, err := queue.Open(ctx, js, cfg.MessageStreams, cfg.StateBuckets)
 	if err != nil {
-		return relay.Owners{}, fmt.Errorf("open queue owner: %w", err)
+		return relay.Owners{}, nil, fmt.Errorf("open queue owner: %w", err)
 	}
 	ms, err := sqsjs.New(ctx, js, cfg)
 	if err != nil {
-		return relay.Owners{}, fmt.Errorf("open message store: %w", err)
+		return relay.Owners{}, nil, fmt.Errorf("open message store: %w", err)
 	}
 	return relay.Owners{
 		Queues:     qs,
@@ -93,7 +106,7 @@ func OpenOwners(ctx context.Context, js jetstream.JetStream, receiptKey []byte) 
 		Receives:   &message.Receiver{Store: ms, Queues: qs, Keys: keys},
 		Deletes:    &message.Deleter{Store: ms, Queues: qs, Keys: keys},
 		Visibility: &message.VisibilityChanger{Store: ms, Queues: qs, Keys: keys},
-	}, nil
+	}, &queue.Cleaner{Queues: qs, Messages: ms}, nil
 }
 
 // Gateway is the worker's instance-role channel to its node's gateway.
@@ -117,14 +130,100 @@ const (
 	OutcomeCallerGone = "caller-gone"
 )
 
-// Run opens the owners on the store and serves until ctx ends.
+// Run opens the owners on the store and serves until ctx ends. Beside the
+// serve loop it cleans deleting queues while this worker holds the cleanup
+// lease, and stops that cleanup before returning.
 func Run(ctx context.Context, gw Gateway, js jetstream.JetStream, receiptKey []byte, logf func(string)) error {
-	owners, err := OpenOwners(ctx, js, receiptKey)
+	return run(ctx, gw, js, receiptKey, logf, nil)
+}
+
+// run is Run with a hook that may replace the cleaner's message store.
+func run(ctx context.Context, gw Gateway, js jetstream.JetStream, receiptKey []byte, logf func(string), purger func(queue.Purger) queue.Purger) error {
+	owners, cleaner, err := openOwners(ctx, js, receiptKey)
 	if err != nil {
 		return err
 	}
+	if purger != nil {
+		cleaner.Messages = purger(cleaner.Messages)
+	}
+	holder, err := newHolder()
+	if err != nil {
+		return err
+	}
+	lease := kvsync.NewLease(kvstore.OpenSyncBucket(js), cleanupLeaseKey, holder, cleanupLeaseTTL)
+	leadCtx, stopLead := context.WithCancel(ctx)
+	led := make(chan struct{})
+	go func() {
+		defer close(led)
+		Lead(leadCtx, lease, cleaner.Run)
+	}()
+	defer func() {
+		stopLead()
+		<-led
+	}()
 	nc := js.Conn()
 	return Serve(ctx, Config{Gateway: gw, Executor: owners, Log: logf, StoreReady: nc.IsConnected})
+}
+
+// newHolder names this worker process uniquely among cleanup lease holders.
+func newHolder() (string, error) {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("cleanup lease holder: %w", err)
+	}
+	return "sqs-worker-" + hex.EncodeToString(b), nil
+}
+
+// Lead runs work only while lease is held: it starts work on each
+// acquisition, cancels and joins it on loss, and keeps retrying acquisition.
+// When ctx ends it joins work before the lease is released.
+func Lead(ctx context.Context, lease *kvsync.Lease, work func(context.Context)) {
+	var (
+		mu      sync.Mutex
+		closing bool
+		stop    func()
+	)
+	halt := func() {
+		mu.Lock()
+		s := stop
+		stop = nil
+		mu.Unlock()
+		if s != nil {
+			s()
+		}
+	}
+	gained := func(context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if closing {
+			return errors.New("workerserve: shutting down")
+		}
+		workCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			work(workCtx)
+		}()
+		stop = func() {
+			cancel()
+			<-done
+		}
+		return nil
+	}
+	// The election outlives ctx so that its unlock follows the join below.
+	electCtx, stopElection := context.WithCancel(context.WithoutCancel(ctx))
+	elected := make(chan struct{})
+	go func() {
+		defer close(elected)
+		kvsync.RunElection(electCtx, lease, gained, halt)
+	}()
+	<-ctx.Done()
+	mu.Lock()
+	closing = true
+	mu.Unlock()
+	halt()
+	stopElection()
+	<-elected
 }
 
 // Config sizes the serve loop.

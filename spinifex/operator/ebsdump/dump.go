@@ -1,9 +1,12 @@
 package ebsdump
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/mulgadc/viperblock/viperblock"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
@@ -25,8 +29,31 @@ import (
 // the dump copied it. The dump writes no manifest then.
 var ErrChanged = errors.New("changed during the dump")
 
-// ChainReader reads which prefixes a Viperblock volume or snapshot reads.
+// ErrNoMapHead is returned for a volume that has no format-2 map head.
+var ErrNoMapHead = errors.New("no map head")
+
+// errStale marks an object that was deleted, or a config that changed,
+// after the dump read the head. The dump reads the head again.
+var errStale = errors.New("deleted or changed after the head read")
+
+// ErrPruneIncomplete means that the new backup is complete, but the delete of
+// the blobs it does not name stopped. The previous backup is no longer whole.
+var ErrPruneIncomplete = errors.New("the backup is complete, but the delete of the blobs it does not name stopped; the next dump deletes them")
+
+// maxHeadReads is how many head reads one volume gets in a dump.
+const maxHeadReads = 3
+
+// ChainReader reads the map of a Viperblock volume and which prefixes a
+// volume or snapshot reads.
 type ChainReader interface {
+	// NewestHead returns the key and bytes of the volume's newest map head.
+	// It returns ErrNoMapHead when the volume has none.
+	NewestHead(ctx context.Context, volumeID string) (string, []byte, error)
+	// MapObjects returns the keys of the base and deltas that head names.
+	MapObjects(volumeID, headKey string, head []byte) ([]string, error)
+	// MapChunks returns the chunk keys of the map that head and the bytes of
+	// its map objects give.
+	MapChunks(volumeID, headKey string, head []byte, objects [][]byte) ([]string, error)
 	// VolumeSnapshot returns the snapshot that the volume was created from,
 	// or "" when it was not created from a snapshot.
 	VolumeSnapshot(ctx context.Context, volumeID string) (string, error)
@@ -66,7 +93,6 @@ type DumpOptions struct {
 	Dir     string
 	Config  *config.ClusterConfig
 	Filters []s3dump.FilterRule
-	Prune   bool
 	DryRun  bool
 	// KeyFingerprint is the local master-key fingerprint, or "" with no key.
 	KeyFingerprint string
@@ -83,8 +109,8 @@ type DumpResult struct {
 	// Copied counts the objects read from the bucket, or to read on a dry run.
 	Copied      int
 	CopiedBytes int64
-	// Unnamed counts the blobs that the new manifest does not name. With
-	// Prune they were deleted.
+	// Unnamed counts the blobs that the new manifest does not name, which
+	// the dump deleted.
 	Unnamed      int
 	UnnamedBytes int64
 }
@@ -108,6 +134,21 @@ func (e *NotClosedError) Error() string {
 		fmt.Fprintf(&b, "\n  %s/%s: %s", v.AccountID, v.VolumeID, strings.Join(v.Reasons, "; "))
 	}
 	b.WriteString("\nstop the instance, detach the volume and wait for available, or leave it out with --exclude")
+	return b.String()
+}
+
+// RefusedError names every selected volume that a dump cannot copy.
+type RefusedError struct {
+	Volumes []NotClosed
+}
+
+func (e *RefusedError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d selected volumes cannot be dumped:", len(e.Volumes))
+	for _, v := range e.Volumes {
+		fmt.Fprintf(&b, "\n  %s/%s: %s", v.AccountID, v.VolumeID, strings.Join(v.Reasons, "; "))
+	}
+	b.WriteString("\nleave them out with --exclude")
 	return b.String()
 }
 
@@ -138,7 +179,8 @@ type listed struct {
 }
 
 // Dump copies the selected volumes and what they read to opts.Dir, and
-// commits the new manifest only when every copy and check succeeds.
+// commits the new manifest only when every copy and check succeeds. With
+// ErrPruneIncomplete it also returns the result of the committed backup.
 func Dump(ctx context.Context, c Cluster, opts DumpOptions) (*DumpResult, error) {
 	if err := CheckProvider(opts.Config); err != nil {
 		return nil, err
@@ -178,7 +220,7 @@ func Dump(ctx context.Context, c Cluster, opts DumpOptions) (*DumpResult, error)
 		return strings.Compare(a.TenantID+"/"+a.VolumeID, b.TenantID+"/"+b.VolumeID)
 	})
 
-	if err := checkClosed(ctx, c.Markers, selected); err != nil {
+	if err := checkSelected(ctx, c.Chain, selected); err != nil {
 		return nil, err
 	}
 	m := &Manifest{
@@ -191,41 +233,44 @@ func Dump(ctx context.Context, c Cluster, opts DumpOptions) (*DumpResult, error)
 	if err := fillAccountsAndKey(c.Accounts, selected, opts.KeyFingerprint, m); err != nil {
 		return nil, err
 	}
-
-	objects, err := listBackup(ctx, c, records, selected, m)
+	shared, err := listShared(ctx, c, records, selected, m)
 	if err != nil {
 		return nil, err
 	}
 
-	reuse := reusable(opts.Dir, prev)
-	res := &DumpResult{Volumes: len(selected), Objects: len(objects)}
-	for _, o := range objects {
-		res.Bytes += o.size
-		if _, ok := reuse[reuseKey(o.key, o.size, o.etag)]; !ok {
-			res.Copied++
-			res.CopiedBytes += o.size
+	if !opts.DryRun {
+		if err := os.MkdirAll(filepath.Join(opts.Dir, BlobsDir), 0o700); err != nil {
+			return nil, fmt.Errorf("create the blob directory: %w", err)
 		}
+	}
+	res := &DumpResult{Volumes: len(selected)}
+	d := &dumper{c: c, dir: opts.Dir, dryRun: opts.DryRun, reuse: reusable(opts.Dir, prev), res: res}
+	for _, o := range shared {
+		obj, err := d.copy(ctx, o)
+		if errors.Is(err, errStale) {
+			err = fmt.Errorf("%w: %w", ErrChanged, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		m.Objects = append(m.Objects, obj)
+	}
+	for i, v := range selected {
+		objs, err := d.volume(ctx, v, len(m.Volumes[i].Snapshots) > 0)
+		if err != nil {
+			return nil, err
+		}
+		m.Objects = append(m.Objects, objs...)
+	}
+	slices.SortFunc(m.Objects, func(a, b Object) int { return strings.Compare(a.Key, b.Key) })
+	res.Objects = len(m.Objects)
+	for _, o := range m.Objects {
+		res.Bytes += o.Size
 	}
 	if opts.DryRun {
 		return res, nil
 	}
-
-	if err := os.MkdirAll(filepath.Join(opts.Dir, BlobsDir), 0o700); err != nil {
-		return nil, fmt.Errorf("create the blob directory: %w", err)
-	}
-	for _, o := range objects {
-		sum, ok := reuse[reuseKey(o.key, o.size, o.etag)]
-		if !ok {
-			if sum, err = copyObject(ctx, c, opts.Dir, o); err != nil {
-				return nil, err
-			}
-		}
-		m.Objects = append(m.Objects, Object{Key: o.key, Size: o.size, ETag: o.etag, SHA256: sum, Role: o.role})
-	}
 	if err := syncDir(filepath.Join(opts.Dir, BlobsDir)); err != nil {
-		return nil, err
-	}
-	if err := recheck(ctx, c, opts.Dir, selected, m.Objects); err != nil {
 		return nil, err
 	}
 
@@ -233,8 +278,11 @@ func Dump(ctx context.Context, c Cluster, opts DumpOptions) (*DumpResult, error)
 	if err := writeManifest(opts.Dir, m); err != nil {
 		return nil, err
 	}
-	res.Unnamed, res.UnnamedBytes, err = unnamedBlobs(opts.Dir, m, opts.Prune)
-	return res, err
+	res.Unnamed, res.UnnamedBytes, err = pruneBlobs(opts.Dir, m)
+	if err != nil {
+		return res, fmt.Errorf("%w: %w", ErrPruneIncomplete, err)
+	}
+	return res, nil
 }
 
 func now(opts DumpOptions) time.Time {
@@ -244,23 +292,33 @@ func now(opts DumpOptions) time.Time {
 	return time.Now()
 }
 
-// checkClosed refuses when any selected volume is not available, is
-// attached, has a live lease entry or has a dirty marker.
-func checkClosed(ctx context.Context, markers OpenMarkers, selected []ebsmetadata.Volume) error {
+// checkSelected refuses when a selected volume is not available or in-use,
+// or has no map head.
+func checkSelected(ctx context.Context, chain ChainReader, selected []ebsmetadata.Volume) error {
 	var failed []NotClosed
 	for _, v := range selected {
-		reasons, err := openReasons(ctx, markers, v)
-		if err != nil {
-			return err
+		var reasons []string
+		if !dumpable(v.State) {
+			reasons = append(reasons, "state is "+v.State)
+		}
+		_, _, err := chain.NewestHead(ctx, v.VolumeID)
+		if errors.Is(err, ErrNoMapHead) {
+			reasons = append(reasons, "it has no map head, so it is not a format-2 volume")
+		} else if err != nil {
+			return fmt.Errorf("read the map head of %s: %w", v.VolumeID, err)
 		}
 		if len(reasons) > 0 {
 			failed = append(failed, NotClosed{AccountID: v.TenantID, VolumeID: v.VolumeID, Reasons: reasons})
 		}
 	}
 	if len(failed) > 0 {
-		return &NotClosedError{Volumes: failed}
+		return &RefusedError{Volumes: failed}
 	}
 	return nil
+}
+
+func dumpable(state string) bool {
+	return state == ebsmetadata.VolumeStateAvailable || state == ebsmetadata.VolumeStateInUse
 }
 
 // recordReasons is why the volume record v does not show a closed volume.
@@ -318,29 +376,31 @@ func fillAccountsAndKey(accounts AccountReader, selected []ebsmetadata.Volume, f
 	return nil
 }
 
-// listBackup finds the dependency prefixes of each selected volume, fills
-// m.Volumes, and lists every object that the backup holds, sorted by key.
-func listBackup(ctx context.Context, c Cluster, records *ebsmetadata.Store, selected []ebsmetadata.Volume, m *Manifest) ([]listed, error) {
+// listShared finds the dependency prefixes of each selected volume, fills
+// m.Volumes, and lists every object under a dependency prefix and every
+// snapshot record that the backup holds.
+func listShared(ctx context.Context, c Cluster, records *ebsmetadata.Store, selected []ebsmetadata.Volume, m *Manifest) ([]listed, error) {
 	w := &walker{chain: c.Chain, volSnap: map[string]string{}, snapSrc: map[string][]string{}}
-	roles := map[string]Role{}
+	isSelected := map[string]bool{}
 	for _, v := range selected {
-		roles[v.VolumeID] = RoleSelected
+		isSelected[v.VolumeID] = true
 	}
+	deps := map[string]bool{}
 	snapshots := map[string]bool{}
 	for _, v := range selected {
-		deps, snaps, err := w.walk(ctx, v.VolumeID)
+		vdeps, snaps, err := w.walk(ctx, v.VolumeID)
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range deps {
-			if _, ok := roles[p]; !ok {
-				roles[p] = RoleDependency
+		for _, p := range vdeps {
+			if !isSelected[p] {
+				deps[p] = true
 			}
 		}
 		for _, s := range snaps {
 			snapshots[s] = true
 		}
-		m.Volumes = append(m.Volumes, Volume{AccountID: v.TenantID, VolumeID: v.VolumeID, Encrypted: v.Encrypted, DependsOn: deps, Snapshots: []string{}})
+		m.Volumes = append(m.Volumes, Volume{AccountID: v.TenantID, VolumeID: v.VolumeID, Encrypted: v.Encrypted, DependsOn: vdeps, Snapshots: []string{}})
 	}
 	for i := range m.Volumes {
 		for s := range snapshots {
@@ -352,53 +412,286 @@ func listBackup(ctx context.Context, c Cluster, records *ebsmetadata.Store, sele
 	}
 
 	var out []listed
-	for prefix, role := range roles {
-		objs, _, err := objectstore.ListAll(ctx, c.Objects, &s3.ListObjectsV2Input{Bucket: aws.String(c.Bucket), Prefix: aws.String(prefix + "/")})
+	for prefix := range deps {
+		objs, err := listPrefix(ctx, c, prefix, RoleDependency)
 		if err != nil {
-			return nil, fmt.Errorf("list prefix %s: %w", prefix, err)
+			return nil, err
 		}
-		for _, o := range objs {
-			l := listed{key: aws.StringValue(o.Key), size: aws.Int64Value(o.Size), etag: aws.StringValue(o.ETag), role: role}
-			if l.etag == "" {
-				return nil, fmt.Errorf("the listing of %s gives no ETag", l.key)
-			}
-			out = append(out, l)
-		}
+		out = append(out, objs...)
 	}
-
-	recordKeys, err := recordKeys(ctx, records, selected, snapshots)
+	keys, err := snapshotRecordKeys(ctx, records, snapshots)
 	if err != nil {
 		return nil, err
 	}
-	for _, key := range recordKeys {
+	for _, key := range keys {
 		head, err := c.Objects.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(c.Bucket), Key: aws.String(key)})
 		if err != nil {
 			return nil, fmt.Errorf("read record %s: %w", key, err)
 		}
 		out = append(out, listed{key: key, size: aws.Int64Value(head.ContentLength), etag: aws.StringValue(head.ETag), role: RoleRecord})
 	}
-	slices.SortFunc(out, func(a, b listed) int { return strings.Compare(a.key, b.key) })
 	return out, nil
 }
 
-// recordKeys are the selected volumes' records and the records of the
-// snapshots in the backup that have one.
-func recordKeys(ctx context.Context, records *ebsmetadata.Store, selected []ebsmetadata.Volume, snapshots map[string]bool) ([]string, error) {
-	var keys []string
-	for _, v := range selected {
-		key, err := ebsmetadata.VolumeKey(v.TenantID, v.VolumeID)
+// listPrefix lists every object under prefix.
+func listPrefix(ctx context.Context, c Cluster, prefix string, role Role) ([]listed, error) {
+	objs, _, err := objectstore.ListAll(ctx, c.Objects, &s3.ListObjectsV2Input{Bucket: aws.String(c.Bucket), Prefix: aws.String(prefix + "/")})
+	if err != nil {
+		return nil, fmt.Errorf("list prefix %s: %w", prefix, err)
+	}
+	out := make([]listed, 0, len(objs))
+	for _, o := range objs {
+		l := listed{key: aws.StringValue(o.Key), size: aws.Int64Value(o.Size), etag: aws.StringValue(o.ETag), role: role}
+		if l.etag == "" {
+			return nil, fmt.Errorf("the listing of %s gives no ETag", l.key)
+		}
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+// dumper copies objects into the backup directory, and reuses the blob of
+// an object that the previous manifest or this run already holds.
+type dumper struct {
+	c      Cluster
+	dir    string
+	dryRun bool
+	reuse  map[string]string
+	res    *DumpResult
+}
+
+// volume copies the objects of the selected volume v at its newest head,
+// and reads the head again when an object goes during the copy.
+func (d *dumper) volume(ctx context.Context, v ebsmetadata.Volume, snapSource bool) ([]Object, error) {
+	for attempt := 1; ; attempt++ {
+		objs, err := d.volumeAtHead(ctx, v, snapSource)
+		if !errors.Is(err, errStale) {
+			return objs, err
+		}
+		if attempt == maxHeadReads {
+			return nil, fmt.Errorf("volume %s: %d head reads each met a deleted or changed object, the last %w: %w", v.VolumeID, attempt, err, ErrChanged)
+		}
+	}
+}
+
+// volumeAtHead copies the head, its map objects, config.json, the chunks of
+// the map and the closed record of v. When v is the source of a snapshot in
+// the backup, it also copies each listed chunk that still exists.
+func (d *dumper) volumeAtHead(ctx context.Context, v ebsmetadata.Volume, snapSource bool) ([]Object, error) {
+	headKey, head, err := d.c.Chain.NewestHead(ctx, v.VolumeID)
+	if errors.Is(err, ErrNoMapHead) {
+		return nil, fmt.Errorf("%w: %w", errStale, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the map head of %s: %w", v.VolumeID, err)
+	}
+	mapKeys, err := d.c.Chain.MapObjects(v.VolumeID, headKey, head)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", headKey, err)
+	}
+	listing, err := listPrefix(ctx, d.c, v.VolumeID, RoleSelected)
+	if err != nil {
+		return nil, err
+	}
+	byKey := make(map[string]listed, len(listing))
+	for _, o := range listing {
+		byKey[o.key] = o
+	}
+
+	obj, err := d.copyKey(ctx, byKey, headKey)
+	if err != nil {
+		return nil, err
+	}
+	out := []Object{obj}
+	maps := make([][]byte, len(mapKeys))
+	for i, key := range mapKeys {
+		data, etag, err := d.fetch(ctx, key)
 		if err != nil {
 			return nil, err
 		}
-		keys = append(keys, key)
+		maps[i] = data
+		obj, err := d.store(key, data, etag, RoleSelected)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, obj)
 	}
+	cfgKey := v.VolumeID + "/config.json"
+	cfg, cfgETag, err := d.fetch(ctx, cfgKey)
+	if err != nil {
+		return nil, err
+	}
+	if obj, err = d.store(cfgKey, cfg, cfgETag, RoleSelected); err != nil {
+		return nil, err
+	}
+	out = append(out, obj)
+	chunks, err := d.c.Chain.MapChunks(v.VolumeID, headKey, head, maps)
+	if err != nil {
+		return nil, fmt.Errorf("decode the map of %s: %w", headKey, err)
+	}
+	for _, key := range chunks {
+		obj, err := d.copyKey(ctx, byKey, key)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, obj)
+	}
+	if snapSource {
+		named := make(map[string]bool, len(chunks))
+		for _, key := range chunks {
+			named[key] = true
+		}
+		for _, o := range listing {
+			if named[o.key] || !strings.HasPrefix(o.key, v.VolumeID+"/chunks/") {
+				continue
+			}
+			obj, err := d.copy(ctx, o)
+			if errors.Is(err, errStale) {
+				continue // GC deletes only a chunk that no snapshot names.
+			}
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, obj)
+		}
+	}
+	if obj, err = d.record(ctx, v, cfg); err != nil {
+		return nil, err
+	}
+	return append(out, obj), nil
+}
+
+// record copies the volume record of v as an available volume with no
+// attachment.
+func (d *dumper) record(ctx context.Context, v ebsmetadata.Volume, cfg []byte) (Object, error) {
+	key, err := ebsmetadata.VolumeKey(v.TenantID, v.VolumeID)
+	if err != nil {
+		return Object{}, err
+	}
+	data, etag, err := d.fetch(ctx, key)
+	if err != nil {
+		return Object{}, err
+	}
+	rec, err := ebsmetadata.UnmarshalVolume(data)
+	if err != nil {
+		return Object{}, fmt.Errorf("record %s: %w", key, err)
+	}
+	if rec.VolumeID != v.VolumeID {
+		return Object{}, fmt.Errorf("record %s names volume %s: %w", key, rec.VolumeID, ErrChanged)
+	}
+	if !dumpable(rec.State) {
+		return Object{}, fmt.Errorf("volume %s: state is %s: %w", v.VolumeID, rec.State, ErrChanged)
+	}
+	var state struct {
+		VolumeSize uint64 `json:"VolumeSize"`
+	}
+	if err := json.Unmarshal(viperblock.StateBody(cfg), &state); err != nil {
+		return Object{}, fmt.Errorf("decode %s/config.json: %w", v.VolumeID, err)
+	}
+	if gib := (state.VolumeSize + 1<<30 - 1) >> 30; gib != rec.CapacityGiB {
+		return Object{}, fmt.Errorf("volume %s: config.json gives %d bytes, the record %d GiB: %w", v.VolumeID, state.VolumeSize, rec.CapacityGiB, errStale)
+	}
+	rec.State = ebsmetadata.VolumeStateAvailable
+	rec.AttachedInstance, rec.DeviceName = "", ""
+	rec.AttachedAt = time.Time{}
+	rec.DeleteOnTermination = false
+	closed, err := ebsmetadata.MarshalVolume(rec)
+	if err != nil {
+		return Object{}, fmt.Errorf("record %s: %w", key, err)
+	}
+	return d.store(key, closed, etag, RoleRecord)
+}
+
+// copyKey copies key with the size and ETag of the listing or, for a key
+// that the listing missed, of a HEAD request.
+func (d *dumper) copyKey(ctx context.Context, byKey map[string]listed, key string) (Object, error) {
+	o, ok := byKey[key]
+	if !ok {
+		head, err := d.c.Objects.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(d.c.Bucket), Key: aws.String(key)})
+		if objectstore.IsNoSuchKeyError(err) {
+			return Object{}, fmt.Errorf("%s: %w", key, errStale)
+		}
+		if err != nil {
+			return Object{}, fmt.Errorf("read %s: %w", key, err)
+		}
+		o = listed{key: key, size: aws.Int64Value(head.ContentLength), etag: aws.StringValue(head.ETag), role: RoleSelected}
+	}
+	return d.copy(ctx, o)
+}
+
+// copy copies the listed object o unless its blob is already held.
+func (d *dumper) copy(ctx context.Context, o listed) (Object, error) {
+	rk := reuseKey(o.key, o.size, o.etag)
+	obj := Object{Key: o.key, Size: o.size, ETag: o.etag, Role: o.role}
+	if sum, ok := d.reuse[rk]; ok {
+		obj.SHA256 = sum
+		return obj, nil
+	}
+	d.res.Copied++
+	d.res.CopiedBytes += o.size
+	if d.dryRun {
+		return obj, nil
+	}
+	sum, err := copyObject(ctx, d.c, d.dir, o)
+	if err != nil {
+		return Object{}, err
+	}
+	d.reuse[rk] = sum
+	obj.SHA256 = sum
+	return obj, nil
+}
+
+// fetch reads the whole object at key, and its ETag.
+func (d *dumper) fetch(ctx context.Context, key string) ([]byte, string, error) {
+	resp, err := d.c.Objects.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(d.c.Bucket), Key: aws.String(key)})
+	if objectstore.IsNoSuchKeyError(err) {
+		return nil, "", fmt.Errorf("%s: %w", key, errStale)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("get %s: %w", key, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, "", fmt.Errorf("get %s: %w", key, err)
+	}
+	return data, aws.StringValue(resp.ETag), nil
+}
+
+// store writes data as the blob of key unless that blob is already held.
+func (d *dumper) store(key string, data []byte, etag string, role Role) (Object, error) {
+	size := int64(len(data))
+	rk := reuseKey(key, size, etag)
+	obj := Object{Key: key, Size: size, ETag: etag, Role: role}
+	if sum, ok := d.reuse[rk]; ok {
+		obj.SHA256 = sum
+		return obj, nil
+	}
+	d.res.Copied++
+	d.res.CopiedBytes += size
+	if d.dryRun {
+		return obj, nil
+	}
+	sum, _, err := writeBlob(d.dir, bytes.NewReader(data))
+	if err != nil {
+		return Object{}, fmt.Errorf("copy %s: %w", key, err)
+	}
+	d.reuse[rk] = sum
+	obj.SHA256 = sum
+	return obj, nil
+}
+
+// snapshotRecordKeys are the records of the snapshots in the backup that
+// have one.
+func snapshotRecordKeys(ctx context.Context, records *ebsmetadata.Store, snapshots map[string]bool) ([]string, error) {
 	if len(snapshots) == 0 {
-		return keys, nil
+		return nil, nil
 	}
 	all, err := records.ListAllSnapshotsStrict(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list snapshot records: %w", err)
 	}
+	var keys []string
 	for _, s := range all {
 		if !snapshots[s.SnapshotID] {
 			continue
@@ -491,7 +784,7 @@ func reusable(dir string, prev *Manifest) map[string]string {
 func copyObject(ctx context.Context, c Cluster, dir string, o listed) (string, error) {
 	resp, err := c.Objects.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(c.Bucket), Key: aws.String(o.key)})
 	if objectstore.IsNoSuchKeyError(err) {
-		return "", fmt.Errorf("%s was deleted: %w", o.key, ErrChanged)
+		return "", fmt.Errorf("%s: %w", o.key, errStale)
 	}
 	if err != nil {
 		return "", fmt.Errorf("get %s: %w", o.key, err)
@@ -510,46 +803,6 @@ func copyObject(ctx context.Context, c Cluster, dir string, o listed) (string, e
 	return sum, nil
 }
 
-// recheck checks the closed state on each selected volume's copied record,
-// reads its lease entry and dirty marker again, and fails when its record or
-// config.json changed since the copy.
-func recheck(ctx context.Context, c Cluster, dir string, selected []ebsmetadata.Volume, objects []Object) error {
-	copied := map[string]Object{}
-	for _, o := range objects {
-		copied[o.Key] = o
-	}
-	for _, v := range selected {
-		recordKey, err := ebsmetadata.VolumeKey(v.TenantID, v.VolumeID)
-		if err != nil {
-			return err
-		}
-		record, err := readVolumeBlob(dir, copied[recordKey])
-		if err != nil {
-			return err
-		}
-		if record.VolumeID != v.VolumeID {
-			return fmt.Errorf("record %s names volume %s: %w", recordKey, record.VolumeID, ErrChanged)
-		}
-		reasons, err := openReasons(ctx, c.Markers, record)
-		if err != nil {
-			return err
-		}
-		if len(reasons) > 0 {
-			return fmt.Errorf("volume %s: %s: %w", v.VolumeID, strings.Join(reasons, "; "), ErrChanged)
-		}
-		for _, key := range []string{recordKey, v.VolumeID + "/config.json"} {
-			etag, err := headETag(ctx, c, key)
-			if err != nil {
-				return err
-			}
-			if etag != copied[key].ETag {
-				return fmt.Errorf("volume %s: %s: %w", v.VolumeID, key, ErrChanged)
-			}
-		}
-	}
-	return nil
-}
-
 // readVolumeBlob decodes the volume record that the blob of o holds.
 func readVolumeBlob(dir string, o Object) (ebsmetadata.Volume, error) {
 	data, err := os.ReadFile(blobPath(dir, o.SHA256))
@@ -563,21 +816,9 @@ func readVolumeBlob(dir string, o Object) (ebsmetadata.Volume, error) {
 	return v, nil
 }
 
-// headETag returns "" for an absent object.
-func headETag(ctx context.Context, c Cluster, key string) (string, error) {
-	head, err := c.Objects.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(c.Bucket), Key: aws.String(key)})
-	if objectstore.IsNoSuchKeyError(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("read %s: %w", key, err)
-	}
-	return aws.StringValue(head.ETag), nil
-}
-
-// unnamedBlobs counts the files in blobs/ that m does not name, and deletes
-// them when prune is set.
-func unnamedBlobs(dir string, m *Manifest, prune bool) (int, int64, error) {
+// pruneBlobs deletes the files in blobs/ that m does not name, and counts
+// them.
+func pruneBlobs(dir string, m *Manifest) (int, int64, error) {
 	named := map[string]bool{}
 	for _, o := range m.Objects {
 		named[o.SHA256] = true
@@ -587,22 +828,20 @@ func unnamedBlobs(dir string, m *Manifest, prune bool) (int, int64, error) {
 		return 0, 0, fmt.Errorf("list blobs: %w", err)
 	}
 	var count int
-	var bytes int64
+	var size int64
 	for _, e := range entries {
 		if named[e.Name()] || !e.Type().IsRegular() {
 			continue
 		}
 		fi, err := e.Info()
 		if err != nil {
-			return count, bytes, err
+			return count, size, err
 		}
-		if prune {
-			if err := os.Remove(filepath.Join(dir, BlobsDir, e.Name())); err != nil {
-				return count, bytes, fmt.Errorf("prune: %w", err)
-			}
+		if err := os.Remove(filepath.Join(dir, BlobsDir, e.Name())); err != nil {
+			return count, size, fmt.Errorf("prune: %w", err)
 		}
 		count++
-		bytes += fi.Size()
+		size += fi.Size()
 	}
-	return count, bytes, nil
+	return count, size, nil
 }

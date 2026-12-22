@@ -318,6 +318,10 @@ type ViperblockConfig struct {
 	// today's behavior until explicitly opted in.
 	GCEnabled *bool `json:"GCEnabled" mapstructure:"gc_enabled"`
 
+	// CompactMaxBytesPerSec paces the chunk compaction GC runs on each
+	// mounted volume, in bytes a second. Zero keeps viperblock's default.
+	CompactMaxBytesPerSec int64 `json:"CompactMaxBytesPerSec" mapstructure:"compact_max_bytes_per_sec"`
+
 	// WALBaseDir puts every volume's WAL under this directory instead of the
 	// node's base_dir. A WAL fsync shares the device queue with everything
 	// else on the node, so giving it its own device keeps neighbouring IO out

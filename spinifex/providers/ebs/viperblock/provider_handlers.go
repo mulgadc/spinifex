@@ -1800,6 +1800,7 @@ func mountVolume(ctx context.Context, cfg *Config, nc *nats.Conn, volumeName str
 		CacheSize:         nbdCacheSize,
 		ShardWAL:          cfg.ShardWAL,
 		GCEnabled:         cfg.GCEnabled,
+		CompactMaxBytesPerSec: cfg.CompactMaxBytesPerSec,
 		WALBaseDir:        cfg.WALBaseDir,
 		ReadCacheDir:      readCacheDir,
 		ReadCacheMB:       readCacheMB,

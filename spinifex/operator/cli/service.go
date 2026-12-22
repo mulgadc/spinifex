@@ -363,6 +363,7 @@ var viperblockStartCmd = &cobra.Command{
 			NodeName:          clusterConfig.Node,
 			ShardWAL:          shardWAL,
 			GCEnabled:         gcEnabled,
+			CompactMaxBytesPerSec: nodeConfig.Viperblock.CompactMaxBytesPerSec,
 			WALBaseDir:        nodeConfig.Viperblock.WALBaseDir,
 			ReadCache:         readCache,
 			ReadCacheDir:      nodeConfig.Viperblock.ReadCacheDir,

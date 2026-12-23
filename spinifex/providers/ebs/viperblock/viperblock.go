@@ -177,6 +177,10 @@ type Config struct {
 	// Default false, matching ShardWAL.
 	GCEnabled bool
 
+	// CompactMaxBytesPerSec is forwarded to each mounted volume's plugin as
+	// compact_max_bytes_per_sec. Zero keeps the plugin's default.
+	CompactMaxBytesPerSec int64
+
 	// afterCreateCheck, when set by a test, runs between a format-2 create's
 	// first existence check and its claim of the new volume's lease.
 	afterCreateCheck func(volumeID string)

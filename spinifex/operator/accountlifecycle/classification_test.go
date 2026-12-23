@@ -104,7 +104,6 @@ func TestProductionClassificationFailsWithItsKnownGaps(t *testing.T) {
 		"domain route53: not classified: " + recordOpen(t, "route53"),
 		"domain sqs: no declaration contract",
 		"domain sqs: no inventory and command client is bound",
-		"domain ssm: legacy entry names no register row",
 		"domain sts: not classified: " + recordOpen(t, "sts"),
 		"service spinifex: not classified: " + recordOpen(t, ""),
 	}, gapStrings(gaps))

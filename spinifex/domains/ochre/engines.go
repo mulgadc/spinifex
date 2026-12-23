@@ -53,7 +53,7 @@ var engines = map[Engine]engineDescription{
 	engineSGLang: {
 		readinessPath: "/health",
 		generative:    true,
-		servePort:     8000,
+		servePort:     30000,
 		loadMetrics: &loadMetricNames{
 			running:      "sglang:num_running_reqs",
 			waiting:      "sglang:num_queue_reqs",

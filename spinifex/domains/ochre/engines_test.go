@@ -34,7 +34,7 @@ func TestEngineDescribe(t *testing.T) {
 	sglang := engineSGLang.describe()
 	assert.Equal(t, "/health", sglang.readinessPath)
 	assert.True(t, sglang.generative)
-	assert.Equal(t, 8000, sglang.servePort)
+	assert.Equal(t, 30000, sglang.servePort)
 	assert.Equal(t, &loadMetricNames{
 		running:      "sglang:num_running_reqs",
 		waiting:      "sglang:num_queue_reqs",

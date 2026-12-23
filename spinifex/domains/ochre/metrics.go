@@ -10,16 +10,6 @@ import (
 	"strings"
 )
 
-// The three vLLM series idleness is derived from. The first two are gauges of
-// the scheduler's queues; the third is the monotonic count of completed
-// requests, which is what distinguishes "nothing running right now" from
-// "nothing has run since the last sweep".
-const (
-	metricRunning      = "vllm:num_requests_running"
-	metricWaiting      = "vllm:num_requests_waiting"
-	metricSuccessTotal = "vllm:request_success_total"
-)
-
 // metricsBodyLimit caps how much of /metrics is read. vLLM's exposition is a
 // few tens of KB; anything past this is a wedged or hostile endpoint, and the
 // scrape runs on the daemon, so it must not be able to exhaust its memory.
@@ -50,7 +40,7 @@ func (m endpointMetrics) inFlight() int {
 // idleness needs. Any failure is the caller's cue to treat the sample as
 // unknown — never as idle, since a wedged VM must not be mistaken for a quiet
 // one.
-func scrapeMetrics(ctx context.Context, client *http.Client, baseURL string) (endpointMetrics, error) {
+func scrapeMetrics(ctx context.Context, client *http.Client, baseURL string, names loadMetricNames) (endpointMetrics, error) {
 	url := baseURL + "/metrics"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -64,14 +54,14 @@ func scrapeMetrics(ctx context.Context, client *http.Client, baseURL string) (en
 	if resp.StatusCode != http.StatusOK {
 		return endpointMetrics{}, fmt.Errorf("bedrock: scrape %s: HTTP %d", url, resp.StatusCode)
 	}
-	m, err := parseVLLMMetrics(io.LimitReader(resp.Body, metricsBodyLimit))
+	m, err := parseLoadMetrics(io.LimitReader(resp.Body, metricsBodyLimit), names)
 	if err != nil {
 		return endpointMetrics{}, fmt.Errorf("bedrock: scrape %s: %w", url, err)
 	}
 	return m, nil
 }
 
-// parseVLLMMetrics reads the Prometheus text exposition format and sums the
+// parseLoadMetrics reads the Prometheus text exposition format and sums the
 // three series of interest. Summing rather than taking the last value matters
 // because each series is labelled per served model, and a server hosting more
 // than one emits a line for each: the endpoint is only idle when every one of
@@ -79,7 +69,7 @@ func scrapeMetrics(ctx context.Context, client *http.Client, baseURL string) (en
 //
 // A full Prometheus parser is deliberately not pulled in for three counters
 // whose format is stable and documented.
-func parseVLLMMetrics(r io.Reader) (endpointMetrics, error) {
+func parseLoadMetrics(r io.Reader, names loadMetricNames) (endpointMetrics, error) {
 	var m endpointMetrics
 	var seen bool
 
@@ -95,11 +85,11 @@ func parseVLLMMetrics(r io.Reader) (endpointMetrics, error) {
 			continue
 		}
 		switch name {
-		case metricRunning:
+		case names.running:
 			m.running += value
-		case metricWaiting:
+		case names.waiting:
 			m.waiting += value
-		case metricSuccessTotal:
+		case names.successTotal:
 			m.successTotal += value
 		default:
 			continue
@@ -111,8 +101,8 @@ func parseVLLMMetrics(r io.Reader) (endpointMetrics, error) {
 	}
 	if !seen {
 		// A 200 carrying none of the three series is not an idle endpoint: it
-		// is something other than the vLLM server we expected to be there.
-		return endpointMetrics{}, fmt.Errorf("no %s series in response", metricRunning)
+		// is something other than the engine we expected to be there.
+		return endpointMetrics{}, fmt.Errorf("no %s series in response", names.running)
 	}
 	return m, nil
 }

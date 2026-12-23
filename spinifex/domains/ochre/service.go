@@ -245,7 +245,7 @@ func (s *Service) Ensure(ctx context.Context, in *EnsureEndpointInput, _ string)
 func (s *Service) runLaunch(ctx context.Context, key string, rec EndpointRecord, claimRev uint64, spec CoServeGroupSpec, staged *bool) {
 	members := make([]LaunchMemberInput, 0, len(spec.Members))
 	for _, m := range spec.Members {
-		members = append(members, LaunchMemberInput{ModelID: m.ModelID, Family: m.Family, VLLMArgs: m.VLLMArgs})
+		members = append(members, LaunchMemberInput{ModelID: m.ModelID, Family: m.Family, Engine: m.Engine, EngineArgs: m.EngineArgs})
 	}
 	rev := claimRev
 	out, err := LaunchServingVM(ctx, s.deps.Launch, LaunchInput{

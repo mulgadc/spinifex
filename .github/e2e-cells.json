@@ -12,6 +12,19 @@
     "timeout_minutes": 60
   },
   {
+    "cell": 42,
+    "install": "binary",
+    "topo": "single",
+    "net": "static",
+    "host": "debian-13",
+    "arch": "x86_64",
+    "runner": "ci-single-nightly",
+    "extra": "backup-roundtrip",
+    "suite": "",
+    "workbooks": "s3-webapp",
+    "timeout_minutes": 60
+  },
+  {
     "cell": 1,
     "install": "binary",
     "topo": "single",

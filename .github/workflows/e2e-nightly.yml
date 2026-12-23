@@ -24,6 +24,8 @@ name: E2E Nightly
 #   35  Oracle Linux 10, reboot        40  storage fault injection, shard 2 of 2
 #   36  Oracle Linux 10, routed NAT
 #   39  rds, shard 2 of 2
+#   41  tofu ecs and eks workbooks
+#   42  backup round trip (s3-webapp)
 #
 #   cell-29 is storage fault injection shard 1 of 2. Select 27,39 or 29,40 to
 #   run a whole suite.
@@ -737,7 +739,7 @@ jobs:
             "spx admin images import --name spinifex-rds-postgres"
 
       - name: Run Tofu Workbooks
-        if: matrix.extra == 'tofu-examples' || matrix.extra == 'tofu-containers'
+        if: matrix.extra == 'tofu-examples' || matrix.extra == 'tofu-containers' || matrix.extra == 'backup-roundtrip'
         working-directory: mulga/scripts/tofu-cluster
         # The driver emits go test -v markers per workbook; teeing to
         # test-tofu.log feeds the same go-junit-report -> e2e-analyze -> upload
@@ -745,6 +747,7 @@ jobs:
         # with a workbooks value runs only that list.
         env:
           WORKBOOKS: ${{ matrix.workbooks }}
+          BACKUP_ROUNDTRIP: ${{ matrix.extra == 'backup-roundtrip' && '1' || '' }}
         run: |
           set +e
           mkdir -p "${ARTIFACT_DIR}"
@@ -754,9 +757,14 @@ jobs:
           SSH_KEY="${SSH_KEY/#\~/$HOME}"
           date -u +%Y-%m-%dT%H:%M:%SZ > "${ARTIFACT_DIR}/test-tofu.start"
           ssh -o StrictHostKeyChecking=no -i "$SSH_KEY" tf-user@${WAN_IP} \
-            "cd ~/e2e-tests && ${WORKBOOKS:+WORKBOOKS='${WORKBOOKS}'} ./run-tofu-examples-e2e.sh" \
+            "cd ~/e2e-tests && ${WORKBOOKS:+WORKBOOKS='${WORKBOOKS}'} ${BACKUP_ROUNDTRIP:+BACKUP_ROUNDTRIP=1} ./run-tofu-examples-e2e.sh" \
             2>&1 | tee "${ARTIFACT_DIR}/test-tofu.log"
           rc=${PIPESTATUS[0]}
+          # A green workbook is no restore evidence: the round trip must have run and passed.
+          if [ -n "$BACKUP_ROUNDTRIP" ] && ! grep -q -- '--- PASS: TestTofuWorkbook_s3_webapp/backup_roundtrip' "${ARTIFACT_DIR}/test-tofu.log"; then
+            echo "::error::cell-${{ matrix.cell }} ran no passing backup round trip"
+            rc=1
+          fi
           if [ $rc -ne 0 ]; then echo "tofu: FAILED" >> "${ARTIFACT_DIR}/suite-status.txt"; fi
           exit $rc
 

@@ -109,9 +109,12 @@ function LoginPage() {
   const navigate = useNavigate()
   const router = useRouter()
   const queryClient = useQueryClient()
+  const activation = useQuery(activationQueryOptions)
+  // The handoff waits for an activated cluster, so no keys reach STS before it.
+  const open = isOpen(activation.data)
   useEffect(
     () =>
-      handoff === "1"
+      handoff === "1" && open
         ? startConsoleHandoff({
             onFailure: () => {
               setHandingOff(false)
@@ -121,10 +124,8 @@ function LoginPage() {
             },
           })
         : undefined,
-    [handoff],
+    [handoff, open],
   )
-
-  const activation = useQuery(activationQueryOptions)
 
   const {
     register,
@@ -178,26 +179,6 @@ function LoginPage() {
     )
   }
 
-  if (handingOff) {
-    return (
-      <Veil leaving={false}>
-        <Card>
-          <CardHeader>
-            <CardTitle>Signing you in…</CardTitle>
-            <CardDescription>
-              Connecting your new account to the console.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <p className="text-sm text-muted-foreground">
-              One moment — no need to copy your keys.
-            </p>
-          </CardContent>
-        </Card>
-      </Veil>
-    )
-  }
-
   if (!activation.data) {
     return (
       <Veil leaving={false}>
@@ -223,6 +204,26 @@ function LoginPage() {
           }}
           status={activation.data}
         />
+      </Veil>
+    )
+  }
+
+  if (handingOff) {
+    return (
+      <Veil leaving={false}>
+        <Card>
+          <CardHeader>
+            <CardTitle>Signing you in…</CardTitle>
+            <CardDescription>
+              Connecting your new account to the console.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <p className="text-sm text-muted-foreground">
+              One moment — no need to copy your keys.
+            </p>
+          </CardContent>
+        </Card>
       </Veil>
     )
   }

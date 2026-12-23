@@ -205,6 +205,17 @@ test.describe("cluster activation", () => {
     await expect(page.getByTestId("activation-checking")).toBeVisible()
   })
 
+  test("shows activation, not the signup handoff, on a pending cluster", async ({
+    page,
+  }) => {
+    await signOut(page)
+    await serveActivation(page, PENDING)
+    await page.goto("/login?handoff=1")
+
+    await expect(card(page)).toBeVisible()
+    await expect(page.getByText("Signing you in")).toHaveCount(0)
+  })
+
   test("sends a stored session back to the activation window", async ({
     page,
   }) => {

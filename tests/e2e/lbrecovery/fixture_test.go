@@ -409,8 +409,10 @@ func lbrDiscoverLBPlacement(t *testing.T, fix *Fixture, f *albFixture) {
 		"lb_public_ip", f.PublicIP, "lb_node", f.Host.Name)
 }
 
-// lbrLaunchTargetsAvoiding launches the backends on nodes other than the ALB's,
-// relaunching one that lands beside it.
+// lbrLaunchTargetsAvoiding launches the backends on nodes other than the ALB's.
+// One batch of lbrTargets+1 gives each eligible node one instance before any
+// node gets two, so at most one lands beside the ALB; a single launch would go
+// to the node with the most free capacity every time, which may be the ALB's.
 //
 // The whole point of the topology: a backend on the node that is about to be
 // taken away would be recovered too, so the run could not tell an ALB that came
@@ -419,51 +421,76 @@ func lbrLaunchTargetsAvoiding(t *testing.T, fix *Fixture, f *albFixture) {
 	t.Helper()
 	harness.Step(t, "launch %d backends on nodes other than %s", lbrTargets, f.Host.Name)
 
-	for len(f.TargetIDs) < lbrTargets {
-		placed := false
-		for attempt := 1; attempt <= 4 && !placed; attempt++ {
-			id := lbrLaunchTarget(t, fix, f)
-			harness.WaitForInstanceRunning(t, fix.AWS, id, 3*time.Minute)
-			host := harness.InstanceHostingNode(t, fix.Cluster, id)
-			if host != nil && host.Name != f.Host.Name {
-				harness.Detail(t, "target", id, "target_node", host.Name)
-				f.TargetIDs = append(f.TargetIDs, id)
-				f.TargetHosts = append(f.TargetHosts, *host)
-				placed = true
-				continue
-			}
-			where := "nowhere"
-			if host != nil {
-				where = host.Name
-			}
-			t.Logf("target %s landed on %s, which is the ALB's node — terminating and launching another", id, where)
-			lbrTerminate(t, fix.AWS, []string{id})
+	ids := lbrLaunchTargets(t, fix, f, lbrTargets, lbrTargets+1)
+	var extra []string
+	placement := make([]string, 0, len(ids))
+	for _, id := range ids {
+		harness.WaitForInstanceRunning(t, fix.AWS, id, 3*time.Minute)
+		host := lbrObserveHost(t, fix, id)
+		placement = append(placement, id+"@"+host.Name)
+		if host.Name == f.Host.Name || len(f.TargetIDs) == lbrTargets {
+			extra = append(extra, id)
+			continue
 		}
-		require.Truef(t, placed,
-			"no backend landed on a node other than %s in four attempts, so this cluster cannot host the topology "+
-				"this scenario needs", f.Host.Name)
+		harness.Detail(t, "target", id, "target_node", host.Name)
+		f.TargetIDs = append(f.TargetIDs, id)
+		f.TargetHosts = append(f.TargetHosts, host)
 	}
+	require.Lenf(t, f.TargetIDs, lbrTargets,
+		"only %d of the backends are off the ALB's node %s (placement: %s), so this cluster cannot host the "+
+			"topology this scenario needs", len(f.TargetIDs), f.Host.Name, strings.Join(placement, " "))
+	// Terminated now so they hold no capacity while the ALB is recovered.
+	lbrTerminate(t, fix.AWS, extra)
+}
+
+// lbrObserveHost returns the one node running the instance. A node that does
+// not answer is missing evidence, reported apart from a placement failure.
+func lbrObserveHost(t *testing.T, fix *Fixture, id string) harness.Node {
+	t.Helper()
+	var host harness.Node
+	harness.EventuallyErr(t, func() error {
+		hosting, unanswered := harness.InstanceHostingNodesObserved(fix.Cluster, id)
+		if len(unanswered) > 0 {
+			return fmt.Errorf("nodes %v did not answer for backend %s, so its node is unknown", unanswered, id)
+		}
+		if len(hosting) != 1 {
+			return fmt.Errorf("backend %s is running on %d nodes", id, len(hosting))
+		}
+		host = hosting[0]
+		return nil
+	}, 60*time.Second, 3*time.Second)
+	return host
 }
 
 func lbrLaunchTarget(t *testing.T, fix *Fixture, f *albFixture) string {
 	t.Helper()
-	// A backend has to be placed relative to the ALB's node, which a shared
-	// instance fixture cannot express.
+	return lbrLaunchTargets(t, fix, f, 1, 1)[0]
+}
+
+// lbrLaunchTargets launches between minCount and maxCount backends in one call.
+// A backend has to be placed relative to the ALB's node, which a shared
+// instance fixture cannot express.
+func lbrLaunchTargets(t *testing.T, fix *Fixture, f *albFixture, minCount, maxCount int64) []string {
+	t.Helper()
 	out, err := fix.AWS.EC2.RunInstances(&ec2.RunInstancesInput{
 		ImageId:          aws.String(f.AMIID),
 		InstanceType:     aws.String(f.InstanceType),
 		KeyName:          aws.String(f.KeyName),
 		SubnetId:         aws.String(f.SubnetID),
 		SecurityGroupIds: []*string{aws.String(f.SGID)},
-		MinCount:         aws.Int64(1),
-		MaxCount:         aws.Int64(1),
+		MinCount:         aws.Int64(minCount),
+		MaxCount:         aws.Int64(maxCount),
 		UserData:         aws.String(base64.StdEncoding.EncodeToString([]byte(targetUserData))),
 	})
-	require.NoError(t, err, "launch a backend")
-	require.NotEmpty(t, out.Instances, "RunInstances returned no instance")
-	id := aws.StringValue(out.Instances[0].InstanceId)
-	t.Cleanup(func() { lbrTerminate(t, fix.AWS, []string{id}) })
-	return id
+	require.NoError(t, err, "launch backends")
+	require.GreaterOrEqualf(t, int64(len(out.Instances)), minCount, "RunInstances returned %d instances", len(out.Instances))
+	ids := make([]string, 0, len(out.Instances))
+	for _, inst := range out.Instances {
+		id := aws.StringValue(inst.InstanceId)
+		ids = append(ids, id)
+		t.Cleanup(func() { lbrTerminate(t, fix.AWS, []string{id}) })
+	}
+	return ids
 }
 
 func lbrTerminate(t *testing.T, c *harness.AWSClient, ids []string) {

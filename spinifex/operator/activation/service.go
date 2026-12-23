@@ -26,6 +26,8 @@ const (
 	defaultRemoteEvery = 5 * time.Minute
 	defaultSeedRetry   = 5 * time.Second
 	updateCacheFor     = time.Hour
+	// startBackoff spaces retries of a first /start that the API rate limited.
+	startBackoff = 10 * time.Minute
 )
 
 var (
@@ -99,6 +101,7 @@ type Service struct {
 
 	mu         sync.Mutex
 	lastState  time.Time
+	startAfter time.Time
 	reachable  bool
 	lastRemote time.Time
 
@@ -263,7 +266,10 @@ func (s *Service) refresh(ctx context.Context, rec *Record) (*Record, bool) {
 	s.mu.Unlock()
 
 	reachable := true
-	if !rec.StartSent {
+	s.mu.Lock()
+	startDue := !s.now().Before(s.startAfter)
+	s.mu.Unlock()
+	if !rec.StartSent && startDue {
 		rec, reachable = s.sendFirstStart(ctx, rec)
 	}
 	if reachable {
@@ -320,12 +326,19 @@ func (s *Service) sendFirstStart(ctx context.Context, rec *Record) (*Record, boo
 		return next, true
 	}
 	err = s.API.Start(ctx, next.ClusterID, email, s.Version)
-	if err == nil || errors.Is(err, ErrRateLimited) {
+	if err == nil {
 		return next, true
 	}
-	if errors.Is(err, ErrUnreachable) {
+	switch {
+	case errors.Is(err, ErrRateLimited):
+		// Not sent: release the claim and try again after the backoff.
+		s.mu.Lock()
+		s.startAfter = s.now().Add(startBackoff)
+		s.mu.Unlock()
+		slog.InfoContext(ctx, "Activation: first /start rate limited", "cluster", ShortID(next.ClusterID))
+	case errors.Is(err, ErrUnreachable):
 		slog.DebugContext(ctx, "Activation: first /start failed", "cluster", ShortID(next.ClusterID), "err", err)
-	} else {
+	default:
 		slog.WarnContext(ctx, "Activation: first /start refused", "cluster", ShortID(next.ClusterID), "err", err)
 	}
 	if back, uerr := s.Store.Update(ctx, func(r *Record) bool {
@@ -521,6 +534,11 @@ func (s *Service) UpdateStatus(ctx context.Context) (UpdateStatus, error) {
 		default:
 			rec = next
 		}
+	}
+	// An answer older than the cache window is not shown, so a failed refresh
+	// hides the banner instead of showing stale release information.
+	if rec.LatestAt.IsZero() || s.now().Sub(rec.LatestAt) >= updateCacheFor {
+		return out, nil
 	}
 	out.Latest, out.ChangelogURL = rec.Latest, rec.ChangelogURL
 	out.UpdateAvailable = newer(rec.Latest, s.Version)

@@ -185,6 +185,33 @@ func TestService_FirstStartRetriedAfterOutage(t *testing.T) {
 	assert.True(t, f.record(t).StartSent)
 }
 
+func TestService_RateLimitedFirstStartIsRetried(t *testing.T) {
+	t.Parallel()
+	limited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"too many activation emails, try again later"}`))
+	}))
+	t.Cleanup(limited.Close)
+	stub := activationstub.New(t)
+	f := newFixture(t, limited.URL)
+	f.seed(t, activation.Record{Email: "ops@example.com"})
+
+	f.svc.Tick(t.Context())
+	assert.False(t, f.record(t).StartSent, "a rate-limited first email was not sent")
+
+	f.svc.API = testClient(stub.URL)
+	f.clock.Advance(5 * time.Minute)
+	f.svc.Tick(t.Context())
+	assert.Nil(t, stub.Cluster(testClusterID), "no retry inside the backoff")
+
+	f.clock.Advance(6 * time.Minute)
+	f.svc.Tick(t.Context())
+	require.NotNil(t, stub.Cluster(testClusterID))
+	assert.Equal(t, 1, stub.Cluster(testClusterID).Starts)
+	assert.True(t, f.record(t).StartSent)
+}
+
 // changeEmailDuring writes a new email to the record while the API answers
 // path, as a second console tab does.
 func changeEmailDuring(t *testing.T, f *fixture, stub *activationstub.Stub, path, email string) {
@@ -366,15 +393,26 @@ func TestService_UpdateStatusComparesVersions(t *testing.T) {
 	assert.False(t, got.UpdateAvailable, "a build with no version has no order")
 }
 
-func TestService_UpdateStatusUnreachableKeepsCache(t *testing.T) {
+func TestService_UpdateStatusHidesAnAnswerOlderThanAnHour(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.NotFoundHandler())
 	f := newFixture(t, srv.URL)
 	srv.Close()
-	f.seed(t, activation.Record{State: activation.StateActivated, Latest: "v1.2.0"})
+	f.seed(t, activation.Record{State: activation.StateActivated, Latest: "v1.4.0", LatestAt: f.clock.Now().Add(-61 * time.Minute)})
 	got, err := f.svc.UpdateStatus(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, activation.UpdateStatus{Current: "v1.3.0", Latest: "v1.2.0"}, got)
+	assert.Equal(t, activation.UpdateStatus{Current: "v1.3.0"}, got, "a failed refresh must not show a stale release")
+}
+
+func TestService_UpdateStatusShowsAnAnswerInsideTheHour(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, failOnCall(t))
+	at := f.clock.Now().Add(-30 * time.Minute)
+	f.seed(t, activation.Record{State: activation.StateActivated, Latest: "v1.4.0", LatestAt: at, LatestCheckedAt: at})
+	got, err := f.svc.UpdateStatus(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "v1.4.0", got.Latest)
+	assert.True(t, got.UpdateAvailable)
 }
 
 func TestService_SetEmailAfterActivationIsAdminOnly(t *testing.T) {

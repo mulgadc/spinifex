@@ -1,0 +1,1 @@
+import{n as e,r as t,u as n}from"./queryOptions-C5RGYqkX.js";function r(r,i){return e({...r,enabled:!0,suspense:!0,throwOnError:t,placeholderData:void 0},n,i)}export{r as t};

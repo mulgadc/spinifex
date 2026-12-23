@@ -65,11 +65,13 @@ The minimum is enough to try Spinifex on a small board such as a Raspberry Pi 5.
 
 ## Step 1. Install Spinifex
 
-Run the installer:
+Run the installer. Replace `you@company.com` with the email address of the person or team that is responsible for the security of this server:
 
 ```bash
-curl -fsSL https://install.mulgadc.com | bash
+curl -fsSL https://install.mulgadc.com | bash -s -- --admin-email you@company.com
 ```
+
+The admin email is the security contact for the cluster. Mulga sends the activation code to it. After activation, it receives security advisories, critical patch notices and release notices. Use an address that a person or a team reads.
 
 The installer downloads Spinifex and installs the packages it needs: QEMU/KVM for virtual machines, Open vSwitch and OVN for VPC networking, and the AWS CLI.
 
@@ -107,6 +109,8 @@ sudo spx admin init --node node1 --nodes 1 --external-mode=nat
 
 `--node` is the name of this server and `--nodes 1` tells Spinifex that the cluster has one server.
 
+`spx admin init` uses the admin email that you gave the installer. To set it here, add `--email you@company.com`.
+
 This command creates the configuration and TLS certificates, and adds the Spinifex certificate authority to the system trust store. It also writes AWS CLI credentials to the `spinifex` profile in `~/.aws/credentials`.
 
 ## Step 4. Start Spinifex
@@ -128,7 +132,7 @@ The command shows a list of instance types. This means the Spinifex API is runni
 
 You now have Spinifex on your own hardware: a complete AWS-compatible stack with EC2, S3, EBS and VPC, controlled through the same AWS CLI, SDKs and Terraform that you use on AWS. Your own AWS cloud runs on your infrastructure, whether that is a server in your rack, an edge device or a neocloud provider.
 
-The cluster is empty. Continue to [Setting Up Your Cluster](/docs/setting-up-your-cluster) to import a machine image, create a VPC and launch your first instance.
+The cluster is empty. Continue to [Setting Up Your Cluster](/docs/setting-up-your-cluster) to import a machine image, create a VPC, launch your first instance and activate the cluster in the web console.
 
 ## Troubleshooting
 

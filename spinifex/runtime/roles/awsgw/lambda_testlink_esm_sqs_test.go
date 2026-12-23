@@ -252,7 +252,7 @@ func TestESM_SQSWorkerDeletesOnSuccessAndRedeliversOnFailure(t *testing.T) {
 		IAM:          iamSvc,
 		Credentials:  credverify.New(iamSvc, stsSvc),
 		Admission:    accountadmission.New(iamSvc),
-		PublicRoutes: PublicRoutes(nil, nil, nil),
+		PublicRoutes: PublicRoutes(nil, nil, nil, nil),
 		PreAuth:      []dispatch.PreAuth{stsawsapi.NewPreAuth(stsawsapi.Deps{STS: stsSvc, IAM: iamSvc})},
 	}, sqsRegistrations(relay, host, port)...)
 	require.NoError(t, err)

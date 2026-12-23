@@ -17,7 +17,7 @@ func TestSSMRegistration_ServesParameterStore(t *testing.T) {
 	gw, err := composeGateway(gatewayInputs{
 		Credentials:  credverify.New(nil, nil),
 		Admission:    accountadmission.New(nil),
-		PublicRoutes: PublicRoutes(nil, nil, nil),
+		PublicRoutes: PublicRoutes(nil, nil, nil, nil),
 	}, ssmawsapi.NewRegistration(ssmawsapi.Deps{}))
 	require.NoError(t, err)
 	inv := gw.Services.Inventory()

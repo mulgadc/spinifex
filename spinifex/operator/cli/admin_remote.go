@@ -273,7 +273,7 @@ func adminHTTPClient(caBundle string) (*http.Client, error) {
 		}
 		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
-	return &http.Client{Transport: transport}, nil
+	return &http.Client{Transport: &activationBanner{next: transport, out: os.Stderr}}, nil
 }
 
 // loadLocalConfig reads this node's cluster config without connecting to NATS.

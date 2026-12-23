@@ -18,6 +18,7 @@ const CATALOGUE = import.meta.glob<string>("./*.tsx", {
 // Shared components the catalogue does not show, each for a stated reason. A
 // new shared component goes on the page, not on this list.
 const NOT_SHOWN = {
+  "activation-card": "the sign-in page's window before a cluster is activated",
   "admin-dashboard-panel": "reads the cluster's live node state",
   "app-breadcrumbs": "part of the shell the catalogue renders inside",
   "brand-logo": "part of the shell, in the sidebar header",
@@ -41,6 +42,7 @@ const NOT_SHOWN = {
   "topology/resource-topology": "reads a resource's VPC and its live resources",
   "topology/security-group-topology":
     "reads what a security group covers from live resources",
+  "update-banner": "part of the shell, under the header",
   "upload-progress-dialog": "tracks real S3 uploads",
   "vpc-select-field": "reads the account's VPCs",
 } satisfies Record<string, string>

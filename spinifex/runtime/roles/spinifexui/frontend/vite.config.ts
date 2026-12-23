@@ -23,7 +23,7 @@ logger.warn = (msg, options) => {
   warn(msg, options)
 }
 
-// /api, /proxy and /branding are served by the Go console, so dev forwards
+// /api, /proxy, /branding and /activation are served by the Go console, so dev forwards
 // them there. Its certificate is signed by the cluster CA, which Node does not
 // trust by default.
 const clusterCaPath = process.env.SPINIFEX_CA ?? "/etc/spinifex/ca.pem"
@@ -51,7 +51,9 @@ export default defineConfig(({ mode }) => ({
   customLogger: logger,
   envDir,
   server: {
-    proxy: { "^/(?:api|proxy|branding)/": consoleProxy },
+    proxy: {
+      "^/(?:(?:api|proxy|branding)/|activation(?:$|\\?))": consoleProxy,
+    },
   },
   build: {
     target: "es2023",

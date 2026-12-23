@@ -3,8 +3,8 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
-	"crypto/tls"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -29,7 +29,6 @@ import (
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/bluebottle/pkg/safecast"
-	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	ebsobligation "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/obligation"
@@ -411,6 +410,7 @@ func init() {
 	adminInitCmd.Flags().Int("predastore-compaction-interval", 0, "Predastore compactor interval in seconds (0 = unset, uses built-in default). Test clusters set a short interval.")
 	adminInitCmd.Flags().String("cluster-name", "spinifex", "NATS cluster name")
 	adminInitCmd.Flags().Bool("no-telemetry", false, "Disable telemetry metrics sent during init (default: enabled)")
+	mustMarkFlagHidden(adminInitCmd, "no-telemetry")
 	adminInitCmd.Flags().String("email", "", "Operator email address (used for update and security notifications)")
 	adminInitCmd.Flags().StringSlice("services", nil, "Services this node runs (default: all). Valid: nats,predastore,viperblock,daemon,awsgw,ui. northstar publishes this node as one of up to 4 nameservers; it runs on every node regardless")
 
@@ -444,6 +444,7 @@ func init() {
 	adminJoinCmd.Flags().Duration("join-timeout", 20*time.Minute, "How long to keep retrying while the formation server is unreachable")
 	adminJoinCmd.Flags().StringSlice("services", nil, "Services this node runs (default: all). northstar publishes this node as one of up to 4 nameservers; it runs on every node regardless")
 	adminJoinCmd.Flags().Bool("no-telemetry", false, "Disable telemetry metrics sent during join (default: enabled)")
+	mustMarkFlagHidden(adminJoinCmd, "no-telemetry")
 	adminJoinCmd.Flags().String("email", "", "Operator email address (used for update and security notifications)")
 	adminJoinCmd.Flags().Bool("skip-host-dns", false, "Do not point this node's host resolver at its local northstar (LB/EKS names then won't resolve from the node)")
 	adminJoinCmd.Flags().Int("predastore-compaction-interval", 0, "Predastore compactor interval in seconds (0 = unset, uses built-in default). Test clusters set a short interval.")
@@ -1386,18 +1387,27 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	// Optional operator email — validated up-front so a bad address fails
-	// before we touch any config state. Empty is allowed here; reset / repeat
-	// inits on a box that already has an email in /etc/spinifex/spinifex.toml
-	// should preserve it (see config-preservation below).
-	email, _ := cmd.Flags().GetString("email")
-	email = strings.TrimSpace(email)
-	if email != "" {
-		if err := admin.ValidateEmail(email); err != nil {
-			fmt.Fprintf(os.Stderr, "--email: %v\n", err)
-			os.Exit(1)
-		}
+	// The operator email is resolved before any config is written, so a bad
+	// address fails first. A re-init keeps the email and cluster id of the
+	// existing spinifex.toml.
+	existingToml := filepath.Join(cmp.Or(configDir, DefaultConfigDir()), "spinifex.toml")
+	emailFlag, _ := cmd.Flags().GetString("email")
+	email, err := resolveOperatorEmail(emailSources{
+		Flag: emailFlag, Getenv: os.Getenv, InstallEnv: installEnvPath, TOMLPath: existingToml,
+		Interactive: isTerminal(os.Stdin), In: os.Stdin, Out: os.Stdout,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
 	}
+	noTelemetryFlag, _ := cmd.Flags().GetBool("no-telemetry")
+	noTelemetry := telemetryDisabled(noTelemetryFlag, os.Getenv)
+	clusterID, activationMode, err := clusterActivation(existingToml, noTelemetry)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ Error: %v\n", err)
+		os.Exit(1)
+	}
+	operator := initOperator(clusterID, activationMode, email)
 
 	// External networking flags
 	externalMode, _ := cmd.Flags().GetString("external-mode")
@@ -1413,30 +1423,9 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 	ipsecEnabled, _ := cmd.Flags().GetBool("ipsec")
 
 	// Fire telemetry in background (completes during init work, waited at end)
-	noTelemetry, _ := cmd.Flags().GetBool("no-telemetry")
-	if os.Getenv("SPX_NO_TELEMETRY") == "1" {
-		noTelemetry = true
-	}
 	var telemetryWg sync.WaitGroup
 	defer telemetryWg.Wait()
-	if !noTelemetry {
-		telemetryWg.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			admin.SendTelemetry(ctx, admin.TelemetryPayload{
-				MachineID:    admin.ReadMachineID(),
-				Event:        "init",
-				Region:       region,
-				AZ:           az,
-				Node:         node,
-				Nodes:        nodes,
-				BindIP:       bindIP,
-				Version:      Version,
-				ExternalMode: externalMode,
-				Email:        email,
-			})
-		})
-	}
+	callHomeInit(&telemetryWg, operator, noTelemetry, telemetryNode{Region: region, AZ: az, Node: node, Nodes: nodes, BindIP: bindIP}, externalMode)
 
 	// Auto-detect network topology
 	var poolStart, poolEnd string
@@ -1687,13 +1676,6 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	// Preserve the previously-captured operator email across --force re-inits
-	// when --email is omitted (e.g. reset-dev-env.sh workflows). Without this
-	// a reset would silently blank the address.
-	if email == "" && admin.FileExists(spinifexTomlPath) {
-		email = admin.ReadOperatorEmail(spinifexTomlPath)
-	}
-
 	// Create config directory
 	if err := EnsureConfigDir(configDir); err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating config directory: %v\n", err)
@@ -1886,6 +1868,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		runAdminInitMultiNode(cmd, accessKey, secretKey, accountID, adminAccessKey, adminSecretKey,
 			masterKey, viperblockKey, natsToken, clusterName,
 			configDir, spxRoot, certPath, region, az, node, bindIP, advertiseIP, clusterBind, email,
+			operator,
 			port, nodes, formationTimeoutStr, tokenTTLStr, services, nameserver, networkConfig, northstarCreds, ebsChoice)
 		return
 	}
@@ -1995,7 +1978,9 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		BridgeMode:    bridgeModeFor(externalMode),
 		Pools:         externalPools,
 
-		OperatorEmail:       email,
+		OperatorEmail:       operator.Email,
+		ClusterID:           operator.ClusterID,
+		ActivationMode:      operator.Activation,
 		BootstrapAccountId:  awsidentifiers.DefaultAccountID(),
 		BootstrapVpcId:      bootstrapVpcId,
 		BootstrapSubnetId:   bootstrapSubnetId,
@@ -2098,6 +2083,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, adminAccessKey, adminSecretKey string,
 	masterKey, viperblockKey []byte, natsToken, clusterName,
 	configDir, spxRoot, certPath, region, az, node, bindIP, advertiseIP, clusterBind, email string,
+	operator formation.OperatorInfo,
 	port, expectedNodes int, formationTimeoutStr, tokenTTLStr string, services []string, nameserver bool, networkConfig *formation.NetworkConfig,
 	northstarCreds admin.NorthstarCredentials, ebsChoice nodeEBS) {
 	formationTimeout, err := time.ParseDuration(formationTimeoutStr)
@@ -2166,6 +2152,7 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 
 	// Distribute the cluster-wide viperblock encryption key to joiners
 	fs.SetViperblockKey(base64.StdEncoding.EncodeToString(viperblockKey))
+	fs.SetOperator(operator)
 
 	// Register self (init node) as the first node
 	selfNode := formation.NodeInfo{
@@ -2306,7 +2293,9 @@ func runAdminInitMultiNode(cmd *cobra.Command, accessKey, secretKey, accountID, 
 		NameserverNodes:           formation.NameserverNodes(allNodes),
 		RemoteNodes:               buildRemoteNodes(allNodes, node, northstarConfigPath),
 
-		OperatorEmail: email,
+		OperatorEmail:  email,
+		ClusterID:      operator.ClusterID,
+		ActivationMode: operator.Activation,
 
 		EncryptionKeyFile: viperblockKeyPath,
 
@@ -2545,12 +2534,7 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}, //nolint:gosec // G402: KNOWN SECURITY GAP, not a false positive. The formation trust bootstrap does not authenticate the server, so the join token and returned cluster secrets are exposed to interception. Remove once formation TLS is authenticated by a pinned key/certificate or an out-of-band CA.
-		},
-	}
+	client := formationHTTPClient()
 
 	joinURL := fmt.Sprintf("https://%s/formation/join", leaderHost)
 	deadline := time.Now().Add(joinTimeout)
@@ -2618,77 +2602,23 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 
 	// Poll status until formation is complete
 	statusURL := fmt.Sprintf("https://%s/formation/status", leaderHost)
-	var statusResp formation.StatusResponse
-
-	for {
-		statusReq, err := http.NewRequest(http.MethodGet, statusURL, nil)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Error creating status request: %v\n", err)
-			os.Exit(1)
-		}
-		statusReq.Header.Set("Authorization", "Bearer "+joinToken)
-
-		sResp, err := client.Do(statusReq)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Error polling formation status: %v\n", err)
-			os.Exit(1)
-		}
-
-		sBody, err := io.ReadAll(sResp.Body)
-		sResp.Body.Close()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Error reading status response: %v\n", err)
-			os.Exit(1)
-		}
-
-		if sResp.StatusCode == http.StatusUnauthorized {
-			fmt.Fprintf(os.Stderr, "❌ Error: join token rejected by formation server (expired or invalid)\n")
-			os.Exit(1)
-		}
-		if sResp.StatusCode != http.StatusOK {
-			fmt.Fprintf(os.Stderr, "❌ Error: unexpected status %d from formation server\n", sResp.StatusCode)
-			os.Exit(1)
-		}
-
-		if err := json.Unmarshal(sBody, &statusResp); err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Error parsing status response: %v\n", err)
-			os.Exit(1)
-		}
-
-		if statusResp.Complete {
-			break
-		}
-
-		fmt.Printf("   Waiting for cluster formation... (%d/%d nodes joined)\n", statusResp.Joined, statusResp.Expected)
+	statusResp, err := waitFormationStatus(client, statusURL, joinToken, func(st formation.StatusResponse) {
+		fmt.Printf("   Waiting for cluster formation... (%d/%d nodes joined)\n", st.Joined, st.Expected)
 		time.Sleep(500 * time.Millisecond)
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ Error: %v\n", err)
+		os.Exit(1)
 	}
 
 	fmt.Printf("✅ Cluster formation complete! (%d nodes)\n\n", statusResp.Expected)
 
-	// Fire telemetry after formation (now we know the cluster topology)
-	noTelemetry, _ := cmd.Flags().GetBool("no-telemetry")
-	if os.Getenv("SPX_NO_TELEMETRY") == "1" {
-		noTelemetry = true
-	}
+	// Fire telemetry after formation (now we know the cluster topology). The
+	// cluster's activation mode comes from the init node.
+	noTelemetryFlag, _ := cmd.Flags().GetBool("no-telemetry")
 	var telemetryWg sync.WaitGroup
 	defer telemetryWg.Wait()
-	if !noTelemetry {
-		telemetryWg.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			admin.SendTelemetry(ctx, admin.TelemetryPayload{
-				MachineID: admin.ReadMachineID(),
-				Event:     "join",
-				Region:    region,
-				AZ:        az,
-				Node:      node,
-				Nodes:     statusResp.Expected,
-				BindIP:    bindIP,
-				Version:   Version,
-				Email:     email,
-			})
-		})
-	}
+	operator := callHomeJoin(&telemetryWg, &statusResp, telemetryDisabled(noTelemetryFlag, os.Getenv), telemetryNode{Region: region, AZ: az, Node: node, BindIP: bindIP})
 
 	// Extract credentials and CA from formation status
 	creds := statusResp.Credentials
@@ -2889,7 +2819,9 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 		NameserverNodes:           formation.NameserverNodes(statusResp.Nodes),
 		RemoteNodes:               buildRemoteNodes(statusResp.Nodes, node, northstarConfigPath),
 
-		OperatorEmail: email,
+		OperatorEmail:  joinEmail(operator, email),
+		ClusterID:      operator.ClusterID,
+		ActivationMode: operator.Activation,
 
 		EncryptionKeyFile: viperblockKeyPath,
 

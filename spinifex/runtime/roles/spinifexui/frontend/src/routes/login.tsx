@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   createFileRoute,
   redirect,
@@ -11,6 +11,7 @@ import { useEffect, useState } from "react"
 import { useForm } from "react-hook-form"
 import { z } from "zod"
 
+import { ActivationCard } from "@/components/activation-card"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -31,6 +32,11 @@ import {
   FieldTitle,
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import {
+  activationQueryOptions,
+  isBlocked,
+  readActivation,
+} from "@/lib/activation"
 import {
   type AwsCredentialsInput,
   awsCredentialsSchema,
@@ -82,7 +88,10 @@ export const Route = createFileRoute("/login")({
     }
 
     if (getCredentials()) {
-      throw redirect({ to: "/" })
+      const activation = await readActivation(context.queryClient)
+      if (!isBlocked(activation)) {
+        throw redirect({ to: "/" })
+      }
     }
   },
   component: LoginPage,
@@ -114,6 +123,8 @@ function LoginPage() {
         : undefined,
     [handoff],
   )
+
+  const activation = useQuery(activationQueryOptions)
 
   const {
     register,
@@ -183,6 +194,19 @@ function LoginPage() {
             </p>
           </CardContent>
         </Card>
+      </Veil>
+    )
+  }
+
+  if (activation.data && isBlocked(activation.data)) {
+    return (
+      <Veil leaving={false}>
+        <ActivationCard
+          onChange={() => {
+            void activation.refetch()
+          }}
+          status={activation.data}
+        />
       </Veil>
     )
   }

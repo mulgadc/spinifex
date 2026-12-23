@@ -37,3 +37,10 @@ vi.stubGlobal(
 await loadClusterConfig()
 
 vi.unstubAllGlobals()
+
+// Route guards read the activation state over the network; unit tests run as an
+// activated cluster, and the activation flow is covered by e2e/activation.e2e.ts.
+vi.mock("@/lib/activation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/activation")>()),
+  readActivation: async () => null,
+}))

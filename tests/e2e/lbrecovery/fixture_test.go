@@ -410,9 +410,9 @@ func lbrDiscoverLBPlacement(t *testing.T, fix *Fixture, f *albFixture) {
 }
 
 // lbrLaunchTargetsAvoiding launches the backends on nodes other than the ALB's.
-// One batch of lbrTargets+1 gives each eligible node one instance before any
-// node gets two, so at most one lands beside the ALB; a single launch would go
-// to the node with the most free capacity every time, which may be the ALB's.
+// With three nodes that have a free slot, one batch of lbrTargets+1 puts one on
+// each, so at most one is beside the ALB; a single launch goes to the node with
+// the most free capacity every time, which may be the ALB's.
 //
 // The whole point of the topology: a backend on the node that is about to be
 // taken away would be recovered too, so the run could not tell an ALB that came
@@ -439,8 +439,37 @@ func lbrLaunchTargetsAvoiding(t *testing.T, fix *Fixture, f *albFixture) {
 	require.Lenf(t, f.TargetIDs, lbrTargets,
 		"only %d of the backends are off the ALB's node %s (placement: %s), so this cluster cannot host the "+
 			"topology this scenario needs", len(f.TargetIDs), f.Host.Name, strings.Join(placement, " "))
-	// Terminated now so they hold no capacity while the ALB is recovered.
-	lbrTerminate(t, fix.AWS, extra)
+	lbrTerminateSpares(t, fix.AWS, extra)
+}
+
+// lbrTerminateSpares terminates the backends not kept and waits until EC2
+// reports each one terminated or gone, so none holds capacity while the ALB is
+// recovered. A transient describe error is retried, not taken as terminated.
+func lbrTerminateSpares(t *testing.T, c *harness.AWSClient, ids []string) {
+	t.Helper()
+	if len(ids) == 0 {
+		return
+	}
+	_, err := c.EC2.TerminateInstances(&ec2.TerminateInstancesInput{InstanceIds: aws.StringSlice(ids)})
+	require.NoError(t, err, "terminate the spare backends %v", ids)
+	harness.EventuallyErr(t, func() error {
+		out, err := c.EC2.DescribeInstances(&ec2.DescribeInstancesInput{InstanceIds: aws.StringSlice(ids)})
+		var aerr awserr.Error
+		if errors.As(err, &aerr) && aerr.Code() == "InvalidInstanceID.NotFound" {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("describe the spare backends: %w", err)
+		}
+		for _, r := range out.Reservations {
+			for _, inst := range r.Instances {
+				if state := aws.StringValue(inst.State.Name); state != ec2.InstanceStateNameTerminated {
+					return fmt.Errorf("spare backend %s is %s", aws.StringValue(inst.InstanceId), state)
+				}
+			}
+		}
+		return nil
+	}, 2*time.Minute, 2*time.Second)
 }
 
 // lbrObserveHost returns the one node running the instance. A node that does

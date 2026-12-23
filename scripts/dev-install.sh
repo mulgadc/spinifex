@@ -85,7 +85,8 @@ SPINIFEX_REGION="${SPINIFEX_REGION:-ap-southeast-2}"
 SPINIFEX_AZ="${SPINIFEX_AZ:-${SPINIFEX_REGION}a}"
 
 echo "=== Initializing (region=$SPINIFEX_REGION az=$SPINIFEX_AZ) ==="
-sudo spx admin init --force --region "$SPINIFEX_REGION" --az "$SPINIFEX_AZ" --node node1 --nodes 1
+# A dev box has call home off, so its console is not gated by activation.
+sudo env SPX_NO_TELEMETRY=1 spx admin init --force --region "$SPINIFEX_REGION" --az "$SPINIFEX_AZ" --node node1 --nodes 1
 
 echo "=== Starting services ==="
 sudo systemctl start spinifex.target

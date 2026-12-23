@@ -311,6 +311,21 @@ jobs:
           done
           exit "$FAIL"
 
+      # bootstrap-install.sh turns call home off, so the console of a CI cluster is
+      # never gated by activation. A gated cell fails here, not later in a UI test.
+      - name: Assert the console is not gated by activation
+        working-directory: mulga/scripts/tofu-cluster
+        run: |
+          set -euo pipefail
+          INVENTORY=$(tofu output -json inventory)
+          SSH_KEY=$(echo "$INVENTORY" | jq -r '.ssh_key_path'); SSH_KEY="${SSH_KEY/#\~/$HOME}"
+          IP=$(echo "$INVENTORY" | jq -r '.nodes[0].wan_ip')
+          OUT=$(ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i "$SSH_KEY" "tf-user@${IP}" \
+            "curl -sk https://${IP}:9999/console/activation" || true)
+          echo "activation status: ${OUT}"
+          echo "$OUT" | jq -e '.mode == "off"' >/dev/null || {
+            echo "::error::node ${IP}: activation mode is not off; check SPX_NO_TELEMETRY in bootstrap-install.sh"; exit 1; }
+
       # The Oracle Linux gold image boots enforcing. Each node records the cell
       # start and samples the label of each guest QEMU for the gate below.
       - name: SELinux cell start (Oracle Linux)

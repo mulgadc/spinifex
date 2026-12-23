@@ -121,6 +121,27 @@ spx admin images import --name spinifex-eks-node
 
 This pulls the Alpine + K3s node AMI from `iso.mulgadc.com`, verifies its checksum, and registers it tagged `spinifex:managed-by=eks`. `eks create-cluster` and `eks create-nodegroup` resolve the boot AMI by that tag, so no further configuration is needed.
 
+## Cluster Activation
+
+The web console does not accept a login until the cluster is activated. Activation confirms the admin email, which receives security advisories, critical patch notices and release notices. The AWS API, the CLI and Terraform operate before activation.
+
+`spx admin activate` uses the credentials of account `000000000001`, the `spinifex` profile on the node:
+
+```bash
+spx admin activate                          # show the activation status
+spx admin activate 123456                   # activate with the code from the email
+spx admin activate --resend                 # send a new code
+spx admin activate --email ops@company.com  # change the admin email of this cluster
+```
+
+`--email` changes the address of this cluster only. Other clusters with the same address do not change.
+
+Until the cluster is activated, each `spx` command prints this line to stderr:
+
+```
+Activation required for security updates. Run: spx admin activate
+```
+
 ## Cluster Shutdown
 
 Coordinated, phased shutdown of the entire cluster — running VMs are stopped before storage and control-plane services:

@@ -583,26 +583,27 @@ func TestS7_IdleSweepWithoutDecisionKeepsServingBundle(t *testing.T) {
 	assert.Equal(t, launches, f.harness.launcher.launchCount.Load(), "no replacement launch")
 }
 
-func TestReaperScrapesMetrics_ByServingEngine(t *testing.T) {
+func TestReaperLoadMetrics_ByServingEngine(t *testing.T) {
 	t.Parallel()
+	vllm := engineVLLM.describe().loadMetrics
 	tests := []struct {
 		name   string
 		record string
-		want   bool
+		want   *loadMetricNames
 	}{
-		{"record predating members", `{}`, true},
-		{"vLLM record predating engine", `{"members":{"m":{"port":8000,"family":"meta"}}}`, true},
-		{"TEI record predating engine", `{"members":{"m":{"port":8001,"family":"tei"}}}`, false},
-		{"vLLM engine", `{"members":{"m":{"port":8000,"family":"meta","engine":"vllm"}}}`, true},
-		{"TEI engine", `{"members":{"m":{"port":8001,"family":"tei","engine":"tei"}}}`, false},
-		{"engine wins over family", `{"members":{"m":{"port":8000,"family":"meta","engine":"other"}}}`, false},
+		{"record predating members", `{}`, vllm},
+		{"vLLM record predating engine", `{"members":{"m":{"port":8000,"family":"meta"}}}`, vllm},
+		{"TEI record predating engine", `{"members":{"m":{"port":8001,"family":"tei"}}}`, nil},
+		{"vLLM engine", `{"members":{"m":{"port":8000,"family":"meta","engine":"vllm"}}}`, vllm},
+		{"TEI engine", `{"members":{"m":{"port":8001,"family":"tei","engine":"tei"}}}`, nil},
+		{"engine wins over family", `{"members":{"m":{"port":8000,"family":"meta","engine":"other"}}}`, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			var rec EndpointRecord
 			require.NoError(t, json.Unmarshal([]byte(tt.record), &rec))
-			assert.Equal(t, tt.want, reaperScrapesMetrics(rec))
+			assert.Equal(t, tt.want, reaperLoadMetrics(rec))
 		})
 	}
 }

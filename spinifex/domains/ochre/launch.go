@@ -117,7 +117,7 @@ type LaunchDeps struct {
 type LaunchMemberInput struct {
 	ModelID    string
 	Family     string
-	Engine     string
+	Engine     Engine
 	EngineArgs []string
 }
 
@@ -154,7 +154,7 @@ type LaunchMemberOutput struct {
 	Port            int
 	WeightsVolumeID string
 	Family          string
-	Engine          string
+	Engine          Engine
 }
 
 // LaunchOutput reports the serving VM a launch produced: its instance, ENI and private IP, and
@@ -191,7 +191,7 @@ func (o *LaunchOutput) MemberReadinessTargets() map[string]readinessTarget {
 	for modelID, m := range o.Members {
 		out[modelID] = readinessTarget{
 			BaseURL: "http://" + net.JoinHostPort(o.PrivateIP, strconv.Itoa(m.Port)),
-			Path:    readinessPath(m.Engine),
+			Path:    m.Engine.describe().readinessPath,
 		}
 	}
 	return out
@@ -212,8 +212,8 @@ func assignMemberPorts(members []LaunchMemberInput) map[string]int {
 	ports := make(map[string]int, len(members))
 	next := teiBasePort
 	for _, m := range members {
-		if m.Engine == engineVLLM {
-			ports[m.ModelID] = vllmServePort
+		if port := m.Engine.describe().servePort; port != 0 {
+			ports[m.ModelID] = port
 			continue
 		}
 		ports[m.ModelID] = next
@@ -382,7 +382,7 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	primaryModelID := in.Members[0].ModelID
 	for _, m := range in.Members {
 		memberOut[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: volumeIDs[m.ModelID], Family: m.Family, Engine: m.Engine}
-		if m.Engine == engineVLLM {
+		if m.Engine.describe().generative {
 			primaryModelID = m.ModelID
 		}
 	}

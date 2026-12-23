@@ -28,9 +28,7 @@ const (
 	familyMeta = "meta"
 	// familyTEI is the self-host family for the TEI engine (EMBEDDING and
 	// RERANK entries). Only its EMBEDDING entries have an InvokeAdapter.
-	familyTEI  = "tei"
-	engineVLLM = "vllm"
-	engineTEI  = "tei"
+	familyTEI = "tei"
 	// modalityEmbedding marks an entry whose output is a vector embedding.
 	modalityEmbedding = "EMBEDDING"
 	// coServeGroupOchreDemo is the one populated co-serve group: the demo
@@ -63,7 +61,7 @@ type catalogEntry struct {
 	ProviderName               string
 	Provider                   string // "self-host" or "provider:<vendor>"
 	Family                     string // self-host only; selects the invoke adapter (see familyMeta, familyTEI)
-	Engine                     string // self-host only; the server process that runs the model (see engineVLLM, engineTEI)
+	Engine                     Engine // self-host only; the server process that runs the model (see engines)
 	CoServeGroup               string // self-host only; shared co-serve group id, empty = standalone
 	HFRepo                     string // self-host only; canonical Hugging Face repo 'weights pull' defaults to
 	HFRevision                 string // self-host only; pinned HF commit/tag 'weights pull' defaults to, empty = main
@@ -368,7 +366,7 @@ const defaultVLLMGPUMemoryUtilization = 0.9
 type CoServeMember struct {
 	ModelID    string
 	Family     string
-	Engine     string
+	Engine     Engine
 	MinVRAMMiB int
 	EngineArgs []string
 }
@@ -445,8 +443,8 @@ func LookupCoServeGroup(modelID string) (spec CoServeGroupSpec, found, selfHost 
 	members := make([]CoServeMember, 0, len(groupEntries))
 	for _, e := range groupEntries {
 		args := e.EngineArgs
-		if e.Engine == engineVLLM && len(groupEntries) > 1 {
-			args = scaleVLLMGPUMemoryUtilization(e.EngineArgs, e.MinVRAMMiB, total)
+		if share := e.Engine.describe().shareGPUMemory; share != nil && len(groupEntries) > 1 {
+			args = share(e.EngineArgs, e.MinVRAMMiB, total)
 		}
 		members = append(members, CoServeMember{
 			ModelID:    e.ModelID,

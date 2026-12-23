@@ -87,17 +87,9 @@ func TestWaitReady_TEIProbesHealthNotModels(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := waitReady(ctx, ts.Client(), readinessTarget{BaseURL: ts.URL, Path: readinessPath(engineTEI)}, 10*time.Millisecond)
+	err := waitReady(ctx, ts.Client(), readinessTarget{BaseURL: ts.URL, Path: engineTEI.describe().readinessPath}, 10*time.Millisecond)
 	require.NoError(t, err)
 	assert.Equal(t, "/health", gotPath)
-}
-
-func TestReadinessPath(t *testing.T) {
-	t.Parallel()
-	assert.Equal(t, "/v1/models", readinessPath(engineVLLM))
-	assert.Equal(t, "/health", readinessPath(engineTEI))
-	// An unrecognised engine is treated the same as TEI, not as vLLM.
-	assert.Equal(t, "/health", readinessPath("some-future-engine"))
 }
 
 func TestWaitReadyAll_MixedEnginesProbeTheirOwnRoute(t *testing.T) {
@@ -115,8 +107,8 @@ func TestWaitReadyAll_MixedEnginesProbeTheirOwnRoute(t *testing.T) {
 	defer teiTS.Close()
 
 	targets := map[string]readinessTarget{
-		"vllm-model": {BaseURL: vllmTS.URL, Path: readinessPath(engineVLLM)},
-		"tei-model":  {BaseURL: teiTS.URL, Path: readinessPath(engineTEI)},
+		"vllm-model": {BaseURL: vllmTS.URL, Path: engineVLLM.describe().readinessPath},
+		"tei-model":  {BaseURL: teiTS.URL, Path: engineTEI.describe().readinessPath},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

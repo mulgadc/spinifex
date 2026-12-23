@@ -141,19 +141,20 @@ func (r *Reaper) sweepOnce(ctx context.Context, lost <-chan struct{}) error {
 	return errors.Join(failures...)
 }
 
-// reaperScrapesMetrics reports whether rec has a generative (vLLM) member whose
-// load metrics the reaper scrapes; a service-only bundle is liveness-probed.
-// A record with no members (one predating the Members field) counts as vLLM.
-func reaperScrapesMetrics(rec EndpointRecord) bool {
+// reaperLoadMetrics returns the load series the reaper scrapes from rec's
+// generative member, or nil for a service-only bundle, which is
+// liveness-probed. A record with no members (one predating the Members field)
+// counts as vLLM.
+func reaperLoadMetrics(rec EndpointRecord) *loadMetricNames {
 	if len(rec.Members) == 0 {
-		return true
+		return engineVLLM.describe().loadMetrics
 	}
 	for _, m := range rec.Members {
-		if m.servingEngine() == engineVLLM {
-			return true
+		if names := m.servingEngine().describe().loadMetrics; names != nil {
+			return names
 		}
 	}
-	return false
+	return nil
 }
 
 // sweepEndpoint records one endpoint's observation from a single probe.
@@ -161,13 +162,14 @@ func (r *Reaper) sweepEndpoint(ctx context.Context, rec EndpointRecord) error {
 	scrapeCtx, cancel := context.WithTimeout(ctx, r.scrapeTimeout())
 	defer cancel()
 
-	// A bundle with no vLLM member exposes no load metrics, so it is only
-	// liveness-probed.
-	if !reaperScrapesMetrics(rec) {
+	// A bundle with no generative member exposes no load metrics, so it is
+	// only liveness-probed.
+	names := reaperLoadMetrics(rec)
+	if names == nil {
 		return r.sweepLiveness(scrapeCtx, rec)
 	}
 
-	sample, err := scrapeMetrics(scrapeCtx, r.svc.httpClient(), rec.BaseURL)
+	sample, err := scrapeMetrics(scrapeCtx, r.svc.httpClient(), rec.BaseURL, *names)
 	if err != nil {
 		return r.recordScrapeFailure(ctx, rec, err)
 	}

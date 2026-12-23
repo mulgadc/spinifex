@@ -28,16 +28,6 @@ const defaultStartupTimeout = 15 * time.Minute
 // enough not to hammer a guest still bringing its network stack up.
 const readinessPollInterval = 2 * time.Second
 
-// readinessPath returns the route a member's engine answers readiness on:
-// vLLM serves OpenAI /v1/models; TEI has no such route, so every other engine
-// is probed on /health.
-func readinessPath(engine string) string {
-	if engine == engineVLLM {
-		return "/v1/models"
-	}
-	return "/health"
-}
-
 // readinessTarget is one bundle member's own base address and the path its
 // engine answers readiness on.
 type readinessTarget struct {

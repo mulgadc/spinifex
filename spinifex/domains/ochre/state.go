@@ -138,12 +138,12 @@ type MemberEndpoint struct {
 	Port            int    `json:"port"`
 	WeightsVolumeID string `json:"weights_volume_id,omitempty"`
 	Family          string `json:"family,omitempty"`
-	Engine          string `json:"engine,omitempty"`
+	Engine          Engine `json:"engine,omitempty"`
 }
 
 // servingEngine returns the engine m serves under. A record predating the
 // Engine field resolves it from the family.
-func (m MemberEndpoint) servingEngine() string {
+func (m MemberEndpoint) servingEngine() Engine {
 	if m.Engine != "" {
 		return m.Engine
 	}
@@ -152,7 +152,7 @@ func (m MemberEndpoint) servingEngine() string {
 
 // engineForFamily returns the engine a family ran under before records named
 // their own: familyMeta ran vLLM, every other family ran TEI.
-func engineForFamily(family string) string {
+func engineForFamily(family string) Engine {
 	if family == familyMeta {
 		return engineVLLM
 	}

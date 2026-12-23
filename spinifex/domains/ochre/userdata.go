@@ -26,7 +26,7 @@ var memberInstanceNameReplacer = strings.NewReplacer(":", "_", "/", "_", ".", "_
 // cloned weights volume landed on, and the port it serves on.
 type bundleMemberUserData struct {
 	ModelID       string
-	Engine        string
+	Engine        Engine
 	EngineArgs    []string
 	WeightsDevice string
 	Port          int
@@ -51,7 +51,7 @@ func buildBundleUserData(in bundleUserDataInput) string {
 	for _, m := range in.Members {
 		body := strings.Join([]string{
 			"BEDROCK_GROUP_ID=" + in.GroupID,
-			"BEDROCK_ENGINE=" + m.Engine,
+			"BEDROCK_ENGINE=" + string(m.Engine),
 			"BEDROCK_MODEL_ID=" + m.ModelID,
 			"BEDROCK_ARGS=" + strings.Join(m.EngineArgs, " "),
 			"BEDROCK_WEIGHTS_DEVICE=" + m.WeightsDevice,

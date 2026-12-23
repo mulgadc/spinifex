@@ -6,6 +6,8 @@ internet: Internet {class: internet}
 region: Region {
   class: region
 
+  ssm: "SSM Parameter Store\n/nginx-alb/api-key" {class: credentials}
+
   vpc: "VPC 10.20.0.0/16 · nginx-alb-vpc" {
     class: vpc
 
@@ -33,3 +35,4 @@ region.vpc.igw -> region.vpc.alb: {class: flow}
 region.vpc.alb -> region.vpc.az.public_a.web1: {class: flow}
 region.vpc.alb -> region.vpc.az.public_a.web3: {class: flow}
 region.vpc.alb -> region.vpc.az.public_b.web2: {class: flow}
+region.vpc.az -> region.ssm: "API key" {class: flow}

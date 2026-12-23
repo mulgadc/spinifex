@@ -74,7 +74,7 @@ func gapStrings(gaps []ClassificationGap) []string {
 var registeredServices = []string{
 	"acm", "bedrock", "bedrock-agent", "bedrock-agent-runtime", "bedrock-runtime", "ec2", "ecr", "ecs", "eks",
 	"elasticloadbalancing", "iam", "lambda", "rds", "route53", "spinifex", "spinifex-migration", "spinifex-sqs",
-	"sqs", "sts", "tagging",
+	"sqs", "ssm", "sts", "tagging",
 }
 
 func productionInputs(t *testing.T) ClassificationInputs {

@@ -87,7 +87,7 @@ const (
 // never drift apart. ECR is excluded: it also carries a wildcard registry name
 // the other services don't share, so it stays a hand-written entry in each
 // consumer alongside this list.
-var AWSGWServiceNames = []string{"ec2", "sts", "elasticloadbalancing", "ecs", "eks", "acm"}
+var AWSGWServiceNames = []string{"ec2", "sts", "elasticloadbalancing", "ecs", "eks", "acm", "ssm"}
 
 // DefaultMgmtBridgeIP is the canonical br-mgmt host address the control plane
 // advertises: the EKS gateway URL, predastore endpoint, and node-group userdata

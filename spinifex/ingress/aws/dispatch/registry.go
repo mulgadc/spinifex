@@ -196,8 +196,9 @@ type Registration struct {
 	// only.
 	QueryErrorCodes map[string]string
 	// InternalErrorCode is the wire code sent for an error with no registered
-	// code. Unset, a REST-JSON registration sends ServiceException and a JSON
-	// 1.0 one InternalFailure. JSON 1.1 and XML keep InternalError.
+	// code. Unset, a REST-JSON registration sends ServiceException, a JSON 1.0
+	// one InternalFailure and a JSON 1.1 one InternalError. XML always keeps
+	// InternalError.
 	InternalErrorCode string
 	// ErrorNamespace is the Smithy shape namespace (e.g. "com.amazonaws.sqs")
 	// prefixed to the __type of service-defined errors as "<namespace>#<code>".
@@ -206,6 +207,10 @@ type Registration struct {
 	// ErrorNamespaces overrides ErrorNamespace for individual codes, e.g. to
 	// send a framework error under "com.amazon.coral.service". JSON 1.0 only.
 	ErrorNamespaces map[string]string
+	// ModelErrorCodes are the error codes the service's model defines, sent
+	// as the JSON 1.1 error type exactly as given, as AWS does for a code
+	// such as SSM's ParameterNotFound.
+	ModelErrorCodes []string
 	Inventory       Inventory
 }
 
@@ -273,6 +278,10 @@ func (b *Builder) Register(reg Registration) error {
 		internal:   reg.InternalErrorCode,
 		namespace:  reg.ErrorNamespace,
 		namespaces: maps.Clone(reg.ErrorNamespaces),
+		modelCodes: make(map[string]bool, len(reg.ModelErrorCodes)),
+	}
+	for _, c := range reg.ModelErrorCodes {
+		e.modelCodes[c] = true
 	}
 	for _, n := range names {
 		b.entries[n] = e
@@ -358,8 +367,14 @@ func validateErrorSpecs(reg Registration) error {
 	if len(reg.QueryErrorCodes) > 0 && reg.Errors != ErrorEnvelopeJSON10Query {
 		return errors.New("query error codes need the JSON 1.0 error envelope")
 	}
-	if reg.InternalErrorCode != "" && reg.Errors != ErrorEnvelopeRESTJSON && reg.Errors != ErrorEnvelopeJSON10Query {
-		return errors.New("internal error code needs the REST-JSON or JSON 1.0 error envelope")
+	if reg.InternalErrorCode != "" && !reg.Errors.IsJSON() {
+		return errors.New("internal error code needs a JSON error envelope")
+	}
+	if len(reg.ModelErrorCodes) > 0 && reg.Errors != ErrorEnvelopeJSON {
+		return errors.New("model error codes need the JSON 1.1 error envelope")
+	}
+	if slices.Contains(reg.ModelErrorCodes, "") {
+		return errors.New("model error codes must not be empty")
 	}
 	if (reg.ErrorNamespace != "" || len(reg.ErrorNamespaces) > 0) && reg.Errors != ErrorEnvelopeJSON10Query {
 		return errors.New("error namespace needs the JSON 1.0 error envelope")
@@ -468,6 +483,7 @@ type Entry struct {
 	internal   string
 	namespace  string
 	namespaces map[string]string
+	modelCodes map[string]bool
 }
 
 // Traits returns the registration's declared service traits.
@@ -522,6 +538,10 @@ func (e *Entry) InternalErrorCode() (code string, ok bool) {
 	}
 	return "", false
 }
+
+// ModelErrorCode reports whether code is one the service's model defines, sent
+// as its JSON 1.1 error type unchanged.
+func (e *Entry) ModelErrorCode(code string) bool { return e.modelCodes[code] }
 
 // ErrorNamespace returns the Smithy namespace prefixed to code's error type,
 // or "" when none is declared.

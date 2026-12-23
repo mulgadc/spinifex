@@ -44,7 +44,7 @@
 # that node's daemon under a running guest and reads the variable store with
 # the node's own Predastore credentials. Guests outlive a daemon restart, so
 # suites sharing the node see a brief control-plane gap, not an outage.
-E2E_SUITES_SINGLE="single iam cert eks ecs storagegrowth partialblock rds quota route53 uefistore storagefault"
+E2E_SUITES_SINGLE="single iam cert eks ecs storagegrowth partialblock rds quota route53 ssm uefistore storagefault"
 
 # Suites runnable against a multi-node environment.
 #
@@ -67,7 +67,7 @@ E2E_SUITES_SINGLE="single iam cert eks ecs storagegrowth partialblock rds quota 
 #
 # gwlb is multi-only: its appliances, node and consumer client spread across
 # nodes, and the CI underlay makes its large packets fragment on the way.
-E2E_SUITES_MULTI="multinode lb gwlb cert quota route53 kvquorum lbrecovery instancerecovery storagefault"
+E2E_SUITES_MULTI="multinode lb gwlb cert quota route53 ssm kvquorum lbrecovery instancerecovery storagefault"
 
 # grep -xE alternation form, for narrowing a requested set to the eligible one.
 E2E_SUITES_SINGLE_RE="$(printf '%s' "${E2E_SUITES_SINGLE}" | tr ' ' '|')"
@@ -110,6 +110,8 @@ ecs scripts/build-system-image.sh
 eks scripts/build-system-image.sh
 route53 spinifex/domains/route53/
 route53 tests/e2e/route53/
+ssm spinifex/domains/ssm/
+ssm tests/e2e/ssm/
 lb cmd/lb-agent/
 lb spinifex/agents/elbv2/
 lb spinifex/domains/elbv2/
@@ -151,12 +153,12 @@ e2e_suites_for_path() {
 # Its cell is three-node: the RS(2,1) shard floor and the cross-node takeover
 # after a failed seal do not exist on one node, and they are the assertions
 # worth a nightly.
-E2E_SUITES_NIGHTLY_SINGLE="single cert iam"
+E2E_SUITES_NIGHTLY_SINGLE="single cert iam ssm"
 #
 # The multi-node nightly subset carries kvquorum's read-only half through
 # `multinode`, which sweeps every KV bucket rather than the three the daemon
 # owns. The node-loss half is too slow for a 35-minute cell and has its own.
-E2E_SUITES_NIGHTLY_MULTI="multinode cert lb"
+E2E_SUITES_NIGHTLY_MULTI="multinode cert lb ssm"
 
 # How long a suite gets, for the same reason the lists above live here: the
 # timeout was written out separately in each workflow and drifted, so rds ran

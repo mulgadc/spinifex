@@ -50,8 +50,8 @@ func TestRequestAuditOmitsEmptyFields(t *testing.T) {
 	}, audit.Fields())
 }
 
-// The record may carry an access key id and an error code and nothing else that
-// could hold a credential. This asserts the field set so a later addition of a
+// The record may carry an access key id, an error code and the ARNs of secrets,
+// and nothing that could hold a credential or a secret's value. This asserts the field set so a later addition of a
 // session token or an Authorization header fails here first.
 func TestRequestAuditCarriesNoSecret(t *testing.T) {
 	audit := &Record{}
@@ -61,7 +61,7 @@ func TestRequestAuditCarriesNoSecret(t *testing.T) {
 	}
 	assert.Equal(t, []string{
 		"sourceIP", "accessKeyID", "accountID", "region", "service", "action",
-		"principalType", "authError", "requestID", "awsRequestID",
+		"principalType", "authError", "requestID", "awsRequestID", "callerARN", "secretARNs",
 	}, keys)
 }
 

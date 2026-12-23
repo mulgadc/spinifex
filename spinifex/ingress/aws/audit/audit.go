@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +42,8 @@ type Record struct {
 	principalType string
 	authError     string
 	awsRequestID  string
+	callerARN     string
+	secretARNs    []string
 }
 
 // Middleware attaches an audit record to every request. It is
@@ -129,6 +132,19 @@ func (a *Record) SetAWSRequestID(id string) {
 	a.awsRequestID = id
 }
 
+// AddSecretARN records the ARN and version of a secret the response carries
+// in plaintext, and who received it: a role session's access key names nobody
+// once the session has expired. It is never given the value.
+func (a *Record) AddSecretARN(callerARN, arn string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.callerARN = callerARN
+	a.secretARNs = append(a.secretARNs, arn)
+}
+
 // SetAccessKeyID records the key a request presented even when authentication
 // failed, so a rejected caller is still identifiable.
 func (a *Record) SetAccessKeyID(accessKeyID string) {
@@ -199,6 +215,8 @@ func (a *Record) pairs() []auditField {
 		{"authError", "aws.auth_error", a.authError},
 		{"requestID", "http.request.header.x-request-id", a.requestID},
 		{"awsRequestID", "aws.request_id", a.awsRequestID},
+		{"callerARN", "aws.caller_arn", a.callerARN},
+		{"secretARNs", "aws.secret_arns", strings.Join(a.secretARNs, ",")},
 	}
 }
 

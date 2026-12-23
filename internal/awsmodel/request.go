@@ -372,6 +372,7 @@ func (g *requestGenerator) structure(name string, path []pathStep, depth int) (m
 		required[member] = true
 	}
 	value := map[string]any{}
+	sites, unbroken := len(g.sites), len(g.unbroken)
 	for _, member := range slices.Sorted(maps.Keys(shape.Members)) {
 		ref := shape.Members[member]
 		memberPath := append(slices.Clone(path), member)
@@ -382,6 +383,8 @@ func (g *requestGenerator) structure(name string, path []pathStep, depth int) (m
 		memberValue, ok := g.value(ref, memberPath, depth)
 		if !ok {
 			if required[member] {
+				// No request carries this structure, so nothing in it can be broken.
+				g.sites, g.unbroken = g.sites[:sites], g.unbroken[:unbroken]
 				return nil, false
 			}
 			continue

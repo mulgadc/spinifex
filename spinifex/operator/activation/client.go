@@ -154,10 +154,14 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := c.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: clientTimeout}
+	client := &http.Client{Timeout: clientTimeout}
+	if c.HTTP != nil {
+		cp := *c.HTTP
+		client = &cp
 	}
+	// A redirect would send the URL, cluster id and all, to another origin
+	// in its Referer, so the 3xx is answered as is and treated as a failure.
+	client.CheckRedirect = noRedirect
 	resp, err := client.Do(req)
 	if err != nil {
 		return ctx.Err() == nil, fmt.Errorf("%w: %s: %w", ErrUnreachable, endpoint, transportCause(err))
@@ -192,9 +196,11 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 		}
 		return false, &RejectedError{Status: resp.StatusCode, Message: e.Error}
 	default:
-		return false, fmt.Errorf("%w: unexpected HTTP %d", ErrUnreachable, resp.StatusCode)
+		return false, fmt.Errorf("%w: %s: unexpected HTTP %d", ErrUnreachable, endpoint, resp.StatusCode)
 	}
 }
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // transportCause drops the request URL, which carries the cluster id in its
 // query, from an HTTP client error and keeps the underlying failure.

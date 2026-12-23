@@ -162,3 +162,19 @@ func TestClient_ErrorsHideClusterID(t *testing.T) {
 		assert.NotContains(t, err.Error(), testClusterID, name)
 	}
 }
+
+func TestClient_RefusesRedirects(t *testing.T) {
+	t.Parallel()
+	target, hits := countingServer(t, http.StatusOK, `{"state":"activated"}`)
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.RequestURI(), http.StatusFound)
+	}))
+	t.Cleanup(redirect.Close)
+
+	c := testClient(redirect.URL)
+	_, err := c.State(t.Context(), testClusterID)
+	require.ErrorIs(t, err, activation.ErrUnreachable)
+	assert.NotContains(t, err.Error(), testClusterID)
+	require.Error(t, c.Start(t.Context(), testClusterID, "ops@example.com", "v1.0.0"))
+	assert.Zero(t, hits.Load(), "the redirect target gets no request")
+}

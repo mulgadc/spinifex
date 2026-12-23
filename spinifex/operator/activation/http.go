@@ -118,6 +118,8 @@ func ErrorStatus(err error) (int, string) {
 		return http.StatusBadRequest, "Set an email first."
 	case errors.Is(err, ErrClosed):
 		return http.StatusConflict, msgClosed
+	case errors.Is(err, ErrEmailChanged):
+		return http.StatusConflict, "The email changed. Enter the code sent to the new email."
 	case errors.Is(err, ErrRateLimited):
 		return http.StatusTooManyRequests, msgRateLimit
 	case errors.Is(err, ErrUnreachable):

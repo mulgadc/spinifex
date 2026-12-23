@@ -121,6 +121,21 @@ func TestClusterActivation(t *testing.T) {
 	assert.True(t, activation.ValidClusterID(id))
 	assert.Equal(t, activation.ModeOff, mode, "call home off writes mode off")
 
+	// Verifies: Q-529
+	offPath := writeFile(t, "off.toml", "[operator]\ncluster_id = \""+testCID+"\"\nactivation = \"off\"\n")
+	id, mode, err = clusterActivation(offPath, false)
+	require.NoError(t, err)
+	assert.Equal(t, testCID, id)
+	assert.Equal(t, activation.ModeOff, mode, "init --force without the opt-out keeps an opted-out cluster off")
+	assert.False(t, initSendsCallHome(initOperator(id, mode, "ops@example.com"), false), "an opted-out cluster does not call home on re-init")
+	assert.True(t, initSendsCallHome(initOperator(id, activation.ModeRequired, ""), false))
+	assert.False(t, initSendsCallHome(initOperator(id, activation.ModeRequired, ""), true))
+
+	noModePath := writeFile(t, "nomode.toml", "[operator]\ncluster_id = \""+testCID+"\"\n")
+	_, mode, err = clusterActivation(noModePath, true)
+	require.NoError(t, err)
+	assert.Equal(t, activation.ModeOff, mode, "with no recorded mode this run decides")
+
 	assert.True(t, telemetryDisabled(true, envOf(nil)))
 	assert.True(t, telemetryDisabled(false, envOf(map[string]string{"SPX_NO_TELEMETRY": "1"})))
 	assert.False(t, telemetryDisabled(false, envOf(map[string]string{"SPX_NO_TELEMETRY": "0"})))
@@ -243,12 +258,20 @@ func TestCallHome_InitAndJoinCarryOneClusterID(t *testing.T) {
 	clusterID, mode, err := clusterActivation(filepath.Join(t.TempDir(), "absent"), false)
 	require.NoError(t, err)
 	op := initOperator(clusterID, mode, "ops@example.com")
-	admin.SendTelemetry(context.Background(), initCallHome(op,
-		telemetryNode{Region: "ap-southeast-2", AZ: "ap-southeast-2a", Node: "node1", Nodes: 2, BindIP: "10.0.0.1"}, "pool"))
+	var wg sync.WaitGroup
+	callHomeInit(&wg, op, false, telemetryNode{Region: "ap-southeast-2", AZ: "ap-southeast-2a", Node: "node1", Nodes: 2, BindIP: "10.0.0.1"}, "pool")
+	wg.Wait()
 
 	resp := joinStatus(t, startFormation(t, op))
-	admin.SendTelemetry(context.Background(), joinCallHome(joinOperator(&resp),
-		telemetryNode{Region: "ap-southeast-2", AZ: "ap-southeast-2a", Node: "node2", Nodes: resp.Expected, BindIP: "10.0.0.2"}))
+	callHomeJoin(&wg, &resp, false, telemetryNode{Region: "ap-southeast-2", AZ: "ap-southeast-2a", Node: "node2", BindIP: "10.0.0.2"})
+	wg.Wait()
+
+	// An opted-out cluster calls home from neither path.
+	off := initOperator(clusterID, activation.ModeOff, "ops@example.com")
+	callHomeInit(&wg, off, false, telemetryNode{Node: "node1"}, "pool")
+	offResp := joinStatus(t, startFormation(t, off))
+	callHomeJoin(&wg, &offResp, false, telemetryNode{Node: "node2"})
+	wg.Wait()
 
 	mu.Lock()
 	defer mu.Unlock()

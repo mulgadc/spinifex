@@ -2605,13 +2605,20 @@ valid_admin_email() {
 }
 
 # write_admin_email sets SPINIFEX_EMAIL in INSTALL_ENV_FILE and keeps any
-# other line in it.
+# other line in it. It reads the file with the same privilege that replaces
+# it, as /etc/spinifex is 0750, and stops if an existing file cannot be read.
 write_admin_email() {
-    local email="$1" tmp
+    local email="$1" tmp old
     tmp=$(mktemp)
-    if [ -f "$INSTALL_ENV_FILE" ]; then
-        grep -v '^SPINIFEX_EMAIL=' "$INSTALL_ENV_FILE" > "$tmp" || true
+    old=$(mktemp)
+    if $SUDO test -e "$INSTALL_ENV_FILE"; then
+        if ! $SUDO cat "$INSTALL_ENV_FILE" > "$old"; then
+            rm -f "$tmp" "$old"
+            fatal "cannot read $INSTALL_ENV_FILE; it was not changed"
+        fi
+        grep -v '^SPINIFEX_EMAIL=' "$old" > "$tmp" || true
     fi
+    rm -f "$old"
     printf 'SPINIFEX_EMAIL=%s\n' "$email" >> "$tmp"
     $SUDO mkdir -p "$(dirname "$INSTALL_ENV_FILE")"
     $SUDO install -m 0644 "$tmp" "$INSTALL_ENV_FILE"

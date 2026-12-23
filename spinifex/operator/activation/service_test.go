@@ -145,6 +145,92 @@ func TestService_FirstStartIsSentOnce(t *testing.T) {
 	assert.Equal(t, 1, stub.Cluster(testClusterID).Starts, "a later refresh does not send a second code")
 }
 
+// Every gateway runs its own service against the one shared record; only one
+// of them sends the first code, so a fresh cluster does not burn its sends.
+func TestService_ConcurrentGatewaysSendFirstStartOnce(t *testing.T) {
+	t.Parallel()
+	stub := activationstub.New(t)
+	f := newFixture(t, stub.URL)
+	f.seed(t, activation.Record{Email: "ops@example.com"})
+
+	var wg sync.WaitGroup
+	for range 5 {
+		svc := &activation.Service{Store: f.store, API: testClient(stub.URL), Version: "v1.3.0", Now: f.clock.Now}
+		wg.Go(func() { svc.Tick(t.Context()) })
+	}
+	wg.Wait()
+	require.NotNil(t, stub.Cluster(testClusterID))
+	assert.Equal(t, 1, stub.Cluster(testClusterID).Starts)
+	assert.Equal(t, 1, stub.Calls("/start"))
+	assert.True(t, f.record(t).StartSent)
+}
+
+// A first /start that cannot reach the API gives back its claim, so a later
+// refresh sends it.
+func TestService_FirstStartRetriedAfterOutage(t *testing.T) {
+	t.Parallel()
+	down := httptest.NewServer(http.NotFoundHandler())
+	stub := activationstub.New(t)
+	f := newFixture(t, down.URL)
+	f.seed(t, activation.Record{Email: "ops@example.com"})
+	down.Close()
+
+	f.svc.Tick(t.Context())
+	assert.False(t, f.record(t).StartSent)
+	f.svc.API = testClient(stub.URL)
+	f.clock.Advance(10 * time.Minute)
+	f.svc.Tick(t.Context())
+	require.NotNil(t, stub.Cluster(testClusterID))
+	assert.Equal(t, 1, stub.Cluster(testClusterID).Starts)
+	assert.True(t, f.record(t).StartSent)
+}
+
+// changeEmailDuring writes a new email to the record while the API answers
+// path, as a second console tab does.
+func changeEmailDuring(t *testing.T, f *fixture, stub *activationstub.Stub, path, email string) {
+	t.Helper()
+	stub.Before = func(p string) {
+		if p != path {
+			return
+		}
+		_, err := f.store.Update(context.Background(), func(r *activation.Record) bool {
+			r.Email = email
+			return true
+		})
+		assert.NoError(t, err)
+	}
+}
+
+func TestService_CodeForAnOldEmailDoesNotVerifyTheNewOne(t *testing.T) {
+	t.Parallel()
+	stub := activationstub.New(t)
+	f := newFixture(t, stub.URL)
+	f.seed(t, activation.Record{Email: "a@example.com", StartSent: true})
+	require.NoError(t, f.svc.API.Start(t.Context(), testClusterID, "a@example.com", "v1.3.0"))
+	changeEmailDuring(t, f, stub, "/code", "b@example.com")
+
+	_, err := f.svc.SubmitCode(t.Context(), activationstub.Code, false)
+	require.ErrorIs(t, err, activation.ErrEmailChanged)
+	rec := f.record(t)
+	assert.Equal(t, "b@example.com", rec.Email)
+	assert.Equal(t, activation.StatePending, rec.State, "the code confirmed a@, so b@ is not verified")
+}
+
+func TestService_LinkForAnOldEmailDoesNotVerifyTheNewOne(t *testing.T) {
+	t.Parallel()
+	stub := activationstub.New(t)
+	f := newFixture(t, stub.URL)
+	f.seed(t, activation.Record{Email: "a@example.com", StartSent: true})
+	require.NoError(t, f.svc.API.Start(t.Context(), testClusterID, "a@example.com", "v1.3.0"))
+	stub.Activate(testClusterID)
+	changeEmailDuring(t, f, stub, "/state", "b@example.com")
+
+	f.svc.Tick(t.Context())
+	rec := f.record(t)
+	assert.Equal(t, "b@example.com", rec.Email)
+	assert.Equal(t, activation.StatePending, rec.State, "the link confirmed a@, so b@ is not verified")
+}
+
 func TestService_NoEmailMakesNoCall(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, failOnCall(t))

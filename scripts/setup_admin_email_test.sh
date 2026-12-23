@@ -21,14 +21,27 @@ echo "PACKAGED args=[$*]"
 EOF
 
 # run [main args...] — runs main with the host steps stubbed and install.env
-# under TMP, and sets OUT and RC.
+# under TMP, and sets OUT and RC. With PRIVATE=1 the file can be read only
+# through $SUDO, as /etc/spinifex (0750) is for a user outside its group.
 run() {
     RC=0
-    OUT=$(INSTALL_SPINIFEX_LIB_ONLY=1 SPINIFEX_INSTALL_ENV="$TMP/etc/install.env" TMPROOT="$TMP" bash -c '
+    OUT=$(INSTALL_SPINIFEX_LIB_ONLY=1 SPINIFEX_INSTALL_ENV="$TMP/etc/install.env" TMPROOT="$TMP" PRIVATE="${PRIVATE:-0}" bash -c '
         . "$1"; shift
         info() { :; }
         fatal() { echo "FATAL: $*"; exit 1; }
-        setup_sudo() { SUDO=""; }
+        fakesudo() {
+            local rc=0
+            [ -f "$SPINIFEX_INSTALL_ENV" ] && chmod 0644 "$SPINIFEX_INSTALL_ENV"
+            "$@" || rc=$?
+            [ -f "$SPINIFEX_INSTALL_ENV" ] && chmod 0000 "$SPINIFEX_INSTALL_ENV"
+            return $rc
+        }
+        if [ "$PRIVATE" = 1 ]; then
+            setup_sudo() { SUDO=fakesudo; }
+            chmod 0000 "$SPINIFEX_INSTALL_ENV"
+        else
+            setup_sudo() { SUDO=""; }
+        fi
         resolve_firewall_mode() { :; }
         detect_os() { :; }
         detect_arch() { :; }
@@ -58,7 +71,27 @@ else
     fail "replace: out=[$OUT] file=[$(cat "$TMP/etc/install.env")]"
 fi
 
+if [ "$(id -u)" -ne 0 ]; then
+    printf 'OTHER=2\nSPINIFEX_EMAIL=old@example.com\n' > "$TMP/etc/install.env"
+    PRIVATE=1 run --admin-email ops@example.com
+    chmod 0644 "$TMP/etc/install.env"
+    want=$(printf 'OTHER=2\nSPINIFEX_EMAIL=ops@example.com')
+    if [ "$(cat "$TMP/etc/install.env")" = "$want" ]; then
+        pass "a file only sudo can read keeps its other lines"
+    else
+        fail "private file: out=[$OUT] file=[$(cat "$TMP/etc/install.env")]"
+    fi
+fi
+
 rm -f "$TMP/etc/install.env"
+mkdir "$TMP/etc/install.env"
+run --admin-email ops@example.com
+case "$OUT" in
+    *"FATAL: cannot read"*) pass "a file that cannot be read stops the replacement" ;;
+    *) fail "unreadable file: rc=$RC out=[$OUT]" ;;
+esac
+rmdir "$TMP/etc/install.env"
+
 for bad in "not-an-email" "a@b" "a b@c.d" ""; do
     run --admin-email "$bad"
     case "$OUT" in

@@ -29,7 +29,10 @@ type Stub struct {
 	// Latest and ChangelogURL are the /status answer.
 	Latest       string
 	ChangelogURL string
-	calls        map[string]int
+	// Before, when set, runs before each request is answered, so a test can
+	// change gateway state while a call is in flight. Set it before any call.
+	Before func(path string)
+	calls  map[string]int
 }
 
 // New starts a stub that is closed when the test ends.
@@ -50,7 +53,11 @@ func (s *Stub) count(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.calls[r.URL.Path]++
+		before := s.Before
 		s.mu.Unlock()
+		if before != nil {
+			before(r.URL.Path)
+		}
 		next.ServeHTTP(w, r)
 	})
 }

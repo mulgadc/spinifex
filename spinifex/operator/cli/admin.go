@@ -40,7 +40,6 @@ import (
 	awscredentials "github.com/mulgadc/spinifex/spinifex/foundation/aws/credentials"
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/clustersize"
-	"github.com/mulgadc/spinifex/spinifex/operator/activation"
 	"github.com/mulgadc/spinifex/spinifex/operator/admin"
 	"github.com/mulgadc/spinifex/spinifex/operator/imagecatalog"
 	operatorprogress "github.com/mulgadc/spinifex/spinifex/operator/progress"
@@ -1426,13 +1425,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 	// Fire telemetry in background (completes during init work, waited at end)
 	var telemetryWg sync.WaitGroup
 	defer telemetryWg.Wait()
-	if !noTelemetry {
-		telemetryWg.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			admin.SendTelemetry(ctx, initCallHome(operator, telemetryNode{Region: region, AZ: az, Node: node, Nodes: nodes, BindIP: bindIP}, externalMode))
-		})
-	}
+	callHomeInit(&telemetryWg, operator, noTelemetry, telemetryNode{Region: region, AZ: az, Node: node, Nodes: nodes, BindIP: bindIP}, externalMode)
 
 	// Auto-detect network topology
 	var poolStart, poolEnd string
@@ -2622,18 +2615,10 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 
 	// Fire telemetry after formation (now we know the cluster topology). The
 	// cluster's activation mode comes from the init node.
-	operator := joinOperator(&statusResp)
 	noTelemetryFlag, _ := cmd.Flags().GetBool("no-telemetry")
-	noTelemetry := telemetryDisabled(noTelemetryFlag, os.Getenv) || operator.Activation == string(activation.ModeOff)
 	var telemetryWg sync.WaitGroup
 	defer telemetryWg.Wait()
-	if !noTelemetry {
-		telemetryWg.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			admin.SendTelemetry(ctx, joinCallHome(operator, telemetryNode{Region: region, AZ: az, Node: node, Nodes: statusResp.Expected, BindIP: bindIP}))
-		})
-	}
+	operator := callHomeJoin(&telemetryWg, &statusResp, telemetryDisabled(noTelemetryFlag, os.Getenv), telemetryNode{Region: region, AZ: az, Node: node, BindIP: bindIP})
 
 	// Extract credentials and CA from formation status
 	creds := statusResp.Credentials

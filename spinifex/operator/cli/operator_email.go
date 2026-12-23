@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
@@ -127,21 +129,31 @@ func readEnvFileValue(path, key string) (string, error) {
 	return value, nil
 }
 
-// clusterActivation returns the cluster id to write, kept from an existing
-// spinifex.toml so a re-init does not ask for a second activation, and the
-// mode: off when call home is off.
+// clusterActivation returns the cluster id and mode to write. A re-init keeps
+// both from an existing spinifex.toml: the mode is an install-time choice, so
+// a later init without the opt-out does not turn call home back on.
 func clusterActivation(tomlPath string, noTelemetry bool) (string, activation.Mode, error) {
 	mode := activation.ModeRequired
 	if noTelemetry {
 		mode = activation.ModeOff
 	}
 	if tomlPath != "" {
-		if id := admin.ReadOperatorSection(tomlPath).ClusterID; activation.ValidClusterID(id) {
-			return id, mode, nil
+		if sec := admin.ReadOperatorSection(tomlPath); activation.ValidClusterID(sec.ClusterID) {
+			switch m := activation.Mode(sec.Activation); m {
+			case activation.ModeOff, activation.ModeRequired:
+				mode = m
+			}
+			return sec.ClusterID, mode, nil
 		}
 	}
 	id, err := activation.NewClusterID()
 	return id, mode, err
+}
+
+// initSendsCallHome reports whether init calls home: never for a cluster in
+// mode off, and not when this run turns call home off.
+func initSendsCallHome(op formation.OperatorInfo, noTelemetry bool) bool {
+	return !noTelemetry && activation.Mode(op.Activation) != activation.ModeOff
 }
 
 // telemetryDisabled reports whether --no-telemetry or SPX_NO_TELEMETRY=1
@@ -253,4 +265,34 @@ func joinEmail(op formation.OperatorInfo, local string) string {
 		return op.Email
 	}
 	return local
+}
+
+// callHomeInit sends the init call home in the background on wg, unless the
+// cluster is in mode off or this run turns call home off.
+func callHomeInit(wg *sync.WaitGroup, op formation.OperatorInfo, noTelemetry bool, n telemetryNode, externalMode string) {
+	if !initSendsCallHome(op, noTelemetry) {
+		return
+	}
+	wg.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		admin.SendTelemetry(ctx, initCallHome(op, n, externalMode))
+	})
+}
+
+// callHomeJoin reads the [operator] block from the formation response, sends
+// the join call home with its cluster id in the background on wg unless call
+// home is off, and returns the block for the node's config.
+func callHomeJoin(wg *sync.WaitGroup, resp *formation.StatusResponse, noTelemetry bool, n telemetryNode) formation.OperatorInfo {
+	op := joinOperator(resp)
+	n.Nodes = resp.Expected
+	if noTelemetry || activation.Mode(op.Activation) == activation.ModeOff {
+		return op
+	}
+	wg.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		admin.SendTelemetry(ctx, joinCallHome(op, n))
+	})
+	return op
 }

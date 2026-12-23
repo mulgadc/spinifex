@@ -34,6 +34,9 @@ var (
 	ErrClosed = errors.New("activation is closed for this cluster")
 	// ErrNoEmail is a resend with no email on the record.
 	ErrNoEmail = errors.New("no email is set for this cluster")
+	// ErrEmailChanged is a confirmation for an email that the record no
+	// longer holds; the newer email needs its own code.
+	ErrEmailChanged = errors.New("the email changed while the code was checked")
 	// ErrInvalidCode is a code that is not 6 digits.
 	ErrInvalidCode = errors.New("the code must be 6 digits")
 )
@@ -261,17 +264,7 @@ func (s *Service) refresh(ctx context.Context, rec *Record) (*Record, bool) {
 
 	reachable := true
 	if !rec.StartSent {
-		err := s.API.Start(ctx, rec.ClusterID, rec.Email, s.Version)
-		switch {
-		case err == nil, errors.Is(err, ErrRateLimited):
-			if next, uerr := s.markStartSent(ctx, rec.Email); uerr == nil {
-				rec = next
-			}
-		case errors.Is(err, ErrUnreachable):
-			reachable = false
-		default:
-			slog.WarnContext(ctx, "Activation: first /start refused", "cluster", ShortID(rec.ClusterID), "err", err)
-		}
+		rec, reachable = s.sendFirstStart(ctx, rec)
 	}
 	if reachable {
 		state, err := s.API.State(ctx, rec.ClusterID)
@@ -280,7 +273,7 @@ func (s *Service) refresh(ctx context.Context, rec *Record) (*Record, bool) {
 			reachable = !errors.Is(err, ErrUnreachable)
 			slog.DebugContext(ctx, "Activation: state read failed", "cluster", ShortID(rec.ClusterID), "err", err)
 		case State(state) == StateActivated:
-			if next, uerr := s.markActivated(ctx); uerr == nil {
+			if next, uerr := s.markActivated(ctx, rec.Email); uerr == nil {
 				rec = next
 			} else {
 				slog.WarnContext(ctx, "Activation: cannot record activation", "err", uerr)
@@ -305,19 +298,74 @@ func (s *Service) markStartSent(ctx context.Context, email string) (*Record, err
 	return rec, err
 }
 
-func (s *Service) markActivated(ctx context.Context) (*Record, error) {
+// sendFirstStart sends the first /start once per cluster and email. Every
+// gateway runs this, so it first claims StartSent with a revision-checked
+// write and only the gateway that wins the claim calls the API. A failure
+// other than a rate limit gives the claim back so the next refresh retries.
+func (s *Service) sendFirstStart(ctx context.Context, rec *Record) (*Record, bool) {
+	email, claimed := rec.Email, false
+	next, err := s.Store.Update(ctx, func(r *Record) bool {
+		claimed = r.Gated() && r.Email == email && !r.StartSent
+		if claimed {
+			r.StartSent = true
+		}
+		return claimed
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "Activation: cannot claim the first /start", "err", err)
+		return rec, true
+	}
+	s.remember(next)
+	if !claimed {
+		return next, true
+	}
+	err = s.API.Start(ctx, next.ClusterID, email, s.Version)
+	if err == nil || errors.Is(err, ErrRateLimited) {
+		return next, true
+	}
+	if errors.Is(err, ErrUnreachable) {
+		slog.DebugContext(ctx, "Activation: first /start failed", "cluster", ShortID(next.ClusterID), "err", err)
+	} else {
+		slog.WarnContext(ctx, "Activation: first /start refused", "cluster", ShortID(next.ClusterID), "err", err)
+	}
+	if back, uerr := s.Store.Update(ctx, func(r *Record) bool {
+		if r.Email != email || !r.StartSent || !r.Gated() {
+			return false
+		}
+		r.StartSent = false
+		return true
+	}); uerr == nil {
+		next = back
+		s.remember(next)
+	} else {
+		slog.WarnContext(ctx, "Activation: cannot release the first /start", "err", uerr)
+	}
+	return next, !errors.Is(err, ErrUnreachable)
+}
+
+// markActivated records the activation that the API confirmed for email.
+// It writes nothing, and returns ErrEmailChanged, when the record has moved
+// to another email since, so a confirmation never verifies an address it
+// was not sent to.
+func (s *Service) markActivated(ctx context.Context, email string) (*Record, error) {
+	stale := false
 	rec, err := s.Store.Update(ctx, func(r *Record) bool {
-		if r.State == StateActivated {
+		stale = r.Email != email
+		if stale || r.State == StateActivated {
 			return false
 		}
 		r.State = StateActivated
 		return true
 	})
-	if err == nil {
-		s.remember(rec)
-		slog.InfoContext(ctx, "Cluster activated", "cluster", ShortID(rec.ClusterID))
+	if err != nil {
+		return rec, err
 	}
-	return rec, err
+	s.remember(rec)
+	if stale {
+		return rec, ErrEmailChanged
+	}
+	slog.InfoContext(ctx, "Cluster activated", "cluster", ShortID(rec.ClusterID))
+	return rec, nil
 }
 
 // target is the address that a code or a resend is for: the record email
@@ -360,13 +408,15 @@ func (s *Service) SubmitCode(ctx context.Context, code string, admin bool) (Stat
 		return Status{}, &RejectedError{Status: http.StatusBadRequest, Message: "the code was not accepted"}
 	}
 	if rec.Gated() {
-		if _, err := s.markActivated(ctx); err != nil {
+		if _, err := s.markActivated(ctx, addr); err != nil {
 			return Status{}, fmt.Errorf("record activation: %w", err)
 		}
 		return s.Status(ctx)
 	}
+	stale := false
 	next, err := s.Store.Update(ctx, func(r *Record) bool {
-		if r.PendingEmail != addr {
+		stale = r.PendingEmail != addr
+		if stale {
 			return false
 		}
 		r.Email, r.PendingEmail = addr, ""
@@ -374,6 +424,9 @@ func (s *Service) SubmitCode(ctx context.Context, code string, admin bool) (Stat
 	})
 	if err != nil {
 		return Status{}, fmt.Errorf("record confirmed email: %w", err)
+	}
+	if stale {
+		return Status{}, fmt.Errorf("record confirmed email: %w", ErrEmailChanged)
 	}
 	s.remember(next)
 	slog.InfoContext(ctx, "Activation email replaced", "cluster", ShortID(next.ClusterID), "email", MaskEmail(addr))

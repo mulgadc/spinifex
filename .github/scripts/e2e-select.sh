@@ -17,9 +17,9 @@ BASE_RUNNER=ci-single
 SERVICE_RUNNER=ci-pseudo
 
 # The single suite is most of the push gate's wall clock, so it is split across
-# this many ci-single legs. The rest of the base set moves to a ci-pseudo leg,
-# keeping the ci-single legs to the runners there are.
-SINGLE_SHARDS="${E2E_SINGLE_SHARDS:-3}"
+# this many ci-single legs. The rest of the base set moves to a ci-pseudo leg.
+# Two legs fit ci-single-5 and -6, which the nightly never takes.
+SINGLE_SHARDS="${E2E_SINGLE_SHARDS:-2}"
 [[ "$SINGLE_SHARDS" =~ ^[1-9][0-9]*$ ]] || { printf '[e2e-select] error: E2E_SINGLE_SHARDS=%s\n' "$SINGLE_SHARDS" >&2; exit 1; }
 
 log() { printf '[e2e-select] %s\n' "$*" >&2; }

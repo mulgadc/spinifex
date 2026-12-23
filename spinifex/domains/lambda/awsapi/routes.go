@@ -29,6 +29,8 @@ type call struct {
 	// UpdateConfig is the decoded UpdateFunctionConfiguration body, read
 	// ahead of the PassRole check on a new role.
 	UpdateConfig *lambda.UpdateFunctionConfigurationInput
+	// MappingEnabled is UpdateEventSourceMapping's decoded Enabled member.
+	MappingEnabled bool
 }
 
 // rawJSON is a response body written as is, for a shape the SDK encoder
@@ -111,6 +113,10 @@ var routes = []route{
 	{Method: "GET", Pattern: "/2015-03-31/event-source-mappings/{UUID}", Action: "GetEventSourceMapping",
 		Handler: func(ctx context.Context, d Deps, c *call) (reply, error) {
 			return d.getEventSourceMapping(ctx, c)
+		}},
+	{Method: "PUT", Pattern: "/2015-03-31/event-source-mappings/{UUID}", Action: "UpdateEventSourceMapping",
+		Handler: func(ctx context.Context, d Deps, c *call) (reply, error) {
+			return d.updateEventSourceMapping(ctx, c)
 		}},
 	{Method: "DELETE", Pattern: "/2015-03-31/event-source-mappings/{UUID}", Action: "DeleteEventSourceMapping",
 		Handler: func(ctx context.Context, d Deps, c *call) (reply, error) {

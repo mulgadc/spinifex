@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -26,6 +27,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/eventsource"
 	"github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
+	"github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -44,6 +46,8 @@ const (
 	esmMaxEvent = 6 * 1024 * 1024
 	// esmMaxReason bounds a recorded failure reason.
 	esmMaxReason = 512
+	// esmStopUnconfirmed is the reason a mapping stays Disabling.
+	esmStopUnconfirmed = "PROBLEM: The poller stopped, but the result of one or more of its SQS calls is not known."
 )
 
 // esmInvoker runs one event through Invoke's checks, without Invoke's IAM check.
@@ -83,6 +87,12 @@ type esmRuntime struct {
 	handler http.Handler
 	// endpoint is the public SQS base URL queue URLs are built on.
 	endpoint string
+
+	// inherited holds the mappings that were Enabled or Disabling at the first
+	// reconcile; an earlier process may still have work for them.
+	inherited map[string]bool
+	// ready is set once that first inventory is captured.
+	ready atomic.Bool
 }
 
 func newESMRuntime(open func(ctx context.Context) (*eventsource.Store, error), sessions lambdaEnvironmentRoleIssuer, region string) *esmRuntime {
@@ -237,6 +247,10 @@ func (r *esmRuntime) queueURL(queueARN string) (string, error) {
 // QueueVisibilityTimeout reads the queue as the function's execution role
 // with a short-lived session it revokes before returning.
 func (r *esmRuntime) QueueVisibilityTimeout(ctx context.Context, rec function.Record, queueARN string) (int64, error) {
+	// A write before the startup inventory could hide earlier work from it.
+	if !r.ready.Load() {
+		return 0, awserrors.Errorf(awserrors.ErrorServiceException, "Event source mappings are starting. Try the request again.")
+	}
 	s, err := r.issue(ctx, rec)
 	if err != nil {
 		if code, ok := awserrors.ResolveErrorCode(err); ok && code == awserrors.ErrorAccessDenied {
@@ -284,11 +298,104 @@ func sourceError(err error) error {
 type esmWorker struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	ctl    *esmControl
+}
+
+// esmControl is a worker's pause signal and its record of the SQS calls it made.
+// A pause lets an accepted call finish; cancel abandons it.
+type esmControl struct {
+	// track follows the worker's relayed receive and delete calls.
+	track *relay.Tracker
+	pause chan struct{}
+	once  sync.Once
+}
+
+func (c *esmControl) requestPause() { c.once.Do(func() { close(c.pause) }) }
+
+type controlKey struct{}
+
+func controlOf(ctx context.Context) *esmControl {
+	c, _ := ctx.Value(controlKey{}).(*esmControl)
+	return c
+}
+
+// pauseSignal is closed once the worker running ctx is paused; nil never is.
+func pauseSignal(ctx context.Context) <-chan struct{} {
+	if c := controlOf(ctx); c != nil {
+		return c.pause
+	}
+	return nil
+}
+
+func pausing(ctx context.Context) bool {
+	select {
+	case <-pauseSignal(ctx):
+		return true
+	default:
+		return false
+	}
+}
+
+// awaitSettled holds the next SQS call or invocation until the worker's
+// earlier relayed calls have settled. For an admission, a cancel or pause
+// wins over settlement; otherwise only a cancel ends the wait.
+func awaitSettled(ctx context.Context, admission bool) bool {
+	c := controlOf(ctx)
+	if c == nil {
+		return !admission || ctx.Err() == nil
+	}
+	var pause <-chan struct{}
+	if admission {
+		pause = c.pause
+	}
+	for {
+		changed := c.track.Changed()
+		if admission {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-pause:
+				return false
+			default:
+			}
+		}
+		if c.track.Settled() {
+			return true
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return false
+		case <-pause:
+			return false
+		}
+	}
 }
 
 func (w *esmWorker) stop() {
 	w.cancel()
 	<-w.done
+}
+
+func (w *esmWorker) joined() bool {
+	select {
+	case <-w.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *esmRuntime) startWorker(ctx context.Context, m eventsource.Mapping) *esmWorker {
+	ctl := &esmControl{track: relay.NewTracker(), pause: make(chan struct{})}
+	w := &esmWorker{done: make(chan struct{}), ctl: ctl}
+	wctx, cancel := context.WithCancel(relay.WithTracker(context.WithValue(ctx, controlKey{}, ctl), ctl.track))
+	w.cancel = cancel
+	go func() {
+		defer close(w.done)
+		r.work(wctx, m)
+	}()
+	return w
 }
 
 func (r *esmRuntime) run(ctx context.Context) {
@@ -328,6 +435,15 @@ func (r *esmRuntime) reconcile(ctx context.Context, workers map[string]*esmWorke
 		slog.Warn("Lambda event source: list mappings failed", "err", err)
 		return
 	}
+	if r.inherited == nil {
+		r.inherited = map[string]bool{}
+		for _, e := range entries {
+			if s := e.Mapping.State; s == eventsource.StateEnabled || s == eventsource.StateDisabling {
+				r.inherited[e.Mapping.UUID] = true
+			}
+		}
+		r.ready.Store(true)
+	}
 	seen := map[string]bool{}
 	for _, e := range entries {
 		m := e.Mapping
@@ -335,13 +451,14 @@ func (r *esmRuntime) reconcile(ctx context.Context, workers map[string]*esmWorke
 		switch m.State {
 		case eventsource.StateEnabled:
 			if workers[m.UUID] == nil {
-				wctx, cancel := context.WithCancel(ctx)
-				w := &esmWorker{cancel: cancel, done: make(chan struct{})}
-				workers[m.UUID] = w
-				go func() {
-					defer close(w.done)
-					r.work(wctx, m)
-				}()
+				workers[m.UUID] = r.startWorker(ctx, m)
+			}
+		case eventsource.StateDisabling:
+			r.finishDisable(ctx, store, m, workers)
+		case eventsource.StateDisabled:
+			if w := workers[m.UUID]; w != nil {
+				w.stop()
+				delete(workers, m.UUID)
 			}
 		case eventsource.StateDeleting:
 			if w := workers[m.UUID]; w != nil {
@@ -353,17 +470,73 @@ func (r *esmRuntime) reconcile(ctx context.Context, workers map[string]*esmWorke
 			}
 		}
 	}
+	// A listing can omit a key that is being rewritten, so only a keyed read
+	// that finds no record retires a worker or a startup hold.
+	gone := func(id string) bool {
+		_, _, err := store.Get(ctx, id)
+		return errors.Is(err, eventsource.ErrNotFound)
+	}
 	for id, w := range workers {
-		if !seen[id] {
+		if !seen[id] && gone(id) {
 			w.stop()
 			delete(workers, id)
+			delete(r.inherited, id)
+		}
+	}
+	for id := range r.inherited {
+		if !seen[id] && gone(id) {
+			delete(r.inherited, id)
 		}
 	}
 }
 
+// finishDisable pauses the mapping's worker and records Disabled only after
+// the worker has joined and every SQS call it made has settled. Otherwise
+// the mapping stays Disabling, and a later pass checks again.
+func (r *esmRuntime) finishDisable(ctx context.Context, store esmStore, m eventsource.Mapping, workers map[string]*esmWorker) {
+	w := workers[m.UUID]
+	if w != nil {
+		w.ctl.requestPause()
+		if !w.joined() {
+			return
+		}
+	}
+	if r.inherited[m.UUID] || w != nil && (!w.ctl.track.Settled() || w.ctl.track.Uncertain()) {
+		r.holdDisabling(ctx, store, m.UUID)
+		return
+	}
+	// The stop is proven, so a resume after a lost write reply starts a worker.
+	delete(workers, m.UUID)
+	cur, rev, err := store.Get(ctx, m.UUID)
+	if err != nil || cur.State != eventsource.StateDisabling {
+		return
+	}
+	cur.State = eventsource.StateDisabled
+	cur.StateTransitionReason = eventsource.ReasonUserInitiated
+	cur.LastModified = r.now().UTC().Truncate(time.Millisecond)
+	if _, err := store.Update(ctx, cur, rev); err != nil && !errors.Is(err, eventsource.ErrConflict) {
+		slog.Warn("Lambda event source: mapping not recorded Disabled; retrying", "uuid", m.UUID, "err", err)
+	}
+}
+
+// holdDisabling records why a Disabling mapping cannot become Disabled.
+func (r *esmRuntime) holdDisabling(ctx context.Context, store esmStore, id string) {
+	cur, rev, err := store.Get(ctx, id)
+	if err != nil || cur.State != eventsource.StateDisabling || cur.StateTransitionReason == esmStopUnconfirmed {
+		return
+	}
+	cur.StateTransitionReason = esmStopUnconfirmed
+	if _, err := store.Update(ctx, cur, rev); err != nil && !errors.Is(err, eventsource.ErrConflict) {
+		slog.Warn("Lambda event source: stop reason not recorded", "uuid", id, "err", err)
+	}
+}
+
+// finishDelete removes a Deleting mapping. A confirmed removal also retires
+// the startup hold, because a recreated mapping reuses the UUID.
 func (r *esmRuntime) finishDelete(ctx context.Context, store esmStore, id string) error {
 	m, rev, err := store.Get(ctx, id)
 	if errors.Is(err, eventsource.ErrNotFound) {
+		delete(r.inherited, id)
 		return nil
 	}
 	if err != nil {
@@ -372,7 +545,11 @@ func (r *esmRuntime) finishDelete(ctx context.Context, store esmStore, id string
 	if m.State != eventsource.StateDeleting {
 		return nil
 	}
-	return store.Remove(ctx, id, rev)
+	if err := store.Remove(ctx, id, rev); err != nil {
+		return err
+	}
+	delete(r.inherited, id)
+	return nil
 }
 
 // setReason records a receive failure on an enabled mapping, or clears it
@@ -405,12 +582,14 @@ func (r *esmRuntime) wait(ctx context.Context, d time.Duration) {
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
+	case <-pauseSignal(ctx):
 	case <-t.C:
 	}
 }
 
-// work polls one mapping until ctx ends. A failure keeps the mapping, records
-// why, and retries after a back-off.
+// work polls one mapping until ctx ends or the worker is paused. A failure
+// keeps the mapping, records why, and retries after a back-off. A paused
+// worker lets its accepted receive finish but invokes nothing it returns.
 func (r *esmRuntime) work(ctx context.Context, m eventsource.Mapping) {
 	var s *esmSession
 	defer func() { r.revoke(s) }()
@@ -424,7 +603,7 @@ func (r *esmRuntime) work(ctx context.Context, m eventsource.Mapping) {
 		r.wait(ctx, backoff)
 		backoff = min(2*backoff, esmMaxBackoff)
 	}
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && !pausing(ctx) {
 		rec, _, err := r.meta.Get(ctx, m.AccountID, m.Region, m.FunctionName)
 		if err != nil {
 			fail("Function lookup failed: " + err.Error())
@@ -442,6 +621,9 @@ func (r *esmRuntime) work(ctx context.Context, m eventsource.Mapping) {
 			fail("Error occurred while ReceiveMessage: " + err.Error())
 			continue
 		}
+		if !awaitSettled(ctx, true) {
+			continue
+		}
 		out, err := q.ReceiveMessageWithContext(ctx, &sqs.ReceiveMessageInput{
 			QueueUrl:              aws.String(url),
 			MaxNumberOfMessages:   aws.Int64(m.BatchSize),
@@ -450,7 +632,7 @@ func (r *esmRuntime) work(ctx context.Context, m eventsource.Mapping) {
 			MessageAttributeNames: aws.StringSlice([]string{"All"}),
 		})
 		if err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && !pausing(ctx) {
 				fail("Error occurred while ReceiveMessage: " + err.Error())
 			}
 			continue
@@ -568,6 +750,9 @@ func (r *esmRuntime) process(ctx context.Context, m eventsource.Mapping, client 
 		if err != nil {
 			return fmt.Errorf("execution role session: %w", err)
 		}
+		if !awaitSettled(ctx, true) {
+			return nil
+		}
 		res, err := r.invoke.InvokeEventSource(ctx, m.AccountID, m.Region, m.FunctionName, ev.Payload)
 		if err != nil {
 			return err
@@ -588,7 +773,7 @@ func (r *esmRuntime) process(ctx context.Context, m eventsource.Mapping, client 
 				entries = append(entries, &sqs.DeleteMessageBatchRequestEntry{Id: aws.String(fmt.Sprint(i)), ReceiptHandle: msg.ReceiptHandle})
 			}
 		}
-		if len(entries) == 0 {
+		if len(entries) == 0 || !awaitSettled(ctx, false) {
 			continue
 		}
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), esmDeleteTimeout)

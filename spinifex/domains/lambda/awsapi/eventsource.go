@@ -128,6 +128,30 @@ func decodeMappingCreate(body []byte) (*mappingCreate, error) {
 	return m, nil
 }
 
+// decodeMappingUpdate reads the one UpdateEventSourceMapping member this build
+// implements, an explicit JSON Boolean Enabled, and refuses every other member.
+func decodeMappingUpdate(body []byte) (bool, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil || raw == nil {
+		return false, invalid("The request body could not be parsed as JSON.")
+	}
+	for k := range raw {
+		if k != "Enabled" {
+			return false, unsupported(k)
+		}
+	}
+	switch v, ok := raw["Enabled"]; {
+	case !ok:
+		return false, invalid("Enabled is required: this build updates only the mapping state.")
+	case bytes.Equal(v, []byte("true")):
+		return true, nil
+	case bytes.Equal(v, []byte("false")):
+		return false, nil
+	default:
+		return false, invalid("Enabled must be true or false.")
+	}
+}
+
 // checkQueueARN refuses anything but a standard SQS queue in the caller's
 // own account and Region.
 func checkQueueARN(region, accountID, queueARN string) error {
@@ -183,6 +207,30 @@ func (d Deps) mappings(ctx context.Context) (MappingStore, error) {
 	return d.Mappings(ctx)
 }
 
+// checkMappingSource resolves the function and reads the queue as its
+// execution role; a queue that hides a message for less than the function
+// timeout is refused.
+func (d Deps) checkMappingSource(ctx context.Context, c *call, name, queueARN string) error {
+	rec, _, err := d.Meta.Get(ctx, c.AccountID, c.Region, name)
+	if errors.Is(err, function.ErrNotFound) {
+		return notFound(c.Region, c.AccountID, name)
+	}
+	if err != nil {
+		return err
+	}
+	if d.Sources == nil {
+		return serviceError("event-source mappings are unavailable")
+	}
+	visibility, err := d.Sources.QueueVisibilityTimeout(ctx, rec, queueARN)
+	if err != nil {
+		return err
+	}
+	if rec.Timeout > visibility {
+		return invalid("Queue visibility timeout: %d seconds is less than Function timeout: %d seconds", visibility, rec.Timeout)
+	}
+	return nil
+}
+
 // createEventSourceMapping resolves the function, reads the queue as its
 // execution role, and records an Enabled mapping its poller picks up.
 func (d Deps) createEventSourceMapping(ctx context.Context, c *call) (reply, error) {
@@ -200,22 +248,8 @@ func (d Deps) createEventSourceMapping(ctx context.Context, c *call) (reply, err
 	if q != "" {
 		return reply{}, unsupported("a qualified FunctionName")
 	}
-	rec, _, err := d.Meta.Get(ctx, c.AccountID, c.Region, name)
-	if errors.Is(err, function.ErrNotFound) {
-		return reply{}, notFound(c.Region, c.AccountID, name)
-	}
-	if err != nil {
+	if err := d.checkMappingSource(ctx, c, name, in.QueueARN); err != nil {
 		return reply{}, err
-	}
-	if d.Sources == nil {
-		return reply{}, serviceError("event-source mappings are unavailable")
-	}
-	visibility, err := d.Sources.QueueVisibilityTimeout(ctx, rec, in.QueueARN)
-	if err != nil {
-		return reply{}, err
-	}
-	if rec.Timeout > visibility {
-		return reply{}, invalid("Queue visibility timeout: %d seconds is less than Function timeout: %d seconds", visibility, rec.Timeout)
 	}
 	store, err := d.mappings(ctx)
 	if err != nil {
@@ -267,16 +301,75 @@ func (d Deps) getEventSourceMapping(ctx context.Context, c *call) (reply, error)
 	return reply{Status: http.StatusOK, Body: mappingShape(m, m.State)}, nil
 }
 
+func mappingInUse(op, state string) error {
+	return awserrors.Errorf(awserrors.ErrorLambdaResourceInUse,
+		"Cannot %s the event source mapping because it is in use. Its state is %s.", op, state)
+}
+
+// mappingTransition returns the state an update to enabled records and the
+// state its response reports. A pending stop or delete refuses a change.
+func mappingTransition(state string, enabled bool) (next, shown string, err error) {
+	switch {
+	case state == eventsource.StateEnabled && !enabled:
+		return eventsource.StateDisabling, eventsource.StateDisabling, nil
+	case state == eventsource.StateDisabled && enabled:
+		return eventsource.StateEnabled, "Enabling", nil
+	case state == eventsource.StateEnabled, state == eventsource.StateDisabled,
+		state == eventsource.StateDisabling && !enabled:
+		return state, state, nil
+	case state == eventsource.StateDisabling, state == eventsource.StateDeleting:
+		return "", "", mappingInUse("update", state)
+	}
+	return "", "", serviceError("the mapping is in an unknown state")
+}
+
+// updateEventSourceMapping pauses or resumes a mapping under the same UUID.
+// Every accepted request, a repeat included, passes the source check first;
+// a repeat writes nothing.
+func (d Deps) updateEventSourceMapping(ctx context.Context, c *call) (reply, error) {
+	for range 3 {
+		store, m, rev, err := d.ownMapping(ctx, c)
+		if err != nil {
+			return reply{}, err
+		}
+		next, shown, err := mappingTransition(m.State, c.MappingEnabled)
+		if err != nil {
+			return reply{}, err
+		}
+		if err := d.checkMappingSource(ctx, c, m.FunctionName, m.EventSourceARN); err != nil {
+			return reply{}, err
+		}
+		if next == m.State {
+			return reply{Status: http.StatusAccepted, Body: mappingShape(m, shown)}, nil
+		}
+		m.State = next
+		m.StateTransitionReason = eventsource.ReasonUserInitiated
+		m.LastModified = time.Now().UTC().Truncate(time.Millisecond)
+		_, err = store.Update(ctx, m, rev)
+		if errors.Is(err, eventsource.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return reply{}, err
+		}
+		return reply{Status: http.StatusAccepted, Body: mappingShape(m, shown)}, nil
+	}
+	return reply{}, serviceError("the mapping changed concurrently; retry the request")
+}
+
 // deleteEventSourceMapping records Deleting and returns; the poller stops its
-// worker and only then removes the record.
+// worker and only then removes the record. A pending stop refuses the delete.
 func (d Deps) deleteEventSourceMapping(ctx context.Context, c *call) (reply, error) {
 	for range 3 {
 		store, m, rev, err := d.ownMapping(ctx, c)
 		if err != nil {
 			return reply{}, err
 		}
-		if m.State == eventsource.StateDeleting {
+		switch m.State {
+		case eventsource.StateDeleting:
 			return reply{Status: http.StatusAccepted, Body: mappingShape(m, m.State)}, nil
+		case eventsource.StateDisabling:
+			return reply{}, mappingInUse("delete", m.State)
 		}
 		m.State = eventsource.StateDeleting
 		m.StateTransitionReason = eventsource.ReasonUserInitiated

@@ -145,6 +145,8 @@ type mappingPage struct {
 		FunctionArn           string   `json:"FunctionArn"`
 		EventSourceArn        string   `json:"EventSourceArn"`
 		FunctionResponseTypes []string `json:"FunctionResponseTypes"`
+		State                 string   `json:"State"`
+		BatchSize             int64    `json:"BatchSize"`
 	} `json:"EventSourceMappings"`
 	NextMarker string `json:"NextMarker"`
 }
@@ -446,4 +448,25 @@ func TestEventSourceMapping_RefusesInvalidFunctionResponseTypes(t *testing.T) {
 	entries, err := store.List(t.Context())
 	require.NoError(t, err)
 	assert.Empty(t, entries, "a refused setting creates no mapping")
+}
+
+func TestEventSourceMapping_UpdateEnabledFalsePausesTheMapping(t *testing.T) {
+	t.Parallel()
+	e, _, _ := newMappingEnv(t)
+	rec, err := e.do(http.MethodPost, mappingsPath, mappingBody(nil))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+	uuid, _ := decodeMapping(t, rec.Body.Bytes())["UUID"].(string)
+	require.NotEmpty(t, uuid)
+
+	rec, err = e.do(http.MethodGet, mappingsPath+uuid, nil)
+	require.NoError(t, err)
+	require.Equal(t, "Enabled", decodeMapping(t, rec.Body.Bytes())["State"])
+
+	rec, err = e.do(http.MethodPut, mappingsPath+uuid, map[string]any{"Enabled": false})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+	paused := decodeMapping(t, rec.Body.Bytes())
+	assert.Equal(t, uuid, paused["UUID"])
+	assert.Equal(t, "Disabling", paused["State"])
 }

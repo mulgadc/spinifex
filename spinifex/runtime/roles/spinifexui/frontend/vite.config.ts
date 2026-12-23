@@ -51,7 +51,9 @@ export default defineConfig(({ mode }) => ({
   customLogger: logger,
   envDir,
   server: {
-    proxy: { "^/(?:(?:api|proxy|branding)/|activation(?:$|\\?))": consoleProxy },
+    proxy: {
+      "^/(?:(?:api|proxy|branding)/|activation(?:$|\\?))": consoleProxy,
+    },
   },
   build: {
     target: "es2023",

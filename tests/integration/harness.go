@@ -316,7 +316,7 @@ func startGateway(t *testing.T, collector *conformanceCollector, extra []awsdisp
 			Region:    cfg.Region,
 		}, credverify.New(gwfix.DepsOf(cfg).IAM, gwfix.DepsOf(cfg).STS), policyauth.New(gwfix.DepsOf(cfg).IAM)))
 		require.NoError(t, err)
-		cfg.PublicRoutes = awsgw.PublicRoutes(nil, ingresshttp.NewHostMatcher("", "dkr", "ecr").Middleware(bridge.Handler()), nil)
+		cfg.PublicRoutes = awsgw.PublicRoutes(nil, ingresshttp.NewHostMatcher("", "dkr", "ecr").Middleware(bridge.Handler()), nil, nil)
 	}
 
 	handler := cfg.SetupRoutes()

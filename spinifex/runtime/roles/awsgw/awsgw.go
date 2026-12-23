@@ -772,15 +772,10 @@ func launchService(config *config.ClusterConfig) error {
 		Vector:      bedrockAgentVector,
 		Quota:       quotaSvc,
 	})
-	migrationEnvironment := migrationEnv{
-		NATS: natsConn, STS: stsService, NodeID: config.Node, Region: nodeConfig.Region,
-		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
-		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
-		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
-		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
-		Objects:            objStore, Bucket: nodeConfig.Predastore.Bucket,
-		Roster: capability.Roster{Gateways: config.NodesRunning("awsgw"), Daemons: config.NodesRunning("daemon")},
-	}
+	migrationEnvironment := migrationNodeEnv(config)
+	migrationEnvironment.NATS, migrationEnvironment.STS, migrationEnvironment.Objects = natsConn, stsService, objStore
+	migrationEnvironment.Roles = iamdomain.NewRoleResolver(iamService)
+	migrationEnvironment.Trust = stsdomain.ServiceRoleTrust(iamService, migrationv1.ServicePrincipal)
 	migrationDeps, migrationControlPlanes := migrationSetup(janitorCtx, js, masterKey, nodeConfig.Migration.Enabled, migrationEnvironment)
 	migrationCleanup := startMigrationCleanup(janitorCtx, js, migrationDeps, migrationEnvironment)
 	// Served whatever the gateway's [migration] setting, so a disabled gateway
@@ -929,8 +924,8 @@ type gatewayServer interface {
 
 var _ gatewayServer = (*http.Server)(nil)
 
-// serveUntilStopped serves until a stop signal, then drains, closes the
-// listener and records the migration exit. It returns after that exit, bounded
+// serveUntilStopped serves until a stop signal, then closes the listener and
+// records the migration exit. It returns after that exit, bounded
 // by wait, so the caller's NATS connection is still open while it is written.
 func serveUntilStopped(server gatewayServer, stop <-chan os.Signal, deps migrationawsapi.Deps, wait time.Duration) error {
 	done := make(chan struct{})
@@ -938,7 +933,6 @@ func serveUntilStopped(server gatewayServer, stop <-chan os.Signal, deps migrati
 		defer close(done)
 		sig := <-stop
 		slog.Info("AWS Gateway stopping", "signal", sig.String())
-		drainMigrations(deps, migrationDrainTimeout)
 		_ = server.Close()
 		exitMigrations(deps)
 	}()
@@ -1047,6 +1041,21 @@ func findBootstrapFile(baseDir string) string {
 		}
 	}
 	return candidates[0]
+}
+
+// migrationNodeEnv is the part of the migration wiring that the cluster
+// config decides. The caller adds the live services.
+func migrationNodeEnv(cfg *config.ClusterConfig) migrationEnv {
+	nodeConfig := cfg.Nodes[cfg.Node]
+	return migrationEnv{
+		NodeID: cfg.Node, Region: nodeConfig.Region,
+		GatewayURL: lambdaPresignEndpoint(nodeConfig.AWSGW.Host, nodeConfig.AdvertiseIP),
+		S3URL:      lambdaPresignEndpoint(nodeConfig.Predastore.Host, nodeConfig.AdvertiseIP),
+		CAPath:     nodeConfig.NATS.CACert, WorkDir: migrationWorkDir(nodeConfig.BaseDir),
+		ConnectTemplateURL: nodeConfig.Migration.ConnectTemplateURL,
+		Bucket:             nodeConfig.Predastore.Bucket,
+		Roster:             capability.Roster{Gateways: cfg.NodesRunning("awsgw"), Daemons: cfg.NodesRunning("daemon")},
+	}
 }
 
 // parseBedrockEndpoints parses a comma-separated list of modelId=baseURL pairs

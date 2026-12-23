@@ -60,6 +60,8 @@ type migrationCluster struct {
 	enabled bool
 	// enabledOn, when set, names the processes that enable migration.
 	enabledOn map[string]bool
+	// noBaseDir names the daemon nodes that start with no base_dir.
+	noBaseDir map[string]bool
 	workDir   map[string]string
 	procs     map[string]*migrationProcess
 	objects   objectstore.ObjectStore
@@ -84,6 +86,15 @@ func (m *migrationCluster) serve(t *testing.T, nc *nats.Conn, js jetstream.JetSt
 	}
 }
 
+// daemonRoot is the apply work root of the daemon of node; a restart keeps it.
+func (m *migrationCluster) daemonRoot(t *testing.T, node string) string {
+	key := migrationv1.RoleDaemon + "/" + node
+	if m.workDir[key] == "" {
+		m.workDir[key] = t.TempDir()
+	}
+	return m.workDir[key]
+}
+
 func (m *migrationCluster) enabledFor(role, node string) bool {
 	if m.enabledOn != nil {
 		return m.enabledOn[role+"/"+node]
@@ -102,8 +113,13 @@ func (m *migrationCluster) start(t *testing.T, role, node string) *migrationProc
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &migrationProcess{nc: nc, cancel: cancel}
 	t.Cleanup(func() { cancel(); nc.Close() })
-	p.cleanup, err = migrationcleanup.Start(ctx, migrationcleanup.Config{NC: nc, JS: js, Role: role, Node: node,
-		Roster: m.roster, Objects: m.objects, Bucket: "platform", WorkDir: m.workDir[node], SweepInterval: 50 * time.Millisecond})
+	cfg := migrationcleanup.Config{NC: nc, JS: js, Role: role, Node: node,
+		Roster: m.roster, Objects: m.objects, Bucket: "platform", WorkDir: m.workDir[node], SweepInterval: 50 * time.Millisecond}
+	if role == migrationv1.RoleDaemon && !m.noBaseDir[node] {
+		// A daemon with a base_dir has its apply work root, as its startup sets one.
+		cfg.DaemonWorkDirs = &run.DaemonWorkDirs{Root: m.daemonRoot(t, node)}
+	}
+	p.cleanup, err = migrationcleanup.Start(ctx, cfg)
 	require.NoError(t, err)
 	enabled := m.enabledFor(role, node)
 	if enabled {
@@ -226,6 +242,17 @@ func TestAnEnabledClusterDeletesAProvedEmptyAccountAsTheBase(t *testing.T) {
 	account := newTenantAccount(t, gw, "tenant@example.com")
 	assertBaseResult(t, gw, base, deleteOn(t, gw, account.AccountID), account.AccountID)
 	assert.Len(t, m.presence(t), 2, "each enabled process writes its presence")
+}
+
+// A daemon with no base_dir never applies, so it holds no work directory and
+// does not hold the deletion.
+func TestADaemonWithNoBaseDirDoesNotHoldTheDeletion(t *testing.T) {
+	base := baseDeletion(t)
+	m := newMigrationCluster([]string{"node-1"}, true)
+	m.noBaseDir = map[string]bool{"node-1": true}
+	gw := newDeleteAccountCluster(t, m.serve)
+	account := newTenantAccount(t, gw, "tenant@example.com")
+	assertBaseResult(t, gw, base, deleteOn(t, gw, account.AccountID), account.AccountID)
 }
 
 // A cluster with mixed settings deletes an account that never used migration

@@ -343,6 +343,8 @@ fi
 log "removing systemd units"
 if ! $DRY_RUN; then
     sudo systemctl disable --now spinifex.target 2>/dev/null || true
+    # Migration workers are template instances, which the unit-file loop cannot name.
+    sudo systemctl stop 'spinifex-migration-worker@*.service' 2>/dev/null || true
     for u in /etc/systemd/system/spinifex-*.service /etc/systemd/system/spinifex-*.timer; do
         [ -e "$u" ] || continue
         sudo systemctl disable --now "$(basename "$u")" 2>/dev/null || true
@@ -507,6 +509,8 @@ if $PURGE_DATA; then
     else
         rm_path "$DATA_DIR"
     fi
+    # The migration workers' private state, which systemd keeps per instance.
+    rm_path /var/lib/spinifex-migration-worker /var/lib/private/spinifex-migration-worker
 else
     log "  keeping $DATA_DIR"
 fi

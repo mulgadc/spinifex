@@ -69,9 +69,8 @@ func assessmentEnds(t *testing.T, svc *Service, account, id string) *Assessment 
 // StopAccount ends the running assessment of the account, which says why,
 // and leaves another account's assessment running.
 func TestStopAccountEndsARunningAssessment(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	sessions := blockingSessions{entered: make(chan string, 16)}
 	svc.AWS, svc.Connections = sessions, accountConnections{}
 	id, err := svc.StartAssessment(t.Context(), principal, "conn-1", "", "")
@@ -98,69 +97,20 @@ func TestStopAccountEndsARunningAssessment(t *testing.T) {
 	assessmentEnds(t, svc, otherAccount, otherID)
 }
 
-// StopAccount sends the running OpenTofu apply of the account the stop and
-// records that the account is being closed.
-func TestStopAccountEndsARunningApply(t *testing.T) {
-	t.Parallel()
-	applying := make(chan struct{})
-	tf := &fnTofu{fn: func(ctx context.Context, _ string, handle func(string), args []string) error {
-		switch args[0] {
-		case "plan":
-			handle(cleanPlan)
-		case "apply":
-			close(applying)
-			<-ctx.Done()
-			return ctx.Err()
-		}
-		return nil
-	}}
-	h, svc, _ := partialApplyFixture(t, nil, false, tf)
-	require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
-	select {
-	case <-applying:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the apply did not start")
-	}
-	svc.StopAccount(otherAccount)
-	assert.Equal(t, StatusRunning, h.record().Status, "another account's stop leaves the apply")
-
+// An assessment that starts after StopAccount ends before it reads AWS.
+func TestAStoppedAccountRunsNoLaterAssessment(t *testing.T) {
+	h := newHarness(t)
+	svc := newService(t, h, "gw-1")
+	sessions := blockingSessions{entered: make(chan string, 16)}
+	svc.AWS, svc.Connections = sessions, accountConnections{}
 	svc.StopAccount(testAccount)
-	m := waitFor(t, h, "the apply ends", func(m *Migration) bool { return m.Status != StatusRunning })
-	assert.Equal(t, StatusFailed, m.Status)
-	assert.Equal(t, msgAccountClosed, m.StatusMessage)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	require.NoError(t, svc.Drain(ctx), "no apply is left running")
-	assert.Empty(t, h.keys(accounttermination.AdmissionFilter(testAccount)))
-}
 
-// A job that starts after StopAccount ends before it runs OpenTofu; another
-// account still applies.
-func TestAStoppedAccountRunsNoLaterJob(t *testing.T) {
-	t.Parallel()
-	t.Run("stopped", func(t *testing.T) {
-		t.Parallel()
-		h, svc, _ := partialApplyFixture(t, nil, false, &fnTofu{fn: func(context.Context, string, func(string), []string) error { return nil }})
-		svc.StopAccount(testAccount)
-		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
-		m := waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status != StatusRunning })
-		assert.Equal(t, msgAccountClosed, m.StatusMessage)
-		assert.Empty(t, svc.Tofu.(*fnTofu).runs)
-	})
-	t.Run("another account", func(t *testing.T) {
-		t.Parallel()
-		tf := &fnTofu{fn: func(_ context.Context, _ string, handle func(string), args []string) error {
-			if args[0] == "plan" {
-				handle(cleanPlan)
-			}
-			return nil
-		}}
-		h, svc, _ := partialApplyFixture(t, nil, false, tf)
-		svc.StopAccount(otherAccount)
-		require.NoError(t, svc.RetryMigration(t.Context(), principal, testMigID))
-		m := waitFor(t, h, "the retry ends", func(m *Migration) bool { return m.Status != StatusRunning })
-		assert.Equal(t, StatusSucceeded, m.Status)
-	})
+	id, err := svc.StartAssessment(t.Context(), principal, "conn-1", "", "")
+	require.NoError(t, err)
+	a := assessmentEnds(t, svc, testAccount, id)
+	assert.Equal(t, StatusFailed, a.Status)
+	assert.Equal(t, msgAccountClosed, a.StatusMessage)
+	assert.Empty(t, sessions.entered, "no AWS session is asked for")
 }
 
 // stoppedCopy records a delete-requested copy that a node left with an open
@@ -192,10 +142,8 @@ func (h *harness) unpublished() []string {
 // close, as no reply of the node proves that its writer stopped. The record
 // stays as it is, and the drain reports it.
 func TestAnExportOpenAtTheDeleteStaysOpen(t *testing.T) {
-	t.Parallel()
 	for _, state := range []string{CopyFailed, CopyCopying} {
 		t.Run(state, func(t *testing.T) {
-			t.Parallel()
 			h := newHarness(t)
 			stoppedCopy(h, state)
 			before := h.record()
@@ -213,7 +161,6 @@ func TestAnExportOpenAtTheDeleteStaysOpen(t *testing.T) {
 // A running copy whose holder died and that has no open export is ended as
 // stopped, and the old holder's epoch can write nothing more.
 func TestAStopCloseEndsACopyWhoseHolderIsGone(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	stoppedCopy(h, CopyCopying)
 	_, err := h.store.UpdateMigration(t.Context(), testAccount, testMigID, func(m *Migration) error {
@@ -241,7 +188,6 @@ func TestAStopCloseEndsACopyWhoseHolderIsGone(t *testing.T) {
 // A cleanup-only executor has no admission, client or export. It claims no
 // requested copy and still ends a delete-requested copy whose holder is gone.
 func TestACleanupOnlyExecutorOnlyEndsStoppedCopies(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	cleanup := &Executor{Store: h.store, Now: h.clock.Now, NodeID: "node-c", CleanupOnly: true}
 
@@ -290,18 +236,18 @@ func (x pauseExports) Unpublish(ctx context.Context, acct, volumeID, node string
 }
 
 // recordAtRelease keeps the record as it was when the copy released its
-// admission.
+// admission. The admissions of the results writes pass through.
 type recordAtRelease struct {
-	accounttermination.Admitter
+	*accounttermination.Gate
 
 	h  *harness
 	at chan *Migration
 }
 
 func (r recordAtRelease) Admit(ctx context.Context, acct, action string) (accounttermination.Release, error) {
-	release, err := r.Admitter.Admit(ctx, acct, action)
-	if err != nil {
-		return nil, err
+	release, err := r.Gate.Admit(ctx, acct, action)
+	if err != nil || action != "copy" {
+		return release, err
 	}
 	return func() {
 		m, gerr := r.h.store.GetMigration(context.Background(), acct, testMigID)
@@ -316,7 +262,6 @@ func (r recordAtRelease) Admit(ctx context.Context, acct, action string) (accoun
 // admission until that last write. A close with no confirmation keeps the
 // export open.
 func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
-	t.Parallel()
 	for name, tc := range map[string]struct {
 		closeErr error
 		closed   bool
@@ -325,7 +270,6 @@ func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
 		"the reply is lost": {context.DeadlineExceeded, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			h := newHarness(t)
 			h.request()
 			if tc.closeErr != nil {
@@ -333,7 +277,7 @@ func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
 			}
 			ex := h.executor("node-a")
 			at := make(chan *Migration, 1)
-			ex.Admissions = recordAtRelease{Admitter: ex.Admissions, h: h, at: at}
+			ex.Admissions = recordAtRelease{Gate: h.daemonGate("node-a"), h: h, at: at}
 			px := pauseExports{nodeExports: nodeExports{f: h.exp, node: "node-a"}, entered: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
 			ex.Exports = px
 			done := make(chan struct{})
@@ -348,7 +292,7 @@ func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
 				return nil
 			})
 			require.NoError(t, err)
-			assert.Len(t, h.keys(accounttermination.AdmissionFilter(testAccount)), 1, "the copy holds its admission during the close")
+			assert.Len(t, h.copyAdmissions(), 1, "the copy holds its admission during the close")
 			close(px.release)
 			select {
 			case <-done:
@@ -374,7 +318,7 @@ func TestAHolderCloseThatReturnsAfterTheDelete(t *testing.T) {
 			default:
 				t.Fatal("the copy did not release its admission")
 			}
-			assert.Empty(t, h.keys(accounttermination.AdmissionFilter(testAccount)))
+			assert.Empty(t, h.copyAdmissions())
 		})
 	}
 }
@@ -418,7 +362,6 @@ func (r refuseClose) open(ctx context.Context, key string, value []byte) bool {
 // A confirmed close that the record cannot store keeps the export open and
 // fails the volume, so the copy does not go on to complete the volume.
 func TestACloseThatIsNotRecordedRetainsTheVolume(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	ex := h.executor("node-a")
@@ -443,7 +386,6 @@ func TestACloseThatIsNotRecordedRetainsTheVolume(t *testing.T) {
 }
 
 func TestStopCloseDue(t *testing.T) {
-	t.Parallel()
 	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	stale := ms(now) - (takeoverGrace + time.Second).Milliseconds()
 	open := []VolumeCopy{{ExportOpen: true, PublishDone: true}}
@@ -462,10 +404,7 @@ func TestStopCloseDue(t *testing.T) {
 		"requested":             {Migration{DeleteRequested: true, CopyState: CopyRequested}, false},
 		"publish unanswered":    {Migration{DeleteRequested: true, CopyState: CopyFailed, LeaseExpiresAt: stale, Volumes: []VolumeCopy{{ExportOpen: true}}}, false},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			assert.Equal(t, tc.want, tc.m.stopCloseDue(now))
-		})
+		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, tc.m.stopCloseDue(now)) })
 	}
 }
 
@@ -492,7 +431,6 @@ func (x stallExports) Publish(ctx context.Context, _, volumeID string) (string, 
 // A publish with no answer can still open its export, so no node closes it
 // early, and the record keeps it open with a visible reason.
 func TestAnUnansweredPublishIsNotClosedEarly(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	ex := h.executor("node-a")
@@ -556,7 +494,6 @@ func (x failExports) Publish(_ context.Context, _, volumeID string) (string, err
 // A publish that the node refused can still leave an export that starts
 // later, so the export stays open and is not closed.
 func TestARefusedPublishStaysOpen(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	ex := h.executor("node-a")
@@ -570,7 +507,6 @@ func TestARefusedPublishStaysOpen(t *testing.T) {
 
 // An unusable published export whose close fails stays open and visible.
 func TestAnUnusableExportWithAFailedCloseStaysVisible(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	h.exp.failNode["node-a"] = errors.New("node unreachable")
@@ -595,7 +531,6 @@ func TestAnUnusableExportWithAFailedCloseStaysVisible(t *testing.T) {
 // confirms the close, so the record shows that export closed. A volume whose
 // publish the stop cut off can stay open.
 func TestACloseConfirmedAfterTheStopIsRecorded(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	ex := h.executor("node-a")
@@ -633,7 +568,6 @@ func TestACloseConfirmedAfterTheStopIsRecorded(t *testing.T) {
 // A record that the scan cannot decode does not stop the scan. The stopped
 // copy of another account still ends, and that account deletes.
 func TestAnUnreadableRecordDoesNotStopTheCleanupOfAnotherAccount(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	_, err := h.kv.Put(t.Context(), migrationKey(otherAccount, "mig-bad"), []byte("not json"))
 	require.NoError(t, err)

@@ -21,8 +21,8 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/issuer"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
-	"github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -55,16 +55,9 @@ type migrationEnv struct {
 	// Roster is every configured gateway and daemon. Each must prove the
 	// migration capability before this gateway admits a request.
 	Roster capability.Roster
-	// RecordReady checks the account-lifecycle record that new migration
-	// work needs. Nil checks the checked-in record.
-	RecordReady func() error
-}
-
-func (env migrationEnv) recordReady() error {
-	if env.RecordReady != nil {
-		return env.RecordReady()
-	}
-	return accountlifecycle.RecordComplete()
+	// Roles and Trust check a role that a start passes. Nil refuses each one.
+	Roles passrole.Resolver
+	Trust func(accountID, roleARN string) (string, error)
 }
 
 // migrationSetup serves the migration API only on a node that enables it. A
@@ -74,30 +67,21 @@ func migrationSetup(ctx context.Context, js jetstream.JetStream, masterKey []byt
 		return migrationawsapi.Deps{}, nil
 	}
 	deps := migrationRegistration(ctx, js, masterKey, env)
-	deps.Ready = migrationReady(env.recordReady, capability.NewProbe(env.NATS, env.Roster).Gate)
+	deps.Roles, deps.Trust = env.Roles, env.Trust
+	deps.Ready = migrationReady(capability.NewProbe(env.NATS, env.Roster).Gate)
 	return deps, []dispatch.Registration{migrationawsapi.NewRegistration(deps)}
 }
-
-// newWorkActions start new migration work. Only they wait for a complete
-// account-lifecycle record, so a customer can still read and delete.
-var newWorkActions = map[string]bool{"CreateConnection": true, "StartAssessment": true, "StartMigration": true, "RetryMigration": true}
 
 // localActions need no cluster probe: the handler's admission still checks
 // the account's seal, so a customer can disconnect while a process is down.
 var localActions = map[string]bool{"DeleteConnection": true}
 
 // migrationReady admits a request only while every configured process is
-// ready, and new work only while the account-lifecycle record is complete.
-func migrationReady(record func() error, probe func(context.Context) error) func(context.Context, string) error {
+// ready.
+func migrationReady(probe func(context.Context) error) func(context.Context, string) error {
 	return func(ctx context.Context, action string) error {
 		if localActions[action] {
 			return nil
-		}
-		if newWorkActions[action] {
-			if err := record(); err != nil {
-				slog.WarnContext(ctx, "AWS migration refused: account teardown composition incomplete", "action", action, "err", err)
-				return capability.Refusal()
-			}
 		}
 		return probe(ctx)
 	}
@@ -120,14 +104,20 @@ const migrationCleanupRetry = 10 * time.Second
 // job service serves the work directory, so an apply and a retire share its lock.
 func startMigrationCleanup(ctx context.Context, js jetstream.JetStream, deps migrationawsapi.Deps, env migrationEnv) func() *migrationcleanup.Cleanup {
 	var started atomic.Pointer[migrationcleanup.Cleanup]
-	jobs, _ := deps.Jobs.(*run.Service)
-	cfg := migrationcleanup.Config{NC: env.NATS, JS: js, Role: migrationv1.RoleGateway, Node: env.NodeID,
-		Roster: env.Roster, Objects: env.Objects, Bucket: env.Bucket, WorkDir: env.WorkDir, WorkDirOwner: jobs}
+	cfg := gatewayCleanupConfig(js, deps, env)
 	go func() {
 		migrationcleanup.Run(ctx, cfg, migrationCleanupRetry, started.Store)
 		started.Store(nil)
 	}()
 	return started.Load
+}
+
+// gatewayCleanupConfig is this gateway's cleanup. It asks every gateway and
+// daemon about its work directory.
+func gatewayCleanupConfig(js jetstream.JetStream, deps migrationawsapi.Deps, env migrationEnv) migrationcleanup.Config {
+	jobs, _ := deps.Jobs.(*run.Service)
+	return migrationcleanup.Config{NC: env.NATS, JS: js, Role: migrationv1.RoleGateway, Node: env.NodeID,
+		Roster: env.Roster, Objects: env.Objects, Bucket: env.Bucket, WorkDir: env.WorkDir, WorkDirOwner: jobs}
 }
 
 // admissionsInstalled is true when both migration services admit each write
@@ -158,7 +148,7 @@ func migrationRegistration(ctx context.Context, js jetstream.JetStream, masterKe
 	}
 	deps.Jobs = jobs
 	followSeals(ctx, svc, jobs)
-	go jobs.RunApplyWatcher(ctx)
+	go jobs.RunStatusFollower(ctx)
 	return deps
 }
 
@@ -235,8 +225,7 @@ func migrationConnections(ctx context.Context, js jetstream.JetStream, masterKey
 	}
 	if env.NATS != nil && env.NodeID != "" {
 		gate := &accounttermination.Gate{NC: env.NATS, JS: js, KV: kv, Bucket: connect.Bucket,
-			Node: env.NodeID, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleGateway,
-			CreateReady: func(context.Context) error { return env.recordReady() }}
+			Node: env.NodeID, Instance: accounttermination.NewInstance(), Role: migrationv1.RoleGateway}
 		svc.Admissions, svc.Seals = gate, gate
 	}
 	return svc, kv, nil
@@ -269,7 +258,6 @@ func migrationJobs(ctx context.Context, js jetstream.JetStream, svc *connect.Ser
 		AWS:         cache,
 		Local:       env.STS,
 		NodeID:      env.NodeID,
-		Tofu:        &run.ExecRunner{},
 		Background:  ctx,
 		Config: run.Config{
 			Region: env.Region,
@@ -285,7 +273,8 @@ func migrationJobs(ctx context.Context, js jetstream.JetStream, svc *connect.Ser
 	}, nil
 }
 
-// migrationWorkDir is where the generated projects are applied.
+// migrationWorkDir is where earlier gateways applied the generated projects.
+// The account retirement removes what is left there.
 func migrationWorkDir(baseDir string) string {
 	if d := os.Getenv("SPINIFEX_BASE_DIR"); d != "" {
 		return filepath.Join(d, "migration")
@@ -294,21 +283,4 @@ func migrationWorkDir(baseDir string) string {
 		return filepath.Join(baseDir, "migration")
 	}
 	return ""
-}
-
-// migrationDrainTimeout is how long a stopping gateway waits for the applies to stop OpenTofu.
-// It is shorter than TimeoutStopSec of the unit.
-const migrationDrainTimeout = 110 * time.Second
-
-// drainMigrations stops the applies and waits for OpenTofu to write its state.
-func drainMigrations(deps migrationawsapi.Deps, limit time.Duration) {
-	d, ok := deps.Jobs.(interface{ Drain(context.Context) error })
-	if !ok {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
-	defer cancel()
-	if err := d.Drain(ctx); err != nil {
-		slog.Warn("AWS migration applies did not stop in time", "err", err)
-	}
 }

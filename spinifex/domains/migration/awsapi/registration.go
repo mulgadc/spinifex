@@ -18,6 +18,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/connect"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/envelope"
 )
@@ -51,6 +52,10 @@ type Deps struct {
 	// Ready refuses the action unless every configured gateway and daemon
 	// proves it can take migration work now. Nil refuses every request.
 	Ready func(ctx context.Context, action string) error
+	// Roles resolves a passed role, and Trust checks that the role trusts the
+	// migration service and returns its role ID. Nil refuses each role.
+	Roles passrole.Resolver
+	Trust func(accountID, roleARN string) (roleID string, err error)
 }
 
 type handler func(ctx context.Context, d Deps, accountID string, body []byte) (any, error)
@@ -72,7 +77,7 @@ var actions = map[string]handler{
 }
 
 var jobActions = map[string]bool{"StartAssessment": true, "DescribeAssessments": true, "GetAssessmentResults": true,
-	"StartMigration": true, "DescribeMigrations": true, "GetMigrationFile": true,
+	"StartMigration": true, "RetryMigration": true, "DescribeMigrations": true, "GetMigrationFile": true,
 	"GetMigrationResults": true}
 
 // NewRegistration returns the spinifex-migration registration.
@@ -121,7 +126,7 @@ func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
 	if err := d.Ready(r.Context(), action); err != nil {
 		return err
 	}
-	out, err := h(withActor(r.Context(), inv.Actor), d, inv.AccountID, body)
+	out, err := h(withAuthorize(withActor(r.Context(), inv.Actor), inv.Authorize), d, inv.AccountID, body)
 	if err != nil {
 		return toAWSError(r.Context(), action, err)
 	}
@@ -144,6 +149,11 @@ func toAWSError(ctx context.Context, action string, err error) error {
 		slog.WarnContext(ctx, "spinifex-migration action refused: account seal state unknown", "action", action, "err", err)
 		return awserrors.WithRetryAfter(awserrors.Errorf(awserrors.ErrorServiceUnavailable,
 			"The account state could not be confirmed. Try again later."), 5*time.Second)
+	case errors.Is(err, run.ErrStartMismatch):
+		return awserrors.Errorf(awserrors.ErrorIdempotentParameterMismatch,
+			"The client token is already used by a request with different parameters.")
+	case errors.Is(err, run.ErrRoleRequired):
+		return awserrors.Errorf(awserrors.ErrorValidationException, "ServiceRoleArn is required.")
 	case errors.Is(err, run.ErrNotFound):
 		return awserrors.Errorf(awserrors.ErrorResourceNotFoundException, "The job does not exist.")
 	case errors.Is(err, run.ErrRefused):

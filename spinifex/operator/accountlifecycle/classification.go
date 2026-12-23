@@ -293,7 +293,7 @@ func entrySubject(e ClassificationEntry) string {
 	return "service " + strings.Join(e.Services, ",")
 }
 
-// ErrRecordIncomplete holds migration creation while the record has gaps.
+// ErrRecordIncomplete reports that the record has gaps.
 var ErrRecordIncomplete = errors.New("the account-lifecycle classification record is incomplete")
 
 var recordGaps = sync.OnceValue(func() []ClassificationGap { return checkRecord(ClassificationRecord()) })

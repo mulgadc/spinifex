@@ -16,6 +16,22 @@ const (
 	CopyFailed    = "failed"
 )
 
+// Apply states of a job with a role. The daemon does every transition.
+const (
+	ApplyClaimed = "claimed"
+	ApplyFailed  = "failed"
+	ApplyHeld    = "held"
+	ApplyQueued  = "queued"
+	ApplyDone    = "done"
+)
+
+// ApplyNodeDaemon is the ApplyNode of a job that the daemon applies. It is
+// never a node ID, so no gateway takes the job as its own.
+const ApplyNodeDaemon = "daemon"
+
+// msgApplyHeld is the status of an apply that stopped and cannot run again here.
+const msgApplyHeld = "The apply is held and needs an operator"
+
 // Volume copy steps.
 const (
 	StepPending  = "pending"
@@ -54,9 +70,12 @@ type copyPlan struct {
 
 func ms(t time.Time) int64 { return t.UnixMilli() }
 
-// canClaim says whether an executor of zone may claim m at now.
+// canClaim says whether an executor of zone may claim m at now. A record
+// with no role is never claimed.
 func (m *Migration) canClaim(now time.Time, zone string) error {
 	switch {
+	case m.Role == nil:
+		return fmt.Errorf("%w: no role", errNotClaimable)
 	case m.DeleteRequested:
 		return fmt.Errorf("%w: delete requested", errNotClaimable)
 	case m.CopyState == CopyRequested:
@@ -101,6 +120,96 @@ func (m *Migration) claim(node string, now time.Time) {
 func (m *Migration) holds(node string, epoch int64) bool {
 	return m.ClaimNode == node && m.ClaimEpoch == epoch &&
 		(m.CopyState == CopyClaimed || m.CopyState == CopyCopying)
+}
+
+// canClaimApply says whether a daemon may claim the apply of m: its copy is
+// done and no apply ran, or a retry queued the next generation.
+func (m *Migration) canClaimApply() error {
+	switch {
+	case m.Role == nil:
+		return fmt.Errorf("%w: no role", errNotClaimable)
+	case m.DeleteRequested:
+		return fmt.Errorf("%w: delete requested", errNotClaimable)
+	case m.Status != StatusRunning || m.CopyState != CopyCopied:
+		return fmt.Errorf("%w: status %q, copy state %q", errNotClaimable, m.Status, m.CopyState)
+	case m.ApplyState == "" && m.Phase == PhaseCopy, m.ApplyState == ApplyQueued:
+		return nil
+	}
+	return fmt.Errorf("%w: apply state %q", errNotClaimable, m.ApplyState)
+}
+
+// noEffect is true when no apply of m recorded an effect.
+func (m *Migration) noEffect() bool {
+	return m.Checkpoint == nil && m.Intent == nil && len(m.Applied) == 0 && len(m.Started) == 0 && m.Phase != PhaseApply
+}
+
+// applyBase says why the next apply of m cannot start from what is recorded,
+// or "" when it can: no effect, or a checkpoint of an earlier generation
+// that covers every recorded effect.
+func (m *Migration) applyBase() string {
+	if m.Intent != nil && m.Intent.State != IntentSettled {
+		return "an apply intent is open, so a create may have finished without a record"
+	}
+	if m.noEffect() {
+		return ""
+	}
+	cp := m.Checkpoint
+	switch {
+	case cp == nil:
+		return "an earlier run changed resources, and no checkpoint covers them"
+	case !cp.check(m.AccountID, m.MigrationID, m.ClaimEpoch) || cp.Gen >= m.ApplyGen:
+		return "the checkpoint pointer does not match the record"
+	case m.Intent == nil || m.Intent.Gen != cp.Gen || m.Intent.Epoch != cp.Epoch:
+		return "the checkpoint does not match the settled apply intent"
+	}
+	if ledger, err := ledgerDigest(m); err != nil || ledger != cp.LedgerDigest {
+		return "the recorded resources changed after the checkpoint"
+	}
+	return ""
+}
+
+// applyLeaseEnded is true for an apply claim whose holder let its lease end
+// more than takeoverGrace ago.
+func (m *Migration) applyLeaseEnded(now time.Time) bool {
+	return m.Role != nil && !m.DeleteRequested && m.Status == StatusRunning && m.CopyState == CopyCopied &&
+		m.ApplyState == ApplyClaimed && ms(now) > m.LeaseExpiresAt+takeoverGrace.Milliseconds()
+}
+
+// takeoverReady says whether another daemon may claim the apply of m at a
+// new epoch. Retry and takeover use the same base rule.
+func (m *Migration) takeoverReady(now time.Time) bool {
+	return m.applyLeaseEnded(now) && m.applyBase() == ""
+}
+
+// releasable is true for a hold whose job recorded no effect, so a retry
+// cannot repeat a change.
+func (m *Migration) releasable() bool {
+	return m.Role != nil && !m.DeleteRequested && m.Status == StatusRunning && m.CopyState == CopyCopied &&
+		m.ApplyState == ApplyHeld && m.ClaimEpoch > 0 && m.noEffect()
+}
+
+// claimApply makes node the apply holder with a new epoch. The apply is held
+// when what is recorded does not show its effects.
+func (m *Migration) claimApply(node string, now time.Time) (held bool) {
+	why := m.applyBase()
+	m.ClaimNode = node
+	m.ClaimEpoch++
+	m.LeaseExpiresAt = ms(now.Add(leaseDuration))
+	m.ApplyGen = max(m.ApplyGen, 1)
+	m.ApplyStarted, m.ApplyNode = true, ApplyNodeDaemon
+	if why != "" {
+		m.ApplyState = ApplyHeld
+		m.StatusMessage = msgApplyHeld + ": " + why
+		return true
+	}
+	m.ApplyState = ApplyClaimed
+	m.Phase, m.StatusMessage, m.Progress = PhasePlan, "Planning the generated project", 60
+	return false
+}
+
+// holdsApply is true while node and epoch hold the apply claim of the record.
+func (m *Migration) holdsApply(node string, epoch int64) bool {
+	return m.ClaimNode == node && m.ClaimEpoch == epoch && m.ApplyState == ApplyClaimed
 }
 
 // renew pushes the lease end to a full lease after now.

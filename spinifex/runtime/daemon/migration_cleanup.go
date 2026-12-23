@@ -29,17 +29,24 @@ func (d *Daemon) startMigrationCleanup() {
 		slog.Warn("Migration cleanup not started", "err", err)
 		return
 	}
-	cfg := migrationcleanup.Config{
-		NC: d.natsConn, JS: js, Role: migrationv1.RoleDaemon, Node: d.node,
-		Roster: capability.Roster{Gateways: d.clusterConfig.NodesRunning("awsgw"), Daemons: d.clusterConfig.NodesRunning("daemon")},
-		Objects: objectstore.NewS3ObjectStoreFromConfig(netaddr.DialTarget(d.config.Predastore.Host),
-			d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey),
-		Bucket: d.config.Predastore.Bucket,
-	}
+	cfg := d.migrationCleanupConfig(js)
 	d.shutdownWg.Go(func() {
 		migrationcleanup.Run(d.ctx, cfg, migrationCleanupRetry, func(c *migrationcleanup.Cleanup) {
 			d.migrationCleanup.Store(c)
 		})
 		d.migrationCleanup.Store(nil)
 	})
+}
+
+// migrationCleanupConfig is this daemon's cleanup. It serves the executor's
+// work root and asks every gateway and daemon.
+func (d *Daemon) migrationCleanupConfig(js jetstream.JetStream) migrationcleanup.Config {
+	return migrationcleanup.Config{
+		NC: d.natsConn, JS: js, Role: migrationv1.RoleDaemon, Node: d.node,
+		Roster: capability.Roster{Gateways: d.clusterConfig.NodesRunning("awsgw"), Daemons: d.clusterConfig.NodesRunning("daemon")},
+		Objects: objectstore.NewS3ObjectStoreFromConfig(netaddr.DialTarget(d.config.Predastore.Host),
+			d.config.Predastore.Region, d.config.Predastore.AccessKey, d.config.Predastore.SecretKey),
+		Bucket:         d.config.Predastore.Bucket,
+		DaemonWorkDirs: d.migrationApplyDirs(),
+	}
 }

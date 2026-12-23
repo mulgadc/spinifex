@@ -440,6 +440,7 @@ var unitBodyHashes = map[string]map[int]string{
 		1: "4a110daac63b652aef49e358f22ac8a27a7797261b231d5b1184e171cccb8f87",
 		2: "13fd4231bb850198616ba31f25dfc2ec0aa9edb2c3f170320aa6f7cc6142ba77",
 	},
+	"spinifex-migration-worker@.service": {1: "5ae46558b198509065597304bffc9ca6de64b69a1fc9a32398332b7dc10a56f0", 2: "dc9a6edc650cb58832fd2926cb7a03a35e95e78e55c26a73afaaf69c45081eb7"},
 	"spinifex-nats-watchdog.service": {
 		1: "b778e398da37c4cb3c170781f074c76555cb6a137a7f96f8dc692457b12aa9b8",
 		2: "c31eb4fa964060e1681113a3de4f8f3ee4336aee96469380aac5fc77480c964a",
@@ -635,5 +636,57 @@ func TestViperblockHasNoPerUserThreadLimit(t *testing.T) {
 	}
 	if len(nproc) != 1 || nproc[0] != "infinity" {
 		t.Errorf("viperblock LimitNPROC = %v, want exactly [infinity]", nproc)
+	}
+}
+
+// TestMigrationWorkerUnitConfinement asserts the migration worker template runs
+// each OpenTofu command with no privilege, no network and its own UID, stops
+// with its daemon, and is started only by the daemon, never by the target.
+func TestMigrationWorkerUnitConfinement(t *testing.T) {
+	dir := unitsDir(t)
+	const name = "spinifex-migration-worker@.service"
+	u := readUnit(t, dir, name)
+	for _, want := range []string{
+		"ExecStart=/usr/local/bin/spx migration worker run %i",
+		"DynamicUser=yes",
+		"CapabilityBoundingSet=",
+		"AmbientCapabilities=",
+		"NoNewPrivileges=yes",
+		"PrivateNetwork=yes",
+		"RestrictNetworkInterfaces=lo",
+		"PrivateDevices=yes",
+		"PrivateTmp=yes",
+		"PrivateIPC=yes",
+		"ProtectSystem=strict",
+		"ProtectHome=yes",
+		"ProtectProc=invisible",
+		"ProtectControlGroups=yes",
+		"RestrictNamespaces=yes",
+		"MemoryDenyWriteExecute=yes",
+		"KillMode=mixed",
+		"BindsTo=spinifex-daemon.service",
+		"After=spinifex-daemon.service",
+		"BindReadOnlyPaths=/run/spinifex/migration-worker/%i:/run/spinifex-migration-worker",
+	} {
+		if !hasDirective(u, want) {
+			t.Errorf("%s must carry %q", name, want)
+		}
+	}
+	for _, path := range []string{"/etc/spinifex", "/var/lib/spinifex", "/var/log/spinifex", "/run/spinifex"} {
+		if !directiveContains(u, "InaccessiblePaths", path) {
+			t.Errorf("%s must hide %s", name, path)
+		}
+	}
+	for l := range strings.SplitSeq(u, "\n") {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "User=") || strings.HasPrefix(l, "Group=") || strings.HasPrefix(l, "ReadWritePaths=") {
+			t.Errorf("%s must not carry %q: a fixed user is shared by every worker", name, l)
+		}
+		if l == "[Install]" {
+			t.Errorf("%s must have no [Install] section: only the daemon starts a worker", name)
+		}
+	}
+	if strings.Contains(readUnit(t, dir, "spinifex.target"), "spinifex-migration-worker") {
+		t.Errorf("spinifex.target must not start %s", name)
 	}
 }

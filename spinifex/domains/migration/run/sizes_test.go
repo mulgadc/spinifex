@@ -117,9 +117,9 @@ func TestStartRefusesAnAssessmentAboveTheSizeLimits(t *testing.T) {
 			h := newHarness(t)
 			require.NoError(t, h.store.PutAssessment(t.Context(), &Assessment{AssessmentID: "asmt-1", AccountID: testAccount, ConnectionID: "conn-1",
 				Status: StatusSucceeded, Map: &discover.Map{}, Summary: &discover.Summary{Verdict: discover.VerdictReady}, Sizes: sizes}))
-			svc, _ := newService(t, h, "gw-1")
+			svc := newService(t, h, "gw-1")
 
-			_, err := svc.StartMigration(t.Context(), principal, "asmt-1", "")
+			_, err := roleStart(t.Context(), svc, principal, "asmt-1", "")
 
 			require.ErrorIs(t, err, ErrRefused)
 			all, err := h.store.ListAllMigrations(t.Context())

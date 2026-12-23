@@ -1,7 +1,9 @@
 package run
 
 import (
+	"cmp"
 	"context"
+	"crypto/cipher"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	ec2v1 "github.com/aws/aws-sdk-go/service/ec2"
@@ -98,7 +99,7 @@ type AWSClients struct {
 	S3 func(location string) datacopy.ObjectSource
 }
 
-// LocalClients calls the Spinifex endpoints as the caller of the migration.
+// LocalClients calls the Spinifex endpoints with the role session of the migration.
 type LocalClients struct {
 	EC2 LocalEC2
 	S3  LocalS3
@@ -116,7 +117,6 @@ type ClientFactory interface {
 type Executor struct {
 	Store       *Store
 	Connections Connections
-	Local       LocalSessions
 	Clients     ClientFactory
 	Volumes     VolumeService
 	Exports     Exports
@@ -142,12 +142,31 @@ type Executor struct {
 	// Admissions admits each claim for an account that is not sealed. Nil
 	// admits nothing, so nothing is claimed.
 	Admissions accounttermination.Admitter
+	// Roles issues the passed-role sessions of jobs with a role binding. A
+	// node without it copies no bound job.
+	Roles RoleSessions
 	// CleanupOnly runs only the stop close of delete-requested copies. The
 	// executor claims nothing, so it needs no admission, session or client.
 	CleanupOnly bool
+	// Workers runs the apply of jobs with a role in isolated workers. Nil
+	// claims no apply.
+	Workers ApplyWorkers
+	// WorkDirs hold the project and the run markers of each apply.
+	WorkDirs *DaemonWorkDirs
+	// Seal encrypts the apply intents and state checkpoints. Nil runs no apply.
+	Seal cipher.AEAD
+	// Identities reads the immutable IDs of migrated objects whose provider
+	// ID is a reusable name. Nil holds each restore of such an object.
+	Identities IdentityProbe
 
-	slotsOnce sync.Once
-	slots     chan struct{}
+	slotsOnce  sync.Once
+	slots      chan struct{}
+	applySlots chan struct{}
+	applies    sync.WaitGroup
+	// results writes the results snapshots of the copies and applies of this daemon.
+	resultsOnce  sync.Once
+	results      *resultsWriter
+	resultsEvery time.Duration
 	// elsewhere remembers requests whose volumes are in another zone, so a scan does not make their plan again.
 	elsewhere sync.Map
 }
@@ -161,20 +180,37 @@ func (e *Executor) now() time.Time {
 	return e.Now()
 }
 
+// resultsFor returns the one results writer of this executor. Its writes
+// stop with the ctx of the first copy or apply.
+func (e *Executor) resultsFor(ctx context.Context) *resultsWriter {
+	e.resultsOnce.Do(func() {
+		admit := func(ctx context.Context, accountID, action string) (accounttermination.Release, error) {
+			if e.Admissions == nil {
+				return nil, fmt.Errorf("%w: no admission gate", accounttermination.ErrUnknown)
+			}
+			return e.Admissions.Admit(ctx, accountID, action)
+		}
+		e.results = &resultsWriter{store: e.Store, admit: admit, now: e.now,
+			interval: cmp.Or(e.resultsEvery, resultsEvery), ctx: ctx, jobs: map[string]*resultsJob{}}
+	})
+	return e.results
+}
+
 func (e *Executor) init() {
-	e.slotsOnce.Do(func() { e.slots = make(chan struct{}, writeSlots) })
+	e.slotsOnce.Do(func() {
+		e.slots = make(chan struct{}, writeSlots)
+		e.applySlots = make(chan struct{}, applySlots)
+	})
 }
 
 // Run copies migrations until ctx ends. A watch of the migration records
 // wakes it, and a scan every ScanEvery finds what the watch missed and the
-// claims whose lease ended.
+// claims whose lease ended. It returns after every apply that it started ends.
 func (e *Executor) Run(ctx context.Context) {
 	e.init()
+	defer e.applies.Wait()
 	poke := make(chan struct{}, 1)
-	if w, err := e.Store.WatchMigrations(ctx); err != nil {
-		slog.WarnContext(ctx, "migration copy: watch failed; scanning only", "err", err)
-	} else {
-		defer func() { _ = w.Stop() }()
+	pokeOn := func(w jetstream.KeyWatcher) {
 		go func() {
 			for range w.Updates() {
 				select {
@@ -183,6 +219,20 @@ func (e *Executor) Run(ctx context.Context) {
 				}
 			}
 		}()
+	}
+	if w, err := e.Store.WatchMigrations(ctx); err != nil {
+		slog.WarnContext(ctx, "migration copy: watch failed; scanning only", "err", err)
+	} else {
+		defer func() { _ = w.Stop() }()
+		pokeOn(w)
+	}
+	if e.Workers != nil && !e.CleanupOnly {
+		if w, err := e.Store.WatchRetryPermits(ctx); err != nil {
+			slog.WarnContext(ctx, "migration apply: permit watch failed; scanning only", "err", err)
+		} else {
+			defer func() { _ = w.Stop() }()
+			pokeOn(w)
+		}
 	}
 	every := e.ScanEvery
 	if every <= 0 {
@@ -202,7 +252,8 @@ func (e *Executor) Run(ctx context.Context) {
 }
 
 // Scan copies each migration that this executor can claim, one at a time,
-// and ends each delete-requested copy whose holder is gone.
+// ends each delete-requested copy whose holder is gone, and starts the apply
+// of each copied job with a role when it has workers.
 func (e *Executor) Scan(ctx context.Context) {
 	e.init()
 	all, err := e.Store.ListAllMigrations(ctx)
@@ -214,11 +265,27 @@ func (e *Executor) Scan(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if !e.CleanupOnly && e.Workers != nil && all[i].Role != nil &&
+			(all[i].ApplyState == ApplyFailed || all[i].ApplyState == ApplyQueued) {
+			e.reconcilePermit(ctx, &all[i])
+		}
+		if !e.CleanupOnly && all[i].Checkpoint != nil {
+			e.cleanCovered(ctx, &all[i])
+		}
 		switch {
 		case all[i].stopCloseDue(e.now()):
 			e.stopClose(ctx, all[i].AccountID, all[i].MigrationID)
 		case !e.CleanupOnly && all[i].canClaim(e.now(), e.Zone) == nil:
 			e.process(ctx, all[i].AccountID, all[i].MigrationID)
+		case e.CleanupOnly || e.Workers == nil:
+		case all[i].canClaimApply() == nil:
+			e.startApply(ctx, all[i].AccountID, all[i].MigrationID, 0)
+		case all[i].takeoverReady(e.now()):
+			e.startApply(ctx, all[i].AccountID, all[i].MigrationID, all[i].ClaimEpoch)
+		case all[i].applyLeaseEnded(e.now()):
+			e.fenceApply(ctx, &all[i])
+		case all[i].releasable():
+			e.releaseHeld(ctx, &all[i])
 		}
 	}
 }
@@ -291,6 +358,12 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 		slog.WarnContext(ctx, "migration copy: stopped", "migrationId", id, "reason", cause.Error())
 	case errors.Is(cause, errDeleteStop):
 		t.finishStopped()
+	case errors.Is(cause, errRoleUnavailable), errors.Is(cause, errSealedAccount):
+		t.awaitRetry(cause)
+	case errors.Is(cause, ErrRoleRefused):
+		t.finishFailed(cause)
+	case errors.Is(err, errRoleUnavailable):
+		t.awaitRetry(err)
 	case errors.Is(err, errWrongZone):
 		t.releaseClaim()
 		e.elsewhere.Store(heldKey(accountID, id, ""), struct{}{})
@@ -298,6 +371,9 @@ func (e *Executor) process(ctx context.Context, accountID, id string) {
 		t.finishFailed(err)
 	default:
 		t.finishCopied()
+	}
+	if claimed.Role != nil {
+		t.revokeRoles()
 	}
 }
 
@@ -337,6 +413,8 @@ type task struct {
 	rec connect.Record
 	src AWSClients
 	dst LocalClients
+	// role is the passed-role session of a bound job, nil for any other.
+	role *roleSession
 }
 
 // snapshot returns a copy of the local record.
@@ -374,6 +452,9 @@ func (t *task) check() error {
 func (t *task) guard() error {
 	for {
 		err := t.check()
+		if err == nil {
+			return t.roleFresh()
+		}
 		if !errors.Is(err, errFenced) {
 			return err
 		}
@@ -453,7 +534,7 @@ func (t *task) write(stopping, adopt bool, fn func(cur, snap *Migration) error) 
 	defer t.wmu.Unlock()
 	started := t.e.now()
 	snap := t.snapshot()
-	got, err := t.e.Store.UpdateMigration(t.base, t.accountID, t.id, func(cur *Migration) error {
+	got, rev, err := t.e.Store.updateRevised(t.base, t.accountID, t.id, func(cur *Migration) error {
 		if !cur.holds(t.node, t.epoch) {
 			return errLostClaim
 		}
@@ -476,6 +557,7 @@ func (t *task) write(stopping, adopt bool, fn func(cur, snap *Migration) error) 
 		return nil, err
 	}
 	t.lastOK.Store(ms(started))
+	t.e.resultsFor(t.base).note(got, rev)
 	if adopt {
 		t.mu.Lock()
 		t.m = got.clone()
@@ -507,12 +589,12 @@ func (e *Executor) generateProject(a *Assessment, accountID, id string) (*genera
 // run connects the clients, stores the copy plan and copies.
 func (t *task) run() error {
 	m := t.snapshot()
-	if m.Principal == nil {
-		return errors.New("the record names no caller")
+	if m.Role == nil {
+		return errors.New("the record names no role")
 	}
-	lc, err := mintLocal(t.e.Local, *m.Principal)
+	lc, err := t.openRole(*m.Role)
 	if err != nil {
-		return fmt.Errorf("open the caller session: %w", err)
+		return err
 	}
 	rec, err := t.e.Connections.Get(t.ctx, t.accountID, m.ConnectionID)
 	if err != nil {
@@ -650,16 +732,4 @@ func (t *task) finishStopped() {
 	if err != nil && !errors.Is(err, errLostClaim) {
 		slog.WarnContext(t.base, "migration copy: write stopped", "migrationId", t.id, "err", err)
 	}
-}
-
-// mintLocal opens a Spinifex session that continues the caller's identity.
-func mintLocal(sessions LocalSessions, p Principal) (localCredentials, error) {
-	c, err := sessions.ContinueSession(p.AccountID, p.PrincipalType, p.UserName, p.RoleARN)
-	if err != nil {
-		return localCredentials{}, err
-	}
-	return localCredentials{cred: aws.Credentials{
-		AccessKeyID: aws.ToString(c.AccessKeyId), SecretAccessKey: aws.ToString(c.SecretAccessKey),
-		SessionToken: aws.ToString(c.SessionToken), CanExpire: true, Expires: aws.ToTime(c.Expiration), Source: "spinifex-migration",
-	}}, nil
 }

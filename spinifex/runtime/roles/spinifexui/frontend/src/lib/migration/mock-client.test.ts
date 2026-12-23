@@ -537,7 +537,11 @@ describe("createMockMigrationClient", () => {
       })
 
       await expect(
-        client.StartMigration({ AssessmentId, ClientToken: "m" }),
+        client.StartMigration({
+          AssessmentId,
+          ClientToken: "m",
+          ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
+        }),
       ).rejects.toThrow(/not ready to migrate/u)
     })
 
@@ -547,11 +551,13 @@ describe("createMockMigrationClient", () => {
       const { MigrationId } = await client.StartMigration({
         AssessmentId: id,
         ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
       })
 
       const again = await client.StartMigration({
         AssessmentId: id,
         ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
       })
 
       expect(again.MigrationId).toBe(MigrationId)

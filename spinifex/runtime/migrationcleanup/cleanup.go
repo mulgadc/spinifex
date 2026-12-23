@@ -40,6 +40,10 @@ type Config struct {
 	// own Seals, so an apply and a retire share one directory lock.
 	WorkDir      string
 	WorkDirOwner *run.Service
+	// DaemonWorkDirs is a daemon's apply work root and worker clean, served
+	// on the daemon routes as is, so the executor's directory lock is shared.
+	// Nil Seals is the cleanup's seal proof.
+	DaemonWorkDirs *run.DaemonWorkDirs
 	// SweepInterval is the time between a daemon's obligation sweeps; zero is
 	// run.SweepInterval.
 	SweepInterval time.Duration
@@ -83,7 +87,7 @@ func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 		Sealer: NewSealer(cfg.NC, cfg.JS, kv, cfg.Roster)}
 	retire := &run.AccountRetire{
 		Drain:    &run.AccountDrain{Store: c.Store, Sealer: c.Sealer, Census: &accounttermination.Census{JS: cfg.JS, KV: kv, Bucket: connect.Bucket}},
-		WorkDirs: &participant.WorkDirs{NC: cfg.NC, Gateways: cfg.Roster.Gateways},
+		WorkDirs: workDirOwners(cfg),
 	}
 	owner := participant.Retire{AccountRetire: retire}
 	server := &participant.Server{Open: func(context.Context) (participant.Owner, error) { return owner, nil }}
@@ -92,18 +96,24 @@ func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 		return nil, fmt.Errorf("serve the migration participant: %w", err)
 	}
 	c.stops = append(c.stops, stop)
-	if cfg.Role == migrationv1.RoleGateway {
-		local := cfg.WorkDirOwner
-		if local == nil {
-			local = &run.Service{Store: c.Store, NodeID: cfg.Node, Seals: c.Sealer, Config: run.Config{WorkDir: cfg.WorkDir}}
-		}
-		stop, err := participant.ServeWorkDir(cfg.NC, cfg.Role, cfg.Node, local)
-		if err != nil {
-			c.Stop()
-			return nil, fmt.Errorf("serve the work-directory routes: %w", err)
-		}
-		c.stops = append(c.stops, stop)
+	daemonDirs := cfg.DaemonWorkDirs
+	if daemonDirs == nil {
+		daemonDirs = &run.DaemonWorkDirs{}
 	}
+	daemonDirs.ProveWith(c.Sealer)
+	var local run.WorkDirOwners = daemonDirs
+	if cfg.Role == migrationv1.RoleGateway {
+		local = &run.Service{Store: c.Store, NodeID: cfg.Node, Seals: c.Sealer, Config: run.Config{WorkDir: cfg.WorkDir}}
+		if cfg.WorkDirOwner != nil {
+			local = cfg.WorkDirOwner
+		}
+	}
+	stop, err = participant.ServeWorkDir(cfg.NC, cfg.Role, cfg.Node, local)
+	if err != nil {
+		c.Stop()
+		return nil, fmt.Errorf("serve the work-directory routes: %w", err)
+	}
+	c.stops = append(c.stops, stop)
 	c.routes.Store(true)
 	if cfg.Role == migrationv1.RoleDaemon {
 		ex := &run.Executor{Store: c.Store, NodeID: cfg.Node, CleanupOnly: true}
@@ -117,6 +127,11 @@ func Start(ctx context.Context, cfg Config) (*Cleanup, error) {
 	}
 	slog.InfoContext(ctx, "Migration cleanup started", "role", cfg.Role, "node", cfg.Node)
 	return c, nil
+}
+
+// workDirOwners asks every gateway and daemon of the roster.
+func workDirOwners(cfg Config) *participant.WorkDirs {
+	return &participant.WorkDirs{NC: cfg.NC, Gateways: cfg.Roster.Gateways, Daemons: cfg.Roster.Daemons}
 }
 
 // Routes is true while the participant routes are served.

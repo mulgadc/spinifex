@@ -66,6 +66,11 @@ type SessionCredential struct {
 	LambdaFunctionID    string `json:"lambda_function_id,omitempty"`
 	LambdaFunctionARN   string `json:"lambda_function_arn,omitempty"`
 	LambdaEnvironmentID string `json:"lambda_environment_id,omitempty"`
+
+	// The migration job and claim epoch a passed-role session was issued for,
+	// set only by AssumeRoleForMigration; empty on every other path.
+	MigrationJobID      string `json:"migration_job_id,omitempty"`
+	MigrationClaimEpoch int64  `json:"migration_claim_epoch,omitempty"`
 }
 
 // sessionCredentialsConfig describes the session-credentials bucket. History is
@@ -135,6 +140,10 @@ func (s *STSServiceImpl) LookupSessionCredential(accessKeyID string) (*SessionCr
 		return nil, nil
 	}
 	cred, _, err := s.sessions.Get(ctx, accessKeyID)
+	if err == nil && cred.MigrationJobID != "" {
+		// A replica can lag a revoke; the leader has every committed delete.
+		cred, _, err = s.sessions.LeaderGet(ctx, accessKeyID)
+	}
 	if err != nil {
 		if errors.Is(err, kvstore.ErrNotFound) {
 			return nil, nil

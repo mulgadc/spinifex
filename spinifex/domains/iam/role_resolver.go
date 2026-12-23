@@ -9,7 +9,7 @@ import (
 )
 
 // RoleResolver resolves a caller-supplied role ARN to a canonical same-account
-// role. It exposes only the ARN and name, never the stored record.
+// role. It exposes only the ARN, name and role ID, never the stored record.
 type RoleResolver struct {
 	svc *IAMServiceImpl
 }
@@ -41,5 +41,5 @@ func (r *RoleResolver) ResolveRole(accountID, roleARN string) (passrole.Role, er
 	if role.ARN != roleARN {
 		return passrole.Role{}, passrole.ErrNotFound
 	}
-	return passrole.Role{ARN: role.ARN, Name: name}, nil
+	return passrole.Role{ARN: role.ARN, Name: name, ID: role.RoleID}, nil
 }

@@ -44,8 +44,7 @@ func TestTheGatewayRecordsItsMigrationExitBeforeItStops(t *testing.T) {
 	key := make([]byte, 32)
 	_, err = rand.Read(key)
 	require.NoError(t, err)
-	deps, _ := migrationSetup(t.Context(), gwJS, key, true, migrationEnv{NATS: nc, NodeID: "node-1", Roster: migrationTestRoster,
-		RecordReady: completeRecord})
+	deps, _ := migrationSetup(t.Context(), gwJS, key, true, migrationEnv{NATS: nc, NodeID: "node-1", Roster: migrationTestRoster})
 	gate := deps.Connections.(*connect.Service).Admissions.(*accounttermination.Gate)
 
 	stop := make(chan os.Signal, 1)
@@ -75,8 +74,7 @@ func TestTheGatewayStopWaitsForAHeldAdmission(t *testing.T) {
 	key := make([]byte, 32)
 	_, err = rand.Read(key)
 	require.NoError(t, err)
-	deps, _ := migrationSetup(t.Context(), gwJS, key, true, migrationEnv{NATS: nc, NodeID: "node-1", Roster: migrationTestRoster,
-		RecordReady: completeRecord})
+	deps, _ := migrationSetup(t.Context(), gwJS, key, true, migrationEnv{NATS: nc, NodeID: "node-1", Roster: migrationTestRoster})
 	gate := deps.Connections.(*connect.Service).Admissions.(*accounttermination.Gate)
 	release, err := gate.Admit(t.Context(), "000000000001", "verify-connection")
 	require.NoError(t, err)

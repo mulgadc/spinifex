@@ -72,3 +72,24 @@ func TestDispatchAsksReadinessOnEveryRequest(t *testing.T) {
 	assert.Empty(t, f.account)
 	assert.Equal(t, 2, calls)
 }
+
+// A gateway without the job service refuses each job action before its
+// handler runs, so no handler reads the missing service.
+func TestJobActionsWithoutTheJobServiceAreRefused(t *testing.T) {
+	for action, body := range map[string]string{
+		"StartMigration": `{"AssessmentId":"asmt-1"}`,
+		"RetryMigration": `{"MigrationId":"mig-1"}`,
+	} {
+		t.Run(action, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			r.Header.Set("X-Amz-Target", "SpinifexMigration."+action)
+			err := awsapi.NewRegistration(awsapi.Deps{Connections: &fakeConnections{}, Ready: readyNow}).Dispatch(httptest.NewRecorder(), dispatch.Invocation{
+				Request: r, AccountID: "000000000001", Service: awsapi.ServiceName, Region: "ap-southeast-2",
+				Authorize: func(string, string, []string, iampolicy.ConditionKeys) error { return nil },
+				Actor:     func() (dispatch.Actor, error) { return dispatch.Actor{PrincipalType: "user", UserName: "u"}, nil },
+			})
+			code, _ := awserrors.ResolveErrorCode(err)
+			assert.Equal(t, awserrors.ErrorServiceUnavailable, code)
+		})
+	}
+}

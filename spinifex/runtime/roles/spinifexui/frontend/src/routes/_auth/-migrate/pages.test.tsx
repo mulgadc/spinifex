@@ -22,6 +22,7 @@ import {
 } from "@/lib/migration/mock-client.test-utils"
 import { MigrationClientContext, migrationKeys } from "@/lib/migration/queries"
 import { SAMPLE_FIXTURE } from "@/lib/migration/sample-fixture.test-utils"
+import { SignedFetchError } from "@/lib/signed-fetch"
 import { createTestQueryClient, renderWithClient } from "@/test/render"
 
 import { CONNECT_INSTRUCTIONS, ConnectPage, ROLES_NOTE } from "./connect-page"
@@ -236,7 +237,11 @@ describe("migration pages", () => {
     it("copies, attaches the data volume and lists what it created", async () => {
       const id = await assessed()
 
-      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
+      })
       clock += WHOLE_RUN_MS
       renderPage(<RunPage />)
 
@@ -269,7 +274,11 @@ describe("migration pages", () => {
     it("reads a results page again only for a new snapshot", async () => {
       const id = await assessed()
 
-      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
+      })
       clock += WHOLE_RUN_MS
 
       const results = vi.spyOn(client, "GetMigrationResults")
@@ -302,7 +311,11 @@ describe("migration pages", () => {
 
       const id = await assessed()
 
-      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
+      })
       clock += WHOLE_RUN_MS
 
       const results = vi.spyOn(client, "GetMigrationResults")
@@ -317,6 +330,85 @@ describe("migration pages", () => {
         expect(pager).toHaveTextContent(/Page 2 of/u)
       })
       expect(results.mock.calls.at(-1)?.[0].NextToken).toMatch(/^\d+\.1$/u)
+    })
+  })
+
+  describe("RunPage start form", () => {
+    const ROLE = "arn:aws:iam::123456789012:role/migration"
+
+    it("blocks the start and sends nothing when the ARN is blank", async () => {
+      const user = userEvent.setup()
+
+      await assessed()
+
+      const start = vi.spyOn(client, "StartMigration")
+
+      renderPage(<RunPage />)
+      await user.type(await screen.findByLabelText(/Service role ARN/u), "   ")
+      await user.click(screen.getByTestId("start-migration"))
+      await expect(
+        screen.findByText("Enter the service role ARN."),
+      ).resolves.toBeInTheDocument()
+      expect(start).not.toHaveBeenCalled()
+    })
+
+    it("sends the trimmed role ARN and shows the started job", async () => {
+      const user = userEvent.setup()
+
+      await assessed()
+
+      const start = vi.spyOn(client, "StartMigration")
+
+      renderPage(<RunPage />)
+      await user.type(
+        await screen.findByLabelText(/Service role ARN/u),
+        `  ${ROLE}  `,
+      )
+      await user.click(screen.getByTestId("start-migration"))
+      await expect(
+        screen.findByTestId("run-status"),
+      ).resolves.toBeInTheDocument()
+      expect(start.mock.calls[0]?.[0].ServiceRoleArn).toBe(ROLE)
+    })
+
+    it("repeats a refused start with the same request and token", async () => {
+      const user = userEvent.setup()
+
+      await assessed()
+
+      const start = vi
+        .spyOn(client, "StartMigration")
+        .mockRejectedValue(
+          new SignedFetchError(
+            "ServiceRoleArn is required.",
+            "ValidationException",
+            400,
+          ),
+        )
+
+      renderPage(<RunPage />)
+      await user.type(await screen.findByLabelText(/Service role ARN/u), ROLE)
+      await user.click(screen.getByTestId("start-migration"))
+      await expect(
+        screen.findByText("ValidationException: ServiceRoleArn is required."),
+      ).resolves.toBeInTheDocument()
+
+      await user.click(screen.getByTestId("start-migration"))
+      await vi.waitFor(() => {
+        expect(start).toHaveBeenCalledTimes(2)
+      })
+      expect(start.mock.calls[1]?.[0]).toStrictEqual(start.mock.calls[0]?.[0])
+
+      // A new role is a new request, so it gets a new token.
+      await user.type(screen.getByLabelText(/Service role ARN/u), "-b")
+      await user.click(screen.getByTestId("start-migration"))
+      await vi.waitFor(() => {
+        expect(start).toHaveBeenCalledTimes(3)
+      })
+      expect(start.mock.calls[2]?.[0].ServiceRoleArn).toBe(`${ROLE}-b`)
+      expect(start.mock.calls[2]?.[0].ClientToken).not.toBe(
+        start.mock.calls[0]?.[0].ClientToken,
+      )
     })
   })
 
@@ -368,7 +460,11 @@ describe("migration pages", () => {
     it("shows the endpoint and that the cutover is not available yet", async () => {
       const id = await assessed()
 
-      await client.StartMigration({ AssessmentId: id, ClientToken: "m" })
+      await client.StartMigration({
+        AssessmentId: id,
+        ClientToken: "m",
+        ServiceRoleArn: "arn:aws:iam::123456789012:role/migration",
+      })
       clock += WHOLE_RUN_MS
       renderPage(<ResultPage />)
 

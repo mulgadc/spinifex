@@ -5,6 +5,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/mulgadc/spinifex/spinifex/foundation/aws/passrole"
 )
 
 // ServiceTrusts reports whether trustDoc lets service assume the role on behalf
@@ -33,5 +34,25 @@ func RoleTrusts(svc RoleGetter, service string) func(accountID, roleARN string) 
 			return false, nil
 		}
 		return false, err
+	}
+}
+
+// ServiceRoleTrust reads a role once, checks that its trust policy admits
+// service, and returns the ID of the role it checked. A missing role or a
+// refusal is passrole.ErrUntrusted; any other error is an outage.
+func ServiceRoleTrust(svc RoleGetter, service string) func(accountID, roleARN string) (roleID string, err error) {
+	return func(accountID, roleARN string) (string, error) {
+		_, role, err := ResolveRoleByARN(svc, roleARN)
+		if err == nil {
+			err = ServiceTrusts(aws.StringValue(role.AssumeRolePolicyDocument), service, accountID)
+			if err == nil {
+				return aws.StringValue(role.RoleId), nil
+			}
+		}
+		code, _ := awserrors.ResolveErrorCode(err)
+		if errors.Is(err, ErrRoleUnresolved) || code == awserrors.ErrorValidationError || code == awserrors.ErrorAccessDenied {
+			return "", passrole.ErrUntrusted
+		}
+		return "", err
 	}
 }

@@ -57,8 +57,8 @@ func (s *Service) track(parent context.Context, accountID string) (context.Conte
 	}
 }
 
-// StopAccount stops each assessment and apply of the account in this process
-// and every later one. An OpenTofu run gets SIGTERM and writes its state.
+// StopAccount stops each assessment of the account in this process and every
+// later one.
 func (s *Service) StopAccount(accountID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -78,11 +78,8 @@ func (s *Service) StopAccount(accountID string) {
 
 // stoppedMessage is the status message of a job that ended with err in ctx.
 func stoppedMessage(ctx context.Context, err error) string {
-	switch {
-	case errors.Is(context.Cause(ctx), errAccountClosed):
+	if errors.Is(context.Cause(ctx), errAccountClosed) {
 		return msgAccountClosed
-	case errors.Is(context.Cause(ctx), errGatewayStop):
-		return "The gateway stopped during apply. Retry the migration."
 	}
 	return err.Error()
 }
@@ -95,11 +92,21 @@ var errMarked = errors.New("delete already requested")
 var ErrRecordShape = errors.New("the record does not match its key or is not a supported record")
 
 // checkShape refuses a record whose payload names another account or
-// migration than its key, or whose copy state this build does not know.
+// migration than its key, or whose copy or apply state this build does not know.
 func (m *Migration) checkShape(accountID, id string) error {
 	known := slices.Contains([]string{CopyRequested, CopyClaimed, CopyCopying, CopyCopied, CopyFailed}, m.CopyState)
 	if m.AccountID != accountID || m.MigrationID != id || !known {
 		return fmt.Errorf("%w: migration %s of account %s", ErrRecordShape, id, accountID)
+	}
+	applyKnown := slices.Contains([]string{"", ApplyClaimed, ApplyFailed, ApplyHeld, ApplyQueued, ApplyDone}, m.ApplyState)
+	if !applyKnown || (m.ApplyState != "" && (m.Role == nil || m.ApplyGen < 1)) {
+		return fmt.Errorf("%w: apply state %q of migration %s", ErrRecordShape, m.ApplyState, id)
+	}
+	if err := m.checkPointers(accountID, id); err != nil {
+		return err
+	}
+	if m.Role != nil {
+		return m.Role.check(accountID, id)
 	}
 	return nil
 }

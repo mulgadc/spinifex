@@ -188,3 +188,64 @@ func TestAHungGatewayAnswersBeforeTheRequesterGivesUp(t *testing.T) {
 	require.ErrorIs(t, err, ErrWorkDirUnanswered)
 	assert.Contains(t, err.Error(), "cannot read its work directory")
 }
+
+// A daemon's run marker is found and retired through the daemon route, with
+// its worker state cleaned first; a silent daemon leaves the pass unknown.
+func TestTheFanOutAsksEveryDaemonAndFailsClosed(t *testing.T) {
+	c := newWorkDirCluster(t, "gw-a", "gw-b")
+	const runID = "0123456789abcdef"
+	var cleaned []string
+	root := t.TempDir()
+	stop, err := ServeWorkDir(c.nc, migrationv1.RoleDaemon, "dm-a", &run.DaemonWorkDirs{Root: root, Seals: c.owner,
+		Clean: func(_ context.Context, id string) error { cleaned = append(cleaned, id); return nil }})
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	runs := filepath.Join(root, account, "mig-1", "runs")
+	require.NoError(t, os.MkdirAll(runs, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(runs, runID), nil, 0o600))
+
+	present, err := c.fan.WorkDirPresent(t.Context(), account)
+	require.NoError(t, err)
+	assert.False(t, present, "a fan-out with no daemons does not see the daemon directory")
+
+	c.fan.Daemons = []string{"dm-a"}
+	present, err = c.fan.WorkDirPresent(t.Context(), account)
+	require.NoError(t, err)
+	assert.True(t, present)
+	require.NoError(t, c.fan.RetireWorkDir(t.Context(), account, "op-1", 2))
+	assert.Equal(t, []string{runID}, cleaned)
+	assert.NoDirExists(t, filepath.Join(root, account))
+
+	c.fan.Daemons = []string{"dm-a", "dm-b"}
+	_, err = c.fan.WorkDirPresent(t.Context(), account)
+	require.ErrorIs(t, err, ErrWorkDirUnanswered)
+	assert.Contains(t, err.Error(), "daemon dm-b")
+	require.ErrorIs(t, c.fan.RetireWorkDir(t.Context(), account, "op-1", 2), ErrWorkDirUnanswered)
+}
+
+// A daemon of an earlier build that answers with an older contract version,
+// or that answers on the gateway route only, is not an answer.
+func TestAnOldDaemonAnswerFailsClosed(t *testing.T) {
+	c := newWorkDirCluster(t, "gw-a", "gw-b")
+	sub, err := c.nc.Subscribe(migrationv1.WorkDirSubject(migrationv1.RoleDaemon, "dm-a", migrationv1.WorkDirActionPresent), func(msg *nats.Msg) {
+		var req migrationv1.WorkDirRequest
+		_ = json.Unmarshal(msg.Data, &req)
+		data, _ := json.Marshal(migrationv1.WorkDirReply{Node: "dm-a", Role: migrationv1.RoleDaemon, AccountID: req.AccountID,
+			ContractVersion: migrationv1.WorkDirContractVersion - 1, State: migrationv1.WorkDirAbsent, CorrelationRef: req.CorrelationRef})
+		out := nats.NewMsg("")
+		out.Data = data
+		out.Header.Set(natsmsg.NodeIDHeader, "dm-a")
+		_ = msg.RespondMsg(out)
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	c.fan.Daemons = []string{"dm-a"}
+	_, err = c.fan.WorkDirPresent(t.Context(), account)
+	require.ErrorIs(t, err, ErrWorkDirUnanswered)
+	assert.Contains(t, err.Error(), "old version")
+
+	c.serve(t, "dm-b", &run.Service{Seals: c.owner, Config: run.Config{WorkDir: t.TempDir()}})
+	c.fan.Daemons = []string{"dm-b"}
+	_, err = c.fan.WorkDirPresent(t.Context(), account)
+	require.ErrorIs(t, err, ErrWorkDirUnanswered, "a gateway-role answer does not stand for a daemon")
+}

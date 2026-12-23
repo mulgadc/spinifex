@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -25,6 +24,10 @@ type Runner interface {
 // the work is not joined and its admission must stay held.
 var ErrWorkersRemain = errors.New("a process that OpenTofu started did not stop")
 
+// ErrRevokeFailed means a session issued to the run may still sign requests,
+// so the work is not joined and its admission must stay held.
+var ErrRevokeFailed = errors.New("the sessions of the OpenTofu run were not revoked")
+
 // groupKillWait bounds the wait for a killed process group to go.
 const groupKillWait = 10 * time.Second
 
@@ -33,7 +36,7 @@ var ErrNoTofu = errors.New("OpenTofu is not installed on this node: install the 
 
 // ExecRunner runs the tofu binary.
 type ExecRunner struct {
-	// Path is the binary. Empty means search the usual places.
+	// Path is the binary. Empty fails each run with ErrNoTofu.
 	Path string
 	// StopWait is how long a cancelled run has to stop after SIGTERM, before SIGKILL. Zero means tofuStopWait.
 	StopWait time.Duration
@@ -44,28 +47,9 @@ const tofuStopWait = 100 * time.Second
 
 var _ Runner = (*ExecRunner)(nil)
 
-// FindTofu returns the tofu binary path, or "" when none is installed.
-func FindTofu() string {
-	if p := os.Getenv("SPINIFEX_MIGRATION_TOFU"); p != "" {
-		return p
-	}
-	if p, err := exec.LookPath("tofu"); err == nil {
-		return p
-	}
-	for _, p := range []string{"/usr/local/bin/tofu", "/usr/bin/tofu"} {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
-		}
-	}
-	return ""
-}
-
 // Run runs tofu with args.
 func (r *ExecRunner) Run(ctx context.Context, dir string, env []string, line func(string), args ...string) error {
 	path := r.Path
-	if path == "" {
-		path = FindTofu()
-	}
 	if path == "" {
 		return ErrNoTofu
 	}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"slices"
 	"sort"
 	"strconv"
@@ -120,6 +121,7 @@ func Generate(m *discover.Map, opt Options) (*Project, error) {
 	g.files["spinifex-ca.pem"] = opt.CAPEM
 	g.files["DIFFERENCES.md"] = []byte(g.differencesDoc())
 	g.files["README.md"] = []byte(readme)
+	g.files[EndpointsFile] = EndpointsVars(opt.Endpoints)
 	return &Project{Files: g.files, CopyPlan: g.plan, Differences: g.diffs, Resources: g.res}, nil
 }
 
@@ -273,7 +275,6 @@ func body(fields ...field) string {
 func raw(s string) field { return field{"#", s} }
 
 func (g *gen) build() error {
-	ep := g.opt.Endpoints
 	g.blocks = append(g.blocks, fmt.Sprintf(`terraform {
   required_providers {
     aws = { source = "hashicorp/aws", version = "~> 5.0" }
@@ -289,14 +290,26 @@ variable "copy_results" {
   })
 }
 
+# Written by each Spinifex node that applies the project: the service URLs
+# that this node reaches.
+variable "spinifex_endpoints" {
+  type = object({
+    ec2   = string
+    elbv2 = string
+    iam   = string
+    sts   = string
+    s3    = string
+  })
+}
+
 provider "aws" {
   region = %q
   endpoints {
-    ec2   = %q
-    elbv2 = %q
-    iam   = %q
-    sts   = %q
-    s3    = %q
+    ec2   = var.spinifex_endpoints.ec2
+    elbv2 = var.spinifex_endpoints.elbv2
+    iam   = var.spinifex_endpoints.iam
+    sts   = var.spinifex_endpoints.sts
+    s3    = var.spinifex_endpoints.s3
   }
   s3_use_path_style           = true
   skip_metadata_api_check     = true
@@ -304,7 +317,7 @@ provider "aws" {
   skip_credentials_validation = true
   skip_requesting_account_id  = true
 }
-`, g.opt.Region, ep.EC2, ep.ELBv2, ep.IAM, ep.STS, ep.S3))
+`, g.opt.Region))
 	g.diffs = append(g.diffs, "provider: AWS endpoints replaced with the Spinifex endpoints, path-style S3, account lookup skipped")
 
 	steps := []func() error{g.network, g.securityGroups, g.keyPairs, g.iam, g.buckets, g.loadBalancers, g.instances, g.targets}
@@ -846,8 +859,35 @@ To apply it again yourself:
     tofu apply
 
 copy-results.auto.tfvars.json holds the AMI of each copied root and the ID of
-each copied data volume. DIFFERENCES.md lists what changed from AWS.
+each copied data volume. endpoints.auto.tfvars.json holds the Spinifex service
+URLs. DIFFERENCES.md lists what changed from AWS.
 `
+
+// EndpointsFile holds the service URLs of the node that applies the project.
+// Each node writes its own, so it is not part of the project's identity.
+const EndpointsFile = "endpoints.auto.tfvars.json"
+
+// EndpointsVars renders EndpointsFile. It holds the endpoints only.
+func EndpointsVars(e Endpoints) []byte {
+	b, _ := json.MarshalIndent(map[string]Endpoints{"spinifex_endpoints": e}, "", "  ") //nolint:errchkjson // strings always encode
+	return append(b, '\n')
+}
+
+// NodeEndpoint is the https URL of a service host on one node. A wildcard
+// or loopback bind takes the node's advertised address.
+func NodeEndpoint(hostPort, advertiseIP string) string {
+	host, port, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); host == "" || host == "localhost" || (ip != nil && (ip.IsLoopback() || ip.IsUnspecified())) {
+		host = advertiseIP
+	}
+	if host == "" {
+		return ""
+	}
+	return "https://" + net.JoinHostPort(host, port)
+}
 
 // CopyResultsFile renders copy-results.auto.tfvars.json.
 func CopyResultsFile(cr CopyResults) []byte {

@@ -14,6 +14,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/discover"
 	"github.com/mulgadc/spinifex/spinifex/domains/migration/generate"
@@ -207,6 +208,14 @@ type Migration struct {
 	DeleteRequested bool                  `json:"deleteRequested,omitempty"`
 	PlanStored      bool                  `json:"planStored,omitempty"`
 	CopyResults     *generate.CopyResults `json:"copyResults,omitempty"`
+	Role            *RoleBinding          `json:"role,omitempty"`
+	// ApplyState and ApplyGen record the daemon apply of a job with a role.
+	ApplyState string `json:"applyState,omitempty"`
+	ApplyGen   int64  `json:"applyGen,omitempty"`
+	// Intent and Checkpoint name the private apply objects. The apply claim
+	// writes them in the same compare-and-swap as the effect ledger.
+	Intent     *IntentPointer     `json:"intent,omitempty"`
+	Checkpoint *CheckpointPointer `json:"checkpoint,omitempty"`
 }
 
 // maxLog bounds the tofu lines a record keeps.
@@ -267,6 +276,18 @@ func (m *Migration) clone() *Migration {
 		p := *m.Principal
 		c.Principal = &p
 	}
+	if m.Role != nil {
+		r := *m.Role
+		c.Role = &r
+	}
+	if m.Intent != nil {
+		i := *m.Intent
+		c.Intent = &i
+	}
+	if m.Checkpoint != nil {
+		p := *m.Checkpoint
+		c.Checkpoint = &p
+	}
 	if m.CopyResults != nil {
 		r := generate.CopyResults{RootAMI: maps.Clone(m.CopyResults.RootAMI), Volumes: maps.Clone(m.CopyResults.Volumes)}
 		c.CopyResults = &r
@@ -298,6 +319,9 @@ func admissionKey(accountID, id string) string  { return "admit." + accountID + 
 func assessmentKey(accountID, id string) string { return "assess." + accountID + "." + id }
 func statusKey(accountID, id string) string     { return "asum." + accountID + "." + id }
 func migrationKey(accountID, id string) string  { return "mig." + accountID + "." + id }
+func retryPermitKey(accountID, id string) string {
+	return "mretry." + accountID + "." + id
+}
 func tokenKey(accountID, token string) string {
 	h := sha256.Sum256([]byte(token))
 	return "jobtoken." + accountID + "." + hex.EncodeToString(h[:16])
@@ -656,6 +680,12 @@ func (s *Store) CreateMigration(ctx context.Context, m *Migration) error {
 // sees the newest record. If fn returns an error, nothing is written and the
 // error comes back. A lost race reads the record again and calls fn again.
 func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
+	m, _, err := s.updateMigration(ctx, accountID, id, fn, true)
+	return m, err
+}
+
+// updateRevised is UpdateMigration that also returns the revision it wrote.
+func (s *Store) updateRevised(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, uint64, error) {
 	return s.updateMigration(ctx, accountID, id, fn, true)
 }
 
@@ -663,18 +693,19 @@ func (s *Store) UpdateMigration(ctx context.Context, accountID, id string, fn fu
 // no admission uses it, so a drain that sees the record sees its last write.
 // It refuses a record with a field this build does not know, and keeps it.
 func (s *Store) updateRecord(ctx context.Context, accountID, id string, fn func(*Migration) error) (*Migration, error) {
-	return s.updateMigration(ctx, accountID, id, fn, false)
+	m, _, err := s.updateMigration(ctx, accountID, id, fn, false)
+	return m, err
 }
 
-func (s *Store) updateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error, status bool) (*Migration, error) {
+func (s *Store) updateMigration(ctx context.Context, accountID, id string, fn func(*Migration) error, status bool) (*Migration, uint64, error) {
 	key := migrationKey(accountID, id)
 	for range casAttempts {
 		e, err := s.KV.Get(ctx, key)
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			return nil, ErrNotFound
+			return nil, 0, ErrNotFound
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", key, err)
+			return nil, 0, fmt.Errorf("read %s: %w", key, err)
 		}
 		var m Migration
 		if status {
@@ -683,29 +714,29 @@ func (s *Store) updateMigration(ctx context.Context, accountID, id string, fn fu
 			err = fmt.Errorf("%w: %w", ErrRecordShape, err)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("decode %s: %w", key, err)
+			return nil, 0, fmt.Errorf("decode %s: %w", key, err)
 		}
 		if err := fn(&m); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		boundText(&m)
 		raw, err := json.Marshal(&m)
 		if err != nil {
-			return nil, fmt.Errorf("encode %s: %w", key, err)
+			return nil, 0, fmt.Errorf("encode %s: %w", key, err)
 		}
 		rev, err := s.KV.Update(ctx, key, raw, e.Revision())
 		if err != nil {
 			if isRevisionConflict(err) {
 				continue
 			}
-			return nil, fmt.Errorf("write %s: %w", key, err)
+			return nil, 0, fmt.Errorf("write %s: %w", key, err)
 		}
 		if status {
 			s.writeStatus(ctx, &m, rev)
 		}
-		return &m, nil
+		return &m, rev, nil
 	}
-	return nil, fmt.Errorf("write %s: %w", key, ErrConflict)
+	return nil, 0, fmt.Errorf("write %s: %w", key, ErrConflict)
 }
 
 // isRevisionConflict reports a compare-and-swap that lost to another writer.
@@ -760,6 +791,11 @@ func (s *Store) WatchMigrations(ctx context.Context) (jetstream.KeyWatcher, erro
 	return s.KV.Watch(ctx, "mig.>", jetstream.UpdatesOnly())
 }
 
+// WatchRetryPermits reports each change of a retry permit.
+func (s *Store) WatchRetryPermits(ctx context.Context) (jetstream.KeyWatcher, error) {
+	return s.KV.Watch(ctx, "mretry.>", jetstream.UpdatesOnly())
+}
+
 // WatchMigration reports the record of one migration, then each change.
 func (s *Store) WatchMigration(ctx context.Context, accountID, id string) (jetstream.KeyWatcher, error) {
 	return s.KV.Watch(ctx, migrationKey(accountID, id))
@@ -787,9 +823,240 @@ func (s *Store) ClaimToken(ctx context.Context, accountID, token, id string) (st
 	} else if !errors.Is(err, jetstream.ErrKeyExists) {
 		return "", fmt.Errorf("claim client token: %w", err)
 	}
-	e, err := s.KV.Get(ctx, key)
-	if err != nil {
-		return "", fmt.Errorf("read client token: %w", err)
+	t, err := s.readToken(ctx, accountID, token)
+	return t.ID, err
+}
+
+// RoleBinding is the passed role that a migration acts as. It holds no
+// credential: each issuance resolves the role again and matches its ID.
+type RoleBinding struct {
+	RoleARN     string `json:"roleArn"`
+	RoleID      string `json:"roleId"`
+	SessionName string `json:"sessionName"`
+}
+
+// StartBinding is an accepted start. Its client token binds the exact
+// assessment and role to the job ID, so its size does not grow with the job.
+type StartBinding struct {
+	AccountID    string      `json:"accountId"`
+	AssessmentID string      `json:"assessmentId"`
+	MigrationID  string      `json:"migrationId"`
+	Role         RoleBinding `json:"role"`
+}
+
+const (
+	maxRoleARNBytes = 2048
+	maxJobIDBytes   = 64
+	// maxStartBindingBytes bounds the encoded value of a start binding.
+	maxStartBindingBytes = 4096
+)
+
+// roleSessionName names only the job, so the session name of its role stays
+// the same over copy, apply and retry.
+func roleSessionName(migrationID string) string { return "spinifex-" + migrationID }
+
+func (r *RoleBinding) check(accountID, migrationID string) error {
+	name, ok := strings.CutPrefix(r.RoleARN, "arn:aws:iam::"+accountID+":role/")
+	if !ok || len(r.RoleARN) > maxRoleARNBytes || !validRoleName(name) || !validRoleID(r.RoleID) ||
+		r.SessionName != roleSessionName(migrationID) {
+		return fmt.Errorf("%w: role of migration %s", ErrRecordShape, migrationID)
 	}
-	return string(e.Value()), nil
+	return nil
+}
+
+func (b *StartBinding) check(accountID string) error {
+	if b.AccountID != accountID || len(b.AssessmentID) > maxJobIDBytes || len(b.MigrationID) > maxJobIDBytes ||
+		!validJobID("asmt", b.AssessmentID) || !validJobID("mig", b.MigrationID) {
+		return fmt.Errorf("%w: start binding of account %s", ErrRecordShape, accountID)
+	}
+	return b.Role.check(accountID, b.MigrationID)
+}
+
+// validRoleName accepts an IAM role path and name.
+func validRoleName(s string) bool {
+	if s == "" || strings.HasSuffix(s, "/") {
+		return false
+	}
+	for _, c := range s {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && !strings.ContainsRune("+=,.@_-/", c) {
+			return false
+		}
+	}
+	return true
+}
+
+// validRoleID accepts the immutable ID that IAM gives a role.
+func validRoleID(s string) bool {
+	rest, ok := strings.CutPrefix(s, "AROA")
+	if !ok || len(rest) != 17 {
+		return false
+	}
+	for _, c := range rest {
+		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// boundToken is what a client token binds: a bare job ID, or an accepted
+// start binding and its job ID.
+type boundToken struct {
+	ID    string
+	Start *StartBinding
+}
+
+// decodeToken reads a token value. A bare value is a job ID; an object must
+// be a valid start binding of the account.
+func decodeToken(accountID string, raw []byte) (boundToken, error) {
+	if len(raw) == 0 || raw[0] != '{' {
+		return boundToken{ID: string(raw)}, nil
+	}
+	var b StartBinding
+	if len(raw) > maxStartBindingBytes || strict(raw, &b) != nil || b.check(accountID) != nil {
+		return boundToken{}, fmt.Errorf("%w: client token of account %s", ErrRecordShape, accountID)
+	}
+	return boundToken{ID: b.MigrationID, Start: &b}, nil
+}
+
+// Retry permit states. Only the daemon writes ready, and only a retry request
+// writes requested.
+const (
+	PermitIdle      = "idle"
+	PermitReady     = "ready"
+	PermitRequested = "requested"
+)
+
+// maxRetryPermitBytes bounds the encoded value of a retry permit.
+const maxRetryPermitBytes = 4096
+
+// RetryPermit is the fixed-size retry state of a job with a role. A retry
+// request reads and writes only it, never the job record.
+type RetryPermit struct {
+	AccountID   string      `json:"accountId"`
+	MigrationID string      `json:"migrationId"`
+	Role        RoleBinding `json:"role"`
+	// Gen is the apply generation that the permit is for. It never decreases.
+	Gen   int64  `json:"gen"`
+	State string `json:"state"`
+	// FailedEpoch is the claim epoch of the failed apply that made the permit ready.
+	FailedEpoch int64 `json:"failedEpoch,omitempty"`
+}
+
+func (p *RetryPermit) check(accountID, id string) error {
+	bad := fmt.Errorf("%w: retry permit of migration %s", ErrRecordShape, id)
+	if p.AccountID != accountID || p.MigrationID != id || len(id) > maxJobIDBytes || !validJobID("mig", id) || p.Gen < 1 {
+		return bad
+	}
+	switch p.State {
+	case PermitIdle:
+		if p.FailedEpoch != 0 {
+			return bad
+		}
+	case PermitReady, PermitRequested:
+		if p.FailedEpoch <= 0 {
+			return bad
+		}
+	default:
+		return bad
+	}
+	return p.Role.check(accountID, id)
+}
+
+// decodePermit reads the permit value of key mretry.<accountID>.<id> strictly.
+func decodePermit(accountID, id string, raw []byte) (*RetryPermit, error) {
+	var p RetryPermit
+	if len(raw) > maxRetryPermitBytes || strict(raw, &p) != nil {
+		return nil, fmt.Errorf("%w: retry permit of migration %s", ErrRecordShape, id)
+	}
+	if err := p.check(accountID, id); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func encodePermit(p *RetryPermit) ([]byte, error) {
+	if err := p.check(p.AccountID, p.MigrationID); err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("encode retry permit: %w", err)
+	}
+	if len(raw) > maxRetryPermitBytes {
+		return nil, fmt.Errorf("%w: retry permit of %d bytes", ErrRecordShape, len(raw))
+	}
+	return raw, nil
+}
+
+// getPermit reads a retry permit and its revision, or ErrNotFound.
+func (s *Store) getPermit(ctx context.Context, accountID, id string) (*RetryPermit, uint64, error) {
+	e, err := s.KV.Get(ctx, retryPermitKey(accountID, id))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, 0, ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("read retry permit: %w", err)
+	}
+	p, err := decodePermit(accountID, id, e.Value())
+	if err != nil {
+		return nil, 0, err
+	}
+	return p, e.Revision(), nil
+}
+
+// createPermit writes the first permit of a job. A permit that is there
+// already is left as it is.
+func (s *Store) createPermit(ctx context.Context, p *RetryPermit) error {
+	raw, err := encodePermit(p)
+	if err != nil {
+		return err
+	}
+	if _, err := s.KV.Create(ctx, retryPermitKey(p.AccountID, p.MigrationID), raw); err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
+		return fmt.Errorf("create retry permit: %w", err)
+	}
+	return nil
+}
+
+// updatePermit writes p if the permit is still at revision rev.
+func (s *Store) updatePermit(ctx context.Context, p *RetryPermit, rev uint64) error {
+	raw, err := encodePermit(p)
+	if err != nil {
+		return err
+	}
+	_, err = s.KV.Update(ctx, retryPermitKey(p.AccountID, p.MigrationID), raw, rev)
+	return err
+}
+
+// readToken reads what a client token binds, or ErrNotFound.
+func (s *Store) readToken(ctx context.Context, accountID, token string) (boundToken, error) {
+	e, err := s.KV.Get(ctx, tokenKey(accountID, token))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return boundToken{}, ErrNotFound
+	}
+	if err != nil {
+		return boundToken{}, fmt.Errorf("read client token: %w", err)
+	}
+	return decodeToken(accountID, e.Value())
+}
+
+// bindStart stores b under its client token unless the token is bound
+// already. It returns what the token binds after the write.
+func (s *Store) bindStart(ctx context.Context, token string, b StartBinding) (boundToken, error) {
+	if err := b.check(b.AccountID); err != nil {
+		return boundToken{}, err
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return boundToken{}, fmt.Errorf("encode start binding: %w", err)
+	}
+	if len(raw) > maxStartBindingBytes {
+		return boundToken{}, fmt.Errorf("%w: start binding of %d bytes", ErrRecordShape, len(raw))
+	}
+	if _, err := s.KV.Create(ctx, tokenKey(b.AccountID, token), raw); err == nil {
+		return boundToken{ID: b.MigrationID, Start: &b}, nil
+	} else if !errors.Is(err, jetstream.ErrKeyExists) {
+		return boundToken{}, fmt.Errorf("bind client token: %w", err)
+	}
+	return s.readToken(ctx, b.AccountID, token)
 }

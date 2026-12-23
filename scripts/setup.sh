@@ -31,6 +31,7 @@ INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.mulgadc.com}"
 ENDPOINT_SYSCTL_HELPER="/usr/local/lib/spinifex/spinifex-set-endpoint-sysctl"
 IPSEC_STATE_HELPER="/usr/local/lib/spinifex/spinifex-set-ipsec-state"
 GUEST_CTL_HELPER="/usr/local/lib/spinifex/spx-guest-ctl"
+MIGRATION_WORKER_CTL_HELPER="/usr/local/lib/spinifex/spx-migration-worker-ctl"
 
 # The firewall policy and the peer addresses it scopes cluster ports to. The
 # policy ships with the node; the peers are written by spinifex-daemon, which is
@@ -1310,6 +1311,7 @@ install_sudoers() {
     install_endpoint_sysctl_helper
     install_ipsec_state_helper
     is_gb10_host && install_guest_ctl_helper
+    install_migration_worker_ctl_helper
 
     if sudo_is_sudo_rs; then
         $SUDO tee /etc/sudoers.d/spinifex-network > /dev/null << 'SUDOERS'
@@ -1357,6 +1359,7 @@ SUDOERS
 spinifex-daemon ALL=(root) NOPASSWD: ${ENDPOINT_SYSCTL_HELPER}
 spinifex-daemon ALL=(root) NOPASSWD: ${IPSEC_STATE_HELPER}
 spinifex-daemon ALL=(root) NOPASSWD: ${FIREWALL_APPLY}
+spinifex-daemon ALL=(root) NOPASSWD: ${MIGRATION_WORKER_CTL_HELPER}
 SUDOERS
     if is_gb10_host; then
         echo "spinifex-daemon ALL=(root) NOPASSWD: ${GUEST_CTL_HELPER}" \
@@ -1365,6 +1368,64 @@ SUDOERS
     $SUDO chmod 0440 /etc/sudoers.d/spinifex-network
     $SUDO visudo -cf /etc/sudoers.d/spinifex-network || fatal "Invalid sudoers syntax in spinifex-network"
     info "Scoped sudoers rules installed for spinifex-daemon (spinifex-vpcd needs none)"
+}
+
+# The daemon starts and stops a migration worker through this helper only. A
+# NOPASSWD systemctl grant takes any unit name, so the template is fixed here
+# and only a run ID is an input. stop also clears the instance's failed state.
+# clean removes the state directory of a stopped instance and exits 0 only
+# when that directory is gone.
+install_migration_worker_ctl_helper() {
+    $SUDO install -d -m 0755 /usr/local/lib/spinifex
+    $SUDO tee "${MIGRATION_WORKER_CTL_HELPER}" > /dev/null << 'HELPER'
+#!/bin/sh
+# Starts, stops or cleans one migration worker unit. Runs as root under a
+# NOPASSWD grant, so it acts on spinifex-migration-worker@<run-id> only.
+set -eu
+PATH=/usr/bin:/bin
+
+if [ "$#" -ne 2 ]; then
+    echo "usage: $0 <start|stop|clean> <run-id>" >&2
+    exit 2
+fi
+verb=$1
+id=$2
+case "${id}" in ''|*[!0-9a-f]*) echo "invalid run ID" >&2; exit 2 ;; esac
+if [ "${#id}" -ne 16 ]; then
+    echo "invalid run ID" >&2
+    exit 2
+fi
+unit="spinifex-migration-worker@${id}.service"
+
+case "${verb}" in
+    start) exec /usr/bin/systemctl --no-ask-password start -- "${unit}" ;;
+    stop)
+        rc=0
+        /usr/bin/systemctl --no-ask-password stop -- "${unit}" || rc=$?
+        /usr/bin/systemctl --no-ask-password reset-failed -- "${unit}" 2> /dev/null || true
+        exit "${rc}"
+        ;;
+    clean)
+        private_state="/var/lib/private/spinifex-migration-worker/${id}"
+        public_state="/var/lib/spinifex-migration-worker/${id}"
+        state=$(/usr/bin/systemctl show -p ActiveState --value -- "${unit}")
+        case "${state}" in
+            inactive) ;;
+            # systemctl clean refuses a failed unit, so clear that state first.
+            failed) /usr/bin/systemctl --no-ask-password reset-failed -- "${unit}" ;;
+            *) echo "unit is ${state}" >&2; exit 3 ;;
+        esac
+        /usr/bin/systemctl --no-ask-password clean --what=state -- "${unit}"
+        if [ -e "${private_state}" ] || [ -L "${private_state}" ] || [ -e "${public_state}" ] || [ -L "${public_state}" ]; then
+            echo "the state directory of ${unit} is still present" >&2
+            exit 4
+        fi
+        ;;
+    *) echo "verb not permitted: ${verb}" >&2; exit 2 ;;
+esac
+HELPER
+    $SUDO chown root:root "${MIGRATION_WORKER_CTL_HELPER}"
+    $SUDO chmod 0755 "${MIGRATION_WORKER_CTL_HELPER}"
 }
 
 # --- GB10 container guests ---

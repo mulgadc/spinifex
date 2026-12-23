@@ -77,6 +77,7 @@ import (
 	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
 	lambdafunction "github.com/mulgadc/spinifex/spinifex/domains/lambda/function"
+	"github.com/mulgadc/spinifex/spinifex/domains/migration/run"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external/dhcp"
 	"github.com/mulgadc/spinifex/spinifex/domains/network/external/exonet"
@@ -100,6 +101,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/runtime/host/hostos"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/mulgadc/spinifex/spinifex/runtime/migrationcleanup"
+	"github.com/mulgadc/spinifex/spinifex/runtime/migrationworker"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -343,6 +345,14 @@ type Daemon struct {
 	// migrationCleanup is the started account cleanup of migration state. It
 	// runs whatever the node's migration setting is.
 	migrationCleanup atomic.Pointer[migrationcleanup.Cleanup]
+
+	// migrationWorkerHost starts and stops migration worker units. Nil uses systemd.
+	migrationWorkerHost migrationworker.Host
+
+	// migrationDirs is the one apply work root that the executor and the
+	// cleanup share, so they share its directory lock.
+	migrationDirsOnce sync.Once
+	migrationDirs     *run.DaemonWorkDirs
 
 	// ready: set once NATS, JetStream, and all services are initialized.
 	// /health reports "starting" until true.

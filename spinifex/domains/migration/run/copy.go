@@ -262,9 +262,9 @@ func (t *task) volumeTags(v VolumeCopy) []ec2types.Tag {
 		{Key: aws.String("source-volume"), Value: aws.String(v.SourceVolumeID)}}
 }
 
-// createTarget makes the Spinifex volume. The caller must be allowed to create
-// it and the quota must have room, which the dry run and the quota check prove
-// before any volume exists.
+// createTarget makes the Spinifex volume. The job's session, the caller's or
+// the passed role's, must be allowed to create it and the quota must have
+// room, which the dry run and the quota check prove before any volume exists.
 func (t *task) createTarget(i int) error {
 	v := t.vol(i)
 	tags := t.volumeTags(v)
@@ -347,6 +347,9 @@ func (t *task) writeVolume(i int) error {
 		if err := t.recordClose(i, v.ExportNode); err != nil {
 			return err
 		}
+	}
+	if err := t.roleFresh(); err != nil {
+		return err
 	}
 	// The flag is durable before the publish, and clears only when a node confirms the close.
 	if err := t.setVolDurable(i, func(v *VolumeCopy) { v.ExportNode, v.ExportOpen, v.PublishDone = t.node, true, false }); err != nil {

@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,19 @@ func (h *harness) keys(filter string) []string {
 	var out []string
 	for k := range lister.Keys() {
 		out = append(out, k)
+	}
+	return out
+}
+
+// copyAdmissions lists the copy admissions of testAccount. A results write
+// takes its own short admission, which a check of the copy leaves out.
+func (h *harness) copyAdmissions() []string {
+	h.t.Helper()
+	var out []string
+	for _, k := range h.keys(accounttermination.AdmissionFilter(testAccount)) {
+		if strings.Contains(k, ".copy-") {
+			out = append(out, k)
+		}
 	}
 	return out
 }
@@ -56,30 +70,27 @@ func (h *harness) revision() uint64 {
 // A seal that names a stale operation or fence is refused and leaves the
 // producers open; the owner's seal closes them.
 func TestOnlyTheOwnersSealClosesTheProducers(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 
 	require.ErrorIs(t, h.seal("op-0", 3), accounttermination.ErrOperationMismatch)
 	require.ErrorIs(t, h.seal("op-1", 2), accounttermination.ErrOperationMismatch)
 	require.ErrorIs(t, h.seal("", 0), accounttermination.ErrOperationMismatch)
-	_, err := svc.StartMigration(t.Context(), principal, "asmt-1", "tok-open")
+	_, err := roleStart(t.Context(), svc, principal, "asmt-1", "tok-open")
 	require.NoError(t, err, "a refused seal closes nothing")
 
 	require.NoError(t, h.seal("op-1", 3))
-	_, err = svc.StartMigration(t.Context(), principal, "asmt-1", "tok-sealed")
+	_, err = roleStart(t.Context(), svc, principal, "asmt-1", "tok-sealed")
 	require.ErrorIs(t, err, accounttermination.ErrSealed)
 	assert.Len(t, h.keys("jobtoken.>"), 1, "the sealed start binds no client token")
 }
 
 // After the seal no request or background producer writes for the account.
 func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
-	t.Parallel()
 	t.Run("StartAssessment", func(t *testing.T) {
-		t.Parallel()
 		h := newHarness(t)
-		svc, _ := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		require.NoError(t, h.seal("op-1", 3))
 		_, err := svc.StartAssessment(t.Context(), principal, "conn-1", "", "tok")
 		require.ErrorIs(t, err, accounttermination.ErrSealed)
@@ -87,31 +98,27 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		assert.Empty(t, h.keys("jobtoken.>"))
 	})
 	t.Run("StartMigration", func(t *testing.T) {
-		t.Parallel()
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, _ := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		require.NoError(t, h.seal("op-1", 3))
-		_, err := svc.StartMigration(t.Context(), principal, "asmt-1", "tok")
+		_, err := roleStart(t.Context(), svc, principal, "asmt-1", "tok")
 		require.ErrorIs(t, err, accounttermination.ErrSealed)
 		assert.Empty(t, h.keys("jobtoken.>"), "the client token is not bound")
 		assert.Empty(t, h.keys("mig.>"))
 	})
 	t.Run("RetryMigration", func(t *testing.T) {
-		t.Parallel()
 		h := newHarness(t)
 		completeAssessment(t, h)
-		svc, tofu := newService(t, h, "gw-1")
+		svc := newService(t, h, "gw-1")
 		copiedRecord(h, func(m *Migration) { m.Status, m.Phase = StatusFailed, PhaseApply })
 		rev := h.revision()
 		require.NoError(t, h.seal("op-1", 3))
-		err := svc.RetryMigration(t.Context(), principal, testMigID)
+		err := svc.RetryMigration(t.Context(), principal, testMigID, nil)
 		require.ErrorIs(t, err, accounttermination.ErrSealed)
 		assert.Equal(t, rev, h.revision())
-		assert.Equal(t, 0, tofu.count())
 	})
 	t.Run("executor claim", func(t *testing.T) {
-		t.Parallel()
 		h := newHarness(t)
 		h.request()
 		rev := h.revision()
@@ -121,41 +128,16 @@ func TestASealedAccountGetsNoMigrationWrite(t *testing.T) {
 		assert.Equal(t, CopyRequested, h.record().CopyState)
 		assert.Equal(t, 0, h.vols.createdCount())
 	})
-	t.Run("apply claim", func(t *testing.T) {
-		t.Parallel()
-		h := newHarness(t)
-		completeAssessment(t, h)
-		svc, tofu := newService(t, h, "gw-1")
-		svc.hold(testAccount, testMigID, "", localCredentials{})
-		copiedRecord(h)
-		rev := h.revision()
-		require.NoError(t, h.seal("op-1", 3))
-		svc.scanApplies(t.Context(), true)
-		assert.Equal(t, rev, h.revision())
-		assert.False(t, h.record().ApplyStarted)
-		assert.Equal(t, 0, tofu.count())
-	})
-	t.Run("lost apply end", func(t *testing.T) {
-		t.Parallel()
-		h := newHarness(t)
-		svc, _ := newService(t, h, "gw-1")
-		copiedRecord(h, func(m *Migration) { m.Phase = PhaseApply })
-		rev := h.revision()
-		require.NoError(t, h.seal("op-1", 3))
-		svc.scanApplies(t.Context(), true)
-		assert.Equal(t, rev, h.revision())
-		assert.Equal(t, StatusRunning, h.record().Status)
-	})
 	t.Run("status and results", func(t *testing.T) {
-		t.Parallel()
 		h := newHarness(t)
-		svc, _ := newService(t, h, "gw-1")
-		svc.results = &resultsWriter{store: h.store, now: h.clock.Now, interval: time.Hour, ctx: t.Context(),
+		svc := newService(t, h, "gw-1")
+		w := &resultsWriter{store: h.store, now: h.clock.Now, interval: time.Hour, ctx: t.Context(),
 			jobs: map[string]*resultsJob{}, admit: svc.admit}
 		h.request(func(m *Migration) { m.Status = StatusSucceeded })
 		require.NoError(t, h.kv.Delete(t.Context(), migrationStatusKey(testAccount, testMigID)))
 		require.NoError(t, h.seal("op-1", 3))
 		svc.followRecord(t.Context(), h.record(), h.revision())
+		w.note(h.record(), h.revision())
 		assert.Never(t, func() bool {
 			_, err := h.store.GetMigrationStatus(t.Context(), testAccount, testMigID)
 			return err == nil
@@ -184,7 +166,6 @@ func (s *stallVolumes) CreateVolumeForPreparation(ctx context.Context, in *ec2v1
 // A copy admitted before the seal stays enumerable while it stalls across
 // the seal, finishes the work it was admitted for, and then releases.
 func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	h.request()
 	ex := h.executor("node-a")
@@ -195,7 +176,7 @@ func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
 	<-stall.entered
 
 	require.NoError(t, h.seal("op-1", 3))
-	held := h.keys(accounttermination.AdmissionFilter(testAccount))
+	held := h.copyAdmissions()
 	require.Len(t, held, 1, "the stalled copy is accounted after the seal")
 	assert.Regexp(t, `^sadm\.000000000001\.node-a\.inst-node-a\.copy-[0-9a-f]{16}$`, held[0])
 
@@ -206,18 +187,17 @@ func TestACopyStalledAcrossTheSealStaysAccounted(t *testing.T) {
 	close(stall.release)
 	<-done
 	assert.Equal(t, CopyCopied, h.record().CopyState)
-	assert.Empty(t, h.keys(accounttermination.AdmissionFilter(testAccount)))
+	assert.Empty(t, h.copyAdmissions())
 }
 
 // A cancelled request takes no admission and writes nothing.
 func TestACancelledStartWritesNothing(t *testing.T) {
-	t.Parallel()
 	h := newHarness(t)
 	completeAssessment(t, h)
-	svc, _ := newService(t, h, "gw-1")
+	svc := newService(t, h, "gw-1")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := svc.StartMigration(ctx, principal, "asmt-1", "tok")
+	_, err := roleStart(ctx, svc, principal, "asmt-1", "tok")
 	require.ErrorIs(t, err, accounttermination.ErrUnknown)
 	assert.Empty(t, h.keys("jobtoken.>"))
 	assert.Empty(t, h.keys("mig.>"))

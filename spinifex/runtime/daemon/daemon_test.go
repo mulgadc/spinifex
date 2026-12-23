@@ -132,6 +132,8 @@ func createTestDaemon(t *testing.T, natsURL string) *Daemon {
 	// The viperblock gate reads the host's own cgroup; a test daemon must not depend on
 	// the machine it runs on. Tests of the gate set their own reader.
 	daemon.resourceMgr.readViperblockMem = nil
+	// A test daemon never lists or stops the host's migration worker units.
+	daemon.migrationWorkerHost = &stopLog{}
 
 	// Connect to NATS
 	nc, err := nats.Connect(natsURL)

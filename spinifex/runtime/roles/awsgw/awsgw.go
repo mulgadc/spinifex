@@ -13,6 +13,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
+	"github.com/mulgadc/spinifex/spinifex/operator/activation"
 	"github.com/mulgadc/spinifex/spinifex/operator/consolebranding"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/accountadmission"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/credverify"
@@ -626,7 +627,17 @@ func launchService(config *config.ClusterConfig) error {
 	}
 	go branding.Cache.Run(janitorCtx, branding.Store, brandingRefreshInterval)
 	brandingRoutes := consolebranding.Handler{Cache: branding.Cache}
-	publicRoutes := PublicRoutes(ekscluster.NewOIDCPublisher(jwksJS), registryHosts.Middleware(ecrBridge.Handler()), brandingRoutes)
+	// The daemon creates the cluster config bucket; the gateway seeds the
+	// activation record once it exists and keeps a copy for the header.
+	activationSvc := &activation.Service{
+		Store:   activation.Store{Open: kvstore.NewBucket(js, kvstore.Config{Name: daemon.ClusterConfigBucket, AttachOnly: true}).KV},
+		API:     activation.NewClient(),
+		Version: version,
+	}
+	go activationSvc.Run(janitorCtx, activation.Seed{
+		ClusterID: config.Operator.ClusterID, Email: config.Operator.Email, Activation: config.Operator.Activation,
+	})
+	publicRoutes := PublicRoutes(ekscluster.NewOIDCPublisher(jwksJS), registryHosts.Middleware(ecrBridge.Handler()), brandingRoutes, activation.NewHandler(activationSvc))
 
 	ecrControlPlane := awsapi.NewRegistration(awsapi.Deps{
 		Registry:           awsapi.NewRegistryActionService(ecrRegistry, ecrRegistry, ecrRegistry, ecrRegistry),
@@ -825,6 +836,7 @@ func launchService(config *config.ClusterConfig) error {
 		NetworkTests:           networkTests,
 		Quota:                  quotaSvc,
 		Branding:               branding,
+		Activation:             activationSvc,
 		BrandingRoleARN:        brandingRole,
 		BucketStore:            objStore,
 		SignupMaxAccounts:      signupMaxAccounts,
@@ -894,7 +906,7 @@ func launchService(config *config.ClusterConfig) error {
 	// every poll mid-flight and strands agents on a channel no command reaches.
 	server := &http.Server{
 		Addr:              nodeConfig.AWSGW.Host,
-		Handler:           handler,
+		Handler:           activationSvc.Header(handler),
 		ReadHeaderTimeout: 10 * time.Second,
 		TLSConfig: &tls.Config{
 			Certificates:     []tls.Certificate{cert},

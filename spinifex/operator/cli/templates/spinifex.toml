@@ -2,10 +2,16 @@
 version = "4"
 epoch = 1
 node = "{{.Node}}"
-{{- if .OperatorEmail}}
+{{- if or .OperatorEmail .ClusterID}}
 
 [operator]
+{{- if .OperatorEmail}}
 email = "{{.OperatorEmail}}"
+{{- end}}
+{{- if .ClusterID}}
+cluster_id = "{{.ClusterID}}"
+activation = "{{.ActivationMode}}"
+{{- end}}
 {{- end}}
 
 [aws]

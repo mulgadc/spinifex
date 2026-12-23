@@ -31,3 +31,10 @@ func mustMarkFlagRequired(cmd *cobra.Command, name string) {
 		panic(fmt.Sprintf("mark flag %q required on %q: %v", name, cmd.Name(), err)) //nolint:forbidigo // Startup wiring error: fail loudly rather than run with a silently unbound flag or config key.
 	}
 }
+
+// mustMarkFlagHidden hides a flag from help output; it keeps working.
+func mustMarkFlagHidden(cmd *cobra.Command, name string) {
+	if err := cmd.Flags().MarkHidden(name); err != nil {
+		panic(fmt.Sprintf("mark flag %q hidden on %q: %v", name, cmd.Name(), err)) //nolint:forbidigo // Startup wiring error: fail loudly rather than run with a silently unbound flag or config key.
+	}
+}

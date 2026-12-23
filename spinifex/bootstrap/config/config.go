@@ -28,6 +28,7 @@ type ClusterConfig struct {
 	Bootstrap BootstrapConfig        `mapstructure:"bootstrap"` // default VPC IDs for OVN reconciliation
 	AWS       AWSConfig              `mapstructure:"aws"`       // cluster-wide AWS-parity settings (region, endpoint suffix)
 	Northstar NorthstarClusterConfig `mapstructure:"northstar"` // cluster-wide authoritative DNS settings
+	Operator  OperatorConfig         `mapstructure:"operator"`  // operator email and activation, set at init
 	Nodes     map[string]Config      `mapstructure:"nodes"`     // full config for every node
 }
 
@@ -57,6 +58,14 @@ func SplitNameserverService(services []string) ([]string, bool) {
 		rest = nil
 	}
 	return rest, named
+}
+
+// OperatorConfig is the [operator] block that init and join write. The
+// gateway seeds the activation record from it.
+type OperatorConfig struct {
+	Email      string `mapstructure:"email"`
+	ClusterID  string `mapstructure:"cluster_id"`
+	Activation string `mapstructure:"activation"`
 }
 
 // NorthstarClusterConfig is the cluster-wide [northstar] block.

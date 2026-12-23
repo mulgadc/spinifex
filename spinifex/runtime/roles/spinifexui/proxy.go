@@ -160,3 +160,45 @@ func newBrandingProxy(backendHost string, transport http.RoundTripper, deadline 
 		proxy.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
+
+// activationDeadline outlasts the gateway's own refresh: three tries of 3 s
+// each with backoff.
+const activationDeadline = 15 * time.Second
+
+// maxActivationBody bounds a POST to the activation route.
+const maxActivationBody = 4 << 10
+
+// newActivationProxy forwards GET and POST /activation to the gateway's public
+// /console/activation, with no credentials, under the deadline.
+func newActivationProxy(backendHost string, transport http.RoundTripper, deadline time.Duration) http.Handler {
+	target := &url.URL{Scheme: "https", Host: backendHost}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
+			pr.Out.URL.Path = "/console/activation"
+			pr.Out.URL.RawPath = ""
+			pr.Out.URL.RawQuery = ""
+			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del("Cookie")
+		},
+		Transport: otelhttp.NewTransport(transport),
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			slog.Warn("Activation proxy error", "backend", backendHost, "error", err)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"The activation state cannot be read. Try again."}`))
+		},
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+			w.Header().Set("Allow", "GET, HEAD, POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxActivationBody)
+		ctx, cancel := context.WithTimeout(r.Context(), deadline)
+		defer cancel()
+		proxy.ServeHTTP(w, r.WithContext(ctx))
+	})
+}

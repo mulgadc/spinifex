@@ -202,7 +202,7 @@ func TestCatalog_SelfHostEntryCarriesServingSpec(t *testing.T) {
 	require.True(t, ok)
 	assert.Positive(t, entry.MinVRAMMiB)
 	assert.NotEmpty(t, entry.InstanceType)
-	assert.NotEmpty(t, entry.VLLMArgs)
+	assert.NotEmpty(t, entry.EngineArgs)
 }
 
 // TestLookupServingSpec_SelfHostEntry covers 'ochre weights stage's happy
@@ -215,7 +215,7 @@ func TestLookupServingSpec_SelfHostEntry(t *testing.T) {
 	assert.Equal(t, "meta.llama3-2-1b-instruct-v1:0", spec.ModelID)
 	assert.NotEmpty(t, spec.InstanceType)
 	assert.Positive(t, spec.MinVRAMMiB)
-	assert.NotEmpty(t, spec.VLLMArgs)
+	assert.NotEmpty(t, spec.EngineArgs)
 	assert.Equal(t, "meta-llama/Llama-3.2-1B-Instruct", spec.HFRepo)
 }
 
@@ -258,7 +258,7 @@ func TestLookupServingSpec_SelfHost3BEntry(t *testing.T) {
 	assert.Equal(t, selfHostTestModel3B, spec.ModelID)
 	assert.Equal(t, "g5.xlarge", spec.InstanceType)
 	assert.Equal(t, 7168, spec.MinVRAMMiB)
-	assert.Contains(t, spec.VLLMArgs, "--enforce-eager",
+	assert.Contains(t, spec.EngineArgs, "--enforce-eager",
 		"CUDA graph capture does not fit alongside 3B of bf16 weights on an 8 GiB card")
 }
 
@@ -309,7 +309,7 @@ func TestCoServeGroupVRAMMiB_UnknownModel(t *testing.T) {
 
 // TestLookupCoServeGroup_StandaloneModel covers the bundle-of-one case: a
 // self-host entry with no CoServeGroup resolves to a group of one, GroupID
-// equal to its own ModelID, VLLMArgs unchanged from the catalog entry —
+// equal to its own ModelID, EngineArgs unchanged from the catalog entry —
 // today's single-model behaviour, not a special case of it.
 func TestLookupCoServeGroup_StandaloneModel(t *testing.T) {
 	spec, found, selfHost := LookupCoServeGroup(selfHostTestModel3B)
@@ -321,8 +321,8 @@ func TestLookupCoServeGroup_StandaloneModel(t *testing.T) {
 	require.Len(t, spec.Members, 1)
 	assert.Equal(t, selfHostTestModel3B, spec.Members[0].ModelID)
 	entry, _ := lookupCatalogEntry(selfHostTestModel3B)
-	assert.Equal(t, entry.VLLMArgs, spec.Members[0].VLLMArgs,
-		"a standalone model's VLLMArgs must be untouched by bundle scaling")
+	assert.Equal(t, entry.EngineArgs, spec.Members[0].EngineArgs,
+		"a standalone model's EngineArgs must be untouched by bundle scaling")
 }
 
 // TestLookupCoServeGroup_Bundle covers the populated demo bundle: every
@@ -345,9 +345,10 @@ func TestLookupCoServeGroup_Bundle(t *testing.T) {
 	llm, ok := byModel[selfHostTestModel]
 	require.True(t, ok)
 	assert.Equal(t, FamilyMeta, llm.Family)
-	require.NotEmpty(t, llm.VLLMArgs)
+	assert.Equal(t, engineVLLM, llm.Engine)
+	require.NotEmpty(t, llm.EngineArgs)
 	var utilArg string
-	for _, a := range llm.VLLMArgs {
+	for _, a := range llm.EngineArgs {
 		if strings.HasPrefix(a, "--gpu-memory-utilization=") {
 			utilArg = a
 		}
@@ -359,10 +360,12 @@ func TestLookupCoServeGroup_Bundle(t *testing.T) {
 	embed, ok := byModel["nomic-embed-text-v1.5"]
 	require.True(t, ok)
 	assert.Equal(t, FamilyTEI, embed.Family)
+	assert.Equal(t, engineTEI, embed.Engine)
 
 	rerank, ok := byModel["bge-reranker-v2-m3"]
 	require.True(t, ok)
 	assert.Equal(t, FamilyTEI, rerank.Family)
+	assert.Equal(t, engineTEI, rerank.Engine)
 }
 
 // TestLookupCoServeGroup_ProviderEntry covers the refusal case a launcher
@@ -396,4 +399,13 @@ func TestListFoundationModels_SelfHostGatingIsPerEntry(t *testing.T) {
 	assert.Contains(t, modelIDs(out), selfHostTestModel3B)
 	assert.NotContains(t, modelIDs(out), selfHostTestModel,
 		"a staged model must not advertise an unstaged sibling")
+}
+
+func TestCatalog_SelfHostEngineMatchesFamilyDefault(t *testing.T) {
+	for _, entry := range catalog {
+		if entry.Provider != tierSelfHost {
+			continue
+		}
+		assert.Equal(t, engineForFamily(entry.Family), entry.Engine, entry.ModelID)
+	}
 }

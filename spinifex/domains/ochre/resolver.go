@@ -344,7 +344,7 @@ func (r *DynamicEndpointResolver) liveness(ctx context.Context, rec EndpointReco
 
 	probeCtx, cancel := context.WithTimeout(ctx, livenessProbeTimeout)
 	defer cancel()
-	outcome := probeLiveness(probeCtx, r.client, baseURL+readinessPath(member.Family))
+	outcome := probeLiveness(probeCtx, r.client, baseURL+readinessPath(member.servingEngine()))
 
 	r.livenessMu.Lock()
 	r.livenessCache[baseURL] = livenessResult{outcome: outcome, checkedAt: time.Now()}

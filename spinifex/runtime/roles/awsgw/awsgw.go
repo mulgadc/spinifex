@@ -515,13 +515,13 @@ func launchService(config *config.ClusterConfig) error {
 			"accountID", awsidentifiers.DefaultAccountID(), "models", len(ochre.CatalogModelIDs()))
 	}
 
-	// Bedrock self-host endpoints: OCHRE_VLLM_ENDPOINTS pins a modelId=baseURL
+	// Bedrock self-host endpoints: OCHRE_ENGINE_ENDPOINTS pins a modelId=baseURL
 	// pair to a fixed address, and anything not pinned resolves through the
 	// daemon's endpoint registry, which launches a serving VM on first use.
 	// OCHRE_COLD_START_WAIT optionally holds a cold call that long rather than
 	// returning ModelNotReadyException at once. Unset (the default) keeps the
 	// fail-fast contract: cold start is minutes, which no client retry spans.
-	bedrockEndpoints := parseBedrockEndpoints(os.Getenv("OCHRE_VLLM_ENDPOINTS"))
+	bedrockEndpoints := parseBedrockEndpoints(os.Getenv("OCHRE_ENGINE_ENDPOINTS"))
 	bedrockEndpointSvc := ochre.NewNATSEndpointService(natsConn)
 	bedrockEndpointResolver := ochre.NewDynamicEndpointResolver(
 		bedrockEndpointSvc, bedrockEndpoints, 0,
@@ -531,7 +531,7 @@ func launchService(config *config.ClusterConfig) error {
 	// resolver (the one every self-hosted model, including the embedding
 	// model, already resolves through) rather than standing up a second one.
 	//
-	// A pinned OCHRE_VLLM_ENDPOINTS entry for the embedding model bypasses
+	// A pinned OCHRE_ENGINE_ENDPOINTS entry for the embedding model bypasses
 	// the daemon's own readiness lifecycle entirely (DynamicEndpointResolver
 	// resolves it from the static map before ever asking svc), so on
 	// restart awsgw has no signal that the co-resident TEI hasn't bound its
@@ -1082,7 +1082,7 @@ func parseBedrockEndpoints(raw string) map[string]string {
 		baseURL = strings.TrimSpace(baseURL)
 		if !ok || modelID == "" || baseURL == "" {
 			// The entry is not logged: its URL can carry credentials.
-			slog.Warn("awsgw: skipping malformed OCHRE_VLLM_ENDPOINTS entry", "position", index)
+			slog.Warn("awsgw: skipping malformed OCHRE_ENGINE_ENDPOINTS entry", "position", index)
 			continue
 		}
 		endpoints[modelID] = baseURL

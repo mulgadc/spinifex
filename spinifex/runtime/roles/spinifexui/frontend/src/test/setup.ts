@@ -42,5 +42,10 @@ vi.unstubAllGlobals()
 // activated cluster, and the activation flow is covered by e2e/activation.e2e.ts.
 vi.mock("@/lib/activation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/activation")>()),
-  readActivation: async () => null,
+  readActivation: async () => ({
+    mode: "off",
+    state: "activated",
+    reachable: true,
+    emailMasked: "",
+  }),
 }))

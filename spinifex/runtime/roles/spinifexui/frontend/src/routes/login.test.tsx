@@ -28,7 +28,10 @@ vi.mock("@tanstack/react-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-query")>()),
   useQueryClient: () => ({ clear: vi.fn() }),
   // An activated cluster: the activation window has its own e2e coverage.
-  useQuery: () => ({ data: undefined, refetch: vi.fn() }),
+  useQuery: () => ({
+    data: { mode: "off", state: "activated", reachable: true, emailMasked: "" },
+    refetch: vi.fn(),
+  }),
 }))
 
 vi.mock("@/lib/cluster-config", () => ({

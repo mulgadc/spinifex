@@ -28,6 +28,15 @@ export interface ActionResult {
 export const ACTIVATION_PATH = "/activation"
 export const POLL_MS = 5000
 
+// Sign-in opens only on an explicit answer; an error or no answer keeps it shut.
+export function isOpen(s: ActivationStatus | null | undefined): boolean {
+  return (
+    s !== undefined &&
+    s !== null &&
+    (s.mode === "off" || s.state === "activated")
+  )
+}
+
 export function isBlocked(s: ActivationStatus | null | undefined): boolean {
   return (
     s !== undefined &&
@@ -152,12 +161,11 @@ export async function postActivation(
 export const activationQueryOptions = queryOptions({
   queryKey: ["activation"],
   queryFn: fetchActivation,
-  refetchInterval: (q) => (isBlocked(q.state.data) ? POLL_MS : false),
+  refetchInterval: (q) => (isOpen(q.state.data) ? false : POLL_MS),
   retry: true,
 })
 
-// Reads the state for a route guard; a gateway that cannot answer blocks nothing
-// here, because sign-in itself goes through the same gateway.
+// Reads the state for a route guard; null when the gateway gives no answer.
 export async function readActivation(
   qc: QueryClient,
 ): Promise<ActivationStatus | null> {

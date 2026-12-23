@@ -34,7 +34,7 @@ import {
 import { Input } from "@/components/ui/input"
 import {
   activationQueryOptions,
-  isBlocked,
+  isOpen,
   readActivation,
 } from "@/lib/activation"
 import {
@@ -89,7 +89,7 @@ export const Route = createFileRoute("/login")({
 
     if (getCredentials()) {
       const activation = await readActivation(context.queryClient)
-      if (!isBlocked(activation)) {
+      if (isOpen(activation)) {
         throw redirect({ to: "/" })
       }
     }
@@ -198,7 +198,23 @@ function LoginPage() {
     )
   }
 
-  if (activation.data && isBlocked(activation.data)) {
+  if (!activation.data) {
+    return (
+      <Veil leaving={false}>
+        <Card data-testid="activation-checking">
+          <CardHeader>
+            <CardTitle>Checking this cluster</CardTitle>
+            <CardDescription>
+              Reading the activation state from the gateway. This page continues
+              by itself.
+            </CardDescription>
+          </CardHeader>
+        </Card>
+      </Veil>
+    )
+  }
+
+  if (!isOpen(activation.data)) {
     return (
       <Veil leaving={false}>
         <ActivationCard

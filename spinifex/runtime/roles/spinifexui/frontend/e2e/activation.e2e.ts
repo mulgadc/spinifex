@@ -70,6 +70,9 @@ async function signOut(page: Page): Promise<void> {
 
 const card = (page: Page) => page.getByTestId("activation-card")
 
+// One poll interval and margin.
+const SLOW = { timeout: 12_000 }
+
 test.describe("cluster activation", () => {
   test("blocks sign-in until the code is accepted, then opens the form", async ({
     page,
@@ -169,6 +172,37 @@ test.describe("cluster activation", () => {
       "Cannot reach the activation service",
     )
     await expect(page.locator("#accessKeyId")).toHaveCount(0)
+  })
+
+  test("keeps sign-in shut while the gateway cannot answer, then opens", async ({
+    page,
+  }) => {
+    await signOut(page)
+    let answer = 503
+    await page.route("**/activation", async (route) => {
+      await (answer === 503
+        ? route.fulfill({ status: 503, json: { error: "not ready" } })
+        : route.fulfill({ json: ACTIVATED }))
+    })
+    await page.goto("/login")
+
+    await expect(page.getByTestId("activation-checking")).toBeVisible()
+    await expect(page.locator("#accessKeyId")).toHaveCount(0)
+
+    answer = 200
+    await expect(page.locator("#accessKeyId")).toBeVisible(SLOW)
+  })
+
+  test("keeps a stored session out while the gateway cannot answer", async ({
+    page,
+  }) => {
+    await page.route("**/activation", async (route) => {
+      await route.fulfill({ status: 503, json: { error: "not ready" } })
+    })
+    await page.goto("/")
+
+    await expect(page).toHaveURL(/\/login/)
+    await expect(page.getByTestId("activation-checking")).toBeVisible()
   })
 
   test("sends a stored session back to the activation window", async ({

@@ -8,7 +8,8 @@ name: E2E Nightly
 # had already shipped. A dispatch takes both the file and the source from its ref.
 #
 # Cells (matrix cells are defined in .github/e2e-cells.json, in matrix order: cell 25
-# first, as only one runner has its NVMe, then longest first):
+# first, as only one runner has its NVMe, then single and multi cells in turn, each
+# longest first, so the first cells released fill both runner pools):
 #
 #   Single node                       Three nodes
 #    1  Debian 13, DHCP                 8  Debian 13, DHCP

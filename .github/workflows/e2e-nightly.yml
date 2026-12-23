@@ -8,7 +8,8 @@ name: E2E Nightly
 # had already shipped. A dispatch takes both the file and the source from its ref.
 #
 # Cells (matrix cells are defined in .github/e2e-cells.json, in matrix order: cell 25
-# first, as only one runner has its NVMe, then longest first):
+# first, as only one runner has its NVMe, then single and multi cells in turn, each
+# longest first, so the first cells released fill both runner pools):
 #
 #   Single node                       Three nodes
 #    1  Debian 13, DHCP                 8  Debian 13, DHCP
@@ -142,8 +143,8 @@ jobs:
     needs: select
     if: needs.select.outputs.any == 'true'
     # Eight by default; E2E_NIGHTLY_MAX_PARALLEL or the dispatch input overrides it. Cells use
-    # 6 ci-single-nightly and 5 ci-multi runners; ci-single-5 and -6 lack the label, so
-    # these selectors never put a nightly job there. hv-lock.sh serialises provisioning per hypervisor.
+    # 5 ci-single-nightly and 5 ci-multi runners; ci-single-5, -6 and ci-pseudo-2 lack the label
+    # and stay free for push E2E. hv-lock.sh serialises provisioning per hypervisor.
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_parallel || vars.E2E_NIGHTLY_MAX_PARALLEL || '8') }}

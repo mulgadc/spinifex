@@ -104,7 +104,7 @@ Init writes a random `cluster_id` and the activation mode to `[operator]` in `sp
 
 | Command | Flags | Description |
 |---------|-------|-------------|
-| `spx admin activate` | `[code]`, `--resend`, `--email`, `--endpoint`, `--region`, `--ca-bundle` | With no argument, shows the cluster id, the mode, the state and the email. With the 6-digit code from the activation email, activates the cluster. `--resend` sends a new code and link. `--email` changes the email of this cluster only and sends a code to it. Calls the super-admin actions `GetActivationStatus`, `ActivateCluster` and `SetActivationEmail`. |
+| `spx admin activate` | `[code]`, `--resend`, `--email`, `--endpoint`, `--region`, `--ca-bundle` | With no argument, shows the cluster id, the mode, the state and the email. With the 6-digit code from the activation email, activates the cluster. `--resend` sends a new code and link. `--email` sends a code to a new email for this cluster only. Before activation the new email replaces the old one at once. On an activated cluster the verified email stays the contact until the code for the new one is entered with `spx admin activate <code>`; the confirmation link does not complete a replacement. Calls the super-admin actions `GetActivationStatus`, `ActivateCluster` and `SetActivationEmail`. |
 
 ### Version
 

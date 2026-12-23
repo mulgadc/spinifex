@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,11 +13,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	testutil "github.com/mulgadc/spinifex/internal/testkit"
+	"github.com/mulgadc/spinifex/internal/testkit/activationstub"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/operator/activation"
 	"github.com/mulgadc/spinifex/spinifex/operator/admin"
 	"github.com/mulgadc/spinifex/spinifex/runtime/formation"
+	"github.com/nats-io/nats.go/jetstream"
 	toml "github.com/pelletier/go-toml/v2"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
@@ -129,6 +134,10 @@ func TestJoinOperator_FromFormationResponse(t *testing.T) {
 		joinOperator(&formation.StatusResponse{Operator: &formation.OperatorInfo{ClusterID: testCID, Activation: "notice"}}))
 	assert.Equal(t, formation.OperatorInfo{ClusterID: testCID, Activation: "off"},
 		joinOperator(&formation.StatusResponse{Operator: &formation.OperatorInfo{ClusterID: testCID, Activation: "off"}}))
+	assert.Equal(t, formation.OperatorInfo{ClusterID: testCID, Activation: "required", Email: "ops@example.com"},
+		joinOperator(&formation.StatusResponse{Operator: &formation.OperatorInfo{ClusterID: testCID, Activation: "required", Email: "ops@example.com"}}))
+	assert.Empty(t, joinOperator(&formation.StatusResponse{Operator: &formation.OperatorInfo{ClusterID: testCID, Email: "bad"}}).Email)
+	assert.Equal(t, "local@example.com", joinEmail(formation.OperatorInfo{}, "local@example.com"), "an old init node sends no email")
 }
 
 // The join node writes the cluster id from the formation response into its
@@ -173,9 +182,47 @@ func TestSpinifexTomlOperatorBlock(t *testing.T) {
 		render(admin.ConfigSettings{OperatorEmail: "ops@example.com", ClusterID: testCID, ActivationMode: "off"})["operator"])
 }
 
+// startFormation runs a real formation server for one node, holding the
+// [operator] block that init builds, and returns its status URL.
+func startFormation(t *testing.T, op formation.OperatorInfo) string {
+	t.Helper()
+	admin.ShortenCertKeyBitsForTest(t, 1024)
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key")
+	require.NoError(t, admin.GenerateCACert(certPath, keyPath))
+	cert, err := os.ReadFile(certPath)
+	require.NoError(t, err)
+	key, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	const token = "spx_join_dGVzdHRva2VuMTIz"
+	fs := formation.NewFormationServer(2, &formation.SharedCredentials{}, string(cert), string(key), nil, token, time.Hour)
+	fs.SetOperator(op)
+	require.NoError(t, fs.Start(addr))
+	t.Cleanup(func() { _ = fs.Shutdown(context.Background()) })
+	require.NoError(t, fs.RegisterNode(formation.NodeInfo{Name: "node1", BindIP: "10.0.0.1"}))
+	require.NoError(t, fs.RegisterNode(formation.NodeInfo{Name: "node2", BindIP: "10.0.0.2"}))
+	return "https://" + addr + "/formation/status?token=" + token
+}
+
+// joinStatus fetches the formation status the way join does.
+func joinStatus(t *testing.T, statusURL string) formation.StatusResponse {
+	t.Helper()
+	u, token, _ := strings.Cut(statusURL, "?token=")
+	resp, err := waitFormationStatus(formationHTTPClient(), u, token, func(formation.StatusResponse) {})
+	require.NoError(t, err)
+	return resp
+}
+
 // Verifies: Q-529
 // Init and join call home with one cluster id, so the install Worker groups
-// them as one cluster.
+// them as one cluster. The join payload is built from the real formation
+// response that the init node serves.
 func TestCallHome_InitAndJoinCarryOneClusterID(t *testing.T) {
 	var (
 		mu       sync.Mutex
@@ -193,13 +240,13 @@ func TestCallHome_InitAndJoinCarryOneClusterID(t *testing.T) {
 	t.Cleanup(srv.Close)
 	t.Setenv(admin.CallHomeURLEnv, srv.URL+"/")
 
-	admin.SendTelemetry(context.Background(), initCallHome(testCID,
-		telemetryNode{Region: "ap-southeast-2", AZ: "ap-southeast-2a", Node: "node1", Nodes: 3, BindIP: "10.0.0.1"}, "pool", "ops@example.com"))
-
-	raw, err := json.Marshal(formation.StatusResponse{Complete: true, Expected: 3, Operator: &formation.OperatorInfo{ClusterID: testCID, Activation: "required"}})
+	clusterID, mode, err := clusterActivation(filepath.Join(t.TempDir(), "absent"), false)
 	require.NoError(t, err)
-	var resp formation.StatusResponse
-	require.NoError(t, json.Unmarshal(raw, &resp))
+	op := initOperator(clusterID, mode, "ops@example.com")
+	admin.SendTelemetry(context.Background(), initCallHome(op,
+		telemetryNode{Region: "ap-southeast-2", AZ: "ap-southeast-2a", Node: "node1", Nodes: 2, BindIP: "10.0.0.1"}, "pool"))
+
+	resp := joinStatus(t, startFormation(t, op))
 	admin.SendTelemetry(context.Background(), joinCallHome(joinOperator(&resp),
 		telemetryNode{Region: "ap-southeast-2", AZ: "ap-southeast-2a", Node: "node2", Nodes: resp.Expected, BindIP: "10.0.0.2"}))
 
@@ -209,14 +256,50 @@ func TestCallHome_InitAndJoinCarryOneClusterID(t *testing.T) {
 	initP, joinP := payloads[0], payloads[1]
 	assert.Equal(t, "init", initP.Event)
 	assert.Equal(t, "join", joinP.Event)
+	assert.True(t, activation.ValidClusterID(initP.ClusterID))
+	assert.Equal(t, initP.ClusterID, joinP.ClusterID, "the join reports the init node's cluster id")
 	for _, p := range payloads {
-		assert.Equal(t, testCID, p.ClusterID)
 		assert.Equal(t, admin.ReadMachineID(), p.MachineID)
 		assert.Equal(t, Version, p.Version)
 		assert.NotEmpty(t, p.BindIP)
 	}
 	assert.Equal(t, "ops@example.com", initP.Email)
-	assert.Empty(t, joinP.Email, "join sends no email")
+	assert.Empty(t, joinP.Email, "join sends no email, although formation gave it one")
+}
+
+// A joined node whose gateway seeds the record first seeds it with the init
+// email from the formation response, and the first code goes to that address.
+func TestJoinedGatewaySeedsInitEmail(t *testing.T) {
+	op := initOperator(testCID, activation.ModeRequired, "ops@example.com")
+	resp := joinStatus(t, startFormation(t, op))
+	joined := joinOperator(&resp)
+
+	path := filepath.Join(t.TempDir(), "spinifex.toml")
+	require.NoError(t, admin.GenerateConfigFile(path, spinifexTomlTemplate, admin.ConfigSettings{
+		Node: "node2", Region: "ap-southeast-2",
+		OperatorEmail: joinEmail(joined, "joiner@example.com"), ClusterID: joined.ClusterID, ActivationMode: joined.Activation,
+	}))
+	section := admin.ReadOperatorSection(path)
+	require.Equal(t, admin.OperatorSection{Email: "ops@example.com", ClusterID: testCID, Activation: "required"}, section)
+
+	stub := activationstub.New(t)
+	_, _, js := testutil.StartTestJetStream(t)
+	kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "spinifex-cluster-config"})
+	require.NoError(t, err)
+	api := activation.NewClient()
+	api.BaseURL = stub.URL
+	svc := &activation.Service{
+		Store: activation.Store{Open: func(context.Context) (jetstream.KeyValue, error) { return kv, nil }},
+		API:   api, Version: "v1.3.0",
+	}
+	first, err := activation.NewRecord(activation.Seed{ClusterID: section.ClusterID, Email: section.Email, Activation: section.Activation})
+	require.NoError(t, err)
+	rec, err := svc.Store.Seed(t.Context(), first)
+	require.NoError(t, err)
+	assert.Equal(t, "ops@example.com", rec.Email)
+	svc.Tick(t.Context())
+	require.NotNil(t, stub.Cluster(testCID))
+	assert.Equal(t, "ops@example.com", stub.Cluster(testCID).Email)
 }
 
 func TestNoTelemetryFlagHiddenFromHelp(t *testing.T) {

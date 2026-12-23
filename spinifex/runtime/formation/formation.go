@@ -104,6 +104,9 @@ type StatusResponse struct {
 type OperatorInfo struct {
 	ClusterID  string `json:"cluster_id"`
 	Activation string `json:"activation"`
+	// Email is the init email. A joining node writes it only as the seed of
+	// the activation record and never sends it in its call home.
+	Email string `json:"email,omitempty"`
 }
 
 // NetworkConfig holds the cluster-wide external networking configuration

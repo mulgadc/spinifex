@@ -153,7 +153,7 @@ func TestService_NoEmailMakesNoCall(t *testing.T) {
 	st, err := f.svc.Status(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, activation.Status{Mode: activation.ModeRequired, State: activation.StateNoEmail, Reachable: true}, st)
-	_, err = f.svc.Resend(t.Context())
+	_, err = f.svc.Resend(t.Context(), false)
 	require.ErrorIs(t, err, activation.ErrNoEmail)
 }
 
@@ -231,9 +231,9 @@ func TestService_ModeOffMakesNoOutboundCall(t *testing.T) {
 	up, err := f.svc.UpdateStatus(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, activation.UpdateStatus{Current: "v1.3.0"}, up)
-	_, err = f.svc.SubmitCode(t.Context(), "123456")
+	_, err = f.svc.SubmitCode(t.Context(), "123456", true)
 	require.ErrorIs(t, err, activation.ErrClosed)
-	_, err = f.svc.Resend(t.Context())
+	_, err = f.svc.Resend(t.Context(), true)
 	require.ErrorIs(t, err, activation.ErrClosed)
 	_, err = f.svc.SetEmail(t.Context(), "new@example.com", true)
 	require.ErrorIs(t, err, activation.ErrClosed)
@@ -299,14 +299,108 @@ func TestService_SetEmailAfterActivationIsAdminOnly(t *testing.T) {
 
 	_, err := f.svc.SetEmail(t.Context(), "new@example.com", false)
 	require.ErrorIs(t, err, activation.ErrClosed)
-	st, err := f.svc.SetEmail(t.Context(), "new@example.com", true)
-	require.NoError(t, err)
-	assert.Equal(t, activation.StateActivated, st.State, "a new contact does not re-gate an activated cluster")
-	assert.Equal(t, "new@example.com", f.record(t).Email)
-	assert.Equal(t, "new@example.com", stub.Cluster(testClusterID).Email)
-
 	_, err = f.svc.SetEmail(t.Context(), "bad", true)
 	require.ErrorIs(t, err, activation.ErrInvalidEmail)
+	_, err = f.svc.SubmitCode(t.Context(), activationstub.Code, true)
+	require.ErrorIs(t, err, activation.ErrClosed, "with no replacement waiting there is nothing to confirm")
+}
+
+// A replacement that is never confirmed leaves the verified contact in place
+// and does not re-gate the console.
+func TestService_UnconfirmedReplacementKeepsVerifiedEmail(t *testing.T) {
+	t.Parallel()
+	stub := activationstub.New(t)
+	f := newFixture(t, stub.URL)
+	f.seed(t, activation.Record{Email: "old@example.com", State: activation.StateActivated})
+
+	st, err := f.svc.SetEmail(t.Context(), "typo@exmaple.com", true)
+	require.NoError(t, err)
+	assert.Equal(t, activation.StateActivated, st.State)
+	assert.Equal(t, "o***@example.com", st.EmailMasked)
+	rec := f.record(t)
+	assert.Equal(t, "old@example.com", rec.Email, "the verified email stays until the new one is confirmed")
+	assert.Equal(t, "typo@exmaple.com", rec.PendingEmail)
+	assert.Equal(t, "typo@exmaple.com", stub.Cluster(testClusterID).Email, "the code goes to the new address")
+	assert.False(t, f.svc.Gated())
+
+	_, err = f.svc.Resend(t.Context(), true)
+	require.NoError(t, err)
+	assert.Equal(t, 2, stub.Cluster(testClusterID).Starts, "a resend goes to the pending address")
+	_, err = f.svc.Resend(t.Context(), false)
+	require.ErrorIs(t, err, activation.ErrClosed, "the console route cannot touch an activated cluster")
+
+	_, err = f.svc.SubmitCode(t.Context(), "000000", true)
+	var re *activation.RejectedError
+	require.ErrorAs(t, err, &re)
+	admin, err := f.svc.AdminStatus(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "old@example.com", admin.Email)
+	assert.Equal(t, "typo@exmaple.com", admin.PendingEmail)
+}
+
+func TestService_ConfirmedReplacementBecomesVerified(t *testing.T) {
+	t.Parallel()
+	stub := activationstub.New(t)
+	f := newFixture(t, stub.URL)
+	f.seed(t, activation.Record{Email: "old@example.com", State: activation.StateActivated})
+
+	_, err := f.svc.SetEmail(t.Context(), "new@example.com", true)
+	require.NoError(t, err)
+	_, err = f.svc.SubmitCode(t.Context(), activationstub.Code, false)
+	require.ErrorIs(t, err, activation.ErrClosed)
+	st, err := f.svc.SubmitCode(t.Context(), activationstub.Code, true)
+	require.NoError(t, err)
+	assert.Equal(t, activation.StateActivated, st.State)
+	rec := f.record(t)
+	assert.Equal(t, "new@example.com", rec.Email)
+	assert.Empty(t, rec.PendingEmail)
+}
+
+func TestService_UpdateStatusConcurrentReadsCallOnce(t *testing.T) {
+	t.Parallel()
+	stub := activationstub.New(t)
+	stub.Latest = "v1.4.0"
+	f := newFixture(t, stub.URL)
+	f.seed(t, activation.Record{State: activation.StateActivated})
+	second := &activation.Service{Store: f.store, API: testClient(stub.URL), Version: "v1.3.0", Now: f.clock.Now}
+
+	var wg sync.WaitGroup
+	for _, svc := range []*activation.Service{f.svc, second, f.svc, second} {
+		wg.Go(func() {
+			_, err := svc.UpdateStatus(t.Context())
+			assert.NoError(t, err)
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, 1, stub.Calls("/status"), "one gateway claims the hourly check")
+}
+
+func TestService_UpdateStatusFailedCheckWaitsAnHour(t *testing.T) {
+	t.Parallel()
+	down := httptest.NewServer(http.NotFoundHandler())
+	stub := activationstub.New(t)
+	stub.Latest = "v1.4.0"
+	f := newFixture(t, down.URL)
+	f.seed(t, activation.Record{State: activation.StateActivated})
+
+	got, err := f.svc.UpdateStatus(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, activation.UpdateStatus{Current: "v1.3.0"}, got)
+	f.svc.API = testClient(stub.URL)
+	f.clock.Advance(30 * time.Minute)
+	_, err = f.svc.UpdateStatus(t.Context())
+	require.NoError(t, err)
+	assert.Zero(t, stub.Calls("/status"), "a failed check still counts for the hour")
+
+	f.clock.Advance(30 * time.Minute)
+	got, err = f.svc.UpdateStatus(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, stub.Calls("/status"))
+	assert.Equal(t, "v1.4.0", got.Latest)
+	rec := f.record(t)
+	assert.Equal(t, f.clock.Now(), rec.LatestAt)
+	assert.Equal(t, f.clock.Now(), rec.LatestCheckedAt)
+	down.Close()
 }
 
 func TestService_SubmitCodeValidates(t *testing.T) {
@@ -314,7 +408,7 @@ func TestService_SubmitCodeValidates(t *testing.T) {
 	f := newFixture(t, failOnCall(t))
 	f.seed(t, activation.Record{Email: "ops@example.com", StartSent: true})
 	for _, bad := range []string{"", "12345", "1234567", "abcdef"} {
-		_, err := f.svc.SubmitCode(t.Context(), bad)
+		_, err := f.svc.SubmitCode(t.Context(), bad, false)
 		require.ErrorIs(t, err, activation.ErrInvalidCode, bad)
 	}
 }
@@ -413,6 +507,32 @@ func TestHandler_PostRateLimit(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, post("10.0.0.2"), "another source has its own limit")
 	f.clock.Advance(time.Minute)
 	assert.Equal(t, http.StatusBadRequest, post("10.0.0.1"), "the limit resets after a minute")
+}
+
+func TestHandler_RateLimitPerBrowserIP(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, failOnCall(t))
+	f.seed(t, activation.Record{Email: "ops@example.com", StartSent: true})
+	h := activation.NewHandler(f.svc)
+	post := func(remote, realIP string) int {
+		req := httptest.NewRequest(http.MethodPost, activation.PublicPath, strings.NewReader(`{"action":"code","code":"1"}`))
+		req.RemoteAddr = remote
+		req.Header.Set("X-Real-IP", realIP)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w.Code
+	}
+	for range 10 {
+		require.Equal(t, http.StatusBadRequest, post("127.0.0.1:5000", "198.51.100.1"))
+	}
+	assert.Equal(t, http.StatusTooManyRequests, post("127.0.0.1:5000", "198.51.100.1"))
+	assert.Equal(t, http.StatusBadRequest, post("127.0.0.1:5000", "198.51.100.2"), "a second browser behind the console proxy has its own bucket")
+
+	for range 10 {
+		require.Equal(t, http.StatusBadRequest, post("203.0.113.9:5000", "198.51.100.3"))
+	}
+	assert.Equal(t, http.StatusTooManyRequests, post("203.0.113.9:5000", "198.51.100.4"),
+		"a direct client cannot choose its bucket with X-Real-IP")
 }
 
 func TestHandler_Errors(t *testing.T) {

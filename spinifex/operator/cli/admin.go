@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/tls"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -30,7 +29,6 @@ import (
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/bluebottle/pkg/safecast"
-	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/metadata"
 	ebsobligation "github.com/mulgadc/spinifex/spinifex/domains/ec2/ebs/obligation"
@@ -1410,6 +1408,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		fmt.Fprintf(os.Stderr, "❌ Error: %v\n", err)
 		os.Exit(1)
 	}
+	operator := initOperator(clusterID, activationMode, email)
 
 	// External networking flags
 	externalMode, _ := cmd.Flags().GetString("external-mode")
@@ -1431,7 +1430,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		telemetryWg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			admin.SendTelemetry(ctx, initCallHome(clusterID, telemetryNode{Region: region, AZ: az, Node: node, Nodes: nodes, BindIP: bindIP}, externalMode, email))
+			admin.SendTelemetry(ctx, initCallHome(operator, telemetryNode{Region: region, AZ: az, Node: node, Nodes: nodes, BindIP: bindIP}, externalMode))
 		})
 	}
 
@@ -1876,7 +1875,7 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		runAdminInitMultiNode(cmd, accessKey, secretKey, accountID, adminAccessKey, adminSecretKey,
 			masterKey, viperblockKey, natsToken, clusterName,
 			configDir, spxRoot, certPath, region, az, node, bindIP, advertiseIP, clusterBind, email,
-			formation.OperatorInfo{ClusterID: clusterID, Activation: string(activationMode)},
+			operator,
 			port, nodes, formationTimeoutStr, tokenTTLStr, services, nameserver, networkConfig, northstarCreds, ebsChoice)
 		return
 	}
@@ -1986,9 +1985,9 @@ func runAdminInit(cmd *cobra.Command, args []string) {
 		BridgeMode:    bridgeModeFor(externalMode),
 		Pools:         externalPools,
 
-		OperatorEmail:       email,
-		ClusterID:           clusterID,
-		ActivationMode:      string(activationMode),
+		OperatorEmail:       operator.Email,
+		ClusterID:           operator.ClusterID,
+		ActivationMode:      operator.Activation,
 		BootstrapAccountId:  awsidentifiers.DefaultAccountID(),
 		BootstrapVpcId:      bootstrapVpcId,
 		BootstrapSubnetId:   bootstrapSubnetId,
@@ -2542,12 +2541,7 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}, //nolint:gosec // G402: KNOWN SECURITY GAP, not a false positive. The formation trust bootstrap does not authenticate the server, so the join token and returned cluster secrets are exposed to interception. Remove once formation TLS is authenticated by a pinned key/certificate or an out-of-band CA.
-		},
-	}
+	client := formationHTTPClient()
 
 	joinURL := fmt.Sprintf("https://%s/formation/join", leaderHost)
 	deadline := time.Now().Add(joinTimeout)
@@ -2615,49 +2609,13 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 
 	// Poll status until formation is complete
 	statusURL := fmt.Sprintf("https://%s/formation/status", leaderHost)
-	var statusResp formation.StatusResponse
-
-	for {
-		statusReq, err := http.NewRequest(http.MethodGet, statusURL, nil)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Error creating status request: %v\n", err)
-			os.Exit(1)
-		}
-		statusReq.Header.Set("Authorization", "Bearer "+joinToken)
-
-		sResp, err := client.Do(statusReq)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Error polling formation status: %v\n", err)
-			os.Exit(1)
-		}
-
-		sBody, err := io.ReadAll(sResp.Body)
-		sResp.Body.Close()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Error reading status response: %v\n", err)
-			os.Exit(1)
-		}
-
-		if sResp.StatusCode == http.StatusUnauthorized {
-			fmt.Fprintf(os.Stderr, "❌ Error: join token rejected by formation server (expired or invalid)\n")
-			os.Exit(1)
-		}
-		if sResp.StatusCode != http.StatusOK {
-			fmt.Fprintf(os.Stderr, "❌ Error: unexpected status %d from formation server\n", sResp.StatusCode)
-			os.Exit(1)
-		}
-
-		if err := json.Unmarshal(sBody, &statusResp); err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Error parsing status response: %v\n", err)
-			os.Exit(1)
-		}
-
-		if statusResp.Complete {
-			break
-		}
-
-		fmt.Printf("   Waiting for cluster formation... (%d/%d nodes joined)\n", statusResp.Joined, statusResp.Expected)
+	statusResp, err := waitFormationStatus(client, statusURL, joinToken, func(st formation.StatusResponse) {
+		fmt.Printf("   Waiting for cluster formation... (%d/%d nodes joined)\n", st.Joined, st.Expected)
 		time.Sleep(500 * time.Millisecond)
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ Error: %v\n", err)
+		os.Exit(1)
 	}
 
 	fmt.Printf("✅ Cluster formation complete! (%d nodes)\n\n", statusResp.Expected)
@@ -2876,7 +2834,7 @@ func runAdminJoin(cmd *cobra.Command, args []string) {
 		NameserverNodes:           formation.NameserverNodes(statusResp.Nodes),
 		RemoteNodes:               buildRemoteNodes(statusResp.Nodes, node, northstarConfigPath),
 
-		OperatorEmail:  email,
+		OperatorEmail:  joinEmail(operator, email),
 		ClusterID:      operator.ClusterID,
 		ActivationMode: operator.Activation,
 

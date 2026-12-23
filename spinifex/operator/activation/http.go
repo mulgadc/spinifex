@@ -5,10 +5,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"sync"
 	"time"
+
+	ingresshttp "github.com/mulgadc/spinifex/spinifex/ingress/http"
 )
 
 // PublicPath is where the gateway serves the activation route before SigV4.
@@ -71,9 +72,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var err error
 		switch body.Action {
 		case "code":
-			st, err = h.Service.SubmitCode(r.Context(), body.Code)
+			st, err = h.Service.SubmitCode(r.Context(), body.Code, false)
 		case "resend":
-			st, err = h.Service.Resend(r.Context())
+			st, err = h.Service.Resend(r.Context(), false)
 		case "email":
 			st, err = h.Service.SetEmail(r.Context(), body.Email, false)
 		default:
@@ -141,12 +142,11 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(append(data, '\n'))
 }
 
+// sourceIP is the browser's address: X-Real-IP when the console proxy on
+// loopback set it, else the connection address, so a client cannot pick its
+// own rate-limit bucket.
 func sourceIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+	return ingresshttp.RequestClientIP(r)
 }
 
 // limiter allows limit calls for each key in a fixed window.

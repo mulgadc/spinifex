@@ -56,6 +56,8 @@ type AdminStatus struct {
 	Reachable   bool   `json:"reachable"`
 	Email       string `json:"email"`
 	EmailMasked string `json:"emailMasked"`
+	// PendingEmail is a replacement that waits for its code.
+	PendingEmail string `json:"pendingEmail,omitempty"`
 }
 
 // UpdateStatus is the GetUpdateStatus answer.
@@ -227,7 +229,7 @@ func (s *Service) AdminStatus(ctx context.Context) (AdminStatus, error) {
 	}
 	return AdminStatus{
 		ClusterID: rec.ClusterID, Mode: rec.Mode, State: rec.PublicState(), Reachable: reachable,
-		Email: rec.Email, EmailMasked: MaskEmail(rec.Email),
+		Email: rec.Email, EmailMasked: MaskEmail(rec.Email), PendingEmail: rec.PendingEmail,
 	}, nil
 }
 
@@ -318,26 +320,35 @@ func (s *Service) markActivated(ctx context.Context) (*Record, error) {
 	return rec, err
 }
 
-// open reads the record for a change that only a gated cluster accepts.
-func (s *Service) open(ctx context.Context) (*Record, error) {
+// target is the address that a code or a resend is for: the record email
+// while gated, or a pending replacement that only the super-admin may confirm
+// on an activated cluster.
+func (s *Service) target(ctx context.Context, admin bool) (*Record, string, error) {
 	rec, err := s.Store.Get(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	s.remember(rec)
-	if !rec.Gated() || s.API == nil {
-		return nil, ErrClosed
+	switch {
+	case s.API == nil || rec.Mode == ModeOff:
+		return nil, "", ErrClosed
+	case rec.Gated():
+		return rec, rec.Email, nil
+	case admin && rec.PendingEmail != "":
+		return rec, rec.PendingEmail, nil
+	default:
+		return nil, "", ErrClosed
 	}
-	return rec, nil
 }
 
-// SubmitCode sends code to the API and records the activation it confirms.
-func (s *Service) SubmitCode(ctx context.Context, code string) (Status, error) {
+// SubmitCode sends code to the API. While gated it records the activation;
+// for a pending replacement it makes the new address the verified one.
+func (s *Service) SubmitCode(ctx context.Context, code string, admin bool) (Status, error) {
 	code = strings.TrimSpace(code)
 	if !codeRE.MatchString(code) {
 		return Status{}, ErrInvalidCode
 	}
-	rec, err := s.open(ctx)
+	rec, addr, err := s.target(ctx, admin)
 	if err != nil {
 		return Status{}, err
 	}
@@ -348,33 +359,52 @@ func (s *Service) SubmitCode(ctx context.Context, code string) (Status, error) {
 	if state != StateActivated {
 		return Status{}, &RejectedError{Status: http.StatusBadRequest, Message: "the code was not accepted"}
 	}
-	if _, err := s.markActivated(ctx); err != nil {
-		return Status{}, fmt.Errorf("record activation: %w", err)
+	if rec.Gated() {
+		if _, err := s.markActivated(ctx); err != nil {
+			return Status{}, fmt.Errorf("record activation: %w", err)
+		}
+		return s.Status(ctx)
 	}
+	next, err := s.Store.Update(ctx, func(r *Record) bool {
+		if r.PendingEmail != addr {
+			return false
+		}
+		r.Email, r.PendingEmail = addr, ""
+		return true
+	})
+	if err != nil {
+		return Status{}, fmt.Errorf("record confirmed email: %w", err)
+	}
+	s.remember(next)
+	slog.InfoContext(ctx, "Activation email replaced", "cluster", ShortID(next.ClusterID), "email", MaskEmail(addr))
 	return s.Status(ctx)
 }
 
-// Resend asks the API to send a new code and link to the record email.
-func (s *Service) Resend(ctx context.Context) (Status, error) {
-	rec, err := s.open(ctx)
+// Resend asks the API to send a new code and link to the address that waits
+// for confirmation.
+func (s *Service) Resend(ctx context.Context, admin bool) (Status, error) {
+	rec, addr, err := s.target(ctx, admin)
 	if err != nil {
 		return Status{}, err
 	}
-	if rec.Email == "" {
+	if addr == "" {
 		return Status{}, ErrNoEmail
 	}
-	if err := s.API.Start(ctx, rec.ClusterID, rec.Email, s.Version); err != nil {
+	if err := s.API.Start(ctx, rec.ClusterID, addr, s.Version); err != nil {
 		return Status{}, err
 	}
-	if _, err := s.markStartSent(ctx, rec.Email); err != nil {
-		return Status{}, fmt.Errorf("record resend: %w", err)
+	if rec.Gated() {
+		if _, err := s.markStartSent(ctx, addr); err != nil {
+			return Status{}, fmt.Errorf("record resend: %w", err)
+		}
 	}
 	return s.Status(ctx)
 }
 
-// SetEmail registers a new email with the API, which sends it a code, then
-// records it. afterActivation lets the super-admin also change the email of
-// an activated cluster; the console route may not.
+// SetEmail registers a new email with the API, which sends it a code. While
+// gated the new address replaces the record email. On an activated cluster,
+// which only the super-admin may change, it waits as PendingEmail and the
+// verified email stays until the code for the new one is confirmed.
 func (s *Service) SetEmail(ctx context.Context, email string, afterActivation bool) (Status, error) {
 	email = strings.TrimSpace(email)
 	if err := ValidateEmail(email); err != nil {
@@ -392,20 +422,25 @@ func (s *Service) SetEmail(ctx context.Context, email string, afterActivation bo
 		return Status{}, err
 	}
 	next, err := s.Store.Update(ctx, func(r *Record) bool {
-		r.Email = email
-		r.StartSent = true
+		if r.State == StateActivated {
+			r.PendingEmail = email
+			return true
+		}
+		r.Email, r.PendingEmail, r.StartSent = email, "", true
 		return true
 	})
 	if err != nil {
 		return Status{}, fmt.Errorf("record email: %w", err)
 	}
 	s.remember(next)
-	slog.InfoContext(ctx, "Activation email changed", "cluster", ShortID(next.ClusterID), "email", MaskEmail(email))
+	slog.InfoContext(ctx, "Activation email sent a code", "cluster", ShortID(next.ClusterID), "email", MaskEmail(email),
+		"pending", next.PendingEmail != "")
 	return s.Status(ctx)
 }
 
-// UpdateStatus returns the latest release, from the record when the last
-// answer is under an hour old. A cluster with call home off makes no call.
+// UpdateStatus returns the latest release. One gateway claims each hourly
+// check with a revision-checked write before it calls the API, so concurrent
+// reads and failed calls do not call again inside the hour.
 func (s *Service) UpdateStatus(ctx context.Context) (UpdateStatus, error) {
 	rec, err := s.Store.Get(ctx)
 	if err != nil {
@@ -415,26 +450,54 @@ func (s *Service) UpdateStatus(ctx context.Context) (UpdateStatus, error) {
 	if rec.Mode == ModeOff || s.API == nil {
 		return out, nil
 	}
-	if rec.LatestAt.IsZero() || s.now().Sub(rec.LatestAt) >= updateCacheFor {
-		latest, err := s.API.Status(ctx, rec.ClusterID, s.Version)
-		if err != nil {
-			slog.DebugContext(ctx, "Activation: release status read failed", "err", err)
-		} else {
-			at := s.now().UTC()
-			if next, uerr := s.Store.Update(ctx, func(r *Record) bool {
-				r.Latest, r.ChangelogURL, r.LatestAt = latest.Latest, latest.ChangelogURL, at
-				return true
-			}); uerr == nil {
-				rec = next
-			} else {
-				slog.WarnContext(ctx, "Activation: cannot cache release status", "err", uerr)
-				rec.Latest, rec.ChangelogURL = latest.Latest, latest.ChangelogURL
+	if s.due(rec) {
+		claimed := false
+		now := s.now().UTC()
+		next, cerr := s.Store.Update(ctx, func(r *Record) bool {
+			claimed = s.due(r)
+			if claimed {
+				r.LatestCheckedAt = now
 			}
+			return claimed
+		})
+		switch {
+		case cerr != nil:
+			slog.WarnContext(ctx, "Activation: cannot claim the release check", "err", cerr)
+		case claimed:
+			rec = s.checkRelease(ctx, next)
+		default:
+			rec = next
 		}
 	}
 	out.Latest, out.ChangelogURL = rec.Latest, rec.ChangelogURL
 	out.UpdateAvailable = newer(rec.Latest, s.Version)
 	return out, nil
+}
+
+// due reports whether the last release check is an hour old or more.
+func (s *Service) due(rec *Record) bool {
+	return rec.LatestCheckedAt.IsZero() || s.now().Sub(rec.LatestCheckedAt) >= updateCacheFor
+}
+
+// checkRelease calls /status once and stores a successful answer.
+func (s *Service) checkRelease(ctx context.Context, rec *Record) *Record {
+	latest, err := s.API.Status(ctx, rec.ClusterID, s.Version)
+	if err != nil {
+		slog.DebugContext(ctx, "Activation: release status read failed", "err", err)
+		return rec
+	}
+	at := s.now().UTC()
+	next, err := s.Store.Update(ctx, func(r *Record) bool {
+		r.Latest, r.ChangelogURL, r.LatestAt = latest.Latest, latest.ChangelogURL, at
+		return true
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "Activation: cannot cache release status", "err", err)
+		cp := *rec
+		cp.Latest, cp.ChangelogURL = latest.Latest, latest.ChangelogURL
+		return &cp
+	}
+	return next
 }
 
 // newer reports whether latest is a later release than current.

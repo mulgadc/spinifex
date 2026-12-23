@@ -2,12 +2,17 @@ package cli
 
 import (
 	"bufio"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/spinifex/spinifex/operator/activation"
 	"github.com/mulgadc/spinifex/spinifex/operator/admin"
 	"github.com/mulgadc/spinifex/spinifex/runtime/formation"
@@ -153,11 +158,11 @@ type telemetryNode struct {
 }
 
 // initCallHome is the call home payload of `spx admin init`.
-func initCallHome(clusterID string, n telemetryNode, externalMode, email string) admin.TelemetryPayload {
+func initCallHome(op formation.OperatorInfo, n telemetryNode, externalMode string) admin.TelemetryPayload {
 	return admin.TelemetryPayload{
-		MachineID: admin.ReadMachineID(), Event: "init", ClusterID: clusterID,
+		MachineID: admin.ReadMachineID(), Event: "init", ClusterID: op.ClusterID,
 		Region: n.Region, AZ: n.AZ, Node: n.Node, Nodes: n.Nodes, BindIP: n.BindIP,
-		Version: Version, ExternalMode: externalMode, Email: email,
+		Version: Version, ExternalMode: externalMode, Email: op.Email,
 	}
 }
 
@@ -182,5 +187,70 @@ func joinOperator(resp *formation.StatusResponse) formation.OperatorInfo {
 	if activation.Mode(op.Activation) != activation.ModeOff {
 		op.Activation = string(activation.ModeRequired)
 	}
+	if op.Email != "" && activation.ValidateEmail(op.Email) != nil {
+		op.Email = ""
+	}
 	return op
+}
+
+// initOperator is the [operator] block of the init node. Formation hands the
+// same block to every joining node, so whichever gateway seeds the activation
+// record first seeds it with the init email.
+func initOperator(clusterID string, mode activation.Mode, email string) formation.OperatorInfo {
+	return formation.OperatorInfo{ClusterID: clusterID, Activation: string(mode), Email: email}
+}
+
+// formationHTTPClient is the client join uses against the formation server.
+func formationHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, CurvePreferences: tlsconfig.Curves}, //nolint:gosec // G402: KNOWN SECURITY GAP, not a false positive. The formation trust bootstrap does not authenticate the server, so the join token and returned cluster secrets are exposed to interception. Remove once formation TLS is authenticated by a pinned key/certificate or an out-of-band CA.
+		},
+	}
+}
+
+// waitFormationStatus polls the formation status until it is complete,
+// calling wait between polls.
+func waitFormationStatus(client *http.Client, statusURL, joinToken string, wait func(formation.StatusResponse)) (formation.StatusResponse, error) {
+	for {
+		req, err := http.NewRequest(http.MethodGet, statusURL, nil)
+		if err != nil {
+			return formation.StatusResponse{}, fmt.Errorf("create status request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+joinToken)
+		resp, err := client.Do(req)
+		if err != nil {
+			return formation.StatusResponse{}, fmt.Errorf("poll formation status: %w", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return formation.StatusResponse{}, fmt.Errorf("read status response: %w", err)
+		}
+		switch resp.StatusCode {
+		case http.StatusOK:
+		case http.StatusUnauthorized:
+			return formation.StatusResponse{}, errors.New("join token rejected by formation server (expired or invalid)")
+		default:
+			return formation.StatusResponse{}, fmt.Errorf("unexpected status %d from formation server", resp.StatusCode)
+		}
+		var st formation.StatusResponse
+		if err := json.Unmarshal(body, &st); err != nil {
+			return formation.StatusResponse{}, fmt.Errorf("parse status response: %w", err)
+		}
+		if st.Complete {
+			return st, nil
+		}
+		wait(st)
+	}
+}
+
+// joinEmail is the email a joining node writes: the init email from the
+// formation response, else its own --email or existing value.
+func joinEmail(op formation.OperatorInfo, local string) string {
+	if op.Email != "" {
+		return op.Email
+	}
+	return local
 }

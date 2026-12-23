@@ -31,9 +31,9 @@ func (d Deps) runActivation(ctx context.Context, action string, args map[string]
 		case code != "" && resend:
 			return nil, awserrors.Errorf(awserrors.ErrorInvalidParameterCombination, "give Code or Resend, not both")
 		case code != "":
-			_, err = svc.SubmitCode(ctx, code)
+			_, err = svc.SubmitCode(ctx, code, true)
 		case resend:
-			_, err = svc.Resend(ctx)
+			_, err = svc.Resend(ctx, true)
 		default:
 			return nil, awserrors.Errorf(awserrors.ErrorMissingParameter, "Code or Resend=true is required")
 		}

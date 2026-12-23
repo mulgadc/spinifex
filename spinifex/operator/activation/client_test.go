@@ -135,3 +135,30 @@ func TestNewClient_ReadsEnvironment(t *testing.T) {
 	assert.Equal(t, 3*time.Second, c.HTTP.Timeout)
 	assert.Equal(t, 3, c.Attempts)
 }
+
+func TestClient_ErrorsHideClusterID(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); slow.Close() })
+	refused := httptest.NewServer(http.NotFoundHandler())
+	refusedURL := refused.URL
+	refused.Close()
+	failing, _ := countingServer(t, http.StatusBadGateway, "")
+
+	for name, base := range map[string]string{"timeout": slow.URL, "refused": refusedURL, "5xx": failing.URL} {
+		c := testClient(base)
+		_, err := c.State(t.Context(), testClusterID)
+		require.ErrorIs(t, err, activation.ErrUnreachable, name)
+		assert.NotContains(t, err.Error(), testClusterID, name)
+		assert.Contains(t, err.Error(), "GET /state", "%s: the endpoint is kept for diagnosis", name)
+		_, err = c.Status(t.Context(), testClusterID, "v1.0.0")
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), testClusterID, name)
+	}
+}

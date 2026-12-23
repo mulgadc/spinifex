@@ -82,3 +82,21 @@ func TestHandler_MountsTheActivationRoute(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "/console/activation", w.Body.String())
 }
+
+// The gateway keys its per-browser rate limit on X-Real-IP, so the proxy sets
+// it from the browser connection and never forwards a client's own claim.
+func TestActivationProxy_ForwardsTheBrowserAddress(t *testing.T) {
+	var got string
+	transport := brandingBackend(t, func(_ http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Real-IP")
+	})
+	h := newActivationProxy("localhost:9999", transport, time.Second)
+
+	for _, remote := range []string{"198.51.100.7", "198.51.100.8"} {
+		req := httptest.NewRequest(http.MethodPost, "/activation", strings.NewReader(`{"action":"resend"}`))
+		req.RemoteAddr = remote + ":40000"
+		req.Header.Set("X-Real-IP", "203.0.113.1")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+		assert.Equal(t, remote, got)
+	}
+}

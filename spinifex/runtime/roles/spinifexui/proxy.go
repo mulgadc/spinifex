@@ -181,6 +181,9 @@ func newActivationProxy(backendHost string, transport http.RoundTripper, deadlin
 			pr.Out.URL.RawQuery = ""
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")
+			// The gateway keys its rate limit on X-Real-IP from loopback, as
+			// newReverseProxy sets it; re-derived, never a client's own claim.
+			pr.Out.Header.Set("X-Real-IP", ingresshttp.RequestClientIP(pr.In))
 		},
 		Transport: otelhttp.NewTransport(transport),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

@@ -40,14 +40,20 @@ type Record struct {
 	Version   int    `json:"version"`
 	ClusterID string `json:"cluster_id"`
 	Email     string `json:"email,omitempty"`
-	Mode      Mode   `json:"mode"`
-	State     State  `json:"state"`
+	// PendingEmail replaces Email on an activated cluster only once its code
+	// is confirmed, so the verified contact is never lost to a typo.
+	PendingEmail string `json:"pending_email,omitempty"`
+	Mode         Mode   `json:"mode"`
+	State        State  `json:"state"`
 	// StartSent is set once the activation API has accepted a /start for
 	// this email, so a restart does not send a second code.
 	StartSent    bool      `json:"start_sent,omitempty"`
 	Latest       string    `json:"latest,omitempty"`
 	ChangelogURL string    `json:"changelog_url,omitempty"`
 	LatestAt     time.Time `json:"latest_at,omitzero"`
+	// LatestCheckedAt is the last claimed /status call, whether it succeeded
+	// or not; LatestAt is the last successful answer.
+	LatestCheckedAt time.Time `json:"latest_checked_at,omitzero"`
 }
 
 // Seed is the activation input that spinifex.toml carries.

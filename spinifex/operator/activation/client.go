@@ -148,8 +148,9 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, reader)
 	if err != nil {
-		return false, fmt.Errorf("%w: %w", ErrUnreachable, err)
+		return false, fmt.Errorf("%w: cannot build the %s request", ErrUnreachable, method)
 	}
+	endpoint := method + " " + req.URL.Path
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -159,12 +160,12 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return ctx.Err() == nil, fmt.Errorf("%w: %w", ErrUnreachable, err)
+		return ctx.Err() == nil, fmt.Errorf("%w: %s: %w", ErrUnreachable, endpoint, transportCause(err))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBytes))
 	if err != nil {
-		return true, fmt.Errorf("%w: read answer: %w", ErrUnreachable, err)
+		return true, fmt.Errorf("%w: %s: read answer: %w", ErrUnreachable, endpoint, transportCause(err))
 	}
 	switch {
 	case resp.StatusCode == http.StatusOK:
@@ -178,9 +179,9 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return false, ErrRateLimited
 	case resp.StatusCode == http.StatusNotFound:
-		return false, fmt.Errorf("%w: HTTP 404 for %s", ErrUnreachable, req.URL.Path)
+		return false, fmt.Errorf("%w: %s: HTTP 404", ErrUnreachable, endpoint)
 	case resp.StatusCode >= 500:
-		return true, fmt.Errorf("%w: HTTP %d", ErrUnreachable, resp.StatusCode)
+		return true, fmt.Errorf("%w: %s: HTTP %d", ErrUnreachable, endpoint, resp.StatusCode)
 	case resp.StatusCode >= 400:
 		var e struct {
 			Error string `json:"error"`
@@ -193,4 +194,13 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	default:
 		return false, fmt.Errorf("%w: unexpected HTTP %d", ErrUnreachable, resp.StatusCode)
 	}
+}
+
+// transportCause drops the request URL, which carries the cluster id in its
+// query, from an HTTP client error and keeps the underlying failure.
+func transportCause(err error) error {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		return ue.Err
+	}
+	return err
 }

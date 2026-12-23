@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -93,11 +94,11 @@ func runAdminActivate(cmd *cobra.Command, args []string) error {
 	}
 	switch {
 	case len(args) == 1:
-		fmt.Fprintln(os.Stdout, "Cluster activated.")
+		fmt.Fprintln(os.Stdout, "Code accepted.")
 	case resend:
-		fmt.Fprintf(os.Stdout, "A new code and link were sent to %s.\n", out.Email)
+		fmt.Fprintf(os.Stdout, "A new code and link were sent to %s.\n", cmp.Or(out.PendingEmail, out.Email))
 	case strings.TrimSpace(email) != "":
-		fmt.Fprintf(os.Stdout, "The cluster email is now %s. A code and link were sent to it.\n", out.Email)
+		fmt.Fprintf(os.Stdout, "A code and link were sent to %s.\n", strings.TrimSpace(email))
 	}
 	renderActivation(os.Stdout, out)
 	return nil
@@ -109,6 +110,10 @@ func renderActivation(w io.Writer, s activation.AdminStatus) {
 		email = "(none)"
 	}
 	_, _ = fmt.Fprintf(w, "Cluster ID:  %s\nMode:        %s\nState:       %s\nEmail:       %s\n", s.ClusterID, s.Mode, s.State, email)
+	if s.PendingEmail != "" {
+		_, _ = fmt.Fprintf(w, "Pending:     %s (the email above stays the contact until this one is confirmed)\n", s.PendingEmail)
+		_, _ = fmt.Fprintln(w, "\nEnter the code sent to the pending email: spx admin activate <code>")
+	}
 	if !s.Reachable {
 		_, _ = fmt.Fprintln(w, "The activation service cannot be reached. The state shown is the last one recorded.")
 	}

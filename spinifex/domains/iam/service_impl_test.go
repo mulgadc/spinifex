@@ -1619,7 +1619,7 @@ func TestListPolicies(t *testing.T) {
 	createTestPolicy(t, svc, "Policy2")
 	createTestPolicy(t, svc, "Policy3")
 
-	out, err := svc.ListPolicies(testAccountID, &iam.ListPoliciesInput{})
+	out, err := svc.ListPolicies(testAccountID, &iam.ListPoliciesInput{Scope: aws.String("Local")})
 	require.NoError(t, err)
 	assert.Len(t, out.Policies, 3)
 
@@ -1636,7 +1636,7 @@ func TestListPolicies_Empty(t *testing.T) {
 	t.Parallel()
 	svc := setupTestIAMService(t)
 
-	out, err := svc.ListPolicies(testAccountID, &iam.ListPoliciesInput{})
+	out, err := svc.ListPolicies(testAccountID, &iam.ListPoliciesInput{Scope: aws.String("Local")})
 	require.NoError(t, err)
 	assert.Empty(t, out.Policies)
 }
@@ -1660,23 +1660,35 @@ func TestListPolicies_Filters(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// The AWS-managed policies Spinifex ships; AWS lists them with
+	// customer policies unless Scope is Local.
+	builtinNames := []string{
+		"AmazonEC2ContainerRegistryPullOnly", "AmazonEC2ContainerRegistryReadOnly",
+		"AmazonEKSClusterPolicy", "AmazonEKS_CNI_Policy", "AmazonEKSServicePolicy",
+		"AmazonEKSWorkerNodePolicy", "AmazonRDSFullAccess", "AmazonRDSReadOnlyAccess",
+		"AmazonRoute53FullAccess", "AmazonRoute53ReadOnlyAccess",
+	}
+	customer := []string{"AttachedPolicy", "RootPolicy", "TeamPolicy"}
+	all := append(append([]string{}, customer...), builtinNames...)
+
 	tests := []struct {
 		name  string
 		input *iam.ListPoliciesInput
 		want  []string
 	}{
-		{"no filters", &iam.ListPoliciesInput{}, []string{"AttachedPolicy", "RootPolicy", "TeamPolicy"}},
+		{"no filters", &iam.ListPoliciesInput{}, all},
 		{"path prefix", &iam.ListPoliciesInput{PathPrefix: aws.String("/team/")}, []string{"TeamPolicy"}},
 		{"partial path prefix", &iam.ListPoliciesInput{PathPrefix: aws.String("/te")}, []string{"TeamPolicy"}},
-		{"root path prefix", &iam.ListPoliciesInput{PathPrefix: aws.String("/")}, []string{"AttachedPolicy", "RootPolicy", "TeamPolicy"}},
-		{"scope local", &iam.ListPoliciesInput{Scope: aws.String("Local")}, []string{"AttachedPolicy", "RootPolicy", "TeamPolicy"}},
-		{"scope all", &iam.ListPoliciesInput{Scope: aws.String("All")}, []string{"AttachedPolicy", "RootPolicy", "TeamPolicy"}},
-		{"scope aws", &iam.ListPoliciesInput{Scope: aws.String("AWS")}, []string{}},
+		{"root path prefix", &iam.ListPoliciesInput{PathPrefix: aws.String("/")}, all},
+		{"scope local", &iam.ListPoliciesInput{Scope: aws.String("Local")}, customer},
+		{"scope all", &iam.ListPoliciesInput{Scope: aws.String("All")}, all},
+		{"scope aws", &iam.ListPoliciesInput{Scope: aws.String("AWS")}, builtinNames},
+		{"scope aws under team path", &iam.ListPoliciesInput{Scope: aws.String("AWS"), PathPrefix: aws.String("/team/")}, []string{}},
 		{"only attached", &iam.ListPoliciesInput{OnlyAttached: aws.Bool(true)}, []string{"AttachedPolicy"}},
-		{"only attached false", &iam.ListPoliciesInput{OnlyAttached: aws.Bool(false)}, []string{"AttachedPolicy", "RootPolicy", "TeamPolicy"}},
+		{"only attached false", &iam.ListPoliciesInput{OnlyAttached: aws.Bool(false)}, all},
 		{"only attached under path", &iam.ListPoliciesInput{PathPrefix: aws.String("/team/"), OnlyAttached: aws.Bool(true)}, []string{}},
 		{"local under path", &iam.ListPoliciesInput{Scope: aws.String("Local"), PathPrefix: aws.String("/team/")}, []string{"TeamPolicy"}},
-		{"permissions policy", &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsPolicy")}, []string{"AttachedPolicy", "RootPolicy", "TeamPolicy"}},
+		{"permissions policy", &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsPolicy")}, all},
 		{"permissions boundary", &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsBoundary")}, []string{}},
 		{"permissions policy only attached", &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsPolicy"), OnlyAttached: aws.Bool(true)}, []string{"AttachedPolicy"}},
 		{"permissions boundary only attached", &iam.ListPoliciesInput{PolicyUsageFilter: aws.String("PermissionsBoundary"), OnlyAttached: aws.Bool(true)}, []string{}},
@@ -1695,6 +1707,64 @@ func TestListPolicies_Filters(t *testing.T) {
 			assert.ElementsMatch(t, tc.want, names)
 		})
 	}
+}
+
+func TestListPolicies_AWSManagedOnlyAttached(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	createTestUser(t, svc, "builtinuser")
+	_, err := svc.AttachUserPolicy(testAccountID, &iam.AttachUserPolicyInput{
+		UserName:  aws.String("builtinuser"),
+		PolicyArn: aws.String("arn:aws:iam::aws:policy/AmazonRDSReadOnlyAccess"),
+	})
+	require.NoError(t, err)
+
+	out, err := svc.ListPolicies(testAccountID, &iam.ListPoliciesInput{
+		Scope: aws.String("AWS"), OnlyAttached: aws.Bool(true),
+	})
+	require.NoError(t, err)
+	require.Len(t, out.Policies, 1)
+	assert.Equal(t, "AmazonRDSReadOnlyAccess", *out.Policies[0].PolicyName)
+	assert.Equal(t, int64(1), *out.Policies[0].AttachmentCount)
+}
+
+func TestGetPolicyVersion_AWSManaged(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	arn := "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy"
+
+	out, err := svc.GetPolicyVersion(testAccountID, &iam.GetPolicyVersionInput{
+		PolicyArn: aws.String(arn), VersionId: aws.String("v6"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "v6", *out.PolicyVersion.VersionId)
+	assert.True(t, *out.PolicyVersion.IsDefaultVersion)
+	assert.Contains(t, *out.PolicyVersion.Document, "ec2:AssignPrivateIpAddresses")
+
+	// Spinifex ships only the pinned default version.
+	_, err = svc.GetPolicyVersion(testAccountID, &iam.GetPolicyVersionInput{
+		PolicyArn: aws.String(arn), VersionId: aws.String("v1"),
+	})
+	require.Error(t, err)
+
+	// An AWS-managed policy Spinifex does not ship names no stored policy.
+	_, err = svc.GetPolicyVersion(testAccountID, &iam.GetPolicyVersionInput{
+		PolicyArn: aws.String("arn:aws:iam::aws:policy/AdministratorAccess"), VersionId: aws.String("v1"),
+	})
+	require.Error(t, err)
+}
+
+func TestListPolicyVersions_AWSManaged(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	out, err := svc.ListPolicyVersions(testAccountID, &iam.ListPolicyVersionsInput{
+		PolicyArn: aws.String("arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"),
+	})
+	require.NoError(t, err)
+	require.Len(t, out.Versions, 1)
+	assert.Equal(t, "v3", *out.Versions[0].VersionId)
+	assert.True(t, *out.Versions[0].IsDefaultVersion)
+	assert.Nil(t, out.Versions[0].Document)
 }
 
 func TestPolicyInScope(t *testing.T) {

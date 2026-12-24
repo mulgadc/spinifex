@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	iamarn "github.com/mulgadc/bluebottle/pkg/auth"
@@ -427,6 +428,39 @@ func builtinManagedPolicy(policyARN string) (*Policy, bool) {
 		UpdatedAt:      pin.UpdatedAt,
 		DefaultVersion: pin.VersionID,
 	}, true
+}
+
+// builtinManagedPolicies returns every shipped AWS-managed policy as a
+// Policy record, sorted by ARN for deterministic output.
+func builtinManagedPolicies() []*Policy {
+	arns := make([]string, 0, len(awsManagedPolicyDocs))
+	for arn := range awsManagedPolicyDocs {
+		arns = append(arns, arn)
+	}
+	slices.Sort(arns)
+	out := make([]*Policy, 0, len(arns))
+	for _, arn := range arns {
+		if policy, ok := builtinManagedPolicy(arn); ok {
+			out = append(out, policy)
+		}
+	}
+	return out
+}
+
+// builtinManagedPolicyVersion is the single version Spinifex ships for a
+// builtin policy: its pinned default. The pin records only the policy's
+// first and last update dates, so the default version's CreateDate is the
+// last update (the default is the latest version).
+func builtinManagedPolicyVersion(policy *Policy) PolicyVersionRecord {
+	createdAt := policy.UpdatedAt
+	if createdAt == "" {
+		createdAt = policy.CreatedAt
+	}
+	return PolicyVersionRecord{
+		VersionID: policy.DefaultVersion,
+		Document:  policy.PolicyDocument,
+		CreatedAt: createdAt,
+	}
 }
 
 // builtinManagedPolicyParsed is the parsed form of awsManagedPolicyDocs, built

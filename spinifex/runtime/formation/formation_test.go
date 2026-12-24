@@ -523,3 +523,25 @@ func TestRegisterNodeRefusesAFifthNameserver(t *testing.T) {
 	require.NoError(t, fs.RegisterNode(testNode("node5", "10.0.0.5")), "a node that does not ask still joins")
 	assert.Equal(t, []string{"node1", "node2", "node3", "node4"}, NameserverNodes(fs.Nodes()))
 }
+
+func TestStatusEndpointOperator(t *testing.T) {
+	t.Parallel()
+	fs := NewFormationServer(2, testCreds(), "ca-cert", "ca-key", nil, testToken, testTokenTTL)
+	fs.SetOperator(OperatorInfo{ClusterID: "6f1d2c3b-4a59-4e8f-9a0b-1c2d3e4f5a6b", Activation: "required"})
+	ts := testServer(t, fs)
+	defer ts.Close()
+
+	resp := authGet(t, ts.URL+"/formation/status", testToken)
+	var sr StatusResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&sr))
+	resp.Body.Close()
+	assert.Nil(t, sr.Operator, "the cluster id is held back until formation completes")
+
+	require.NoError(t, fs.RegisterNode(testNode("node1", "10.0.0.1")))
+	require.NoError(t, fs.RegisterNode(testNode("node2", "10.0.0.2")))
+	resp = authGet(t, ts.URL+"/formation/status", testToken)
+	defer resp.Body.Close()
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&sr))
+	require.NotNil(t, sr.Operator)
+	assert.Equal(t, OperatorInfo{ClusterID: "6f1d2c3b-4a59-4e8f-9a0b-1c2d3e4f5a6b", Activation: "required"}, *sr.Operator)
+}

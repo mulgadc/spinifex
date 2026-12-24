@@ -12,57 +12,6 @@
     "timeout_minutes": 60
   },
   {
-    "cell": 1,
-    "install": "binary",
-    "topo": "single",
-    "net": "dhcp",
-    "host": "debian-13",
-    "arch": "x86_64",
-    "runner": "ci-single-nightly",
-    "extra": "",
-    "suite": "",
-    "timeout_minutes": 85,
-    "wan": "plain"
-  },
-  {
-    "cell": 2,
-    "install": "binary",
-    "topo": "single",
-    "net": "static",
-    "host": "ubuntu-26.04",
-    "arch": "x86_64",
-    "runner": "ci-single-nightly",
-    "extra": "",
-    "suite": "",
-    "timeout_minutes": 85
-  },
-  {
-    "cell": 3,
-    "install": "binary",
-    "topo": "single",
-    "net": "dhcp",
-    "host": "ubuntu-26.04",
-    "arch": "x86_64",
-    "runner": "ci-single-nightly",
-    "extra": "",
-    "suite": "",
-    "timeout_minutes": 85,
-    "wan": "plain"
-  },
-  {
-    "cell": 34,
-    "install": "binary",
-    "topo": "single",
-    "net": "dhcp",
-    "host": "oracle-10",
-    "arch": "x86_64",
-    "runner": "ci-single-nightly",
-    "extra": "",
-    "suite": "",
-    "timeout_minutes": 90,
-    "wan": "plain"
-  },
-  {
     "cell": 10,
     "install": "binary",
     "topo": "real-multi",
@@ -75,6 +24,19 @@
     "wan": "plain"
   },
   {
+    "cell": 42,
+    "install": "binary",
+    "topo": "single",
+    "net": "static",
+    "host": "debian-13",
+    "arch": "x86_64",
+    "runner": "ci-single-nightly",
+    "extra": "backup-roundtrip",
+    "suite": "",
+    "workbooks": "s3-webapp",
+    "timeout_minutes": 60
+  },
+  {
     "cell": 9,
     "install": "binary",
     "topo": "real-multi",
@@ -84,6 +46,19 @@
     "runner": "ci-multi",
     "extra": "",
     "suite": ""
+  },
+  {
+    "cell": 1,
+    "install": "binary",
+    "topo": "single",
+    "net": "dhcp",
+    "host": "debian-13",
+    "arch": "x86_64",
+    "runner": "ci-single-nightly",
+    "extra": "",
+    "suite": "",
+    "timeout_minutes": 85,
+    "wan": "plain"
   },
   {
     "cell": 40,
@@ -100,6 +75,18 @@
     "shards": 2
   },
   {
+    "cell": 2,
+    "install": "binary",
+    "topo": "single",
+    "net": "static",
+    "host": "ubuntu-26.04",
+    "arch": "x86_64",
+    "runner": "ci-single-nightly",
+    "extra": "",
+    "suite": "",
+    "timeout_minutes": 85
+  },
+  {
     "cell": 8,
     "install": "binary",
     "topo": "real-multi",
@@ -109,6 +96,57 @@
     "runner": "ci-multi",
     "extra": "",
     "suite": ""
+  },
+  {
+    "cell": 3,
+    "install": "binary",
+    "topo": "single",
+    "net": "dhcp",
+    "host": "ubuntu-26.04",
+    "arch": "x86_64",
+    "runner": "ci-single-nightly",
+    "extra": "",
+    "suite": "",
+    "timeout_minutes": 85,
+    "wan": "plain"
+  },
+  {
+    "cell": 37,
+    "install": "binary",
+    "topo": "real-multi",
+    "net": "dhcp",
+    "host": "oracle-10",
+    "arch": "x86_64",
+    "runner": "ci-multi",
+    "extra": "",
+    "suite": "",
+    "timeout_minutes": 75,
+    "wan": "plain"
+  },
+  {
+    "cell": 34,
+    "install": "binary",
+    "topo": "single",
+    "net": "dhcp",
+    "host": "oracle-10",
+    "arch": "x86_64",
+    "runner": "ci-single-nightly",
+    "extra": "",
+    "suite": "",
+    "timeout_minutes": 90,
+    "wan": "plain"
+  },
+  {
+    "cell": 31,
+    "install": "binary",
+    "topo": "real-multi",
+    "net": "static",
+    "host": "debian-13",
+    "arch": "x86_64",
+    "runner": "ci-multi",
+    "extra": "",
+    "suite": "instancerecovery",
+    "timeout_minutes": 130
   },
   {
     "cell": 27,
@@ -125,20 +163,7 @@
     "shards": 2
   },
   {
-    "cell": 37,
-    "install": "binary",
-    "topo": "real-multi",
-    "net": "dhcp",
-    "host": "oracle-10",
-    "arch": "x86_64",
-    "runner": "ci-multi",
-    "extra": "",
-    "suite": "",
-    "timeout_minutes": 75,
-    "wan": "plain"
-  },
-  {
-    "cell": 31,
+    "cell": 32,
     "install": "binary",
     "topo": "real-multi",
     "net": "static",
@@ -146,8 +171,8 @@
     "arch": "x86_64",
     "runner": "ci-multi",
     "extra": "",
-    "suite": "instancerecovery",
-    "timeout_minutes": 130
+    "suite": "lbrecovery",
+    "timeout_minutes": 90
   },
   {
     "cell": 39,
@@ -162,18 +187,6 @@
     "timeout_minutes": 120,
     "shard": 2,
     "shards": 2
-  },
-  {
-    "cell": 32,
-    "install": "binary",
-    "topo": "real-multi",
-    "net": "static",
-    "host": "debian-13",
-    "arch": "x86_64",
-    "runner": "ci-multi",
-    "extra": "",
-    "suite": "lbrecovery",
-    "timeout_minutes": 90
   },
   {
     "cell": 29,
@@ -214,6 +227,17 @@
     "timeout_minutes": 90
   },
   {
+    "cell": 30,
+    "install": "binary",
+    "topo": "real-multi",
+    "net": "nat",
+    "host": "debian-13",
+    "arch": "x86_64",
+    "runner": "ci-multi",
+    "extra": "nat-multi",
+    "suite": ""
+  },
+  {
     "cell": 35,
     "install": "binary",
     "topo": "single",
@@ -222,6 +246,17 @@
     "arch": "x86_64",
     "runner": "ci-single-nightly",
     "extra": "reboot-single",
+    "suite": ""
+  },
+  {
+    "cell": 38,
+    "install": "binary",
+    "topo": "real-multi",
+    "net": "nat",
+    "host": "oracle-10",
+    "arch": "x86_64",
+    "runner": "ci-multi",
+    "extra": "nat-multi",
     "suite": ""
   },
   {
@@ -234,6 +269,17 @@
     "runner": "ci-single-nightly",
     "extra": "reboot-single",
     "suite": ""
+  },
+  {
+    "cell": 33,
+    "install": "binary",
+    "topo": "real-multi",
+    "net": "static",
+    "host": "debian-13",
+    "arch": "x86_64",
+    "runner": "ci-multi",
+    "extra": "",
+    "suite": "kvquorum"
   },
   {
     "cell": 36,
@@ -259,28 +305,6 @@
     "wan": "plain"
   },
   {
-    "cell": 30,
-    "install": "binary",
-    "topo": "real-multi",
-    "net": "nat",
-    "host": "debian-13",
-    "arch": "x86_64",
-    "runner": "ci-multi",
-    "extra": "nat-multi",
-    "suite": ""
-  },
-  {
-    "cell": 38,
-    "install": "binary",
-    "topo": "real-multi",
-    "net": "nat",
-    "host": "oracle-10",
-    "arch": "x86_64",
-    "runner": "ci-multi",
-    "extra": "nat-multi",
-    "suite": ""
-  },
-  {
     "cell": 26,
     "install": "binary",
     "topo": "single",
@@ -290,17 +314,5 @@
     "runner": "ci-single-nightly",
     "extra": "ecs",
     "suite": "ecs"
-  },
-  {
-    "cell": 33,
-    "install": "binary",
-    "topo": "real-multi",
-    "net": "static",
-    "host": "debian-13",
-    "arch": "x86_64",
-    "runner": "ci-multi",
-    "extra": "",
-    "suite": "kvquorum",
-    "timeout_minutes": 55
   }
 ]

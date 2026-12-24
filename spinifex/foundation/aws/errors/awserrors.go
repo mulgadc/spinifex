@@ -654,6 +654,29 @@ var (
 	ErrorRequestEntityTooLargeException = "RequestEntityTooLargeException"
 	ErrorInvalidRequestContentException = "InvalidRequestContentException"
 	ErrorPreconditionFailedException    = "PreconditionFailedException"
+
+	// SSM Parameter Store error codes as the SSM API reference names them.
+	// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/CommonErrors.html
+	// and the Errors section of each Parameter Store action.
+	ErrorSSMParameterNotFound                  = "ParameterNotFound"
+	ErrorSSMParameterAlreadyExists             = "ParameterAlreadyExists"
+	ErrorSSMParameterVersionNotFound           = "ParameterVersionNotFound"
+	ErrorSSMParameterMaxVersionLimitExceeded   = "ParameterMaxVersionLimitExceeded"
+	ErrorSSMParameterVersionLabelLimitExceeded = "ParameterVersionLabelLimitExceeded"
+	ErrorSSMParameterPatternMismatchException  = "ParameterPatternMismatchException"
+	ErrorSSMHierarchyLevelLimitExceeded        = "HierarchyLevelLimitExceededException"
+	ErrorSSMHierarchyTypeMismatch              = "HierarchyTypeMismatchException"
+	ErrorSSMInvalidAllowedPatternException     = "InvalidAllowedPatternException"
+	ErrorSSMTooManyUpdates                     = "TooManyUpdates"
+	ErrorSSMInternalServerError                = "InternalServerError"
+	ErrorSSMTooManyTagsError                   = "TooManyTagsError"
+	ErrorSSMInvalidResourceID                  = "InvalidResourceId"
+	ErrorSSMInvalidKeyID                       = "InvalidKeyId"
+	ErrorSSMInvalidNextToken                   = "InvalidNextToken"
+	ErrorSSMInvalidFilterKey                   = "InvalidFilterKey"
+	ErrorSSMInvalidFilterOption                = "InvalidFilterOption"
+	ErrorSSMInvalidFilterValue                 = "InvalidFilterValue"
+	ErrorSSMInvalidPolicyTypeException         = "InvalidPolicyTypeException"
 )
 
 // ResolveErrorCode returns the first registered AWS error code in err's unwrap tree.
@@ -827,6 +850,12 @@ var errorLookupByService = withNeutralValidationMessages(map[string]map[string]E
 	"rds": {
 		ErrorOperationNotSupported: {HTTPCode: 400, Message: "The specified RDS action is not supported in the RDS v1 API."},
 	},
+	// SSM sends ParameterNotFound with an empty message.
+	"ssm": {
+		ErrorSSMParameterNotFound: {HTTPCode: 400, Message: ""},
+		ErrorSSMInvalidResourceID: {HTTPCode: 400, Message: ""},
+		ErrorSSMTooManyTagsError:  {HTTPCode: 400, Message: ""},
+	},
 	// Route 53 throttles with a 400, not the 503 the shared entry carries.
 	"route53": {
 		ErrorThrottling: {HTTPCode: 400, Message: "Rate exceeded."},
@@ -837,7 +866,7 @@ var errorLookupByService = withNeutralValidationMessages(map[string]map[string]E
 // errors must not fall back to ErrorLookup's EC2 wording.
 var nonEC2Services = []string{
 	"iam", "sts", "elasticloadbalancing", "eks", "ecs", "ecr", "acm", "rds", "route53", "tagging", "spinifex",
-	"bedrock", "bedrock-runtime", "bedrock-agent", "bedrock-agent-runtime", "sqs",
+	"bedrock", "bedrock-runtime", "bedrock-agent", "bedrock-agent-runtime", "sqs", "ssm",
 }
 
 // withNeutralValidationMessages gives every non-EC2 service a service-neutral
@@ -1477,6 +1506,28 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorRequestEntityTooLargeException:    {HTTPCode: 413, Message: "The request payload exceeded the Invoke request body JSON input quota."},
 	ErrorInvalidRequestContentException:    {HTTPCode: 400, Message: "The request body could not be parsed as JSON."},
 	ErrorPreconditionFailedException:       {HTTPCode: 412, Message: "The RevisionId provided does not match the latest RevisionId for the Lambda function or alias."},
+
+	// SSM Parameter Store. Statuses and messages are the SSM API reference's
+	// descriptions of each error.
+	ErrorSSMParameterNotFound:                  {HTTPCode: 400, Message: "The parameter couldn't be found. Verify the name and try again."},
+	ErrorSSMParameterAlreadyExists:             {HTTPCode: 400, Message: "The parameter already exists. To overwrite this value, set the overwrite option in the request to true."},
+	ErrorSSMParameterVersionNotFound:           {HTTPCode: 400, Message: "The specified parameter version wasn't found. Verify the parameter name and version, and try again."},
+	ErrorSSMParameterMaxVersionLimitExceeded:   {HTTPCode: 400, Message: "Parameter Store retains the 100 most recently created versions of a parameter. After this number of versions has been created, Parameter Store deletes the oldest version when a new one is created."},
+	ErrorSSMParameterVersionLabelLimitExceeded: {HTTPCode: 400, Message: "A parameter version can have a maximum of ten labels."},
+	ErrorSSMParameterPatternMismatchException:  {HTTPCode: 400, Message: "The parameter name isn't valid."},
+	ErrorSSMHierarchyLevelLimitExceeded:        {HTTPCode: 400, Message: "Depth of the tree cannot exceed 15"},
+	ErrorSSMHierarchyTypeMismatch:              {HTTPCode: 400, Message: "Parameter Store doesn't support changing a parameter type in a hierarchy. For example, you can't change a parameter from a String type to a SecureString type. You must create a new, unique parameter."},
+	ErrorSSMInvalidAllowedPatternException:     {HTTPCode: 400, Message: "The syntax of the allowedPattern parameter is invalid."},
+	ErrorSSMTooManyUpdates:                     {HTTPCode: 400, Message: "There are concurrent updates for a resource that supports one update at a time."},
+	ErrorSSMInternalServerError:                {HTTPCode: 500, Message: "An error occurred on the server side."},
+	ErrorSSMTooManyTagsError:                   {HTTPCode: 400, Message: "The Targets parameter includes too many tags. Remove one or more tags and try the command again."},
+	ErrorSSMInvalidResourceID:                  {HTTPCode: 400, Message: "The resource ID isn't valid. Verify that you entered the correct ID and try again."},
+	ErrorSSMInvalidKeyID:                       {HTTPCode: 400, Message: "The query key ID isn't valid."},
+	ErrorSSMInvalidNextToken:                   {HTTPCode: 400, Message: "The specified token isn't valid."},
+	ErrorSSMInvalidFilterKey:                   {HTTPCode: 400, Message: "The specified key isn't valid."},
+	ErrorSSMInvalidFilterOption:                {HTTPCode: 400, Message: "The specified filter option isn't valid. Valid options are Equals and BeginsWith. For Path filter, valid options are Recursive and OneLevel."},
+	ErrorSSMInvalidFilterValue:                 {HTTPCode: 400, Message: "The filter value isn't valid. Verify the value and try again."},
+	ErrorSSMInvalidPolicyTypeException:         {HTTPCode: 400, Message: "The policy type isn't supported. Parameter Store supports the following policy types: Expiration, ExpirationNotification, and NoChangeNotification."},
 
 	// Route 53.
 	ErrorNoSuchHostedZone:          {HTTPCode: 404, Message: "No hosted zone exists with the ID that you specified."},

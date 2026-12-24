@@ -1,5 +1,5 @@
-// Package releasebuild is the formation's recorded release: the highest build
-// any node has started on. A daemon refuses to start below it.
+// Package releasebuild is the formation's recorded release: the highest
+// versioned build any node has started on. A daemon refuses to start below it.
 package releasebuild
 
 import (
@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strconv"
 
@@ -23,14 +24,22 @@ type Version struct {
 	Major, Minor, Patch, Commits int
 }
 
-// versionForm matches v1.2.3, v1.2.3-dev, v1.2.3-12-gabc1234, and that
-// form with -dev or -dirty.<tree>. The suffixes do not order.
-var versionForm = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(?:-(\d+)-g[0-9a-f]+)?(?:-dev|-dirty\.[0-9a-f]+)?$`)
+// buildTag is the tag a build carries for how it was made: a dev release, or
+// a changed tree or active workspace. It names no release and does not order.
+var buildTag = regexp.MustCompile(`(?:-dev|-dirty(?:\.[0-9a-f]+)?)$`)
 
-// Parse reads a build version. A build without one of the forms above, such
-// as "dev" from a plain go build, has no order and reports false.
+// versionForm matches v1.2.3 and v1.2.3-12-gabc1234, without a build tag.
+var versionForm = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(?:-(\d+)-g[0-9a-f]+)?$`)
+
+func untagged(build string) string { return buildTag.ReplaceAllString(build, "") }
+
+// Same reports whether a and b are one build, whatever their build tags.
+func Same(a, b string) bool { return untagged(a) == untagged(b) }
+
+// Parse reads a build version. A build without one, such as "dev" from a plain
+// go build or a bare commit from an untagged checkout, reports false.
 func Parse(build string) (Version, bool) {
-	m := versionForm.FindStringSubmatch(build)
+	m := versionForm.FindStringSubmatch(untagged(build))
 	if m == nil {
 		return Version{}, false
 	}
@@ -51,14 +60,13 @@ func (v Version) Compare(o Version) int {
 var ErrRefused = errors.New("refusing to start")
 
 // Admit checks this build against the record. recorded is "" when there is no
-// record. A build with no version form starts only alone on a formation with no
-// record. raise reports that this build must be recorded.
-func Admit(own, recorded string, multiNode bool) (raise bool, err error) {
+// record. raise reports that this build must be recorded. A build with no
+// version has no order, so it starts with a warning and is never recorded.
+func Admit(own, recorded string) (raise bool, err error) {
 	ownV, ok := Parse(own)
 	if !ok {
-		if multiNode || recorded != "" {
-			return false, fmt.Errorf("%w: build %q has no release version, so the formation cannot check it; install a release build", ErrRefused, own)
-		}
+		slog.Warn("This build has no release version, so it is not checked against the formation's recorded build",
+			"build", own, "recorded", recorded)
 		return false, nil
 	}
 	if recorded == "" {

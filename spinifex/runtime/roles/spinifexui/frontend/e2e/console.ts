@@ -138,6 +138,20 @@ export const VERSION = {
   license: "AGPL-3.0",
 }
 
+export const ACTIVATED = {
+  mode: "required",
+  state: "activated",
+  reachable: true,
+  emailMasked: "op***@example.com",
+}
+
+export const UPDATE_STATUS = {
+  current: VERSION.version,
+  latest: "v1.24.0",
+  changelogUrl: "https://mulgadc.com/changelog?ref=e2eref01",
+  updateAvailable: true,
+}
+
 // One healthy node with nothing on it, as a fresh single-node install reports.
 export const NODES = {
   cluster_mode: "single",
@@ -190,6 +204,9 @@ async function installConsole(page: Page): Promise<ConsoleApi> {
   api.handle("GetNodeFacts", () => json({ nodes: [] }))
   api.handle("GetVMs", () => json({ vms: [] }))
   api.handle("GetInstanceTypeCapacity", instanceTypeCapacity({}))
+  api.handle("GetUpdateStatus", () =>
+    json({ ...UPDATE_STATUS, latest: VERSION.version, updateAvailable: false }),
+  )
 
   api.handle("GET /proxy/s3/", () => ({
     body: `<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>e2e</ID></Owner><Buckets/></ListAllMyBucketsResult>`,
@@ -206,6 +223,11 @@ async function installConsole(page: Page): Promise<ConsoleApi> {
   // The built-in brand, as a gateway with branding off answers it.
   await page.route("**/branding/**", async (route) => {
     await route.fulfill({ json: {} })
+  })
+
+  // An activated cluster; activation.e2e.ts routes the other states.
+  await page.route("**/activation", async (route) => {
+    await route.fulfill({ json: ACTIVATED })
   })
 
   await page.route("**/api/config", async (route) => {

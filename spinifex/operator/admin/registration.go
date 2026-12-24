@@ -18,6 +18,7 @@ import (
 	awsidentifiers "github.com/mulgadc/spinifex/spinifex/foundation/aws/identifiers"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	accountteardown "github.com/mulgadc/spinifex/spinifex/operator/accountlifecycle"
+	"github.com/mulgadc/spinifex/spinifex/operator/activation"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -82,6 +83,9 @@ type Deps struct {
 	// NetworkTests holds node-to-node throughput tests; nil refuses them.
 	NetworkTests NetworkTestStore
 
+	// Activation serves the activation and update actions; nil refuses them.
+	Activation *activation.Service
+
 	// teardownOptions tune the teardown engine in tests; nil in production.
 	teardownOptions []accountteardown.ClusterOption
 	// networkTestServeTimeout overrides the serve deadline in tests; zero in production.
@@ -105,6 +109,10 @@ var adminActions = map[string]bool{
 	"EnsureSQSWorker":      true,
 	"EnableSQS":            true,
 	"DescribeSQS":          true,
+	"GetActivationStatus":  true,
+	"ActivateCluster":      true,
+	"SetActivationEmail":   true,
+	"GetUpdateStatus":      true,
 }
 
 // AdminActionNames lists the actions only the super-admin account may call, sorted.
@@ -309,6 +317,8 @@ func (d Deps) run(ctx context.Context, action string, args map[string]string, ac
 			Region: d.Region, NodeID: args["NodeId"], InstanceType: args["InstanceType"],
 			VolumeSizeGiB: size, AccountID: accountID,
 		}, obs, sqsWorkerEnsureWait)
+	case "GetActivationStatus", "ActivateCluster", "SetActivationEmail", "GetUpdateStatus":
+		return d.runActivation(ctx, action, args)
 	case "ListOchreCatalog":
 		entries, err := ochre.AdminCatalog(ctx, accountID, d.credentials(), d.access())
 		if err != nil {

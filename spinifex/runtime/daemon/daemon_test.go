@@ -174,9 +174,9 @@ func getTestInstanceType(t *testing.T) string {
 	t.Helper()
 	rm, err := NewResourceManager(nil, nil, nil)
 	require.NoError(t, err)
-	// Find any .micro instance type
+	// Find any .micro customer type: sys.micro is a load balancer VM with no volume.
 	for key := range rm.instanceTypes {
-		if strings.HasSuffix(key, ".micro") {
+		if strings.HasSuffix(key, ".micro") && !instancetypes.IsSystemType(key) {
 			return key
 		}
 	}

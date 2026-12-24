@@ -2,21 +2,36 @@ package queue
 
 import (
 	"context"
-	"errors"
 	"fmt"
 )
 
+// DeleteQueue is the DeleteQueue action: it succeeds once the durable
+// deletion intent is recorded, leaving every message for background cleanup.
+func (s *Store) DeleteQueue(ctx context.Context, account, region, name string) error {
+	_, err := s.MarkDeleting(ctx, account, region, name)
+	return err
+}
+
 // MarkDeleting records DeleteQueue's durable intent: one compare-and-swap of
 // the pinned active queue to deleting with requestedAt and generation + 1.
-// It removes nothing; reservation, purge and removal follow separately.
+// A queue already deleting under its current intent is returned unwritten.
 func (s *Store) MarkDeleting(ctx context.Context, account, region, name string) (Record, error) {
 	var pinned string
 	for range updateAttempts {
-		r, rev, err := s.resolvePinned(ctx, account, region, name, pinned)
+		r, rev, err := s.resolveBinding(ctx, account, region, name, true)
 		if err != nil {
 			return Record{}, err
 		}
+		if pinned != "" && r.QueueID != pinned {
+			return Record{}, ErrQueueDoesNotExist
+		}
 		pinned = r.QueueID
+		if r.State == StateDeleting && r.Deletion != nil && r.Deletion.Generation == r.Generation {
+			if err := r.cleanable(account, r.QueueID); err != nil {
+				return Record{}, err
+			}
+			return r, nil
+		}
 		if err := settable(&r); err != nil {
 			return Record{}, err
 		}
@@ -31,6 +46,9 @@ func (s *Store) MarkDeleting(ctx context.Context, account, region, name string) 
 		d.RequestedAt = s.now().UTC()
 		d.Generation = next.Generation
 		next.Deletion = &d
+		if err := next.cleanable(account, r.QueueID); err != nil {
+			return Record{}, err
+		}
 		enc, err := next.Encode()
 		if err != nil {
 			return Record{}, err
@@ -54,17 +72,19 @@ func (s *Store) MarkDeleting(ctx context.Context, account, region, name string) 
 	return Record{}, fmt.Errorf("%w: DeleteQueue %s lost %d races", ErrUnavailable, name, updateAttempts)
 }
 
-// settleDelete decides a deletion whose reply was lost. A record now deleting
-// satisfies the request, whichever writer moved it; an unmoved revision may
-// still take the write, so it fails closed; any other move is retried.
+// settleDelete decides a lost-reply deletion from the pinned record, not the
+// name cleanup may have reserved: deleting under its current intent succeeds;
+// missing, unreadable, foreign or unmoved fails closed; other moves retry.
 func (s *Store) settleDelete(ctx context.Context, account, region, name, queueID string, rev uint64, cause error) (*Record, bool, error) {
-	r, grev, err := s.resolvePinned(ctx, account, region, name, queueID)
+	unknown := fmt.Errorf("%w: DeleteQueue %s outcome unknown: %w", ErrUnavailable, name, cause)
+	r, grev, err := s.readRecord(ctx, account, queueID)
 	switch {
-	case errors.Is(err, ErrQueueDoesNotExist):
-		return nil, false, err
-	case err != nil, grev == rev:
-		return nil, false, fmt.Errorf("%w: DeleteQueue %s outcome unknown: %w", ErrUnavailable, name, cause)
+	case err != nil, grev == rev, r.Region != region, r.Name != name, ownedBy(&r, account) != nil:
+		return nil, false, unknown
 	case r.State == StateDeleting:
+		if _, err := r.reuseAfter(); err != nil || r.Deletion.Generation != r.Generation {
+			return nil, false, unknown
+		}
 		return &r, false, nil
 	}
 	return nil, true, nil

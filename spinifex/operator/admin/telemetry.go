@@ -15,12 +15,27 @@ import (
 	"time"
 )
 
-const defaultTelemetryURL = "https://install.mulgadc.com/install"
+const (
+	defaultCallHomeBase = "https://install.mulgadc.com"
+	// CallHomeURLEnv overrides the call home base URL.
+	CallHomeURLEnv = "SPX_CALLHOME_URL"
+)
+
+// telemetryURL is the /install endpoint under SPX_CALLHOME_URL or the default base.
+func telemetryURL() string {
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv(CallHomeURLEnv)), "/")
+	if base == "" {
+		base = defaultCallHomeBase
+	}
+	return base + "/install"
+}
 
 // TelemetryPayload is the JSON body sent to the telemetry endpoint.
 type TelemetryPayload struct {
-	MachineID    string `json:"machine_id"`
-	Event        string `json:"event"` // "init" or "join"
+	MachineID string `json:"machine_id"`
+	Event     string `json:"event"` // "init" or "join"
+	// ClusterID groups the init and every join of one cluster.
+	ClusterID    string `json:"cluster_id,omitempty"`
 	Region       string `json:"region"`
 	AZ           string `json:"az"`
 	Node         string `json:"node"`
@@ -55,7 +70,7 @@ func SendTelemetry(ctx context.Context, payload TelemetryPayload) {
 
 	url := payload.URL
 	if url == "" {
-		url = defaultTelemetryURL
+		url = telemetryURL()
 	}
 
 	body, err := json.Marshal(payload)

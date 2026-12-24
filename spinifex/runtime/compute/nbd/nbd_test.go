@@ -520,3 +520,27 @@ func TestBuildArgs_FallbackHosts(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildArgs_CompactMaxBytesPerSecOnlyWhenSet: a set rate reaches the
+// plugin; an unset one is left out so the plugin keeps its default.
+func TestBuildArgs_CompactMaxBytesPerSecOnlyWhenSet(t *testing.T) {
+	cfg := &NBDKitConfig{Socket: "/tmp/nbd.sock", PidFile: "/tmp/nbd.pid", PluginPath: "/plugin.so"}
+	args, err := cfg.buildArgs()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "compact_max_bytes_per_sec=") {
+			t.Errorf("unset rate was forwarded: %s", a)
+		}
+	}
+
+	cfg.CompactMaxBytesPerSec = 4 << 20
+	args, err = cfg.buildArgs()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if slices.Index(args, "compact_max_bytes_per_sec=4194304") < 0 {
+		t.Errorf("expected compact_max_bytes_per_sec=4194304 in args, got: %v", args)
+	}
+}

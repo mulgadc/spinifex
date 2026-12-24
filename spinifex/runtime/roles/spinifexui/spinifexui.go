@@ -102,7 +102,7 @@ type Service struct {
 // s3Upstream is the object store behind /proxy/s3/.
 const s3Upstream = "localhost:8443"
 
-// gatewayAddr is the gateway behind /proxy/awsgw/ and /branding/.
+// gatewayAddr is the gateway behind /proxy/awsgw/, /branding/ and /activation.
 func (svc *Service) gatewayAddr() string {
 	if svc.Config.AWSGateway != "" {
 		return svc.Config.AWSGateway
@@ -232,6 +232,7 @@ func (svc *Service) newHandler(contentFS fs.FS, caCertPath string, proxyTranspor
 	}
 	mux.Handle("/proxy/s3/", namedRoute("ui.proxy.s3", withTransferDeadline(transferDeadline, s3Proxy)))
 	mux.Handle("/branding/", namedRoute("ui.proxy.branding", newBrandingProxy(svc.gatewayAddr(), proxyTransport, brandingDeadline)))
+	mux.Handle("/activation", namedRoute("ui.proxy.activation", newActivationProxy(svc.gatewayAddr(), proxyTransport, activationDeadline)))
 
 	// CA certificate download.
 	mux.HandleFunc("/api/ca.pem", func(w http.ResponseWriter, r *http.Request) {

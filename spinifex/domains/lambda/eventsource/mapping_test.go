@@ -72,3 +72,31 @@ func TestStore_PageSkipsRemovedAndUnmatchedMappings(t *testing.T) {
 	}
 	assert.Equal(t, []string{"a", "b", "c"}, got)
 }
+
+func TestStore_ReadsBothFormatsAndRefusesOthers(t *testing.T) {
+	_, _, js := testutil.StartTestJetStream(t)
+	s, err := eventsource.Open(t.Context(), js)
+	require.NoError(t, err)
+	kv, err := js.KeyValue(t.Context(), eventsource.KVBucket)
+	require.NoError(t, err)
+
+	_, err = kv.Put(t.Context(), "esm.old", []byte(`{"formatVersion":1,"uuid":"old","state":"Enabled","batchSize":10}`))
+	require.NoError(t, err)
+	old, _, err := s.Get(t.Context(), "old")
+	require.NoError(t, err)
+	assert.False(t, old.ReportsBatchItemFailures(), "a format 1 record acknowledges whole events")
+
+	partial := eventsource.Mapping{FormatVersion: eventsource.FormatPartialBatch, UUID: "partial", State: eventsource.StateEnabled}
+	require.NoError(t, s.Create(t.Context(), partial))
+	got, _, err := s.Get(t.Context(), "partial")
+	require.NoError(t, err)
+	assert.Equal(t, partial, got)
+	assert.True(t, got.ReportsBatchItemFailures())
+
+	_, err = kv.Put(t.Context(), "esm.future", []byte(`{"formatVersion":3,"uuid":"future","state":"Enabled"}`))
+	require.NoError(t, err)
+	_, _, err = s.Get(t.Context(), "future")
+	require.ErrorContains(t, err, "record format 3")
+	_, err = s.List(t.Context())
+	require.ErrorContains(t, err, "record format 3", "a list never returns a record it cannot read")
+}

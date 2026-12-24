@@ -100,6 +100,8 @@ var classificationRecord = []ClassificationEntry{
 		Open: "Hosted zones and record sets are account-owned, no reaper removes them, and the register has no row that decides their binding."},
 	{Domain: "sqs", Services: []string{"sqs", "spinifex-sqs"}, Class: ClassParticipant, RegisterRows: []string{"L27"},
 		Participant: "sqs", Order: 3},
+	{Domain: "ssm", Services: []string{"ssm"}, Class: ClassLegacy, RegisterRows: []string{"L29"},
+		ReaperKinds: []string{"ssm-parameter"}},
 	{Domain: "sts", Services: []string{"sts"}, RegisterRows: []string{"L14"},
 		Open: "Session credentials are account-scoped records with no account enumeration and no reaper; principal deletion revokes only some of them."},
 	{Domain: "tagging", Services: []string{"tagging"}, Class: ClassNotAccountScoped,

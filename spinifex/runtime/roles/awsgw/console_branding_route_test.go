@@ -19,7 +19,7 @@ func TestConsoleBrandingRoute_ServedAheadOfSigV4(t *testing.T) {
 	cache := &consolebranding.Cache{}
 	cache.Set(&consolebranding.Record{ProductName: "Acme Cloud"}, 2)
 	branding := consolebranding.Handler{Cache: cache}
-	gw := withVerifier(gwfix.WithDeps(&pipeline.Config{DisableLogging: true, PublicRoutes: awsgw.PublicRoutes(nil, nil, branding)},
+	gw := withVerifier(gwfix.WithDeps(&pipeline.Config{DisableLogging: true, PublicRoutes: awsgw.PublicRoutes(nil, nil, branding, nil)},
 		gwfix.Deps{IAM: allowAllIAMService()}))
 	h := gw.SetupRoutes()
 

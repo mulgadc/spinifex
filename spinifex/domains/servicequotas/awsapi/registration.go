@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	// ServiceName is the SigV4 signing name for Service Quotas.
 	ServiceName  = "servicequotas"
 	targetPrefix = "ServiceQuotasV20190624."
 	listServices = "ListServices"
@@ -33,16 +34,18 @@ type Limits struct {
 	ElasticIPs int
 }
 
-// Deps reads the caller's effective limits. An exempt account has no
-// admission limits and advertises the AWS defaults, as DescribeAccountLimits does.
+// Deps supplies the caller's effective limits. With no reader or a (nil, nil)
+// result for an exempt account, the API reports AWS defaults as ELBv2 does.
 type Deps struct {
 	Limits func(context.Context, string) (*Limits, error)
 }
 
+// OperationInventory lists the read-only actions used by dispatch and AWS model coverage.
 func OperationInventory() dispatch.Inventory {
 	return dispatch.Inventory{Registered: []string{getDefault, getApplied, listDefaults, listApplied, listServices}}
 }
 
+// NewRegistration returns the Service Quotas AWS JSON 1.1 control-plane registration.
 func NewRegistration(deps Deps) dispatch.Registration {
 	return dispatch.Registration{
 		Service:           ServiceName,
@@ -96,6 +99,8 @@ func (in request) validate(action string) error {
 	return nil
 }
 
+// dispatch validates the identifiers needed for the quota ARN, then authorizes
+// the request before reading any account limits.
 func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
 	action := resolveAction(inv.Request)
 	if !slices.Contains(OperationInventory().Registered, action) {
@@ -133,6 +138,8 @@ func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
 	return nil
 }
 
+// page distinguishes malformed tokens (ValidationException) from well-formed
+// tokens issued for a different operation (InvalidPaginationTokenException).
 func (in request) page(action string) (paging.Request, error) {
 	limit := 100
 	if in.MaxResults != nil {

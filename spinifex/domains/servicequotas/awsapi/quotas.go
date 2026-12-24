@@ -77,6 +77,9 @@ func quotaARN(region, account, serviceCode, quotaCode string) string {
 	return fmt.Sprintf("arn:aws:servicequotas:%s:%s:%s/%s", region, account, serviceCode, quotaCode)
 }
 
+// applyLimits updates the request's copy of the default quota. The gateway
+// calls GetAccountQuota to resolve the caller's overrides against the same
+// cluster limits that CreateVpc and AllocateAddress enforce.
 func (d Deps) applyLimits(ctx context.Context, account string, q *quota) error {
 	q.QuotaAppliedAtLevel = "ACCOUNT"
 	if d.Limits == nil {
@@ -102,6 +105,8 @@ func (d Deps) applyLimits(ctx context.Context, account string, q *quota) error {
 	return nil
 }
 
+// read serves the service catalogue and AWS defaults without consulting
+// admission. Only applied quota requests need the caller's limits.
 func (d Deps) read(inv dispatch.Invocation, action string, in request) (any, error) {
 	if action == listServices {
 		req, err := in.page(action)
@@ -129,6 +134,7 @@ func (d Deps) read(inv dispatch.Invocation, action string, in request) (any, err
 	if !ok || (!list && q.QuotaCode != *in.QuotaCode) {
 		return nil, errors.New(awserrors.ErrorQuotaNotFound)
 	}
+	// AWS leaves the account field empty in default quota ARNs.
 	var account string
 	if action == listApplied || action == getApplied {
 		account = inv.AccountID

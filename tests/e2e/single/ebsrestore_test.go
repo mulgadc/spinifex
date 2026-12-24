@@ -193,3 +193,86 @@ func runEBSLoadRestoresClobberedVolume(t *testing.T, fix *Fixture) {
 	require.Equal(t, wantSha, gotSha, "load did not restore the dumped sentinel of %s", volID)
 	harness.DetachVolumeWait(t, fix.AWS, volID)
 }
+
+// ebsLiveLabel names the filesystem the live dump test writes its sentinel to.
+const ebsLiveLabel = "e2eebslive"
+
+// runEBSDumpOfAnAttachedVolume dumps a volume while it is attached and the
+// guest writes to it, then loads the dump over the volume and requires the
+// guest to read the sentinel that was synced before the dump.
+func runEBSDumpOfAnAttachedVolume(t *testing.T, fix *Fixture) {
+	harness.Phase(t, "Single — EBS Dump of an Attached Volume")
+
+	inst, _ := needInstance(t, fix)
+	instanceID := aws.StringValue(inst.InstanceId)
+	az := needAZ(t, fix)
+	_, keyPath := harness.EnsureKeyPair(t, fix.Harness)
+
+	harness.Step(t, "create-volume size=1 az=%s", az)
+	create, err := fix.AWS.EC2.CreateVolume(&ec2.CreateVolumeInput{Size: aws.Int64(1), AvailabilityZone: aws.String(az)})
+	require.NoError(t, err, "create-volume")
+	volID := aws.StringValue(create.VolumeId)
+	harness.Detail(t, "volume", volID)
+	harness.RegisterVolumeTeardown(t, fix.AWS, volID)
+	harness.WaitForVolumeState(t, fix.AWS, volID, "available")
+
+	tgt := resolveGuestSSHTarget(t, fix, instanceID, keyPath)
+	attach := func() string {
+		before := harness.GuestDiskSet(t, tgt)
+		harness.AttachVolumeWait(t, fix.AWS, volID, instanceID, "/dev/sdh")
+		return harness.WaitForNewGuestDisk(t, tgt, before, 60*time.Second)
+	}
+	accessKey, secretKey := harness.SystemCredentials(t, fix.Env)
+	cli, err := harness.PredastoreS3WithCreds(fix.Env.NodeIPs[0], accessKey, secretKey)
+	require.NoError(t, err)
+
+	harness.Step(t, "attach %s, write and sync the sentinel", volID)
+	dev := attach()
+	wantSha := harness.GuestFormatWriteSentinel(t, tgt, dev, ebsLiveLabel, 4)
+	synced, syncedID, _ := newestMapHead(t, cli, volID)
+	harness.Detail(t, "guest_dev", dev, "sentinel_sha256", wantSha)
+
+	// The writer stops at the end of a pass when the stop file exists, so no
+	// write is open when the test unmounts.
+	harness.Step(t, "keep the guest writing to another file")
+	mnt := "/mnt/" + ebsLiveLabel
+	stop, done := "/tmp/"+ebsLiveLabel+".stop", "/tmp/"+ebsLiveLabel+".done"
+	out, err := harness.GuestExec(tgt, fmt.Sprintf("sudo rm -f %[3]s %[4]s && sudo mkdir -p %[1]s && sudo mount /dev/%[2]s %[1]s && "+
+		"(sudo nohup sh -c 'while [ ! -e %[3]s ]; do dd if=/dev/urandom of=%[1]s/noise bs=1M count=8 conv=fsync status=none; done; touch %[4]s' >/dev/null 2>&1 &)",
+		mnt, dev, stop, done))
+	require.NoError(t, err, "start the guest writer: %s", out)
+
+	// Drains are serial, so the second head committed after the sync holds it.
+	harness.Step(t, "wait for the second map head after the sync")
+	harness.EventuallyErr(t, func() error {
+		if epoch, id, _ := newestMapHead(t, cli, volID); epoch > synced || id >= syncedID+2 {
+			return nil
+		}
+		return fmt.Errorf("%s has no second head after %d.%d", volID, synced, syncedID)
+	}, 3*time.Minute, 2*time.Second)
+
+	dir := t.TempDir()
+	filters := []string{"--exclude", "*", "--include", "*/" + volID}
+	harness.Step(t, "spx admin ebs dump %s while it is attached", volID)
+	t.Logf("dump:\n%s", harness.SpxRun(t, false, append([]string{"admin", "ebs", "dump", dir}, filters...)...))
+
+	// The load must put the sentinel back, so a load that writes nothing fails.
+	harness.Step(t, "stop the guest writer, overwrite the sentinel and detach %s", volID)
+	out, err = harness.GuestExec(tgt, fmt.Sprintf("sudo touch %[1]s && for i in $(seq 120); do [ -e %[2]s ] && break; sleep 1; done && [ -e %[2]s ] && "+
+		"sudo dd if=/dev/urandom of=%[3]s/%[4]s bs=1M count=4 conv=fsync status=none && sync && sudo umount %[3]s", stop, done, mnt, harness.GuestSentinelFile))
+	require.NoError(t, err, "stop the guest writer and overwrite the sentinel: %s", out)
+	changed := harness.GuestReadSentinelSha(t, tgt, "/dev/"+dev, ebsLiveLabel)
+	require.NotEqual(t, wantSha, changed, "the sentinel of %s did not change before the load", volID)
+	harness.DetachVolumeWait(t, fix.AWS, volID)
+	harness.WaitForVolumeState(t, fix.AWS, volID, "available")
+
+	harness.Step(t, "spx admin ebs load %s", volID)
+	t.Logf("load:\n%s", harness.SpxRun(t, false, append([]string{"admin", "ebs", "load", dir}, filters...)...))
+
+	harness.Step(t, "attach %s and read the sentinel back", volID)
+	dev = attach()
+	gotSha := harness.GuestReadSentinelSha(t, tgt, "/dev/"+dev, ebsLiveLabel)
+	harness.Detail(t, "guest_dev", dev, "restored_sha256", gotSha)
+	require.Equal(t, wantSha, gotSha, "the live dump of %s did not hold the synced sentinel", volID)
+	harness.DetachVolumeWait(t, fix.AWS, volID)
+}

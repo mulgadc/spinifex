@@ -63,15 +63,22 @@ func (s *Store) List(ctx context.Context, req ListRequest) (ListResult, error) {
 		return ListResult{}, err
 	}
 	base := "n." + req.Account + "." + req.Region + "."
-	keys, err := s.kv.keys(ctx, base+">")
+	listed, err := s.kv.entries(ctx, base+">")
 	if err != nil {
 		return ListResult{}, fmt.Errorf("%w: list queue names: %w", ErrUnavailable, err)
 	}
-	names := make([]string, 0, len(keys))
-	for _, k := range keys {
-		name := strings.TrimPrefix(k, base)
+	names := make([]string, 0, len(listed))
+	for _, e := range listed {
+		name := strings.TrimPrefix(e.Key, base)
 		if ValidateName(name) != nil {
-			return ListResult{}, fmt.Errorf("%w: malformed binding key %s", ErrUnavailable, k)
+			return ListResult{}, fmt.Errorf("%w: malformed binding key %s", ErrUnavailable, e.Key)
+		}
+		b, err := DecodeBinding(e.Value)
+		if err != nil || !b.wellFormed() {
+			return ListResult{}, fmt.Errorf("%w: malformed binding %s", ErrUnavailable, e.Key)
+		}
+		if b.State != BindingBound {
+			continue
 		}
 		if strings.HasPrefix(name, req.Prefix) && name > after {
 			names = append(names, name)
@@ -173,6 +180,31 @@ func (k jsKV) keys(ctx context.Context, filter string) ([]string, error) {
 	}
 	defer func() { _ = w.Stop() }()
 	return drainKeys(ctx, w.Updates())
+}
+
+// entries lists keys with their values the way keys lists keys: through an
+// ordered consumer that may lag the leader, and failing unless it completes.
+func (k jsKV) entries(ctx context.Context, filter string) ([]kvPair, error) {
+	w, err := k.kv.WatchFiltered(ctx, []string{filter}, jetstream.IgnoreDeletes())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = w.Stop() }()
+	var out []kvPair
+	for {
+		select {
+		case e, ok := <-w.Updates():
+			switch {
+			case !ok:
+				return nil, errListIncomplete
+			case e == nil:
+				return out, nil
+			}
+			out = append(out, kvPair{Key: e.Key(), Value: e.Value()})
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // drainKeys collects keys until the nil end-of-initial-values marker; a

@@ -2542,7 +2542,7 @@ func (d *Daemon) startCluster() error {
 	d.wireLBAgentConfig()
 
 	d.elbv2Service.SetSystemInstanceTypeFunc(func() string {
-		return "sys.micro"
+		return instancetypes.LoadBalancerType
 	})
 
 	// Invalidate stale "healthy" target state from before restart. Best-effort.
@@ -3853,7 +3853,7 @@ func (rm *ResourceManager) admitLocked(instanceType *ec2.InstanceTypeInfo, count
 	if n < budget {
 		gate = "live-memory"
 	}
-	if exports {
+	if exports && instancetypes.OpensVolume(instanceTypeName) {
 		if m := rm.exportGate(n); m < n {
 			return m, "viperblock-memory"
 		}
@@ -3923,9 +3923,12 @@ func (rm *ResourceManager) allocateGated(instanceType *ec2.InstanceTypeInfo, exp
 	memoryGB := float64(rm.instanceMemChargeMiB(instanceType)) / 1024.0
 	rm.allocatedVCPU += int(vCPUs)
 	rm.allocatedMem += memoryGB
-	if exports {
+	switch {
+	case !instancetypes.OpensVolume(aws.StringValue(instanceType.InstanceType)):
+		// Nothing would end the charge of a guest that opens no volume.
+	case exports:
 		rm.exportAdmitted(time.Now())
-	} else {
+	default:
 		// An adopted guest's export is already open and in memory.current: counted, not pending.
 		rm.exports++
 	}
@@ -3942,7 +3945,9 @@ func (rm *ResourceManager) deallocate(instanceType *ec2.InstanceTypeInfo) {
 	memoryGB := float64(rm.instanceMemChargeMiB(instanceType)) / 1024.0
 	rm.allocatedVCPU -= int(vCPUs)
 	rm.allocatedMem -= memoryGB
-	rm.exportReleased()
+	if instancetypes.OpensVolume(aws.StringValue(instanceType.InstanceType)) {
+		rm.exportReleased()
+	}
 	rm.mu.Unlock()
 
 	rm.updateInstanceSubscriptions()

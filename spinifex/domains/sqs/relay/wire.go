@@ -26,6 +26,7 @@ const (
 	OpReceiveMessage     = "ReceiveMessage"
 	OpDeleteMessage      = "DeleteMessage"
 	OpChangeVisibility   = "ChangeMessageVisibility"
+	OpDeleteQueue        = "DeleteQueue"
 )
 
 // Work is one owner call handed to the worker. Deadline is when the caller

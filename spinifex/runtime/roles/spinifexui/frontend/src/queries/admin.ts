@@ -229,6 +229,22 @@ export const adminVersionQueryOptions = queryOptions({
   staleTime: "static",
 })
 
+export interface UpdateStatus {
+  current: string
+  latest: string
+  changelogUrl: string
+  updateAvailable: boolean
+}
+
+// The gateway checks for a new release at most once an hour.
+export const adminUpdateStatusQueryOptions = queryOptions({
+  queryKey: ["admin", "updateStatus"],
+  queryFn: async () =>
+    await signedFetch<UpdateStatus>({ action: "GetUpdateStatus" }),
+  staleTime: 3_600_000,
+  retry: false,
+})
+
 export const adminNodesQueryOptions = queryOptions({
   queryKey: ["admin", "nodes"],
   queryFn: async () =>

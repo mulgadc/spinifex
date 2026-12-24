@@ -78,9 +78,16 @@ func (q *countingQueues) Tags(context.Context, string, string, string) (map[stri
 	return nil, queue.ErrUnavailable
 }
 
+func (q *countingQueues) DeleteQueue(context.Context, string, string, string) error {
+	q.calls++
+	return queue.ErrUnavailable
+}
+
 type harness struct {
-	msgs       *recordingMessages
-	queues     *countingQueues
+	msgs   *recordingMessages
+	queues *countingQueues
+	// owner, when set, replaces queues as the queue owner.
+	owner      awsapi.Queues
 	ops        *stubMessageOps
 	authorized int
 }
@@ -93,8 +100,12 @@ func newHarness() *harness {
 // everything, returning the response recorder and the dispatch error.
 func (h *harness) call(t *testing.T, op, body string) (*httptest.ResponseRecorder, error) {
 	t.Helper()
+	var queues awsapi.Queues = h.queues
+	if h.owner != nil {
+		queues = h.owner
+	}
 	reg := awsapi.NewRegistration(awsapi.Deps{
-		Queues: h.queues, Messages: h.msgs, Receives: h.ops, Deletes: h.ops, Visibility: h.ops, Endpoint: testEndpoint,
+		Queues: queues, Messages: h.msgs, Receives: h.ops, Deletes: h.ops, Visibility: h.ops, Endpoint: testEndpoint,
 	})
 	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
 	if op != "" {

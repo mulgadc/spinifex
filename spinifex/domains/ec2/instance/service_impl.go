@@ -1372,7 +1372,9 @@ func (s *InstanceServiceImpl) StartInstance(ctx context.Context, instance *vm.VM
 			slog.ErrorContext(ctx, "StartInstance: failed to allocate resources", "id", command.ID, "err", err)
 			return errors.New(awserrors.ErrorInsufficientInstanceCapacity)
 		}
-		s.resourceMgr.BindExport(instance.ID)
+		if instancetypes.OpensVolume(instance.InstanceType) {
+			s.resourceMgr.BindExport(instance.ID)
+		}
 		if !s.vmMgr.ChargeTaken(instance) {
 			s.resourceMgr.Deallocate(instanceType)
 			slog.WarnContext(ctx, "StartInstance: refused, a terminate took the instance", "instanceId", command.ID)
@@ -2641,8 +2643,8 @@ func (s *InstanceServiceImpl) ModifyInstanceAttribute(ctx context.Context, input
 
 	if input.InstanceType != nil && input.InstanceType.Value != nil {
 		newType := *input.InstanceType.Value
-		if newType == "" {
-			slog.ErrorContext(ctx, "ModifyInstanceAttribute: empty instance type value", "instanceId", instanceID)
+		if newType == "" || instancetypes.IsSystemType(newType) {
+			slog.ErrorContext(ctx, "ModifyInstanceAttribute: instance type value is empty or internal", "instanceId", instanceID, "newType", newType)
 			return nil, errors.New(awserrors.ErrorInvalidInstanceAttributeValue)
 		}
 		if instance.Instance == nil {
@@ -3140,6 +3142,14 @@ func (s *InstanceServiceImpl) StartStoppedInstance(ctx context.Context, input *S
 		return nil, awserrors.IDNotFound(awserrors.ErrorInvalidInstanceIDNotFound, "instance", input.InstanceID)
 	}
 
+	// The load balancer type is charged no volume slot, so an instance with a volume
+	// starts on no node with it. A change of its type lets it start.
+	if !instancetypes.OpensVolume(instance.InstanceType) && !instance.DirectBoot {
+		slog.WarnContext(ctx, "StartStoppedInstance: an instance with a volume cannot start on an internal type",
+			"instanceId", instance.ID, "instanceType", instance.InstanceType)
+		return nil, errors.New(awserrors.ErrorInsufficientInstanceCapacity)
+	}
+
 	// Refuse a start this node cannot place before the claim changes the
 	// record's intent. Allocate after the claim still decides, and its undo
 	// covers capacity that goes in between.
@@ -3284,7 +3294,9 @@ func (s *InstanceServiceImpl) launchClaimedInstance(ctx context.Context, instanc
 		undo()
 		return s.capacityRefusal(ctx, instance)
 	}
-	s.resourceMgr.BindExport(instance.ID)
+	if instancetypes.OpensVolume(instance.InstanceType) {
+		s.resourceMgr.BindExport(instance.ID)
+	}
 
 	// Add to local map + clear the stop intent before launch.
 	instance.DesiredState = vm.DesiredRunning

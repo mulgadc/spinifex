@@ -24,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/aws/aws-sdk-go/service/rds"
 	"github.com/aws/aws-sdk-go/service/route53"
+	"github.com/aws/aws-sdk-go/service/ssm"
 	"github.com/aws/aws-sdk-go/service/sts"
 )
 
@@ -44,6 +45,7 @@ type AWSClient struct {
 	ECS            *ecs.ECS
 	RDS            *rds.RDS
 	Route53        *route53.Route53
+	SSM            *ssm.SSM
 	Bedrock        *bedrock.Bedrock
 	BedrockRuntime *bedrockruntime.BedrockRuntime
 }
@@ -146,6 +148,7 @@ func newAWSClient(t *testing.T, env *Env, accessKey, secretKey, sessionToken str
 		ECS:            ecs.New(sess),
 		RDS:            rds.New(sess),
 		Route53:        route53.New(sess),
+		SSM:            ssm.New(sess),
 		Bedrock:        bedrock.New(sess),
 		BedrockRuntime: bedrockruntime.New(sess),
 	}

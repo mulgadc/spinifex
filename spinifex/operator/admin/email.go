@@ -1,47 +1,44 @@
 package admin
 
 import (
-	"fmt"
 	"os"
-	"regexp"
-	"strings"
 
+	"github.com/mulgadc/spinifex/spinifex/operator/activation"
 	toml "github.com/pelletier/go-toml/v2"
 )
 
-// Deliberately loose — we want to catch obvious typos (missing @, missing
-// dot after @, whitespace) without pretending to validate RFC 5321.
-// Identical check applied in the installer TUI and in `spx admin init --email`.
-var emailRE = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
-
 // ValidateEmail returns nil if addr is a plausible email address, or an
-// error describing the failure. Empty strings fail.
+// error describing the failure. Empty strings fail. The installer TUI,
+// `spx admin init --email` and the activation route share this check.
 func ValidateEmail(addr string) error {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return fmt.Errorf("email is required")
+	return activation.ValidateEmail(addr)
+}
+
+// OperatorSection is the [operator] block of spinifex.toml.
+type OperatorSection struct {
+	Email      string `toml:"email"`
+	ClusterID  string `toml:"cluster_id"`
+	Activation string `toml:"activation"`
+}
+
+// ReadOperatorSection returns the [operator] block of spinifex.toml, or the
+// zero value on any error or missing section.
+func ReadOperatorSection(tomlPath string) OperatorSection {
+	raw, err := os.ReadFile(tomlPath)
+	if err != nil {
+		return OperatorSection{}
 	}
-	if !emailRE.MatchString(addr) {
-		return fmt.Errorf("%q is not a valid email address", addr)
+	var cfg struct {
+		Operator OperatorSection `toml:"operator"`
 	}
-	return nil
+	if err := toml.Unmarshal(raw, &cfg); err != nil {
+		return OperatorSection{}
+	}
+	return cfg.Operator
 }
 
 // ReadOperatorEmail extracts the [operator].email scalar from spinifex.toml,
 // returning "" on any error or missing section.
 func ReadOperatorEmail(tomlPath string) string {
-	raw, err := os.ReadFile(tomlPath)
-	if err != nil {
-		return ""
-	}
-
-	var cfg struct {
-		Operator struct {
-			Email string `toml:"email"`
-		} `toml:"operator"`
-	}
-	if err := toml.Unmarshal(raw, &cfg); err != nil {
-		return ""
-	}
-	return cfg.Operator.Email
+	return ReadOperatorSection(tomlPath).Email
 }

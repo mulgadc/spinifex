@@ -20,5 +20,6 @@ var modelFiles = map[Service]string{
 	Route53:                "models/route-53-2013-04-01.json.gz",
 	S3:                     "models/s3-2006-03-01.json.gz",
 	SQS:                    "models/sqs-2012-11-05.json.gz",
+	SSM:                    "models/ssm-2014-11-06.json.gz",
 	STS:                    "models/sts-2011-06-15.json.gz",
 }

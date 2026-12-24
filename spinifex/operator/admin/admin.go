@@ -115,6 +115,10 @@ type ConfigSettings struct {
 	// OperatorEmail is the address collected at install time. Written under [operator]
 	// in spinifex.toml so it survives wipes. Empty means no identity was supplied.
 	OperatorEmail string
+	// ClusterID and ActivationMode are written under [operator]; the gateway
+	// seeds the activation record from them.
+	ClusterID      string
+	ActivationMode string
 
 	// Other nodes in the cluster (for config source of truth)
 	RemoteNodes []RemoteNode

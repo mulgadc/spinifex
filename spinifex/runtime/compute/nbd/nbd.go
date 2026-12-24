@@ -63,6 +63,10 @@ type NBDKitConfig struct {
 	// this nbdkit process constructs. Default false, matching ShardWAL.
 	GCEnabled bool `json:"gc_enabled"`
 
+	// CompactMaxBytesPerSec is forwarded as compact_max_bytes_per_sec, the
+	// pace of chunk compaction. 0 omits it and the plugin keeps its default.
+	CompactMaxBytesPerSec int64 `json:"compact_max_bytes_per_sec"`
+
 	// LeaseEpoch is this launch's lease epoch, forwarded as lease_epoch so a
 	// format-2 volume's heads order above every earlier launch's. 0 omits it.
 	LeaseEpoch uint64 `json:"lease_epoch"`
@@ -157,6 +161,9 @@ func (cfg *NBDKitConfig) buildArgs() ([]string, error) {
 	}
 	if cfg.LeaseEpoch != 0 {
 		pluginArgs = append(pluginArgs, fmt.Sprintf("lease_epoch=%d", cfg.LeaseEpoch))
+	}
+	if cfg.CompactMaxBytesPerSec > 0 {
+		pluginArgs = append(pluginArgs, fmt.Sprintf("compact_max_bytes_per_sec=%d", cfg.CompactMaxBytesPerSec))
 	}
 
 	// Only forward the key when configured; an empty value would explicitly

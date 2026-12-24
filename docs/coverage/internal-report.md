@@ -1429,18 +1429,166 @@ request-payment: Requester Pays shifts transfer charges to the caller, which nee
 
 ## sqs
 
-`2012-11-05` — 15 of 23 modelled operations implemented (65.2%), 0 stubbed, 0 require SDK v2, 0 not applicable, 0 registered outside the pinned model.
+`2012-11-05` — 16 of 23 modelled operations implemented (69.6%), 0 stubbed, 0 require SDK v2, 0 not applicable, 0 registered outside the pinned model.
 
 ### Not implemented
 
 - `AddPermission`
 - `CancelMessageMoveTask`
-- `DeleteQueue`
 - `ListDeadLetterSourceQueues`
 - `ListMessageMoveTasks`
 - `PurgeQueue`
 - `RemovePermission`
 - `StartMessageMoveTask`
+
+## ssm
+
+`2014-11-06` — 13 of 152 modelled operations implemented (8.6%), 0 stubbed, 12 require SDK v2, 0 not applicable, 0 registered outside the pinned model.
+
+### Not implemented
+
+- `AssociateOpsItemRelatedItem`
+- `CancelCommand`
+- `CancelMaintenanceWindowExecution`
+- `CreateActivation`
+- `CreateAssociation`
+- `CreateAssociationBatch`
+- `CreateDocument`
+- `CreateMaintenanceWindow`
+- `CreateOpsItem`
+- `CreateOpsMetadata`
+- `CreatePatchBaseline`
+- `CreateResourceDataSync`
+- `DeleteActivation`
+- `DeleteAssociation`
+- `DeleteDocument`
+- `DeleteInventory`
+- `DeleteMaintenanceWindow`
+- `DeleteOpsItem`
+- `DeleteOpsMetadata`
+- `DeletePatchBaseline`
+- `DeleteResourceDataSync`
+- `DeleteResourcePolicy`
+- `DeregisterManagedInstance`
+- `DeregisterPatchBaselineForPatchGroup`
+- `DeregisterTargetFromMaintenanceWindow`
+- `DeregisterTaskFromMaintenanceWindow`
+- `DescribeActivations`
+- `DescribeAssociation`
+- `DescribeAssociationExecutionTargets`
+- `DescribeAssociationExecutions`
+- `DescribeAutomationExecutions`
+- `DescribeAutomationStepExecutions`
+- `DescribeAvailablePatches`
+- `DescribeDocument`
+- `DescribeDocumentPermission`
+- `DescribeEffectiveInstanceAssociations`
+- `DescribeEffectivePatchesForPatchBaseline`
+- `DescribeInstanceAssociationsStatus`
+- `DescribeInstanceInformation`
+- `DescribeInstancePatchStates`
+- `DescribeInstancePatchStatesForPatchGroup`
+- `DescribeInstancePatches`
+- `DescribeInstanceProperties`
+- `DescribeInventoryDeletions`
+- `DescribeMaintenanceWindowExecutionTaskInvocations`
+- `DescribeMaintenanceWindowExecutionTasks`
+- `DescribeMaintenanceWindowExecutions`
+- `DescribeMaintenanceWindowSchedule`
+- `DescribeMaintenanceWindowTargets`
+- `DescribeMaintenanceWindowTasks`
+- `DescribeMaintenanceWindows`
+- `DescribeMaintenanceWindowsForTarget`
+- `DescribeOpsItems`
+- `DescribePatchBaselines`
+- `DescribePatchGroupState`
+- `DescribePatchGroups`
+- `DescribePatchProperties`
+- `DescribeSessions`
+- `DisassociateOpsItemRelatedItem`
+- `GetAutomationExecution`
+- `GetCalendarState`
+- `GetCommandInvocation`
+- `GetConnectionStatus`
+- `GetDefaultPatchBaseline`
+- `GetDeployablePatchSnapshotForInstance`
+- `GetDocument`
+- `GetInventory`
+- `GetInventorySchema`
+- `GetMaintenanceWindow`
+- `GetMaintenanceWindowExecution`
+- `GetMaintenanceWindowExecutionTask`
+- `GetMaintenanceWindowExecutionTaskInvocation`
+- `GetMaintenanceWindowTask`
+- `GetOpsItem`
+- `GetOpsMetadata`
+- `GetOpsSummary`
+- `GetPatchBaseline`
+- `GetPatchBaselineForPatchGroup`
+- `GetResourcePolicies`
+- `GetServiceSetting`
+- `ListAssociationVersions`
+- `ListAssociations`
+- `ListCommandInvocations`
+- `ListCommands`
+- `ListComplianceItems`
+- `ListComplianceSummaries`
+- `ListDocumentMetadataHistory`
+- `ListDocumentVersions`
+- `ListDocuments`
+- `ListInventoryEntries`
+- `ListOpsItemEvents`
+- `ListOpsItemRelatedItems`
+- `ListOpsMetadata`
+- `ListResourceComplianceSummaries`
+- `ListResourceDataSync`
+- `ModifyDocumentPermission`
+- `PutComplianceItems`
+- `PutInventory`
+- `PutResourcePolicy`
+- `RegisterDefaultPatchBaseline`
+- `RegisterPatchBaselineForPatchGroup`
+- `RegisterTargetWithMaintenanceWindow`
+- `RegisterTaskWithMaintenanceWindow`
+- `ResetServiceSetting`
+- `ResumeSession`
+- `SendAutomationSignal`
+- `SendCommand`
+- `StartAssociationsOnce`
+- `StartAutomationExecution`
+- `StartChangeRequestExecution`
+- `StartSession`
+- `StopAutomationExecution`
+- `TerminateSession`
+- `UpdateAssociation`
+- `UpdateAssociationStatus`
+- `UpdateDocument`
+- `UpdateDocumentDefaultVersion`
+- `UpdateDocumentMetadata`
+- `UpdateMaintenanceWindow`
+- `UpdateMaintenanceWindowTarget`
+- `UpdateMaintenanceWindowTask`
+- `UpdateManagedInstanceRole`
+- `UpdateOpsItem`
+- `UpdateOpsMetadata`
+- `UpdatePatchBaseline`
+- `UpdateResourceDataSync`
+- `UpdateServiceSetting`
+
+### Requires SDK v2 (not work until the SDK v2 migration)
+
+- `CreateCloudConnector`
+- `DeleteCloudConnector`
+- `GetAccessToken`
+- `GetCloudConnector`
+- `GetExecutionPreview`
+- `ListCloudConnectors`
+- `ListNodes`
+- `ListNodesSummary`
+- `StartAccessRequest`
+- `StartExecutionPreview`
+- `UpdateCloudConnector`
+- `ValidateCloudConnector`
 
 ## sts
 

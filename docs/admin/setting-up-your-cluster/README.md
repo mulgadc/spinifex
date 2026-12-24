@@ -28,15 +28,15 @@ resources:
 - [4. Launch an Instance](#4-launch-an-instance)
 - [5. Connect via SSH](#5-connect-via-ssh)
 - [6. Managing Instances](#6-managing-instances)
-- [7. Launching the Web UI](#7-launching-the-web-ui)
-- [8. Secure the Install](#8-secure-the-install)
+- [7. Secure the Install](#7-secure-the-install)
+- [8. Open the Web Console and Activate the Cluster](#8-open-the-web-console-and-activate-the-cluster)
 - [Troubleshooting](#troubleshooting)
 
 ---
 
 ## Overview
 
-This guide walks through the first steps on a freshly installed cluster: importing an AMI and the system base images RDS, ECS and EKS need, creating an SSH key and a VPC with a public subnet, launching an instance, and connecting to it.
+This guide walks through the first steps on a freshly installed cluster: importing an AMI and the system base images RDS, ECS and EKS need, creating an SSH key and a VPC with a public subnet, launching an instance, connecting to it, and activating the cluster in the web console.
 
 ## Prerequisites
 
@@ -276,7 +276,23 @@ On a multi-node cluster, instances are distributed across nodes:
 spx get vms
 ```
 
-## 7. Launching the Web UI
+## 7. Secure the Install
+
+Your cluster works. Before it carries anything real, close the host down.
+
+**Arm the host firewall.** A binary install leaves it off, because it lands on a machine that was already doing something. Armed, it keeps OVN, NATS and the rest of the cluster plane reachable by cluster members only, and everything outside the public group closed:
+
+```toml
+# /etc/spinifex/spinifex.toml
+[network]
+firewall_enabled = true
+```
+
+**Narrow SSH.** It is accepted from every source by default, so that arming the policy cannot lock you out of the node you are arming it from. Replace `0.0.0.0/0` with your management networks in `/etc/spinifex/firewall/custom.nft` — the one file an upgrade never overwrites.
+
+[Host Firewall](/docs/host-firewall) covers both, what the policy allows, and how each node tracks cluster membership without a peer list you maintain.
+
+## 8. Open the Web Console and Activate the Cluster
 
 Spinifex ships with a built-in web console — an alternative to the AWS CLI, SDKs, and Terraform, analogous to the AWS Management Console. Every action in the UI is a standard AWS SigV4 API call, so the same IAM policies and audit behaviour apply.
 
@@ -310,6 +326,27 @@ Step 3, by platform:
 
 > **Why this is required:** the UI logs in by reading your AWS credentials through a trusted TLS channel. Browsers refuse to send credentials over an untrusted connection, so the certificate must be installed as trusted — temporary "Proceed anyway" exceptions won't work for login.
 
+### Activate the Cluster
+
+The console does not accept a login until the cluster is activated. Spinifex is mission-critical infrastructure, and activation confirms that Mulga can send security advisories and critical patch notices to the admin email of the cluster.
+
+The console shows **Activate this cluster** over the page:
+
+1. Find the email from Mulga with the subject "`123456` is your Spinifex activation code".
+2. Enter the 6-digit code in the console. As an alternative, open the link in the email and click **Confirm activation**.
+3. The console shows the login page within 10 seconds.
+
+If the email does not arrive, click **Resend**. To use a different address, click **Change email**. If you did not give an email at install, the console asks for one.
+
+You can also activate from a node:
+
+```bash
+spx admin activate            # show the activation status
+spx admin activate 123456     # activate with the code from the email
+```
+
+`spx admin activate --resend` sends a new code, and `spx admin activate --email ops@company.com` changes the admin email of this cluster. Until the cluster is activated, each `spx` command shows "Activation required for security updates". The AWS CLI, the SDKs and Terraform operate before activation.
+
 ### Log In with AWS Credentials
 
 The console authenticates against the AWS credentials in `~/.aws/credentials` on the node where Spinifex is installed:
@@ -322,23 +359,9 @@ aws_secret_access_key = ...
 
 At the Spinifex login screen, paste the **Access Key ID** and **Secret Access Key** from the `[spinifex]` profile (or whichever profile maps to the IAM user or role you want to use). Additional users and policies can be managed through the UI or via `aws iam` commands — see [IAM Users and Policies](/docs/iam-users-and-policies).
 
+After a login to account `000000000001`, the console shows a banner when a newer Spinifex release is available, with a link to the changelog.
+
 Once logged in, you have browser-based access to every Spinifex feature: launch and manage instances, attach EBS volumes, browse S3 buckets, configure VPCs and security groups, and manage IAM users and keys — all backed by the same AWS-compatible control plane the CLI uses.
-
-## 8. Secure the Install
-
-Your cluster works. Before it carries anything real, close the host down.
-
-**Arm the host firewall.** A binary install leaves it off, because it lands on a machine that was already doing something. Armed, it keeps OVN, NATS and the rest of the cluster plane reachable by cluster members only, and everything outside the public group closed:
-
-```toml
-# /etc/spinifex/spinifex.toml
-[network]
-firewall_enabled = true
-```
-
-**Narrow SSH.** It is accepted from every source by default, so that arming the policy cannot lock you out of the node you are arming it from. Replace `0.0.0.0/0` with your management networks in `/etc/spinifex/firewall/custom.nft` — the one file an upgrade never overwrites.
-
-[Host Firewall](/docs/host-firewall) covers both, what the policy allows, and how each node tracks cluster membership without a peer list you maintain.
 
 ## Additional Options
 
@@ -394,6 +417,14 @@ export AWS_PROFILE=spinifex-myteam
 ```
 
 ## Troubleshooting
+
+### The Console Says It Cannot Connect to Mulga
+
+The activation window cannot reach `https://mulgadc.com`. The node must connect out on TCP 443. The console tries again by itself, and the AWS CLI continues to operate. An air-gapped cluster requires Spinifex Commercial. See [Air-Gapped Install](/docs/install-airgapped).
+
+### The Activation Email Does Not Arrive
+
+Look in the spam folder. Then click **Resend** in the console, or run `spx admin activate --resend`. To use a different address, run `spx admin activate --email you@company.com`.
 
 ### Instance Stuck in Pending
 

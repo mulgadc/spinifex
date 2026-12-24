@@ -95,6 +95,18 @@ type StatusResponse struct {
 	MasterKey     string              `json:"master_key,omitempty"`
 	ViperblockKey string              `json:"viperblock_key,omitempty"`
 	NetworkConfig *NetworkConfig      `json:"network_config,omitempty"`
+	// Operator is absent from an init node that predates activation.
+	Operator *OperatorInfo `json:"operator,omitempty"`
+}
+
+// OperatorInfo is the cluster id and activation mode a joining node writes to
+// its spinifex.toml, so every node names the same cluster.
+type OperatorInfo struct {
+	ClusterID  string `json:"cluster_id"`
+	Activation string `json:"activation"`
+	// Email is the init email. A joining node writes it only as the seed of
+	// the activation record and never sends it in its call home.
+	Email string `json:"email,omitempty"`
 }
 
 // NetworkConfig holds the cluster-wide external networking configuration
@@ -174,6 +186,7 @@ type FormationServer struct {
 	masterKey     string
 	viperblockKey string
 	networkConfig *NetworkConfig
+	operator      *OperatorInfo
 	joinToken     string
 	tokenExpiry   time.Time
 	done          chan struct{}
@@ -295,6 +308,13 @@ func (fs *FormationServer) SetViperblockKey(key string) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	fs.viperblockKey = key
+}
+
+// SetOperator sets the cluster id and activation mode for joining nodes.
+func (fs *FormationServer) SetOperator(info OperatorInfo) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.operator = &info
 }
 
 // Start launches the HTTPS server on the given address (e.g. "10.0.0.1:4432")
@@ -440,6 +460,7 @@ func (fs *FormationServer) handleStatus(w http.ResponseWriter, r *http.Request) 
 		resp.MasterKey = fs.masterKey
 		resp.ViperblockKey = fs.viperblockKey
 		resp.NetworkConfig = fs.networkConfig
+		resp.Operator = fs.operator
 	}
 
 	writeJSON(w, http.StatusOK, resp)

@@ -2011,6 +2011,21 @@ func TestModifyInstanceAttribute_ChangeInstanceType_EmptyValue(t *testing.T) {
 	assert.Equal(t, awserrors.ErrorInvalidInstanceAttributeValue, err.Error())
 }
 
+func TestModifyInstanceAttribute_ChangeInstanceType_RefusesASystemType(t *testing.T) {
+	id := "i-empty"
+	store := &vmmock.StateStore{Stopped: map[string]*vm.VM{
+		id: {ID: id, Status: vm.StateStopped, AccountID: "acc", Instance: &ec2.Instance{}},
+	}}
+	svc := &InstanceServiceImpl{stoppedStore: store}
+
+	_, err := svc.ModifyInstanceAttribute(context.Background(), &ec2.ModifyInstanceAttributeInput{
+		InstanceId:   aws.String(id),
+		InstanceType: &ec2.AttributeValue{Value: aws.String("sys.micro")},
+	}, "acc")
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorInvalidInstanceAttributeValue, err.Error())
+}
+
 func TestModifyInstanceAttribute_ChangeInstanceType_NilEmbeddedInstance(t *testing.T) {
 	id := "i-nil-inst"
 	store := &vmmock.StateStore{Stopped: map[string]*vm.VM{
@@ -3184,6 +3199,47 @@ func TestStartStoppedInstance_InstanceTypeUnknown(t *testing.T) {
 	// A type this node does not offer is refused before the claim changes the record.
 	assert.Zero(t, store.ClaimAttempts, "the refusal must come before the claim")
 	assert.Contains(t, store.Stopped, id, "the instance stays claimable")
+}
+
+// An instance saved with the load balancer type before ModifyInstanceAttribute refused
+// it has a volume, and that type is charged none, so the start is refused.
+func TestStartStoppedInstance_RefusesTheLoadBalancerTypeWithAVolume(t *testing.T) {
+	id := "i-saved-sys"
+	store := &vmmock.StateStore{Stopped: map[string]*vm.VM{
+		id: {ID: id, Status: vm.StateStopped, AccountID: "acc", InstanceType: "sys.micro"},
+	}}
+	prov := &fakeResourceCapacityProvider{instanceTypes: map[string]*ec2.InstanceTypeInfo{
+		"sys.micro": {InstanceType: aws.String("sys.micro")},
+	}}
+	svc := &InstanceServiceImpl{stoppedStore: store, resourceMgr: prov, vmMgr: vm.NewManager()}
+
+	_, err := svc.StartStoppedInstance(context.Background(), &StartStoppedInstanceInput{InstanceID: id}, "acc")
+	require.Error(t, err)
+	assert.Equal(t, awserrors.ErrorInsufficientInstanceCapacity, err.Error())
+	assert.Empty(t, prov.allocated)
+	assert.Zero(t, store.ClaimAttempts, "the refusal must come before the claim")
+	assert.Contains(t, store.Stopped, id, "the instance stays, so its type can be changed")
+}
+
+// A load balancer VM recovered from a lost host holds no volume charge, so its launch
+// must not take the unbound charge of another one. A guest with a volume binds its own.
+func TestRecoverInstance_BindsNoExportForALoadBalancerVM(t *testing.T) {
+	for typeName, want := range map[string][]string{"sys.micro": nil, "t3.micro": {"i-recover"}} {
+		t.Run(typeName, func(t *testing.T) {
+			t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+			prov := &fakeResourceCapacityProvider{instanceTypes: map[string]*ec2.InstanceTypeInfo{
+				typeName: {InstanceType: aws.String(typeName)},
+			}}
+			mgr := vm.NewManager()
+			mgr.SetDeps(vm.Deps{VolumeMounter: refusingMounter{}}) // the launch stops at the mount
+			svc := &InstanceServiceImpl{resourceMgr: prov, vmMgr: mgr}
+			instance := &vm.VM{ID: "i-recover", AccountID: "acc", InstanceType: typeName, DirectBoot: true, Instance: &ec2.Instance{}}
+
+			require.Error(t, svc.RecoverInstance(context.Background(), instance, func() {}))
+			require.Len(t, prov.allocated, 1, "the recovery reached the allocation")
+			assert.Equal(t, want, prov.boundExports)
+		})
+	}
 }
 
 // A UEFI instance with no variable store pointer is refused before anything is

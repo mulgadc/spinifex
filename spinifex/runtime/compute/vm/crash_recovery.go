@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/mulgadc/spinifex/spinifex/domains/ec2/instancetypes"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
 	"log/slog"
 	"os"
@@ -347,7 +348,9 @@ func (m *Manager) chargeForRestart(instance *VM) bool {
 		}
 		return false
 	}
-	m.deps.Resources.BindExport(instance.ID)
+	if instancetypes.OpensVolume(instance.InstanceType) {
+		m.deps.Resources.BindExport(instance.ID)
+	}
 
 	if !m.ChargeTaken(instance) {
 		slog.Info("Skipping restart of crashed instance: a terminate took it", "instance", instance.ID)

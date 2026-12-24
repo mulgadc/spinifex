@@ -28,6 +28,7 @@ type ClusterConfig struct {
 	Bootstrap BootstrapConfig        `mapstructure:"bootstrap"` // default VPC IDs for OVN reconciliation
 	AWS       AWSConfig              `mapstructure:"aws"`       // cluster-wide AWS-parity settings (region, endpoint suffix)
 	Northstar NorthstarClusterConfig `mapstructure:"northstar"` // cluster-wide authoritative DNS settings
+	Operator  OperatorConfig         `mapstructure:"operator"`  // operator email and activation, set at init
 	Nodes     map[string]Config      `mapstructure:"nodes"`     // full config for every node
 }
 
@@ -59,6 +60,14 @@ func SplitNameserverService(services []string) ([]string, bool) {
 	return rest, named
 }
 
+// OperatorConfig is the [operator] block that init and join write. The
+// gateway seeds the activation record from it.
+type OperatorConfig struct {
+	Email      string `mapstructure:"email"`
+	ClusterID  string `mapstructure:"cluster_id"`
+	Activation string `mapstructure:"activation"`
+}
+
 // NorthstarClusterConfig is the cluster-wide [northstar] block.
 type NorthstarClusterConfig struct {
 	// NameserverCount is how many nsN names to publish, 1 to MaxNameservers.
@@ -87,7 +96,7 @@ const (
 // never drift apart. ECR is excluded: it also carries a wildcard registry name
 // the other services don't share, so it stays a hand-written entry in each
 // consumer alongside this list.
-var AWSGWServiceNames = []string{"ec2", "sts", "elasticloadbalancing", "ecs", "eks", "acm"}
+var AWSGWServiceNames = []string{"ec2", "sts", "elasticloadbalancing", "ecs", "eks", "acm", "ssm"}
 
 // DefaultMgmtBridgeIP is the canonical br-mgmt host address the control plane
 // advertises: the EKS gateway URL, predastore endpoint, and node-group userdata
@@ -317,6 +326,10 @@ type ViperblockConfig struct {
 	// volume service. Default false when nil so existing deployments keep
 	// today's behavior until explicitly opted in.
 	GCEnabled *bool `json:"GCEnabled" mapstructure:"gc_enabled"`
+
+	// CompactMaxBytesPerSec paces the chunk compaction GC runs on each
+	// mounted volume, in bytes a second. Zero keeps viperblock's default.
+	CompactMaxBytesPerSec int64 `json:"CompactMaxBytesPerSec" mapstructure:"compact_max_bytes_per_sec"`
 
 	// WALBaseDir puts every volume's WAL under this directory instead of the
 	// node's base_dir. A WAL fsync shares the device queue with everything

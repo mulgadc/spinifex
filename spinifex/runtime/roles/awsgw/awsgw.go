@@ -13,6 +13,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/mulgadc/spinifex/spinifex/foundation/netaddr"
 	otelsetup "github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
+	"github.com/mulgadc/spinifex/spinifex/operator/activation"
 	"github.com/mulgadc/spinifex/spinifex/operator/consolebranding"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/accountadmission"
 	"github.com/mulgadc/spinifex/spinifex/runtime/roles/awsgw/credverify"
@@ -61,6 +62,8 @@ import (
 	sqsworkerapi "github.com/mulgadc/spinifex/spinifex/domains/sqs/awsapi/worker"
 	sqsrelay "github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
 	sqsservicestate "github.com/mulgadc/spinifex/spinifex/domains/sqs/servicestate"
+	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
+	ssmawsapi "github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	taggingawsapi "github.com/mulgadc/spinifex/spinifex/domains/tagging/awsapi"
@@ -624,7 +627,17 @@ func launchService(config *config.ClusterConfig) error {
 	}
 	go branding.Cache.Run(janitorCtx, branding.Store, brandingRefreshInterval)
 	brandingRoutes := consolebranding.Handler{Cache: branding.Cache}
-	publicRoutes := PublicRoutes(ekscluster.NewOIDCPublisher(jwksJS), registryHosts.Middleware(ecrBridge.Handler()), brandingRoutes)
+	// The daemon creates the cluster config bucket; the gateway seeds the
+	// activation record once it exists and keeps a copy for the header.
+	activationSvc := &activation.Service{
+		Store:   activation.Store{Open: kvstore.NewBucket(js, kvstore.Config{Name: daemon.ClusterConfigBucket, AttachOnly: true}).KV},
+		API:     activation.NewClient(),
+		Version: version,
+	}
+	go activationSvc.Run(janitorCtx, activation.Seed{
+		ClusterID: config.Operator.ClusterID, Email: config.Operator.Email, Activation: config.Operator.Activation,
+	})
+	publicRoutes := PublicRoutes(ekscluster.NewOIDCPublisher(jwksJS), registryHosts.Middleware(ecrBridge.Handler()), brandingRoutes, activation.NewHandler(activationSvc))
 
 	ecrControlPlane := awsapi.NewRegistration(awsapi.Deps{
 		Registry:           awsapi.NewRegistryActionService(ecrRegistry, ecrRegistry, ecrRegistry, ecrRegistry),
@@ -635,6 +648,15 @@ func launchService(config *config.ClusterConfig) error {
 	})
 	acmControlPlane := acmawsapi.NewRegistration(acmawsapi.Deps{NATS: natsConn})
 	route53ControlPlane := route53awsapi.NewRegistration(route53awsapi.Deps{NATS: natsConn})
+
+	// Parameter Store: parameters live in the spinifex-ssm-parameters KV bucket, read and
+	// written in process like the bedrock credential store, with SecureString
+	// values sealed under the deployment master key.
+	ssmStore, err := ssm.Open(janitorCtx, js, masterKey)
+	if err != nil {
+		return fmt.Errorf("awsgw: open SSM parameter store: %w", err)
+	}
+	ssmControlPlane := ssmawsapi.NewRegistration(ssmawsapi.Deps{Parameters: ssmStore})
 	taggingControlPlane := taggingawsapi.NewRegistration(taggingawsapi.Deps{
 		Aggregator: newTaggingAggregator(natsConn, nodeConfig.Region),
 	})
@@ -814,6 +836,7 @@ func launchService(config *config.ClusterConfig) error {
 		NetworkTests:           networkTests,
 		Quota:                  quotaSvc,
 		Branding:               branding,
+		Activation:             activationSvc,
 		BrandingRoleARN:        brandingRole,
 		BucketStore:            objStore,
 		SignupMaxAccounts:      signupMaxAccounts,
@@ -846,7 +869,7 @@ func launchService(config *config.ClusterConfig) error {
 		Admission:    admission,
 		PublicRoutes: publicRoutes,
 		PreAuth:      []dispatch.PreAuth{stsawsapi.NewPreAuth(stsDeps)},
-	}, slices.Concat([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane}, migrationControlPlanes, []dispatch.Registration{ec2ControlPlane}, sqsControlPlane, lambdaTestRoutes(lambdaControlPlane))...)
+	}, slices.Concat([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, ssmControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane}, migrationControlPlanes, []dispatch.Registration{ec2ControlPlane}, sqsControlPlane, lambdaTestRoutes(lambdaControlPlane))...)
 	if err != nil {
 		return fmt.Errorf("awsgw: %w", err)
 	}
@@ -883,7 +906,7 @@ func launchService(config *config.ClusterConfig) error {
 	// every poll mid-flight and strands agents on a channel no command reaches.
 	server := &http.Server{
 		Addr:              nodeConfig.AWSGW.Host,
-		Handler:           handler,
+		Handler:           activationSvc.Header(handler),
 		ReadHeaderTimeout: 10 * time.Second,
 		TLSConfig: &tls.Config{
 			Certificates:     []tls.Certificate{cert},

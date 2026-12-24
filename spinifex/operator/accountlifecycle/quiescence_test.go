@@ -151,7 +151,7 @@ func TestEvaluateQuiescenceRecordsNothingWhenTheFenceIsNotConfirmed(t *testing.T
 func TestEveryOtherScopeIsRecordedUnresolvedByName(t *testing.T) {
 	want := []string{
 		"ec2-instances", "ec2-spot-requests", "ebs-volumes", "ec2-snapshots-images", "ec2-vpc",
-		"host-network", "ec2-account-settings", "ec2-tag-index", "iam", "elbv2", "acm", "eks", "ecs",
+		"host-network", "ec2-account-settings", "ec2-tag-index", "iam", "elbv2", "acm", "ssm", "eks", "ecs",
 		"rds", "dns", "ochre", "quota", "idempotency", "s3", "ecr", "lambda", "sqs",
 	}
 	q := EvaluateQuiescence(confirmedEvidence())

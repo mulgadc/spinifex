@@ -158,6 +158,12 @@ func (o Owners) run(ctx context.Context, w Work) (json.RawMessage, []Claim, erro
 			return nil, nil, err
 		}
 		return encodeOut(struct{}{}, o.Visibility.ChangeVisibility(ctx, in))
+	case OpDeleteQueue:
+		in, err := decodeIn[nameInput](w.Input)
+		if err != nil {
+			return nil, nil, err
+		}
+		return encodeOut(struct{}{}, o.Queues.DeleteQueue(ctx, in.Account, in.Region, in.Name))
 	}
 	return nil, nil, fmt.Errorf("%w: unknown operation", errWorkerFault)
 }

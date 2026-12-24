@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod"
-import { useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   createFileRoute,
   redirect,
@@ -11,6 +11,7 @@ import { useEffect, useState } from "react"
 import { useForm } from "react-hook-form"
 import { z } from "zod"
 
+import { ActivationCard } from "@/components/activation-card"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -31,6 +32,11 @@ import {
   FieldTitle,
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import {
+  activationQueryOptions,
+  isOpen,
+  readActivation,
+} from "@/lib/activation"
 import {
   type AwsCredentialsInput,
   awsCredentialsSchema,
@@ -82,7 +88,10 @@ export const Route = createFileRoute("/login")({
     }
 
     if (getCredentials()) {
-      throw redirect({ to: "/" })
+      const activation = await readActivation(context.queryClient)
+      if (isOpen(activation)) {
+        throw redirect({ to: "/" })
+      }
     }
   },
   component: LoginPage,
@@ -100,9 +109,12 @@ function LoginPage() {
   const navigate = useNavigate()
   const router = useRouter()
   const queryClient = useQueryClient()
+  const activation = useQuery(activationQueryOptions)
+  // The handoff waits for an activated cluster, so no keys reach STS before it.
+  const open = isOpen(activation.data)
   useEffect(
     () =>
-      handoff === "1"
+      handoff === "1" && open
         ? startConsoleHandoff({
             onFailure: () => {
               setHandingOff(false)
@@ -112,7 +124,7 @@ function LoginPage() {
             },
           })
         : undefined,
-    [handoff],
+    [handoff, open],
   )
 
   const {
@@ -164,6 +176,35 @@ function LoginPage() {
         void navigate({ to: "/" })
       },
       reduced.matches ? 0 : LEAVE_MS,
+    )
+  }
+
+  if (!activation.data) {
+    return (
+      <Veil leaving={false}>
+        <Card data-testid="activation-checking">
+          <CardHeader>
+            <CardTitle>Checking this cluster</CardTitle>
+            <CardDescription>
+              Reading the activation state from the gateway. This page continues
+              by itself.
+            </CardDescription>
+          </CardHeader>
+        </Card>
+      </Veil>
+    )
+  }
+
+  if (!isOpen(activation.data)) {
+    return (
+      <Veil leaving={false}>
+        <ActivationCard
+          onChange={() => {
+            void activation.refetch()
+          }}
+          status={activation.data}
+        />
+      </Veil>
     )
   }
 

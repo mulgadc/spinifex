@@ -20,7 +20,7 @@ func composeWithSQS(t *testing.T, host string) *dispatch.Registry {
 	gw, err := composeGateway(gatewayInputs{
 		Credentials:  credverify.New(nil, nil),
 		Admission:    accountadmission.New(nil),
-		PublicRoutes: PublicRoutes(nil, nil, nil),
+		PublicRoutes: PublicRoutes(nil, nil, nil, nil),
 	}, regs...)
 	require.NoError(t, err)
 	return gw.Services
@@ -36,7 +36,7 @@ func TestSQSRegistration_ServesTheProfiledActionsBesideTheWorker(t *testing.T) {
 	require.Contains(t, inv, sqsawsapi.ServiceName)
 	assert.ElementsMatch(t, []string{
 		"ChangeMessageVisibility", "ChangeMessageVisibilityBatch", "CreateQueue", "DeleteMessage",
-		"DeleteMessageBatch", "GetQueueAttributes", "GetQueueUrl", "ListQueueTags", "ListQueues",
+		"DeleteMessageBatch", "DeleteQueue", "GetQueueAttributes", "GetQueueUrl", "ListQueueTags", "ListQueues",
 		"ReceiveMessage", "SendMessage", "SendMessageBatch", "SetQueueAttributes", "TagQueue", "UntagQueue",
 	}, inv[sqsawsapi.ServiceName].Registered)
 }

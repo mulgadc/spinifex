@@ -261,6 +261,7 @@ func TestNewRegistration_DeclaresTheAdminActionsAsItsInventory(t *testing.T) {
 		"GrantModelAccess", "RevokeModelAccess", "ListModelAccess", "ListOchreCatalog",
 		"EnableSQS", "DescribeSQS",
 		"EnsureSQSWorker",
+		"GetActivationStatus", "ActivateCluster", "SetActivationEmail", "GetUpdateStatus",
 		"GetInstanceMetrics",
 		"GetInstanceTypeCapacity",
 	}, reg.Inventory.Registered)

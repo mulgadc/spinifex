@@ -65,7 +65,7 @@ This guide addresses AC.L1-3.1.20. The related boundary-protection practice SC.L
 Spinifex has a small, enumerable set of network surfaces:
 
 1. **Inbound listeners** — the TCP/UDP ports each node binds. These are the attack surface exposed to whoever can reach the node.
-2. **Outbound connections** — the destinations the node's services reach out to. Today this is a short list: peer Spinifex nodes, OS image mirrors, and install telemetry.
+2. **Outbound connections** — the destinations the node's services reach out to. Today this is a short list: peer Spinifex nodes, OS image mirrors, install telemetry and cluster activation.
 3. **Cross-node connections** — inter-node control- and data-plane traffic inside the cluster subnet.
 
 The inventory in [§1](#1-inbound-listeners)–[§2](#2-outbound-connections) satisfies objectives [a]/[b]. The **Auth / Verification** columns throughout satisfy [c]/[d]. [§4](#4-limiting-controls) and [§5](#5-configuration-surface) satisfy [e]/[f]. The default install meets [c]–[f] for every listed connection; the operator's remaining work is to record the inventory in the system security plan, apply host/network firewall rules per [§4](#4-limiting-controls), and audit [§5](#5-configuration-surface) on a recurring schedule.
@@ -148,6 +148,7 @@ Spinifex nodes initiate a small, fixed set of outbound connections.
 | `https://yum.oracle.com/templates/OracleLinux/` | Oracle Linux 9 and 10 KVM cloud image download | HTTPS | TLS + pinned SHA-256 digest |
 | `https://iso.mulgadc.com/system-ami/` | Mulga system images (EKS, ECS and RDS nodes, GPU images), downloaded only when the operator imports one | HTTPS | TLS + checksum verification |
 | `https://install.mulgadc.com/install` | One-shot install telemetry POST on `spx admin init` / `join`. | HTTPS | TLS |
+| `https://mulgadc.com/api/activation` | Cluster activation: sends the cluster ID, the admin email and the version, and reads the activation state until the cluster is activated. After a console sign-in to account `000000000001`, reads the latest release, at most once an hour. | HTTPS | TLS |
 
 **During install and package updates on Oracle Linux hosts:**
 
@@ -161,9 +162,9 @@ Debian and Ubuntu hosts reach their distribution's own mirrors for the same purp
 
 **To peer nodes (cluster-internal):** NATS federation (4248), Predastore for S3 (8443), OVN NB/SB (6641/6642), northstar DNS forwarding (5300), and the Geneve/IPsec overlay (6081, 500, 4500, ESP) — see [§3](#3-cross-node-internal-connections) for encryption and verification of each. The daemon also polls local NATS monitoring at `127.0.0.1:8222/varz` (loopback HTTP). For Predastore health, the daemon queries the meta nodes on its own host over QUIC (7660) in a multi-node cluster. On a single-host install it reads the local admin listener's `/readyz` (8660), and if that fails it opens a TCP connection to the local gate (8443). The storage topology it reports comes from reading `predastore.toml`.
 
-**Update checks and metadata.** Spinifex does not check for updates and does not consume a cloud metadata service (`169.254.169.254` is served *by* the cluster to guest VMs). Node software updates come from the operator's OS package channel. The install-telemetry endpoint and the `iso.mulgadc.com` system images above are the only vendor-operated destinations contacted by a node; closed-egress deployments should disable telemetry and record the opt-out in the security plan.
+**Update checks and metadata.** Spinifex reads the latest release from the activation endpoint above, at most once an hour, only after a console sign-in to account `000000000001`. It does not install updates and does not consume a cloud metadata service (`169.254.169.254` is served *by* the cluster to guest VMs). Node software updates come from the operator's OS package channel. The install-telemetry endpoint, the activation endpoint and the `iso.mulgadc.com` system images above are the only vendor-operated destinations contacted by a node. Record them in the security plan.
 
-**Air-gapped deployments.** The image URLs above are the only destinations needed for the standard image catalogue. Mirror them locally with their sums files and use `spx admin images import --file <image> --checksum <sums-file>` with the pre-staged files. Telemetry must also be disabled. See [Air-Gapped Install](/docs/install-airgapped).
+**Air-gapped deployments.** The image URLs above are the only destinations needed for the standard image catalogue. Mirror them locally with their sums files and use `spx admin images import --file <image> --checksum <sums-file>` with the pre-staged files. Air-gapped operation requires [Spinifex Commercial](https://mulgadc.com/purchase). See [Air-Gapped Install](/docs/install-airgapped).
 
 ## 3. Cross-Node (Internal) Connections
 
@@ -260,7 +261,7 @@ Every listener and outbound destination is controlled by one of these files. Cha
 | `/etc/spinifex/northstar/northstar.toml` | `listen`, `forwarders` | DNS listen addresses (`:53` on the advertise address, `:5300` wildcard) and upstream resolvers. |
 | OVN packages (`ovn-central`, `ovn-host`) | `ovn-nb-db`, `ovn-sb-db` (via `ovs-vsctl set open_vswitch …`); `setup-ovn.sh --lan-addr` for the NB/SB client bind; `--encap-ip` for the Geneve endpoint | OVN DB bind addresses and the encap plane. |
 | Spinifex UI service | Built-in defaults: `host = "0.0.0.0"`, `port = 3000`. No `spinifex.toml` block today. | UI listener. |
-| `spx admin init` / `spx admin join` | `--port`, `--token-ttl`, `--no-telemetry` (or `SPX_NO_TELEMETRY=1`) | Formation port, token TTL, telemetry opt-out. |
+| `spx admin init` / `spx admin join` | `--port`, `--token-ttl`; `--email` on `init` | Formation port, token TTL, the admin email that activation uses. |
 | Image catalogue (built-in) | Fixed URLs listed in [§2](#2-outbound-connections); not operator-configurable | Outbound HTTPS destinations for image downloads. |
 
 ## 6. Operator Checklist
@@ -271,7 +272,7 @@ Every listener and outbound destination is controlled by one of these files. Cha
 - Cluster subnet is isolated from tenant guest VM networks and from the public internet.
 - Port 4432 accepts only peer nodes on nodes not actively running a bootstrap token.
 - Outbound HTTPS restricted to the [§2](#2-outbound-connections) image-catalogue hosts, or replaced with air-gapped import.
-- Install telemetry (`install.mulgadc.com`) is either permitted and recorded in the security plan, or disabled via `SPX_NO_TELEMETRY=1` / `--no-telemetry`.
+- Install telemetry (`install.mulgadc.com`) and cluster activation (`mulgadc.com/api/activation`) are permitted and recorded in the security plan.
 - OVN NB/SB client and RAFT ports (6641–6644) exposure limited to the cluster subnet pending the L2 TLS work.
 - SSH (22) configured to operator-managed keys only; password auth disabled in `sshd_config`.
 - Periodic review (at least annually, and after any topology change) confirms this inventory still matches the deployed configuration.

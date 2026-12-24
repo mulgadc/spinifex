@@ -50,6 +50,7 @@ const (
 	OpDeleteMessageBatch    = "DeleteMessageBatch"
 	OpSendMessageBatch      = "SendMessageBatch"
 	OpChangeVisibilityBatch = "ChangeMessageVisibilityBatch"
+	OpDeleteQueue           = "DeleteQueue"
 )
 
 // Queues is the queue owner capability the actions run against.
@@ -61,6 +62,7 @@ type Queues interface {
 	Tag(ctx context.Context, account, region, name string, tags map[string]string) (queue.Record, error)
 	Untag(ctx context.Context, account, region, name string, keys []string) (queue.Record, error)
 	Tags(ctx context.Context, account, region, name string) (map[string]string, error)
+	DeleteQueue(ctx context.Context, account, region, name string) error
 }
 
 var _ Queues = (*queue.Store)(nil)
@@ -130,6 +132,7 @@ var operations = map[string]handler{
 	OpDeleteMessageBatch:    deleteMessageBatch,
 	OpSendMessageBatch:      sendMessageBatch,
 	OpChangeVisibilityBatch: changeMessageVisibilityBatch,
+	OpDeleteQueue:           deleteQueue,
 }
 
 // OperationNames lists every operation the registration dispatches, sorted.
@@ -280,6 +283,14 @@ func ownerError(err error) error {
 		return errors.New(awserrors.ErrorServiceUnavailableException)
 	}
 	return errors.New(awserrors.ErrorInternalFailure)
+}
+
+// writeEmpty answers an action whose response has no elements: HTTP 200
+// with the JSON content type and a zero-length body.
+func writeEmpty(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", envelope.JSON10ContentType)
+	w.WriteHeader(http.StatusOK)
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) error {

@@ -1,1 +1,0 @@
-import{n as e,u as t}from"./queryOptions-DjIg7L3e.js";function n(n,r){return e(n,t,r)}export{n as t};

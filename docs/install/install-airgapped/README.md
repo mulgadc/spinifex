@@ -30,6 +30,9 @@ resources:
 
 In air-gapped or disconnected environments, Spinifex can be deployed without internet access. This guide covers preparing offline packages on a connected machine, creating USB deployment media, and installing on the target server with package verification.
 
+> [!WARNING]
+> **Air-gapped support requires the Spinifex Commercial download.** The commercial release turns on air-gapped support and needs no product activation, because an air-gapped cluster has no external dependency. To get it, [contact Mulga](https://mulgadc.com/purchase). The steps on this page are the same for the commercial release.
+
 ## Instructions
 
 ## Step 1. Download the Release (on a connected machine)
@@ -128,10 +131,10 @@ sudo /usr/local/share/spinifex/setup-ovn.sh --management
 
 If your WAN interface is a physical NIC rather than a bridge, pass `--wan-bridge=br-wan --wan-iface=<nic>`.
 
-## Step 6. Initialize Without Telemetry
+## Step 6. Initialize Spinifex
 
 ```bash
-sudo spx admin init --node node1 --nodes 1 --no-telemetry
+sudo spx admin init --node node1 --nodes 1
 ```
 
 This generates the cluster configuration, TLS certificates, installs the CA into the system trust store, and writes AWS CLI credentials. See [Single-Node Install](/docs/install) for what `spx admin init` does.
@@ -188,10 +191,6 @@ sudo INSTALL_SPINIFEX_TARBALL=/mnt/usb/tarball/spinifex-...tar.gz \
      INSTALL_SPINIFEX_SKIP_AWS=1 \
      bash -x /mnt/usb/setup.sh
 ```
-
-### Init Telemetry Attempted
-
-`spx admin init` posts a one-shot record to `https://install.mulgadc.com/install`. Pass `--no-telemetry` on every `init` and `join` invocation, or export `SPX_NO_TELEMETRY=1` in the operator's shell profile.
 
 ### Image Import Fails
 

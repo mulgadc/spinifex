@@ -47,14 +47,13 @@ func (m *JetStreamManager) AttachReleaseBuild(ctx context.Context) (*releasebuil
 // unit lists it in RestartPreventExitStatus.
 const exitReleaseRefused = 78
 
-// buildCheck is the start check: this node's build must equal every current
-// peer's and must not be below the record.
+// buildCheck is the start check: this node's build must be the same as every
+// current peer's and must not be below the record.
 type buildCheck struct {
-	own       string
-	peers     []string
-	multiNode bool
-	store     *releasebuild.Store
-	readPeer  func(ctx context.Context, node string) (*Heartbeat, error)
+	own      string
+	peers    []string
+	store    *releasebuild.Store
+	readPeer func(ctx context.Context, node string) (*Heartbeat, error)
 	// publish writes this node's heartbeat with its build, not yet ready.
 	publish  func() error
 	now      func() time.Time
@@ -112,7 +111,7 @@ func (c *buildCheck) admit(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = releasebuild.Admit(c.own, recorded, c.multiNode)
+	_, err = releasebuild.Admit(c.own, recorded)
 	return permanent(err)
 }
 
@@ -147,20 +146,23 @@ func (c *buildCheck) once(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		raise, err := releasebuild.Admit(c.own, recorded, c.multiNode)
+		raise, err := releasebuild.Admit(c.own, recorded)
 		if err != nil {
 			return err
 		}
 		if err := c.waitPeers(ctx); err != nil {
 			return err
 		}
-		if !raise {
+		if !raise && recorded != "" {
 			return nil
 		}
-		// The legacy fence first, so a start that stops between the two
-		// writes still keeps an older release out.
+		// The legacy fence first, so a start that stops between the two writes, or
+		// a build with no version to record, still keeps an older release out.
 		if err := c.store.Fence(ctx); err != nil {
 			return err
+		}
+		if !raise {
+			return nil
 		}
 		err = c.store.Write(ctx, c.own, rev)
 		if !kvstore.IsRevisionConflict(err) {
@@ -205,7 +207,7 @@ func (c *buildCheck) differentPeer(ctx context.Context) (node, build string, err
 		if err != nil {
 			return "", "", fmt.Errorf("read heartbeat of %s: %w", p, err)
 		}
-		if heartbeatCurrent(h, c.now()) && h.Build != c.own {
+		if heartbeatCurrent(h, c.now()) && !releasebuild.Same(h.Build, c.own) {
 			return p, h.Build, nil
 		}
 	}
@@ -255,15 +257,14 @@ func (d *Daemon) checkReleaseBuild() error {
 	}
 	nodes := slices.Sorted(maps.Keys(d.clusterConfig.Nodes))
 	c := &buildCheck{
-		own:       buildVersion,
-		peers:     slices.DeleteFunc(nodes, func(n string) bool { return n == d.node }),
-		multiNode: len(d.clusterConfig.Nodes) > 1,
-		store:     store,
-		readPeer:  d.jsManager.ReadHeartbeatLeader,
-		publish:   func() error { return d.jsManager.WriteHeartbeat(d.baseHeartbeat()) },
-		now:       time.Now,
-		sleep:     startCheckSleep,
-		interval:  heartbeatInterval,
+		own:      buildVersion,
+		peers:    slices.DeleteFunc(nodes, func(n string) bool { return n == d.node }),
+		store:    store,
+		readPeer: d.jsManager.ReadHeartbeatLeader,
+		publish:  func() error { return d.jsManager.WriteHeartbeat(d.baseHeartbeat()) },
+		now:      time.Now,
+		sleep:    startCheckSleep,
+		interval: heartbeatInterval,
 	}
 	handoff, err := c.run(d.ctx)
 	if err != nil {

@@ -33,10 +33,10 @@ require (
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/miekg/dns v1.1.74
 	github.com/minio/highwayhash v1.0.4
-	github.com/mulgadc/bluebottle v1.28.0
-	github.com/mulgadc/northstar v1.28.0
-	github.com/mulgadc/predastore v1.28.0
-	github.com/mulgadc/viperblock v1.28.0
+	github.com/mulgadc/bluebottle v1.29.0
+	github.com/mulgadc/northstar v1.29.0
+	github.com/mulgadc/predastore v1.29.0
+	github.com/mulgadc/viperblock v1.29.0
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
 	github.com/nats-io/nkeys v0.4.18

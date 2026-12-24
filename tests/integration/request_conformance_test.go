@@ -20,6 +20,7 @@ import (
 	awsapi "github.com/mulgadc/spinifex/spinifex/domains/ecr/awsapi"
 	elbv2awsapi "github.com/mulgadc/spinifex/spinifex/domains/elbv2/awsapi"
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
+	ssmawsapi "github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
 	ecsawsapi "github.com/mulgadc/spinifex/spinifex/domains/ecs/awsapi"
@@ -56,6 +57,7 @@ func TestRequestConformance(t *testing.T) {
 		ecsawsapi.ServiceName:     ecsawsapi.OperationInventory(),
 		eksawsapi.ServiceName:     eksawsapi.OperationInventory(),
 		iamawsapi.ServiceName:     iamawsapi.OperationInventory(),
+		ssmawsapi.ServiceName:     ssmawsapi.OperationInventory(),
 		stsawsapi.ServiceName:     stsawsapi.OperationInventory(),
 		sqsawsapi.ServiceName:     sqsawsapi.OperationInventory(),
 	})
@@ -203,6 +205,22 @@ func createRequestFixtures(t *testing.T, gw *Gateway, sender *requestSender, ser
 			// The tagging operations' resource type, which would otherwise be
 			// the enum's first value, healthcheck.
 			"ResourceType": "hostedzone",
+		}
+	case awsmodel.SSM:
+		name := "/" + requestFixture
+		create("PutParameter", map[string]any{"Name": name, "Value": "v", "Type": "String"})
+		return map[string]string{
+			// Named per operation: a put needs a new name for each request, and
+			// a delete would take the fixture away from the requests after it.
+			"GetParameter.Name":            name,
+			"GetParameters.Names":          name,
+			"GetParameterHistory.Name":     name,
+			"LabelParameterVersion.Name":   name,
+			"UnlabelParameterVersion.Name": name,
+			"Path":                         "/",
+			// The tagging operations name a parameter by its name.
+			"ResourceId":   name,
+			"ResourceType": "Parameter",
 		}
 	default:
 		return nil

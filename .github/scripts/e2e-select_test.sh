@@ -13,14 +13,14 @@ check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: want '$3'
 legs() { sed -n 's/^single_legs=//p'; }
 
 out=$(bash "$select" suites "e2e-single e2e-iam" 2>/dev/null | legs)
-check "three single shards on ci-single" \
+check "two single shards on ci-single" \
   "$(jq -c '[.[]|select(.suites=="e2e-single")|[.leg,.runner,.shard,.shards]]' <<<"$out")" \
-  '[["single-1","ci-single",1,3],["single-2","ci-single",2,3],["single-3","ci-single",3,3]]'
+  '[["single-1","ci-single",1,2],["single-2","ci-single",2,2]]'
 check "the rest of the base set runs whole on ci-pseudo" \
   "$(jq -c '[.[]|select(.leg=="base")|[.runner,.suites,.shard]]' <<<"$out")" '[["ci-pseudo","e2e-iam",0]]'
 
 out=$(bash "$select" suites "e2e-single" 2>/dev/null | legs)
-check "no base leg when single is all there is" "$(jq -c '[.[]|.leg]' <<<"$out")" '["single-1","single-2","single-3"]'
+check "no base leg when single is all there is" "$(jq -c '[.[]|.leg]' <<<"$out")" '["single-1","single-2"]'
 
 out=$(bash "$select" suites "e2e-iam" 2>/dev/null | legs)
 check "no shards without the single suite" "$(jq -c '[.[]|[.leg,.runner,.suites]]' <<<"$out")" '[["base","ci-single","e2e-iam"]]'

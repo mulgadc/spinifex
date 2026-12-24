@@ -2,6 +2,10 @@
 # Spinifex binary installer
 # Usage: curl -sfL https://install.mulgadc.com | bash
 #        curl -sfL https://install.mulgadc.com | sudo bash -s -- --channel dev
+#        curl -sfL https://install.mulgadc.com | sudo bash -s -- --admin-email ops@example.com
+#
+# --admin-email records the address in /etc/spinifex/install.env for
+# 'spx admin init', which uses it for cluster activation. Nothing is sent here.
 #
 # Environment variables:
 #   INSTALL_SPINIFEX_CHANNEL   Release channel: latest (default), dev
@@ -52,6 +56,10 @@ OCI_IMDS_SHAPE_URL="http://169.254.169.254/opc/v2/instance/shape"
 # Where the tarball's ocibsd/ is staged; init and join install it from here.
 OCIBSD_STAGE_DIR="/usr/local/share/spinifex/ocibsd"
 SPINIFEX_TOML="/etc/spinifex/spinifex.toml"
+# Read by 'spx admin init' for the admin email when no --email is given.
+INSTALL_ENV_FILE="${SPINIFEX_INSTALL_ENV:-/etc/spinifex/install.env}"
+# The same check as admin.ValidateEmail: catches typos, not RFC 5321.
+ADMIN_EMAIL_RE='^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$'
 
 # The daemon runs with ProtectKernelModules=yes, so every module it needs must
 # already be loaded when it starts.
@@ -2591,9 +2599,47 @@ EOF
     info "Swap enabled: $swapfile (${size_mb}MiB), vm.swappiness=10"
 }
 
+# valid_admin_email reports whether $1 passes the admin.ValidateEmail rule.
+valid_admin_email() {
+    [[ "$1" =~ $ADMIN_EMAIL_RE ]]
+}
+
+# write_admin_email sets SPINIFEX_EMAIL in INSTALL_ENV_FILE and keeps any
+# other line in it. It reads the file with the same privilege that replaces
+# it, as /etc/spinifex is 0750, and stops if an existing file cannot be read.
+write_admin_email() {
+    local email="$1" tmp old
+    tmp=$(mktemp)
+    old=$(mktemp)
+    if $SUDO test -e "$INSTALL_ENV_FILE"; then
+        if ! $SUDO cat "$INSTALL_ENV_FILE" > "$old"; then
+            rm -f "$tmp" "$old"
+            fatal "cannot read $INSTALL_ENV_FILE; it was not changed"
+        fi
+        grep -v '^SPINIFEX_EMAIL=' "$old" > "$tmp" || true
+    fi
+    rm -f "$old"
+    printf 'SPINIFEX_EMAIL=%s\n' "$email" >> "$tmp"
+    $SUDO mkdir -p "$(dirname "$INSTALL_ENV_FILE")"
+    $SUDO install -m 0644 "$tmp" "$INSTALL_ENV_FILE"
+    rm -f "$tmp"
+    info "Admin email recorded in $INSTALL_ENV_FILE for 'spx admin init'"
+}
+
 # --- Main ---
 main() {
-    local args=("$@")
+    # --admin-email is not handed to the packaged setup.sh: an older release
+    # rejects it, and the address is written before the hand-off.
+    local args=() admin_email="" admin_email_set=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --admin-email=*) admin_email="${1#*=}"; admin_email_set=1 ;;
+            --admin-email)   admin_email="${2:-}"; admin_email_set=1; [ $# -gt 1 ] && shift ;;
+            *) args+=("$1") ;;
+        esac
+        shift
+    done
+    set -- "${args[@]}"
     while [ $# -gt 0 ]; do
         case "$1" in
             --firewall=*) INSTALL_SPINIFEX_FIREWALL="${1#*=}" ;;
@@ -2606,6 +2652,9 @@ main() {
         esac
         shift
     done
+    if [ "$admin_email_set" = 1 ] && ! valid_admin_email "$admin_email"; then
+        fatal "--admin-email: \"$admin_email\" is not a valid email address"
+    fi
 
     case "$INSTALL_SPINIFEX_CHANNEL" in
         latest|dev) ;;
@@ -2619,6 +2668,7 @@ main() {
 
     # Always needed: sudo resolution, OS/arch detection.
     setup_sudo
+    [ -n "$admin_email" ] && write_admin_email "$admin_email"
     resolve_firewall_mode
     detect_os
     detect_arch

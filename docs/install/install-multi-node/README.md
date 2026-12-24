@@ -85,11 +85,13 @@ Choose a region and availability zone name for the cluster, for example `us-east
 
 ## Step 1. Install Spinifex on each server
 
-Run the installer on every server:
+Run the installer on every server. Replace `you@company.com` with the email address of the person or team that is responsible for the security of the cluster, and use the same address on every server:
 
 ```bash
-curl -fsSL https://install.mulgadc.com | bash
+curl -fsSL https://install.mulgadc.com | bash -s -- --admin-email you@company.com
 ```
+
+The admin email is the security contact for the cluster. Mulga sends the activation code to it. After activation, it receives security advisories, critical patch notices and release notices. Use an address that a person or a team reads. Spinifex uses the address from server 1 when you form the cluster in Step 4.
 
 Install all the servers before you continue. Step 4 needs every server to be ready at the same time.
 
@@ -252,7 +254,7 @@ The command shows a list of instance types.
 
 You now have a highly available Spinifex cluster: your own AWS-compatible cloud with EC2, S3, EBS and VPC, spread across your servers. It continues to operate when a server fails, and you control it with the same AWS CLI, SDKs and Terraform that you use on AWS.
 
-The cluster is empty. Continue to [Setting Up Your Cluster](/docs/setting-up-your-cluster) to import a machine image, create a VPC and launch your first instance.
+The cluster is empty. Continue to [Setting Up Your Cluster](/docs/setting-up-your-cluster) to import a machine image, create a VPC, launch your first instance and activate the cluster in the web console.
 
 ## Troubleshooting
 

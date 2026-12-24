@@ -6,14 +6,14 @@ Suites live in `tests/e2e/<name>/` and build to `tests/e2e/_bin/<name>.test`. Ev
 
 | Set | Suites |
 | --- | --- |
-| `E2E_SUITES_SINGLE` | `single iam cert eks ecs storagegrowth partialblock rds quota route53 uefistore storagefault` |
-| `E2E_SUITES_MULTI` | `multinode lb cert quota route53 kvquorum lbrecovery instancerecovery storagefault` |
-| `E2E_SUITES_NIGHTLY_SINGLE` | `single cert iam` |
-| `E2E_SUITES_NIGHTLY_MULTI` | `multinode cert lb` |
+| `E2E_SUITES_SINGLE` | `single iam cert eks ecs storagegrowth partialblock rds quota route53 ssm uefistore storagefault` |
+| `E2E_SUITES_MULTI` | `multinode lb cert quota route53 ssm kvquorum lbrecovery instancerecovery storagefault` |
+| `E2E_SUITES_NIGHTLY_SINGLE` | `single cert iam ssm` |
+| `E2E_SUITES_NIGHTLY_MULTI` | `multinode cert lb ssm` |
 
 The nightly permutation sets are deliberately narrower than the full ones: those cells have a ~35 minute budget and exist to prove every install / network / host-OS combination boots and serves. `eks`, `ecs`, `rds`, `storagefault`, `instancerecovery`, `lbrecovery` and `kvquorum` each get a dedicated cell instead.
 
-**The push E2E runs `single` as three shards** on separate `ci-single` envs (`E2E_SINGLE_SHARDS`, default 3; a `test_run` dispatch runs it whole).
+**The push E2E runs `single` as two shards** on separate `ci-single` envs (`E2E_SINGLE_SHARDS`, default 2; a `test_run` dispatch runs it whole).
 Each leg lists `single.test -test.list` itself and `.github/scripts/e2e-shard.sh` assigns the names longest-first by the seconds in `.github/e2e-weights/single.txt`, so every leg computes the same partition and a test missing from the weights still lands in exactly one shard.
 A leg passes the other shards' names to `-test.skip` and never names a test in `-test.run`, so opt-in tests such as `TestRebootLoop` stay skipped as in a whole-suite run.
 A failed or empty listing fails the leg, and any failed leg fails the `e2e` status.
@@ -128,7 +128,7 @@ Three entry points, in the order they run:
 
 **The customer-visible half of host failure, asserted from outside the cluster rather than from the records.** `ALBSurvivesItsHostFailing` stands up an internet-facing ALB with two HTTP backends, discovers which node the load balancer's guest landed on, and takes that node away. It then requires the four things a customer of a load balancer actually holds: the name keeps resolving, the address behind it does not move, requests through the name are answered again within a bounded time, and the backends — which never moved — are healthy again from the recovered load balancer's point of view.
 
-**The backends are placed around the load balancer, not beside it.** A load balancer is launched over a queue group and lands wherever a node answers, so its node is discovered and the backends are then launched and relaunched until both are somewhere else. A backend on the node about to be taken away would be recovered too, and the run could not then tell an ALB that came back serving from one that came back with nothing to serve.
+**The backends are placed around the load balancer, not beside it.** A load balancer is launched over a queue group and lands wherever a node answers, so its node is discovered and the backends are then launched in one request for two to three instances. When three nodes have a free slot, the scheduler puts one on each, so at most one is beside the load balancer; the fixture keeps two that are off its node, terminates the rest, and fails with the node of each instance if fewer than two are off it. A backend on the node about to be taken away would be recovered too, and the run could not then tell an ALB that came back serving from one that came back with nothing to serve.
 
 **DNS is queried against a node's own northstar, not through the runner's resolver.** Go's resolver dials port 53 on a named node — which is open on every node deliberately, because northstar serves public names — so the assertion is about what this cluster answers rather than about what the machine running the tests was configured to forward to. The same resolver drives the HTTP probes, so traffic goes through the load balancer's name end to end and not through an address resolved once at the start. `dig` is deliberately not used: it is proven present in the guest image and nowhere else.
 
@@ -200,15 +200,20 @@ The create/describe/connect path against a live cluster: a DB VM that actually b
   - `TestUEFIWriterResumesAfterDaemonRestart`: a variable lands, `spinifex-daemon` restarts under the guest (whose boot ID must not change), a second variable lands, and both survive a stop and start.
   - **`TestS7_UEFIStorePruneNeverDeletesThePointedObject` is the ADR-0003:S7 evidence for the prune.** It lands three versions of one variable and requires all three objects to remain, then polls the record and the prefix every 10 seconds until the prefix holds one object, failing if the pointed object or any object under 10 minutes old disappears. The prune must finish on an instance older than the 10-minute prune age, and the last version survives a final stop and start.
   - Host reboot and node loss are not covered: both need host control or a second node that this suite does not have.
+- **The backup round trip cell (cell 42) restores resources after their teardown.** It runs `run-tofu-examples-e2e.sh` with `BACKUP_ROUNDTRIP=1` and the `s3-webapp` workbook only. After the workbook assertion, it dumps the root volume with `spx admin ebs dump` while the instance runs. Then it stops the instance, detaches the root volume, and dumps the bucket with `spx admin s3 dump`. Then `tofu destroy` removes the workbook, and the round trip deletes the detached volume and waits until it is gone. It loads both and requires these results: the volume has its original ID, size and `SnapshotId` and is `available`; a second dump of the volume gives the same object SHA-256 values; and each object has the same body, content type and metadata as a copy taken before the dump. The round trip is the subtest `TestTofuWorkbook_s3_webapp/backup_roundtrip`, and the workflow step fails when its PASS line is absent.
+  - It does not boot from the restored volume, and it does not compare bucket tags, CORS rules or policies, because an S3 backup holds objects only. It runs on one node and restores into the same cluster.
+  - The S3 commands use `--endpoint-url` and `--profile spinifex`, because the workbook bucket belongs to the admin account and not to the system account.
 
 ### Other
 
 - **`quota`** — every enforced dimension refuses with the same `quotaExceeded` code; a launch is charged for every instance it asks for; one instance wider than the cap is refused.
 - **`route53`** — hosted zones as northstar serves them, on every node. `TestNorthstarServesZonesBeyondFirstListPage` writes 1,100 zone objects (more than one `ListObjectsV2` page), requires the last one to resolve on every node and the platform base zone to survive the sync, then requires the deleted zones to stop resolving.
+- **`ssm`** — Parameter Store through the SDK as a tenant account; it boots no guest. Versions, selectors, labels, `SecureString` with and without decryption, path reads with pages, filters, tags and batch calls. Each unsupported input fails with its code and stores nothing. A second account sees nothing, and an IAM `Deny` on a path holds with and without a trailing slash. On three nodes a write through each gateway is read through every other. Account termination leaves no KV record of the account.
 - **`gpu`** — device visible in the guest, driver access, launch.
 - **`bedrock`** — `ListFoundationModels`/`GetFoundationModel` against a running cluster. Wire-format parity is unit-tested, not here.
   - `TestConverseSelfHost` and `TestInvokeModelSelfHost` drive real inference through a self-hosted model. They skip unless `OCHRE_E2E_SELFHOST=1`, which needs a GPU host with the model's weights staged so the runtime can start its endpoint. `bedrock` is in none of the suite sets above.
 - **`ddil`** — Denied, Disrupted, Intermittent, Limited network scenarios.
+- **The tofu-examples cell is the only evidence that a guest reads Parameter Store with its instance role.** The `nginx-alb` workbook stores a generated key as a `SecureString`, and every web server must answer through the load balancer with it, over verified TLS to `ssm.<region>.services.internal`. The runner then replaces the key, and every server must use version 2 with its instance unchanged. The second plan must be clean.
 - **The tofu-examples cell is the only browser-flow evidence for bucket CORS.** The `s3-webapp` workbook sets a rule with `aws_s3_bucket_cors_configuration`, `get-bucket-cors` must return its origin, and the second plan must be clean. Then `curl` sends what a page on that origin sends: a preflight, a presigned `PUT`, a signed `GET` and a `GET` of an absent key. Each must carry `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods` and `Vary: Origin`. A preflight and a presigned `PUT` from an origin that no rule allows must carry no CORS header.
 - **`teardown`** — sweeps leftovers.
 - **`harness`** — shared primitives, not a suite. `harness/vpc_egress.go` carries the VPC/subnet/IGW/NAT-gateway fixtures the egress scenarios build on.

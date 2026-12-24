@@ -7,6 +7,7 @@ import (
 
 	"github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
 	iamdomain "github.com/mulgadc/spinifex/spinifex/domains/iam"
+	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -49,6 +50,11 @@ func NewClusterEngine(
 		return nil, fmt.Errorf("get JetStream context: %w", err)
 	}
 
+	parameters, err := ssm.OpenReaper(ctx, js)
+	if err != nil {
+		return nil, fmt.Errorf("open SSM parameter store: %w", err)
+	}
+
 	names, err := iamdomain.NewAccountNameIndex(ctx, js)
 	if err != nil {
 		return nil, fmt.Errorf("open account name index: %w", err)
@@ -83,6 +89,7 @@ func NewClusterEngine(
 
 	reapers = append(reapers, S3Reapers(buckets)...)
 	reapers = append(reapers, ACMReapers(nc)...)
+	reapers = append(reapers, SSMReapers(parameters)...)
 	reapers = append(reapers, IAMReapers(svc)...)
 
 	// Before the account counters and reservations: the seal must still be

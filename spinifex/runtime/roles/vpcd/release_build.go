@@ -48,12 +48,12 @@ func releaseRetrySleep(ctx context.Context, d time.Duration) error {
 // checkReleaseBuild reads the record until one read succeeds, backing off
 // from 500ms to 10s, and refuses a build below it. It runs before vpcd
 // applies any security group.
-func checkReleaseBuild(ctx context.Context, read func(context.Context) (string, error), sleep func(context.Context, time.Duration) error, own string, multiNode bool) error {
+func checkReleaseBuild(ctx context.Context, read func(context.Context) (string, error), sleep func(context.Context, time.Duration) error, own string) error {
 	delay := 500 * time.Millisecond
 	for attempt := 1; ; attempt++ {
 		recorded, err := read(ctx)
 		if err == nil {
-			_, err = releasebuild.Admit(own, recorded, multiNode)
+			_, err = releasebuild.Admit(own, recorded)
 			return err
 		}
 		slog.WarnContext(ctx, "vpcd: release record unreadable; retrying", "attempt", attempt, "retry_ms", otelsetup.Millis(delay), "err", err)

@@ -287,6 +287,21 @@
         "request-payment": "Requester Pays shifts transfer charges to the caller, which needs AWS billing behind it."
       }
     },
+    "ssm": {
+      "slug": "ssm",
+      "name": "SSM",
+      "title": "SSM API Coverage",
+      "seoTitle": "AWS Systems Manager (SSM) API Coverage — Spinifex Docs",
+      "description": "The AWS Systems Manager API operations Spinifex implements for Parameter Store, covering parameters, encrypted values, versions, labels, paths and their tags.",
+      "tags": [
+        "aws",
+        "compatibility",
+        "coverage",
+        "ssm",
+        "parameter store",
+        "secrets"
+      ]
+    },
     "sts": {
       "slug": "sts",
       "name": "STS",

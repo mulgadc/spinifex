@@ -25,6 +25,7 @@ import (
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
 	route53awsapi "github.com/mulgadc/spinifex/spinifex/domains/route53/awsapi"
 	sqsworkerapi "github.com/mulgadc/spinifex/spinifex/domains/sqs/awsapi/worker"
+	ssmawsapi "github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	taggingawsapi "github.com/mulgadc/spinifex/spinifex/domains/tagging/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
@@ -57,6 +58,7 @@ func gatewayRegistrations(t *testing.T) map[string]struct {
 		"ecrControlPlane":       {"awsapi.NewRegistration", one(awsapi.NewRegistration(awsapi.Deps{}))},
 		"acmControlPlane":       {"acmawsapi.NewRegistration", one(acmawsapi.NewRegistration(acmawsapi.Deps{}))},
 		"route53ControlPlane":   {"route53awsapi.NewRegistration", one(route53awsapi.NewRegistration(route53awsapi.Deps{}))},
+		"ssmControlPlane":       {"ssmawsapi.NewRegistration", one(ssmawsapi.NewRegistration(ssmawsapi.Deps{}))},
 		"taggingControlPlane":   {"taggingawsapi.NewRegistration", one(taggingawsapi.NewRegistration(taggingawsapi.Deps{}))},
 		"ec2ControlPlane":       {"newEC2Registration", one(newEC2Registration(ec2Wiring{}))},
 		"elbv2ControlPlane":     {"elbv2awsapi.NewRegistration", one(elbv2awsapi.NewRegistration(elbv2awsapi.Deps{}))},

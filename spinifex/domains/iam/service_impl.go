@@ -54,10 +54,15 @@ const (
 	KVBucketGroupsVersion           = 1
 
 	maxAccessKeysPerUser = 2
-	maxTagsPerResource   = 50
-	maxTagKeyLength      = 128
-	maxTagValueLength    = 256
-	maxDescriptionLength = 1000
+	// AWS defaults for managed policies attached directly to a principal
+	// (IAM service quotas); re-attaching an attached policy is a no-op.
+	maxAttachedPoliciesPerUser  = 10
+	maxAttachedPoliciesPerGroup = 10
+	maxAttachedPoliciesPerRole  = 20
+	maxTagsPerResource          = 50
+	maxTagKeyLength             = 128
+	maxTagValueLength           = 256
+	maxDescriptionLength        = 1000
 
 	// LongLivedAccessKeyIDPrefix is the AWS-defined prefix for long-lived IAM access keys.
 	// The access-keys bucket rejects writes with any other prefix to prevent silent privilege escalation.
@@ -1856,7 +1861,7 @@ func (s *IAMServiceImpl) AttachUserPolicy(accountID string, input *iam.AttachUse
 	}
 
 	err := s.updateUserCAS(ctx, accountID, userName, func(u *User) (bool, error) {
-		return attachPolicyARN(&u.AttachedPolicies, policyARN), nil
+		return attachPolicyARNWithinQuota(&u.AttachedPolicies, policyARN, maxAttachedPoliciesPerUser, "PoliciesPerUser")
 	})
 	if err != nil {
 		return nil, err
@@ -2831,9 +2836,9 @@ var summaryQuotaDefaults = map[string]int64{
 	// Per-principal quotas (AWS defaults).
 	"AccessKeysPerUserQuota":          maxAccessKeysPerUser,
 	"GroupsPerUserQuota":              10,
-	"AttachedPoliciesPerUserQuota":    10,
-	"AttachedPoliciesPerGroupQuota":   10,
-	"AttachedPoliciesPerRoleQuota":    10,
+	"AttachedPoliciesPerUserQuota":    maxAttachedPoliciesPerUser,
+	"AttachedPoliciesPerGroupQuota":   maxAttachedPoliciesPerGroup,
+	"AttachedPoliciesPerRoleQuota":    maxAttachedPoliciesPerRole,
 	"SigningCertificatesPerUserQuota": 2,
 	"UserPolicySizeQuota":             userPolicySizeQuota,
 	"GroupPolicySizeQuota":            groupPolicySizeQuota,

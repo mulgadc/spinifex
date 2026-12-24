@@ -289,6 +289,13 @@ func (g *requestGenerator) hint(path []pathStep) (string, bool) {
 		if member == "AccessKeyId" && options.AccessKeyID != "" {
 			return options.AccessKeyID, true
 		}
+	case ServiceQuotas:
+		switch member {
+		case "ServiceCode":
+			return "vpc", true
+		case "QuotaCode":
+			return "L-F678F1CE", true
+		}
 	case SSM:
 		// The model leaves the data types to its documentation.
 		if member == "DataType" {

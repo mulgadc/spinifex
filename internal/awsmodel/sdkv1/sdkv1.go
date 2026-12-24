@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/rds"
 	"github.com/aws/aws-sdk-go/service/route53"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go/service/servicequotas"
 	"github.com/aws/aws-sdk-go/service/sqs"
 	"github.com/aws/aws-sdk-go/service/ssm"
 	"github.com/aws/aws-sdk-go/service/sts"
@@ -39,6 +40,7 @@ var clients = map[awsmodel.Service]reflect.Type{
 	awsmodel.RDS:                    reflect.TypeFor[*rds.RDS](),
 	awsmodel.Route53:                reflect.TypeFor[*route53.Route53](),
 	awsmodel.S3:                     reflect.TypeFor[*s3.S3](),
+	awsmodel.ServiceQuotas:          reflect.TypeFor[*servicequotas.ServiceQuotas](),
 	awsmodel.SQS:                    reflect.TypeFor[*sqs.SQS](),
 	awsmodel.SSM:                    reflect.TypeFor[*ssm.SSM](),
 	awsmodel.STS:                    reflect.TypeFor[*sts.STS](),

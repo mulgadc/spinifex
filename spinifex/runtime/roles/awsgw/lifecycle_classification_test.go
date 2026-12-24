@@ -24,6 +24,7 @@ import (
 	ochreawsapi "github.com/mulgadc/spinifex/spinifex/domains/ochre/awsapi"
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
 	route53awsapi "github.com/mulgadc/spinifex/spinifex/domains/route53/awsapi"
+	quotasawsapi "github.com/mulgadc/spinifex/spinifex/domains/servicequotas/awsapi"
 	sqsworkerapi "github.com/mulgadc/spinifex/spinifex/domains/sqs/awsapi/worker"
 	ssmawsapi "github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
@@ -54,22 +55,23 @@ func gatewayRegistrations(t *testing.T) map[string]struct {
 		build       func() []dispatch.Registration
 	}
 	return map[string]entry{
-		"lambdaControlPlane":    {"lambdaawsapi.NewRegistration", one(lambdaawsapi.NewRegistration(lambdaawsapi.Deps{}))},
-		"ecrControlPlane":       {"awsapi.NewRegistration", one(awsapi.NewRegistration(awsapi.Deps{}))},
-		"acmControlPlane":       {"acmawsapi.NewRegistration", one(acmawsapi.NewRegistration(acmawsapi.Deps{}))},
-		"route53ControlPlane":   {"route53awsapi.NewRegistration", one(route53awsapi.NewRegistration(route53awsapi.Deps{}))},
-		"ssmControlPlane":       {"ssmawsapi.NewRegistration", one(ssmawsapi.NewRegistration(ssmawsapi.Deps{}))},
-		"taggingControlPlane":   {"taggingawsapi.NewRegistration", one(taggingawsapi.NewRegistration(taggingawsapi.Deps{}))},
-		"ec2ControlPlane":       {"newEC2Registration", one(newEC2Registration(ec2Wiring{}))},
-		"elbv2ControlPlane":     {"elbv2awsapi.NewRegistration", one(elbv2awsapi.NewRegistration(elbv2awsapi.Deps{}))},
-		"rdsControlPlane":       {"rdsawsapi.NewRegistration", one(rdsawsapi.NewRegistration(rdsawsapi.Deps{}))},
-		"iamControlPlane":       {"iamawsapi.NewRegistration", one(iamawsapi.NewRegistration(iamawsapi.Deps{}))},
-		"ecsControlPlane":       {"ecsawsapi.NewRegistration", one(ecsawsapi.NewRegistration(ecsawsapi.Deps{}))},
-		"eksControlPlane":       {"eksawsapi.NewRegistration", one(eksawsapi.NewRegistration(eksawsapi.Deps{}))},
-		"bedrockControlPlane":   {"ochreawsapi.NewRegistration", one(ochreawsapi.NewRegistration(ochreawsapi.Deps{}))},
-		"stsControlPlane":       {"stsawsapi.NewRegistration", one(stsawsapi.NewRegistration(stsawsapi.Deps{}))},
-		"operatorControlPlane":  {"operatoradmin.NewRegistration", one(operatoradmin.NewRegistration(operatoradmin.Deps{}))},
-		"sqsWorkerControlPlane": {"sqsworkerapi.NewRegistration", one(sqsworkerapi.NewRegistration(sqsworkerapi.Deps{}))},
+		"lambdaControlPlane":        {"lambdaawsapi.NewRegistration", one(lambdaawsapi.NewRegistration(lambdaawsapi.Deps{}))},
+		"ecrControlPlane":           {"awsapi.NewRegistration", one(awsapi.NewRegistration(awsapi.Deps{}))},
+		"acmControlPlane":           {"acmawsapi.NewRegistration", one(acmawsapi.NewRegistration(acmawsapi.Deps{}))},
+		"route53ControlPlane":       {"route53awsapi.NewRegistration", one(route53awsapi.NewRegistration(route53awsapi.Deps{}))},
+		"serviceQuotasControlPlane": {"quotasawsapi.NewRegistration", one(quotasawsapi.NewRegistration(quotasawsapi.Deps{}))},
+		"ssmControlPlane":           {"ssmawsapi.NewRegistration", one(ssmawsapi.NewRegistration(ssmawsapi.Deps{}))},
+		"taggingControlPlane":       {"taggingawsapi.NewRegistration", one(taggingawsapi.NewRegistration(taggingawsapi.Deps{}))},
+		"ec2ControlPlane":           {"newEC2Registration", one(newEC2Registration(ec2Wiring{}))},
+		"elbv2ControlPlane":         {"elbv2awsapi.NewRegistration", one(elbv2awsapi.NewRegistration(elbv2awsapi.Deps{}))},
+		"rdsControlPlane":           {"rdsawsapi.NewRegistration", one(rdsawsapi.NewRegistration(rdsawsapi.Deps{}))},
+		"iamControlPlane":           {"iamawsapi.NewRegistration", one(iamawsapi.NewRegistration(iamawsapi.Deps{}))},
+		"ecsControlPlane":           {"ecsawsapi.NewRegistration", one(ecsawsapi.NewRegistration(ecsawsapi.Deps{}))},
+		"eksControlPlane":           {"eksawsapi.NewRegistration", one(eksawsapi.NewRegistration(eksawsapi.Deps{}))},
+		"bedrockControlPlane":       {"ochreawsapi.NewRegistration", one(ochreawsapi.NewRegistration(ochreawsapi.Deps{}))},
+		"stsControlPlane":           {"stsawsapi.NewRegistration", one(stsawsapi.NewRegistration(stsawsapi.Deps{}))},
+		"operatorControlPlane":      {"operatoradmin.NewRegistration", one(operatoradmin.NewRegistration(operatoradmin.Deps{}))},
+		"sqsWorkerControlPlane":     {"sqsworkerapi.NewRegistration", one(sqsworkerapi.NewRegistration(sqsworkerapi.Deps{}))},
 		"sqsControlPlane": {"sqsRegistrations", func() []dispatch.Registration {
 			return sqsRegistrations(nil, "gateway.example", "443")
 		}},

@@ -382,6 +382,8 @@ func modelService(signatureService string) (awsmodel.Service, bool) {
 		return awsmodel.Route53, true
 	case "s3":
 		return awsmodel.S3, true
+	case "servicequotas":
+		return awsmodel.ServiceQuotas, true
 	case "ssm":
 		return awsmodel.SSM, true
 	case "sts":

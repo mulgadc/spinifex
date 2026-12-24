@@ -73,7 +73,7 @@ func gapStrings(gaps []ClassificationGap) []string {
 // test checks the record against the composed registrations themselves.
 var registeredServices = []string{
 	"acm", "bedrock", "bedrock-agent", "bedrock-agent-runtime", "bedrock-runtime", "ec2", "ecr", "ecs", "eks",
-	"elasticloadbalancing", "iam", "lambda", "rds", "route53", "spinifex", "spinifex-migration", "spinifex-sqs",
+	"elasticloadbalancing", "iam", "lambda", "rds", "route53", "servicequotas", "spinifex", "spinifex-migration", "spinifex-sqs",
 	"sqs", "ssm", "sts", "tagging",
 }
 

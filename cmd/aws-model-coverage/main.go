@@ -18,6 +18,7 @@ import (
 	iamawsapi "github.com/mulgadc/spinifex/spinifex/domains/iam/awsapi"
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
 	route53awsapi "github.com/mulgadc/spinifex/spinifex/domains/route53/awsapi"
+	quotasawsapi "github.com/mulgadc/spinifex/spinifex/domains/servicequotas/awsapi"
 	sqsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sqs/awsapi"
 	ssmawsapi "github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
@@ -70,6 +71,7 @@ func compareAll() ([]awsmodel.OperationCoverage, error) {
 		eksawsapi.ServiceName:     eksawsapi.OperationInventory(),
 		iamawsapi.ServiceName:     iamawsapi.OperationInventory(),
 		sqsawsapi.ServiceName:     sqsawsapi.OperationInventory(),
+		quotasawsapi.ServiceName:  quotasawsapi.OperationInventory(),
 		ssmawsapi.ServiceName:     ssmawsapi.OperationInventory(),
 		stsawsapi.ServiceName:     stsawsapi.OperationInventory(),
 	})

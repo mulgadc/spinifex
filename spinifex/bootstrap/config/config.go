@@ -487,6 +487,14 @@ type VPCDConfig struct {
 	OVNSBAddr         string `json:"OVNSBAddr" mapstructure:"ovn_sb_addr"`                // OVN Southbound DB address; comma-separated list for a RAFT cluster (e.g., "tcp:127.0.0.1:6642" or "tcp:ip1:6642,tcp:ip2:6642,tcp:ip3:6642")
 	ExternalInterface string `json:"ExternalInterface" mapstructure:"external_interface"` // WAN NIC name (e.g., "eth1", "enp0s3") — the physical NIC on the WAN bridge
 	BridgeMode        string `json:"BridgeMode" mapstructure:"bridge_mode"`               // "direct" or "veth" (auto-detected if empty)
+	// DNSQueryLog is the [nodes.<node>.vpcd.dns_query_log] table.
+	DNSQueryLog DNSQueryLogConfig `json:"DNSQueryLog" mapstructure:"dns_query_log"`
+}
+
+// DNSQueryLogConfig turns on the operator log of guest DNS queries to the VPC
+// resolver. Off by default; records go to the predastore system bucket.
+type DNSQueryLogConfig struct {
+	Enabled bool `json:"Enabled" mapstructure:"enabled"`
 }
 
 // NorthstarConfig holds the per-node northstar DNS service configuration.

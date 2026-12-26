@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -65,7 +66,7 @@ func TestDNSForwarder_UDPRelaysToBackend(t *testing.T) {
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	go f.serveUDP(pc)
+	go f.serveUDP(pc, nil)
 	defer func() { _ = pc.Close() }()
 
 	resp := udpQuery(t, pc.LocalAddr().String(), testDNSQuery)
@@ -95,7 +96,7 @@ func TestDNSForwarder_UDPServfailWhenAllBackendsDead(t *testing.T) {
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	go f.serveUDP(pc)
+	go f.serveUDP(pc, nil)
 	defer func() { _ = pc.Close() }()
 
 	start := time.Now()
@@ -240,7 +241,7 @@ func TestDNSForwarder_TCPProxiesFramedSession(t *testing.T) {
 	f := newDNSForwarder([]string{backendLn.Addr().String()})
 	shimLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	go f.serveTCP(shimLn)
+	go f.serveTCP(shimLn, nil)
 	defer func() { _ = shimLn.Close() }()
 
 	conn, err := net.Dial("tcp", shimLn.Addr().String())
@@ -350,7 +351,7 @@ func TestDNSForwarder_UDPFloodShedToBurst(t *testing.T) {
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	go f.serveUDP(pc)
+	go f.serveUDP(pc, nil)
 	defer func() { _ = pc.Close() }()
 
 	client, err := net.Dial("udp", pc.LocalAddr().String())
@@ -493,4 +494,118 @@ func udpQuery(t *testing.T, addr string, query []byte) []byte {
 	n, err := conn.Read(buf)
 	require.NoError(t, err)
 	return buf[:n]
+}
+
+// dnsLoadResult is one paced run against the shim.
+type dnsLoadResult struct {
+	sent, admitted, replies int
+	admissionDrops          int
+	p50, p99                time.Duration
+	logDrops, logQueued     uint64
+}
+
+// runDNSLoad sends total queries at the per-tap rate through a shim on
+// loopback and measures reply latency and admission drops.
+func runDNSLoad(t *testing.T, qlog *QueryLogger, total int) dnsLoadResult {
+	t.Helper()
+	var admitted atomic.Int32
+	backend := fakeUDPUpstream(t, func(q []byte) []byte {
+		admitted.Add(1)
+		return markedResponse('L')(q)
+	})
+	f := newDNSForwarder([]string{backend})
+	if qlog != nil {
+		f.qlog = qlog
+	}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go f.serveUDP(pc, &eniFacts{eniID: "eni-load", instanceID: "i-load"})
+	defer func() { _ = pc.Close() }()
+
+	client, err := net.Dial("udp", pc.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+
+	sentAt := make([]atomic.Int64, total)
+	gotAt := make([]atomic.Int64, total)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, maxDNSUDPSize)
+		for {
+			_ = client.SetReadDeadline(time.Now().Add(time.Second))
+			n, err := client.Read(buf)
+			if err != nil {
+				return
+			}
+			if n < 2 {
+				continue
+			}
+			if id := int(binary.BigEndian.Uint16(buf[:n])); id < total {
+				gotAt[id].Store(time.Now().UnixNano())
+			}
+		}
+	}()
+
+	// Pace at the configured rate in 1 ms steps.
+	perStep := f.rate / 1000
+	tick := time.NewTicker(time.Millisecond)
+	q := make([]byte, len(testDNSQuery))
+	copy(q, testDNSQuery)
+	for i := 0; i < total; {
+		<-tick.C
+		for j := 0; j < perStep && i < total; j, i = j+1, i+1 {
+			binary.BigEndian.PutUint16(q, uint16(i))
+			sentAt[i].Store(time.Now().UnixNano())
+			_, _ = client.Write(q)
+		}
+	}
+	tick.Stop()
+	<-readDone
+
+	var lat []time.Duration
+	for i := range total {
+		if g := gotAt[i].Load(); g != 0 {
+			lat = append(lat, time.Duration(g-sentAt[i].Load()))
+		}
+	}
+	slices.Sort(lat)
+	res := dnsLoadResult{sent: total, admitted: int(admitted.Load()), replies: len(lat)}
+	res.admissionDrops = total - res.admitted
+	if len(lat) > 0 {
+		res.p50 = lat[len(lat)/2]
+		res.p99 = lat[len(lat)*99/100]
+	}
+	if qlog != nil {
+		// Each admitted query is offered once after its reply is written.
+		require.Eventually(t, func() bool {
+			return qlog.dropped.Load()+uint64(len(qlog.ch)) == uint64(res.admitted)
+		}, 5*time.Second, 10*time.Millisecond)
+		res.logDrops, res.logQueued = qlog.dropped.Load(), uint64(len(qlog.ch))
+	}
+	return res
+}
+
+// Logging on, with a queue that never drains, must not cost the guest: at the
+// per-tap rate the shim admits and answers as it does with logging off, and
+// every record past the queue size is counted as a log drop.
+func TestDNSForwarder_QueryLogUnderLoad(t *testing.T) {
+	if testing.Short() {
+		t.Skip("paced load run")
+	}
+	const total = dnsQueryRatePerTap // one second at the per-tap rate
+	off := runDNSLoad(t, nil, total)
+	qlog := NewQueryLogger(&fakeQLogStore{}, "node1", "us-east-1") // Run never starts: the queue saturates
+	on := runDNSLoad(t, qlog, total)
+
+	t.Logf("logging off: sent=%d admitted=%d replies=%d admission_drops=%d p50=%s p99=%s",
+		off.sent, off.admitted, off.replies, off.admissionDrops, off.p50, off.p99)
+	t.Logf("logging on:  sent=%d admitted=%d replies=%d admission_drops=%d p50=%s p99=%s log_queued=%d log_drops=%d",
+		on.sent, on.admitted, on.replies, on.admissionDrops, on.p50, on.p99, on.logQueued, on.logDrops)
+
+	noise := total / 100
+	assert.LessOrEqual(t, on.admissionDrops, off.admissionDrops+noise, "logging must not raise admission drops")
+	assert.Equal(t, uint64(min(on.admitted, queryLogQueueSize)), on.logQueued, "the queue fills to its size")
+	assert.Equal(t, uint64(max(on.admitted-queryLogQueueSize, 0)), on.logDrops, "every record past the queue size is a counted drop")
+	assert.LessOrEqual(t, on.p99, 3*off.p99+20*time.Millisecond, "logging must not raise reply latency beyond noise")
 }

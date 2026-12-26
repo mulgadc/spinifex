@@ -496,3 +496,15 @@ func TestResolverDNSServer(t *testing.T) {
 		t.Errorf("resolverDNSServer fallback = %q, want pool DNS", got)
 	}
 }
+
+func TestNewQueryLogger_OnlyWhenEnabledWithShim(t *testing.T) {
+	assert := func(cond bool, msg string) {
+		t.Helper()
+		if !cond {
+			t.Error(msg)
+		}
+	}
+	assert(newQueryLogger(&Config{ResolverNameservers: []string{"10.0.0.1"}}) == nil, "off by default")
+	assert(newQueryLogger(&Config{DNSQueryLog: true}) == nil, "no shim, nothing to log")
+	assert(newQueryLogger(&Config{DNSQueryLog: true, ResolverNameservers: []string{"10.0.0.1"}, Region: "us-east-1"}) != nil, "enabled with a shim builds the logger")
+}

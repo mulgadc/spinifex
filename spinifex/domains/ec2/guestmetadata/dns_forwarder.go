@@ -2,6 +2,7 @@ package guestmetadata
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
@@ -94,6 +95,8 @@ type dnsForwarder struct {
 	maxInFlight int           // per-tap concurrency cap (H2)
 	rate, burst int           // per-tap token-bucket query rate (H2)
 	now         func() time.Time
+	// qlog receives each answered query; nil when query logging is off.
+	qlog queryOffer
 
 	inFlight atomic.Int32 // open UDP attempts, for tests
 }
@@ -134,8 +137,9 @@ func (f *dnsForwarder) ordered(now time.Time) []*dnsBackend {
 // serveUDP relays each datagram to the first responsive backend and writes the
 // answer back to the querying guest. A per-tap token bucket sheds flood traffic
 // and an in-flight semaphore caps concurrent exchanges, so one guest cannot
-// exhaust vpcd (H2). Exits when the socket is closed.
-func (f *dnsForwarder) serveUDP(pc net.PacketConn) {
+// exhaust vpcd (H2). eni names the tap's guest in the query log. Exits when
+// the socket is closed.
+func (f *dnsForwarder) serveUDP(pc net.PacketConn, eni *eniFacts) {
 	sem := make(chan struct{}, f.maxInFlight)
 	limiter := newTokenBucket(f.rate, f.burst, f.now)
 	warns := &warnThrottle{every: f.cooldown, now: f.now}
@@ -172,6 +176,9 @@ func (f *dnsForwarder) serveUDP(pc net.PacketConn) {
 			}
 			if _, err := pc.WriteTo(resp, addr); err != nil && !errors.Is(err, net.ErrClosed) {
 				slog.Debug("IMDS: DNS shim UDP reply write failed", "client", addr.String(), "err", err)
+			}
+			if f.qlog != nil {
+				f.qlog.Offer(queryRecordInput{at: f.now(), query: query, resp: resp, eni: eni, src: addr, transport: queryLogTransportUDP})
 			}
 		}()
 	}
@@ -309,7 +316,7 @@ func (f *dnsForwarder) logAllBackendsFailed(warns *warnThrottle, err error) {
 // proxies each to the first dialable backend. A per-tap token bucket and
 // in-flight semaphore bound accepts the same way serveUDP bounds datagrams (H2).
 // Exits when the listener is closed.
-func (f *dnsForwarder) serveTCP(ln net.Listener) {
+func (f *dnsForwarder) serveTCP(ln net.Listener, eni *eniFacts) {
 	sem := make(chan struct{}, f.maxInFlight)
 	limiter := newTokenBucket(f.rate, f.burst, f.now)
 	for {
@@ -334,7 +341,7 @@ func (f *dnsForwarder) serveTCP(ln net.Listener) {
 		}
 		go func() {
 			defer func() { <-sem }()
-			f.proxyTCP(client)
+			f.proxyTCP(client, eni)
 		}()
 	}
 }
@@ -342,7 +349,7 @@ func (f *dnsForwarder) serveTCP(ln net.Listener) {
 // proxyTCP relays one TCP DNS session byte-for-byte (length-prefixed framing
 // passes through untouched), bounded by the session deadline. Backends are
 // dialed healthy-first with the same down-marking as the UDP path (H3).
-func (f *dnsForwarder) proxyTCP(client net.Conn) {
+func (f *dnsForwarder) proxyTCP(client net.Conn, eni *eniFacts) {
 	defer func() { _ = client.Close() }()
 	_ = client.SetDeadline(time.Now().Add(dnsTCPSessionTimeout))
 
@@ -366,16 +373,89 @@ func (f *dnsForwarder) proxyTCP(client net.Conn) {
 
 	// Closing both conns on first-direction exit (via the defers) unblocks the
 	// other copy, so neither goroutine outlives the session.
+	var fromClient io.Reader = client
+	var fromUpstream io.Reader = upstream
+	if f.qlog != nil {
+		tee := newTCPQueryTee(f, eni, client.RemoteAddr())
+		fromClient = io.TeeReader(client, &dnsFrameReader{onMessage: tee.query})
+		fromUpstream = io.TeeReader(upstream, &dnsFrameReader{onMessage: tee.answer})
+	}
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(upstream, client)
+		_, _ = io.Copy(upstream, fromClient)
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(client, upstream)
+		_, _ = io.Copy(client, fromUpstream)
 		done <- struct{}{}
 	}()
 	<-done
+}
+
+// dnsFrameReader takes a copy of a TCP DNS byte stream and calls onMessage
+// with each complete length-prefixed message. It never fails the copy.
+type dnsFrameReader struct {
+	buf       []byte
+	onMessage func(msg []byte)
+}
+
+func (r *dnsFrameReader) Write(p []byte) (int, error) {
+	r.buf = append(r.buf, p...)
+	for len(r.buf) >= 2 {
+		n := int(binary.BigEndian.Uint16(r.buf))
+		if len(r.buf) < 2+n {
+			break
+		}
+		msg := make([]byte, n)
+		copy(msg, r.buf[2:2+n])
+		r.buf = r.buf[2+n:]
+		r.onMessage(msg)
+	}
+	if len(r.buf) == 0 {
+		r.buf = nil
+	}
+	return len(p), nil
+}
+
+// tcpQueryTee pairs each TCP query with its answer by DNS ID on one session.
+// At most maxPending queries wait for an answer; more are not logged.
+type tcpQueryTee struct {
+	f          *dnsForwarder
+	eni        *eniFacts
+	src        net.Addr
+	maxPending int
+	mu         sync.Mutex
+	pending    map[uint16][]byte
+}
+
+func newTCPQueryTee(f *dnsForwarder, eni *eniFacts, src net.Addr) *tcpQueryTee {
+	return &tcpQueryTee{f: f, eni: eni, src: src, maxPending: f.maxInFlight, pending: make(map[uint16][]byte)}
+}
+
+func (t *tcpQueryTee) query(msg []byte) {
+	if len(msg) < 12 {
+		return
+	}
+	id := binary.BigEndian.Uint16(msg)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.pending[id]; ok || len(t.pending) < t.maxPending {
+		t.pending[id] = msg
+	}
+}
+
+func (t *tcpQueryTee) answer(msg []byte) {
+	if len(msg) < 12 {
+		return
+	}
+	id := binary.BigEndian.Uint16(msg)
+	t.mu.Lock()
+	query, ok := t.pending[id]
+	delete(t.pending, id)
+	t.mu.Unlock()
+	if ok {
+		t.f.qlog.Offer(queryRecordInput{at: t.f.now(), query: query, resp: msg, eni: t.eni, src: t.src, transport: queryLogTransportTCP})
+	}
 }
 
 // tokenBucket is a per-tap query rate limiter (H2). It is not shared across taps

@@ -159,5 +159,5 @@ func TestDispatch_WiredAggregatorServesGetResources(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, envelope.JSONContentType, w.Header().Get("Content-Type"))
-	assert.JSONEq(t, `{"PaginationToken":""}`, w.Body.String())
+	assert.JSONEq(t, `{"PaginationToken":"","ResourceTagMappingList":[]}`, w.Body.String())
 }

@@ -41,6 +41,8 @@ type fakeTaggedLister struct {
 	calls     int
 }
 
+func (*fakeTaggedLister) MatchesTypes(map[string]bool) bool { return true }
+
 func (f *fakeTaggedLister) ListTagged(_ context.Context, _ string, _ map[string]bool, page tagging.ListPage) ([]tagging.TaggedResource, string, error) {
 	f.calls++
 	if f.err != nil {

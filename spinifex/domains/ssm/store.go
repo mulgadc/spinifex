@@ -230,13 +230,21 @@ type Selector struct {
 // the versions it retains, oldest first, and the labels attached to each. A
 // new version past maxParameterVersions displaces the oldest from it.
 type history struct {
+	ParameterTags
+
 	// ID is random per create, so a recreated name shares no version record
 	// with the parameter deleted before it.
-	ID       string            `json:"id"`
-	Name     string            `json:"name"`
-	Latest   Parameter         `json:"latest"`
-	Versions []versionRef      `json:"versions"`
-	Tags     map[string]string `json:"tags,omitempty"`
+	ID       string       `json:"id"`
+	Latest   Parameter    `json:"latest"`
+	Versions []versionRef `json:"versions"`
+}
+
+// ParameterTags lets GetResources read the name and tags from the same history
+// that Parameter Store writes. After the last tag is removed, omitzero keeps
+// the empty map as {} and omits only a nil map.
+type ParameterTags struct {
+	Name string            `json:"name"`
+	Tags map[string]string `json:"tags,omitzero"`
 }
 
 // latest returns the newest version with its labels.
@@ -280,6 +288,7 @@ func (h *history) find(sel Selector) (versionRef, bool) {
 // history, so a stale read or a lost race grants nothing.
 type Store struct {
 	histories *kvstore.Store[history]
+	tags      *kvstore.Store[ParameterTags]
 	versions  *kvstore.Store[Parameter]
 	// aead seals SecureString values under the deployment master key. Every
 	// Store over the bucket must hold the same one to read the others' values.
@@ -339,6 +348,7 @@ func openBucket(ctx context.Context, js jetstream.JetStream) (*Store, error) {
 	}
 	return &Store{
 		histories: kvstore.On[history](b),
+		tags:      kvstore.On[ParameterTags](b),
 		versions:  kvstore.On[Parameter](b),
 		purge: func(ctx context.Context, filter string) error {
 			return stream.Purge(ctx, jetstream.WithPurgeSubject("$KV."+Bucket+"."+filter))
@@ -954,6 +964,24 @@ func (r *Reaper) deleteLeftovers(ctx context.Context, account, region string) er
 		}
 	}
 	return nil
+}
+
+// ListTaggedParameters reads current and previously tagged parameters without
+// decoding their values or fetching individual versions.
+func (s *Store) ListTaggedParameters(ctx context.Context, account, region string) ([]ParameterTags, error) {
+	items, _, err := s.tags.Snapshot(ctx, historyPrefix(account, region)+">")
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	var out []ParameterTags
+	for _, item := range items {
+		// Older histories used omitempty, so a parameter that lost its last
+		// tag before the upgrade looks the same as one that never had tags.
+		if item.Value.Tags != nil {
+			out = append(out, item.Value)
+		}
+	}
+	return out, nil
 }
 
 // ListTags returns the parameter's tags.

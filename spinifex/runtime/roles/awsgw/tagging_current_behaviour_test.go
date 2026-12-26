@@ -1,6 +1,3 @@
-//test:in-package — drives GetResources through newTaggingAggregator, the
-// composition root's own wiring, which is unexported.
-
 package awsgw
 
 import (
@@ -18,6 +15,7 @@ import (
 	testutil "github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/bootstrap/config"
 	ec2tags "github.com/mulgadc/spinifex/spinifex/domains/ec2/tags"
+	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
 	"github.com/mulgadc/spinifex/spinifex/domains/tagging"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
@@ -26,19 +24,17 @@ import (
 
 // The TestCurrentBehaviour_Tagging_GetResources tests pin today's Resource
 // Groups Tagging API outcomes through the aggregator AWSGW wires. They run the
-// real EC2 tag service on an embedded JetStream, and describe current
-// behaviour, not the target design. The daemon's record-mirror fan-out is not
-// wired here, so only the central tag index is exercised.
+// real EC2 tag service and Parameter Store on an embedded JetStream. EC2
+// uses only the central tag index, without the daemon's record mirrors.
 
 const (
 	authzAccountID = "123456789012"
 	authzRegion    = "ap-southeast-2"
 )
 
-// newTaggingCBAggregator serves the EC2 tag subjects from a real
-// TagsServiceImpl over a fresh JetStream bucket, and returns AWSGW's
-// GetResources wiring with the NATS client that writes tags as the gateway does.
-func newTaggingCBAggregator(t *testing.T) (*tagging.Aggregator, ec2tags.TagsService) {
+// newTaggingCBAggregator returns the gateway's GetResources wiring and the
+// EC2 tag client and Parameter Store that supply its resources.
+func newTaggingCBAggregator(t *testing.T) (*tagging.Aggregator, ec2tags.TagsService, *ssm.Store) {
 	t.Helper()
 	_, nc, js := testutil.StartTestJetStream(t)
 	kv, err := ec2tags.GetOrCreateTagsBucket(t.Context(), js)
@@ -66,7 +62,17 @@ func newTaggingCBAggregator(t *testing.T) (*tagging.Aggregator, ec2tags.TagsServ
 		})
 	})
 
-	return newTaggingAggregator(nc, authzRegion), ec2tags.NewNATSTagsService(nc)
+	// Explicit ARN lookups walk all resource owners, including ELBv2.
+	for _, subject := range []string{"elbv2.DescribeLoadBalancers", "elbv2.DescribeTargetGroups"} {
+		serve(subject, func(msg *nats.Msg) {
+			natsmsg.ServeNATSRequestCtx(msg, func(context.Context, *map[string]any) (*struct{}, error) {
+				return &struct{}{}, nil
+			})
+		})
+	}
+	parameters, err := ssm.Open(t.Context(), js, make([]byte, 32))
+	require.NoError(t, err)
+	return NewTaggingAggregator(nc, authzRegion, parameters), ec2tags.NewNATSTagsService(nc), parameters
 }
 
 // createTags writes tags over the ec2.CreateTags subject the gateway's EC2
@@ -122,12 +128,98 @@ func pageARNs(p getResourcesPage) []string {
 	return out
 }
 
+// Observed with AWS GetResources in ap-southeast-2. Even an explicit ARN
+// misses a never-tagged parameter. After the last tag is removed the same
+// lookup returns the ARN with an empty Tags array.
+func TestGetResourcesSSMTagLifecycle(t *testing.T) {
+	t.Parallel()
+	agg, _, store := newTaggingCBAggregator(t)
+	ctx := t.Context()
+	const name = "/spinifex-test/tagging"
+	const arn = "arn:aws:ssm:" + authzRegion + ":" + authzAccountID + ":parameter" + name
+	const byType = `{"ResourceTypeFilters":["ssm:parameter"]}`
+	const byARN = `{"ResourceARNList":["` + arn + `"]}`
+	read := func(body string) getResourcesPage {
+		t.Helper()
+		page, err := getResources(t, agg, body)
+		require.NoError(t, err)
+		require.NotNil(t, page.ResourceTagMappingList, body)
+		return page
+	}
+	put := ssm.PutRequest{Account: authzAccountID, Region: authzRegion, Name: name, Type: "String", Value: "test"}
+	_, err := store.Put(ctx, put)
+	require.NoError(t, err)
+	for _, body := range []string{byType, byARN} {
+		assert.Empty(t, read(body).ResourceTagMappingList)
+	}
+
+	tags := []ssm.Tag{{Key: "Project", Value: "spinifex"}, {Key: "Environment", Value: "dev"}}
+	require.NoError(t, store.AddTags(ctx, authzAccountID, authzRegion, name, tags))
+	for _, body := range []string{
+		byType, `{"ResourceTypeFilters":["ssm"]}`, byARN, `{}`,
+		`{"ResourceTypeFilters":["ssm:parameter"],"TagFilters":[{"Key":"Environment","Values":["dev"]}]}`,
+	} {
+		page := read(body)
+		require.Equal(t, []string{arn}, pageARNs(page), body)
+		got := make(map[string]string)
+		for _, tag := range page.ResourceTagMappingList[0].Tags {
+			got[tag.Key] = tag.Value
+		}
+		assert.Equal(t, map[string]string{"Environment": "dev", "Project": "spinifex"}, got, body)
+	}
+	assert.Empty(t, read(`{"ResourceTypeFilters":["ssm:parameter"],"TagFilters":[{"Key":"Environment","Values":["prod"]}]}`).ResourceTagMappingList)
+
+	require.NoError(t, store.RemoveTags(ctx, authzAccountID, authzRegion, name, []string{"Project", "Environment"}))
+	for _, body := range []string{byType, byARN} {
+		page := read(body)
+		require.Equal(t, []string{arn}, pageARNs(page), body)
+		assert.NotNil(t, page.ResourceTagMappingList[0].Tags)
+		assert.Empty(t, page.ResourceTagMappingList[0].Tags)
+	}
+	require.NoError(t, store.Delete(ctx, authzAccountID, authzRegion, name))
+	_, err = store.Put(ctx, put)
+	require.NoError(t, err)
+	assert.Empty(t, read(byARN).ResourceTagMappingList)
+}
+
+// With one resource per page, the first token switches from EC2 to SSM.
+// The second resumes within SSM at the next parameter name.
+func TestGetResourcesPagesFromEC2IntoSSM(t *testing.T) {
+	t.Parallel()
+	agg, ec2Tags, store := newTaggingCBAggregator(t)
+	createTags(t, ec2Tags, []string{"vol-00000000000000000"}, map[string]string{"env": "dev"})
+	for _, name := range []string{"root", "/app/db"} {
+		_, err := store.Put(t.Context(), ssm.PutRequest{
+			Account: authzAccountID, Region: authzRegion, Name: name, Type: "SecureString",
+			Value: "test", Tags: []ssm.Tag{{Key: "env", Value: "dev"}},
+		})
+		require.NoError(t, err)
+	}
+	const prefix = "arn:aws:ssm:" + authzRegion + ":" + authzAccountID + ":parameter/"
+	want := []string{
+		"arn:aws:ec2:" + authzRegion + ":" + authzAccountID + ":volume/vol-00000000000000000",
+		prefix + "app/db", prefix + "root",
+	}
+	token := ""
+	for i, arn := range want {
+		body := `{"ResourceTypeFilters":["ec2","ssm"],"ResourcesPerPage":1,"PaginationToken":"` + token + `"}`
+		page, err := getResources(t, agg, body)
+		require.NoError(t, err)
+		require.Equal(t, []string{arn}, pageARNs(page))
+		token = page.PaginationToken
+		if i < len(want)-1 {
+			require.NotEmpty(t, token)
+		}
+	}
+	assert.Empty(t, token)
+}
+
 // GetResources lists whatever the central index holds: a well-formed ID naming
 // no resource is reported as that resource. An ID with no recognised prefix
 // never reaches the index, because CreateTags rejects it as InvalidID.
 func TestCurrentBehaviour_Tagging_GetResourcesListsUnresolvedEC2IDs(t *testing.T) {
 	t.Parallel()
-	agg, tags := newTaggingCBAggregator(t)
+	agg, tags, _ := newTaggingCBAggregator(t)
 
 	_, err := tags.CreateTags(t.Context(), &ec2.CreateTagsInput{
 		Resources: aws.StringSlice([]string{"not-a-real-id"}),
@@ -148,7 +240,7 @@ func TestCurrentBehaviour_Tagging_GetResourcesListsUnresolvedEC2IDs(t *testing.T
 // out of GetResources even though it was tagged before.
 func TestCurrentBehaviour_Tagging_GetResourcesOmitsResourceWhoseTagsWereAllRemoved(t *testing.T) {
 	t.Parallel()
-	agg, tags := newTaggingCBAggregator(t)
+	agg, tags, _ := newTaggingCBAggregator(t)
 	const sg = "sg-0a1b2c3d4e5f60718"
 
 	createTags(t, tags, []string{sg}, map[string]string{"env": "prod"})
@@ -167,7 +259,7 @@ func TestCurrentBehaviour_Tagging_GetResourcesOmitsResourceWhoseTagsWereAllRemov
 // returned, and the second page does not repeat the first.
 func TestCurrentBehaviour_Tagging_GetResourcesTokenResumesByResourceAfterInterleavedWrite(t *testing.T) {
 	t.Parallel()
-	agg, tags := newTaggingCBAggregator(t)
+	agg, tags, _ := newTaggingCBAggregator(t)
 
 	createTags(t, tags, []string{"sg-0000000000000000b", "sg-0000000000000000c"}, map[string]string{"env": "prod"})
 
@@ -190,7 +282,7 @@ func TestCurrentBehaviour_Tagging_GetResourcesTokenResumesByResourceAfterInterle
 // both refused with InvalidParameterException, as AWS does.
 func TestCurrentBehaviour_Tagging_GetResourcesPaginationValidation(t *testing.T) {
 	t.Parallel()
-	agg, tags := newTaggingCBAggregator(t)
+	agg, tags, _ := newTaggingCBAggregator(t)
 	createTags(t, tags, []string{"sg-0000000000000000a"}, map[string]string{"env": "prod"})
 
 	for _, body := range []string{
@@ -211,15 +303,12 @@ func TestCurrentBehaviour_Tagging_GetResourcesPaginationValidation(t *testing.T)
 	assert.Len(t, page.ResourceTagMappingList, 1)
 }
 
-// GetResources aggregates only the EC2 central index and ELBv2 load balancers
-// and target groups. A type filter naming any other service returns an empty
-// list without error, whatever that service holds.
-func TestCurrentBehaviour_Tagging_GetResourcesAggregatesOnlyEC2AndELBv2(t *testing.T) {
+func TestCurrentBehaviour_Tagging_GetResourcesSkipsUnsupportedTypes(t *testing.T) {
 	t.Parallel()
-	agg, tags := newTaggingCBAggregator(t)
+	agg, tags, _ := newTaggingCBAggregator(t)
 	createTags(t, tags, []string{"sg-0000000000000000a"}, map[string]string{"env": "prod"})
 
-	for _, filter := range []string{"rds", "ecs:cluster", "eks:cluster", "ecr:repository", "acm:certificate", "iam:role", "elasticloadbalancing:listener"} {
+	for _, filter := range []string{"rds", "ecs:cluster", "eks:cluster", "ecr:repository", "acm:certificate", "iam:role", "elasticloadbalancing:listener", "ssm:document"} {
 		t.Run(filter, func(t *testing.T) {
 			t.Parallel()
 			page, err := getResources(t, agg, `{"ResourceTypeFilters":["`+filter+`"]}`)

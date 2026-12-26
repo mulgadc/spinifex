@@ -69,7 +69,7 @@ func TestGetFoundationModelSelfHost(t *testing.T) {
 
 // TestConverseSelfHost exercises the real vLLM Converse path. Gated behind
 // OCHRE_E2E_SELFHOST=1 — it needs a GPU-backed vLLM endpoint configured on the
-// gateway via OCHRE_VLLM_ENDPOINTS at boot.
+// gateway via OCHRE_ENGINE_ENDPOINTS at boot.
 func TestConverseSelfHost(t *testing.T) {
 	if os.Getenv("OCHRE_E2E_SELFHOST") != "1" {
 		t.Skip("OCHRE_E2E_SELFHOST!=1; skipping real self-host Converse")
@@ -123,7 +123,7 @@ func TestConverseAnthropic(t *testing.T) {
 // TestInvokeModelSelfHost exercises the real vLLM InvokeModel path with the
 // Bedrock-native Llama request/response shape. Gated behind
 // OCHRE_E2E_SELFHOST=1 — it needs a GPU-backed vLLM endpoint configured on the
-// gateway via OCHRE_VLLM_ENDPOINTS at boot.
+// gateway via OCHRE_ENGINE_ENDPOINTS at boot.
 func TestInvokeModelSelfHost(t *testing.T) {
 	if os.Getenv("OCHRE_E2E_SELFHOST") != "1" {
 		t.Skip("OCHRE_E2E_SELFHOST!=1; skipping real self-host InvokeModel")

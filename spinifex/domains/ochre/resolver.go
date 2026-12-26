@@ -120,7 +120,7 @@ func WithLivenessCacheTTL(d time.Duration) ResolverOption {
 }
 
 // NewDynamicEndpointResolver builds a resolver over svc. Entries in static
-// (OCHRE_VLLM_ENDPOINTS) are resolved first and never reach svc, so a pinned
+// (OCHRE_ENGINE_ENDPOINTS) are resolved first and never reach svc, so a pinned
 // endpoint bypasses the lifecycle entirely. A zero ttl takes the default.
 func NewDynamicEndpointResolver(svc EndpointService, static map[string]string, ttl time.Duration,
 	opts ...ResolverOption) *DynamicEndpointResolver {
@@ -344,7 +344,7 @@ func (r *DynamicEndpointResolver) liveness(ctx context.Context, rec EndpointReco
 
 	probeCtx, cancel := context.WithTimeout(ctx, livenessProbeTimeout)
 	defer cancel()
-	outcome := probeLiveness(probeCtx, r.client, baseURL+readinessPath(member.Family))
+	outcome := probeLiveness(probeCtx, r.client, baseURL+member.servingEngine().describe().readinessPath)
 
 	r.livenessMu.Lock()
 	r.livenessCache[baseURL] = livenessResult{outcome: outcome, checkedAt: time.Now()}

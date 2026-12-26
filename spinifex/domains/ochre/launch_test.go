@@ -25,9 +25,9 @@ func bundleLaunchInput() LaunchInput {
 		AcknowledgeWeights: acceptWeights,
 		WeightsParent:      "test-parent",
 		Members: []LaunchMemberInput{
-			{ModelID: "nomic-embed-text-v1.5", Family: FamilyTEI},
-			{ModelID: testModelID, Family: FamilyMeta, VLLMArgs: []string{"--dtype=bfloat16", "--gpu-memory-utilization=0.45"}},
-			{ModelID: "bge-reranker-v2-m3", Family: FamilyTEI},
+			{ModelID: "nomic-embed-text-v1.5", Family: FamilyTEI, Engine: engineTEI},
+			{ModelID: testModelID, Family: FamilyMeta, Engine: engineVLLM, EngineArgs: []string{"--dtype=bfloat16", "--gpu-memory-utilization=0.45"}},
+			{ModelID: "bge-reranker-v2-m3", Family: FamilyTEI, Engine: engineTEI},
 		},
 	}
 }
@@ -273,6 +273,9 @@ func TestLaunchServingVM_BundleAssignsDeterministicPortsAndDistinctDevices(t *te
 
 	require.Len(t, out.Members, 3)
 	assert.Equal(t, vllmServePort, out.Members[testModelID].Port, "the vLLM member must take the well-known port")
+	assert.Equal(t, engineVLLM, out.Members[testModelID].Engine)
+	assert.Equal(t, engineTEI, out.Members["nomic-embed-text-v1.5"].Engine)
+	assert.Equal(t, engineTEI, out.Members["bge-reranker-v2-m3"].Engine)
 	assert.Equal(t, testModelID, out.PrimaryModelID)
 
 	teiPorts := map[int]bool{}

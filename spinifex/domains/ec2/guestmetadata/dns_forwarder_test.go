@@ -1,7 +1,6 @@
 package guestmetadata
 
 import (
-	"os"
 	"bufio"
 	"context"
 	"encoding/binary"
@@ -9,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"

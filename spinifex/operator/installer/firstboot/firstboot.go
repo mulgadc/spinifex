@@ -146,7 +146,7 @@ fi
 
 # A node formed into a cluster lost its marker to a reset or a wipe. The
 # single-node setup below would point OVN at a local database, so stop here.
-_nodes=$(grep -cE '^\[nodes\.[^].]+\]$' /etc/spinifex/spinifex.toml 2>/dev/null || true)
+_nodes=$(grep -cE '^[[:space:]]*\[[[:space:]]*nodes\.[^].#[:space:]]+[[:space:]]*\][[:space:]]*(#.*)?$' /etc/spinifex/spinifex.toml 2>/dev/null || true)
 if [ "${_nodes:-0}" -ge 2 ]; then
     echo "[firstboot] node is in a formed cluster (${_nodes} nodes in spinifex.toml); marking first boot complete"
     mkdir -p "$(dirname "$DONE_MARKER")"

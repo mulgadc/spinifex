@@ -76,12 +76,22 @@ host = "10.2.0.4"
 // must not run the install-time single-node setup again: setup-ovn.sh would
 // point ovn-controller at a local database and stop the node's datapath.
 func TestGeneratedScriptSkipsFormedMultiNodeCluster(t *testing.T) {
-	data, began := runGeneratedScript(t, twoNodeTOML)
-	if began {
-		t.Fatal("install-time setup ran on a node that is in a multi-node cluster")
-	}
-	if _, err := os.Stat(filepath.Join(data, ".firstboot-done")); err != nil {
-		t.Errorf("done marker not written for a formed node: %v", err)
+	for _, tc := range []struct {
+		name string
+		toml string
+	}{
+		{"plain headers", twoNodeTOML},
+		{"headers with spaces and comments", "[nodes.node1]  # primary\nhost = \"a\"\n\n[ nodes.node3 ]\nhost = \"c\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, began := runGeneratedScript(t, tc.toml)
+			if began {
+				t.Fatal("install-time setup ran on a node that is in a multi-node cluster")
+			}
+			if _, err := os.Stat(filepath.Join(data, ".firstboot-done")); err != nil {
+				t.Errorf("done marker not written for a formed node: %v", err)
+			}
+		})
 	}
 }
 

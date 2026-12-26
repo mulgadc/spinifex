@@ -30,9 +30,11 @@ expect() {
 }
 
 two='[nodes.node1]\nhost = "a"\n\n[nodes.node1.viperblock]\nx = 1\n\n[nodes.node2]\nhost = "b"\n'
+commented='[nodes.node1]  # primary\nhost = "a"\n\n[ nodes.node2 ]\nhost = "b"\n'
 one='[nodes.node1]\nhost = "a"\n\n[nodes.node1.viperblock]\nx = 1\n'
 
 expect "writes the marker on a formed ISO node" "$(run_case formed 1 "$two")" written
+expect "reads node tables with spaces and comments" "$(run_case commented 1 "$commented")" written
 expect "leaves a single-node ISO install to retry firstboot" "$(run_case single 1 "$one")" absent
 expect "leaves a first boot that has not formed to retry" "$(run_case unformed 1 -)" absent
 expect "does nothing on a node with no firstboot unit" "$(run_case package 0 "$two")" absent

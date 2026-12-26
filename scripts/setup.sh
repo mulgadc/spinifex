@@ -2239,7 +2239,7 @@ mark_formed_firstboot_done() {
     local nodes
     [ -f "$unit" ] || return 0
     $SUDO test -e "$marker" && return 0
-    nodes=$($SUDO grep -cE '^\[nodes\.[^].]+\]$' "$toml" 2>/dev/null || true)
+    nodes=$($SUDO grep -cE '^[[:space:]]*\[[[:space:]]*nodes\.[^].#[:space:]]+[[:space:]]*\][[:space:]]*(#.*)?$' "$toml" 2>/dev/null || true)
     [ "${nodes:-0}" -ge 2 ] || return 0
     $SUDO mkdir -p "$(dirname "$marker")"
     $SUDO touch "$marker"

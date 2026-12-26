@@ -197,6 +197,18 @@ else
     if [ -e "$TMP/package-node/.firstboot-done" ]; then fail "writes a marker on a node with no firstboot unit"; else pass "writes no marker without a firstboot unit"; fi
 fi
 
+# The marker step must run before anything stops, so a reset cut short by a
+# power loss has already disarmed the install-time setup.
+call=$(grep -n '^run mark_firstboot_done "\$DATA_DIR"$' "$SCRIPT_DIR/node-reset.sh" | head -1 | cut -d: -f1)
+stop=$(grep -n 'systemctl stop' "$SCRIPT_DIR/node-reset.sh" | head -1 | cut -d: -f1)
+if [ -z "$call" ]; then
+    fail "node-reset.sh never runs the marker step on the data directory"
+elif [ "$call" -lt "$stop" ]; then
+    pass "runs the marker step before the first service stop"
+else
+    fail "runs the marker step at line $call, after the first service stop at line $stop"
+fi
+
 if [ "$fails" -gt 0 ]; then
     echo "$fails failure(s)"
     exit 1

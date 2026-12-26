@@ -156,6 +156,28 @@ else
     expect "selects only ovs-monitor-ipsec's entries, once each" "$got" "ovs_cert_cacert ovs_cert_node2 ovs_certkey_node1 "
 fi
 
+echo "-- node-reset.sh wipe keep list"
+
+# The wipe as node-reset.sh runs it: regular files go, the keep list stays.
+sed -n '/^KEEP_TOP=()$/,/^}$/p' "$SCRIPT_DIR/node-reset.sh" > "$TMP/keep.sh"
+wiped="$TMP/wiped"
+mkdir -p "$wiped/state"
+: > "$wiped/.firstboot-done"
+: > "$wiped/nats-js-watchdog.sh"
+: > "$wiped/state/instance-state.json"
+if [ ! -s "$TMP/keep.sh" ]; then
+    fail "no keep_args function in node-reset.sh"
+else
+    bash -c '. "$1"; keep_args "$2"
+        find "$2" -mindepth 1 \( -type f -o -type s -o -type p \) ! \( "${KEEP_TOP[@]}" \) -delete' \
+        _ "$TMP/keep.sh" "$wiped"
+    # Without the marker, the next boot runs the install-time single-node setup
+    # on a node that the operator then forms into a cluster.
+    if [ -e "$wiped/.firstboot-done" ]; then pass "keeps the firstboot done marker"; else fail "deletes the firstboot done marker"; fi
+    if [ -e "$wiped/nats-js-watchdog.sh" ]; then pass "keeps a top-level helper script"; else fail "deletes a top-level helper script"; fi
+    if [ -e "$wiped/state/instance-state.json" ]; then fail "keeps cluster state"; else pass "deletes cluster state"; fi
+fi
+
 if [ "$fails" -gt 0 ]; then
     echo "$fails failure(s)"
     exit 1

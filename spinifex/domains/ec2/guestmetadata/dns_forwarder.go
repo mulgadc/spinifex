@@ -380,9 +380,7 @@ func (f *dnsForwarder) proxyTCP(client net.Conn, eni *eniFacts) {
 	var toUpstream io.Writer = upstream
 	var toClient io.Writer = client
 	if f.qlog != nil {
-		tee := newTCPQueryTee(f, eni, client.RemoteAddr())
-		toUpstream = &writeThenFrame{w: upstream, frames: dnsFrameReader{onMessage: tee.query}}
-		toClient = &writeThenFrame{w: client, frames: dnsFrameReader{onMessage: tee.answer}}
+		toUpstream, toClient = newTCPQueryTee(f, eni, client.RemoteAddr()).writers(upstream, client)
 	}
 	done := make(chan struct{}, 2)
 	go func() {
@@ -407,6 +405,18 @@ func (t *writeThenFrame) Write(p []byte) (int, error) {
 	n, err := t.w.Write(p)
 	_, _ = t.frames.Write(p[:n])
 	return n, err
+}
+
+// frameThenWrite registers each complete DNS query before it writes the bytes
+// upstream, so a reply that comes back at once still finds its query.
+type frameThenWrite struct {
+	w      io.Writer
+	frames dnsFrameReader
+}
+
+func (t *frameThenWrite) Write(p []byte) (int, error) {
+	_, _ = t.frames.Write(p)
+	return t.w.Write(p)
 }
 
 // dnsFrameReader takes a copy of a TCP DNS byte stream and calls onMessage
@@ -453,6 +463,13 @@ type pendingTCPQuery struct {
 
 func newTCPQueryTee(f *dnsForwarder, eni *eniFacts, src net.Addr) *tcpQueryTee {
 	return &tcpQueryTee{f: f, eni: eni, src: src, maxPending: f.maxInFlight, pending: make(map[uint16]pendingTCPQuery)}
+}
+
+// writers wraps the two relay directions: a query is registered before it is
+// forwarded, and an answer is logged only after the guest has it.
+func (t *tcpQueryTee) writers(upstream, client io.Writer) (toUpstream, toClient io.Writer) {
+	return &frameThenWrite{w: upstream, frames: dnsFrameReader{onMessage: t.query}},
+		&writeThenFrame{w: client, frames: dnsFrameReader{onMessage: t.answer}}
 }
 
 func (t *tcpQueryTee) query(msg []byte) {

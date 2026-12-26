@@ -524,3 +524,45 @@ func TestDNSFrameReader_CapsPendingQueries(t *testing.T) {
 	assert.Len(t, qlog.ch, 1)
 	assert.Len(t, tee.pending, 1)
 }
+
+// instantReply answers each upstream write before the write returns, as a
+// backend on the same host can.
+type instantReply struct {
+	tee   *tcpQueryTee
+	reply []byte
+}
+
+func (w *instantReply) Write(p []byte) (int, error) {
+	w.tee.answer(w.reply)
+	return len(p), nil
+}
+
+func TestTCPQueryTee_LogsAReplyThatArrivesBeforeTheWriteReturns(t *testing.T) {
+	t.Parallel()
+	rec := &recordingOffer{got: make(chan queryRecordInput, 1)}
+	f := newDNSForwarder(nil)
+	f.qlog = rec
+	tee := newTCPQueryTee(f, &eniFacts{eniID: "eni-1"}, &net.TCPAddr{IP: net.IPv4(172, 31, 0, 4), Port: 5353})
+
+	q := new(dns.Msg)
+	q.SetQuestion("fast.example.", dns.TypeA)
+	q.Id = 7
+	qb, err := q.Pack()
+	require.NoError(t, err)
+	r := new(dns.Msg)
+	r.SetReply(q)
+	rb, err := r.Pack()
+	require.NoError(t, err)
+
+	w, _ := tee.writers(&instantReply{tee: tee, reply: rb}, io.Discard)
+	_, err = w.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(qb))), qb...))
+	require.NoError(t, err)
+
+	select {
+	case got := <-rec.got:
+		assert.Equal(t, queryLogTransportTCP, got.transport)
+		assert.Equal(t, qb, got.query)
+	default:
+		t.Fatal("the answered TCP query was not logged")
+	}
+}

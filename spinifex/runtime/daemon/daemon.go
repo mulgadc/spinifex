@@ -4342,8 +4342,8 @@ func probeGPU() gpuProbeResult {
 }
 
 // wirePlatformTagIndex gives the key-pair, placement-group and launch-template
-// owners the tag index their deletes clear; key pairs also project their
-// metadata-held creation tags into it so describe-tags sees them.
+// owners the tag index their deletes clear. Key pairs and launch templates
+// also publish creation tags there for DescribeTags and GetResources.
 func (d *Daemon) wirePlatformTagIndex() {
 	d.keyService.SetCentralTagStore(d.tagsService)
 	d.placementGroupService.SetCentralTagStore(d.tagsService)

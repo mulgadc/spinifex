@@ -658,7 +658,7 @@ func launchService(config *config.ClusterConfig) error {
 	}
 	ssmControlPlane := ssmawsapi.NewRegistration(ssmawsapi.Deps{Parameters: ssmStore})
 	taggingControlPlane := taggingawsapi.NewRegistration(taggingawsapi.Deps{
-		Aggregator: newTaggingAggregator(natsConn, nodeConfig.Region),
+		Aggregator: NewTaggingAggregator(natsConn, nodeConfig.Region, ssmStore),
 	})
 	// Rotate the ECR signing key on a 30-day cadence, retaining the previous keys
 	// until their tokens expire. The rotator keeps the issuer/verifier current as

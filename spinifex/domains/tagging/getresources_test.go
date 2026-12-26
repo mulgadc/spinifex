@@ -33,6 +33,8 @@ type fakeLister struct {
 
 var _ TaggedLister = (*fakeLister)(nil)
 
+func (*fakeLister) MatchesTypes(map[string]bool) bool { return true }
+
 func (f *fakeLister) ListTagged(_ context.Context, _ string, typeFilters map[string]bool, page ListPage) ([]TaggedResource, string, error) {
 	f.gotFilter = typeFilters
 	if f.err != nil {

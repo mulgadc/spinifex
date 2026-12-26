@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/elbv2"
 	ec2tags "github.com/mulgadc/spinifex/spinifex/domains/ec2/tags"
 	elbv2domain "github.com/mulgadc/spinifex/spinifex/domains/elbv2"
+	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
 	"github.com/mulgadc/spinifex/spinifex/domains/tagging"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/arn"
 	awserrors "github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
@@ -17,10 +18,46 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// newTaggingAggregator wires GetResources over ELBv2 then the EC2 tag index,
-// the order results have always been gathered in.
-func newTaggingAggregator(nc *nats.Conn, region string) *tagging.Aggregator {
-	return tagging.NewAggregator(newELBv2Lister(nc), newEC2IndexLister(nc, region))
+// NewTaggingAggregator wires GetResources to ELBv2, EC2 and Parameter Store.
+// GetResources tokens identify each lister by its index, so new owners go last.
+func NewTaggingAggregator(nc *nats.Conn, region string, parameters *ssm.Store) *tagging.Aggregator {
+	return tagging.NewAggregator(newELBv2Lister(nc), newEC2IndexLister(nc, region), &ssmLister{parameters, region})
+}
+
+// ssmLister reads parameter tags directly from the gateway's Parameter Store.
+// Listing a SecureString requires only its name and tags, never its value.
+type ssmLister struct {
+	store  *ssm.Store
+	region string
+}
+
+// MatchesTypes accepts both "ssm" and "ssm:parameter" for Parameter Store.
+func (*ssmLister) MatchesTypes(typeFilters map[string]bool) bool {
+	return tagging.MatchesType(typeFilters, "ssm:parameter")
+}
+
+// ListTagged pages current and previously tagged parameters in ARN order.
+// The resume key drops the leading slash just as FormatSSMParameter does.
+func (l *ssmLister) ListTagged(ctx context.Context, accountID string, typeFilters map[string]bool, page tagging.ListPage) ([]tagging.TaggedResource, string, error) {
+	if !l.MatchesTypes(typeFilters) {
+		return nil, "", nil
+	}
+	req, err := paging.NewRequest("tagging:ssm", page.Limit, page.Token)
+	if err != nil {
+		return nil, "", awserrors.Errorf(awserrors.ErrorTaggingInvalidParameter, "PaginationToken is not valid")
+	}
+	params, err := l.store.ListTaggedParameters(ctx, accountID, l.region)
+	if err != nil {
+		return nil, "", err
+	}
+	params, next := paging.Page(params, func(p ssm.ParameterTags) string {
+		return strings.TrimPrefix(p.Name, "/")
+	}, req)
+	out := make([]tagging.TaggedResource, 0, len(params))
+	for _, p := range params {
+		out = append(out, tagging.TaggedResource{ARN: arn.FormatSSMParameter(l.region, accountID, p.Name), Tags: p.Tags})
+	}
+	return out, next, nil
 }
 
 // elbv2DescribeTagsBatchSize is the AWS ceiling on ARNs per ELBv2 DescribeTags call.
@@ -37,6 +74,13 @@ var _ tagging.TaggedLister = (*ec2IndexLister)(nil)
 
 func newEC2IndexLister(nc *nats.Conn, region string) *ec2IndexLister {
 	return &ec2IndexLister{svc: ec2tags.NewNATSTagsService(nc), region: region}
+}
+
+// MatchesTypes uses the same filter rules as the DescribeTags request so a
+// page can resume at EC2 without querying the tag index ahead of time.
+func (*ec2IndexLister) MatchesTypes(typeFilters map[string]bool) bool {
+	_, admits := ec2ResourceTypeFilters(typeFilters)
+	return admits
 }
 
 // ec2PageRows is the DescribeTags MaxResults one GetResources page asks for:
@@ -162,6 +206,12 @@ var _ tagging.TaggedLister = (*elbv2Lister)(nil)
 
 func newELBv2Lister(nc *nats.Conn) *elbv2Lister {
 	return &elbv2Lister{svc: elbv2domain.NewNATSELBv2Service(nc)}
+}
+
+// MatchesTypes covers the two ELBv2 resource types that ListTagged can return.
+func (*elbv2Lister) MatchesTypes(typeFilters map[string]bool) bool {
+	return tagging.MatchesType(typeFilters, "elasticloadbalancing:loadbalancer") ||
+		tagging.MatchesType(typeFilters, "elasticloadbalancing:targetgroup")
 }
 
 // ListTagged lists the ARNs, then reads tags only for the page's ARNs, in ARN

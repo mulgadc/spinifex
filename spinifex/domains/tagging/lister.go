@@ -11,6 +11,9 @@ import "context"
 // type served. It returns at most page.Limit resources and the token that
 // resumes after them, empty when none remain. A short page may carry a token.
 type TaggedLister interface {
+	// MatchesTypes reports whether this owner can contribute to the request
+	// without reading its store. An empty filter admits every owner.
+	MatchesTypes(typeFilters map[string]bool) bool
 	ListTagged(ctx context.Context, accountID string, typeFilters map[string]bool, page ListPage) ([]TaggedResource, string, error)
 }
 

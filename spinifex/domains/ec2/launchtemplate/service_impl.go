@@ -54,7 +54,7 @@ type LaunchTemplateServiceImpl struct {
 	natsConn *nats.Conn
 	kv       jetstream.KeyValue
 
-	// Optional: nil leaves the central tag index untouched by delete.
+	// Optional when the template service runs without the EC2 tag index.
 	centralTags CentralTagStore
 }
 
@@ -326,6 +326,15 @@ func (s *LaunchTemplateServiceImpl) CreateLaunchTemplate(ctx context.Context, in
 	if err := s.putHeader(ctx, accountID, &header); err != nil {
 		s.abandonCreate(ctx, accountID, name, ltID, true)
 		return nil, err
+	}
+
+	// GetResources reads the EC2 tag index. As with key pairs, an index
+	// failure after the header commits must not turn a successful create
+	// into an error that a retry cannot recover from.
+	if s.centralTags != nil && len(header.Tags) > 0 {
+		if err := s.centralTags.PutResourceTags(ctx, accountID, ltID, header.Tags); err != nil {
+			slog.ErrorContext(ctx, "central tag store write failed", "launchTemplateId", ltID, "err", err)
+		}
 	}
 
 	slog.InfoContext(ctx, "CreateLaunchTemplate completed", "launchTemplateId", ltID, "name", name, "accountID", accountID)
@@ -711,13 +720,13 @@ func (s *LaunchTemplateServiceImpl) deleteVersionBodies(ctx context.Context, acc
 	return nil
 }
 
-// CentralTagStore clears a deleted template's entry from the central EC2 tag
-// index. Implemented by domains/ec2/tags.TagsServiceImpl.
+// CentralTagStore indexes creation tags and removes them on template deletion.
 type CentralTagStore interface {
+	PutResourceTags(ctx context.Context, accountID, resourceID string, tags map[string]string) error
 	DeleteAllTags(ctx context.Context, accountID, resourceID string) error
 }
 
-// SetCentralTagStore injects the central tag index that delete clears.
+// SetCentralTagStore connects the template service to the EC2 tag index.
 func (s *LaunchTemplateServiceImpl) SetCentralTagStore(st CentralTagStore) {
 	s.centralTags = st
 }

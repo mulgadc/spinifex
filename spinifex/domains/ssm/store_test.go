@@ -495,6 +495,32 @@ func TestLatestVersionComesFromTheHistory(t *testing.T) {
 	assert.ErrorIs(t, err, ErrParameterVersionNotFound, "an older version still needs its record")
 }
 
+func TestListTaggedParametersScopedToAccountAndRegion(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	for _, scope := range []struct{ account, region, name string }{
+		{acct, region, "/app/db"},
+		{acct, "us-east-1", "/foreign/region"},
+		{"999988887777", region, "/foreign/account"},
+	} {
+		_, err := f.store.Put(ctx, PutRequest{
+			Account: scope.account, Region: scope.region, Name: scope.name,
+			Type: "String", Value: "v", Tags: []Tag{{"env", "dev"}},
+		})
+		require.NoError(t, err)
+	}
+	got, err := f.store.ListTaggedParameters(ctx, acct, region)
+	require.NoError(t, err)
+	assert.Equal(t, []ParameterTags{{Name: "/app/db", Tags: map[string]string{"env": "dev"}}}, got)
+
+	require.NoError(t, f.store.RemoveTags(ctx, acct, region, "/app/db", []string{"env"}))
+	_, err = f.store.Put(ctx, PutRequest{Account: acct, Region: region, Name: "/app/db", Value: "v2", Overwrite: true})
+	require.NoError(t, err)
+	got, err = f.store.ListTaggedParameters(ctx, acct, region)
+	require.NoError(t, err)
+	assert.Equal(t, []ParameterTags{{Name: "/app/db", Tags: map[string]string{}}}, got)
+}
+
 func TestTagsApplyOnCreate(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

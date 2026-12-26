@@ -62,9 +62,20 @@ func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []
 	}
 	typeFilters := lowerStringSlice(input.ResourceTypeFilters)
 
-	var mappings []*rgt.ResourceTagMapping
+	// A non-nil slice keeps ResourceTagMappingList as [] when no resources
+	// match, including after tag filtering.
+	mappings := make([]*rgt.ResourceTagMapping, 0, size)
 	next := ""
-	for ; lister < len(a.listers) && size > 0; lister++ {
+	for ; lister < len(a.listers); lister++ {
+		if size == 0 {
+			// Resume at the next eligible owner. A full EC2-only page
+			// must not issue a token for an SSM page it cannot use.
+			if !a.listers[lister].MatchesTypes(typeFilters) {
+				continue
+			}
+			next = encodePageToken(lister, "")
+			break
+		}
 		resources, listerNext, err := a.listers[lister].ListTagged(ctx, accountID, typeFilters, ListPage{Token: inner, Limit: size})
 		if err != nil {
 			return nil, err
@@ -81,9 +92,6 @@ func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []
 			next = encodePageToken(lister, listerNext)
 			break
 		}
-		if size <= 0 && lister+1 < len(a.listers) {
-			next = encodePageToken(lister+1, "")
-		}
 	}
 
 	out := &rgt.GetResourcesOutput{ResourceTagMappingList: filterByTags(mappings, input.TagFilters)}
@@ -95,7 +103,8 @@ func (a *Aggregator) GetResources(ctx context.Context, accountID string, body []
 // order and in one response, since AWS refuses paging with ResourceARNList.
 // It stops listing once every named ARN is found.
 func (a *Aggregator) getResourcesByARN(ctx context.Context, accountID string, arns map[string]bool) (any, error) {
-	var mappings []*rgt.ResourceTagMapping
+	// AWS also returns [] when the caller names a never-tagged SSM parameter by ARN.
+	mappings := make([]*rgt.ResourceTagMapping, 0, len(arns))
 	for _, l := range a.listers {
 		token := ""
 		for len(mappings) < len(arns) {

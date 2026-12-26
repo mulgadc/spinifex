@@ -142,6 +142,7 @@ func TestServiceEndpointNamesSharesTheAdminSANList(t *testing.T) {
 		"eks.us-east-1.spinifex.internal",
 		"acm.us-east-1.spinifex.internal",
 		"ssm.us-east-1.spinifex.internal",
+		"servicequotas.us-east-1.spinifex.internal",
 	}, got)
 
 	assert.Nil(t, ServiceEndpointNames("", "spinifex.internal"))

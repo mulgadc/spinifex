@@ -655,6 +655,10 @@ var (
 	ErrorInvalidRequestContentException = "InvalidRequestContentException"
 	ErrorPreconditionFailedException    = "PreconditionFailedException"
 
+	ErrorQuotaNotFound        = "NoSuchResourceException"
+	ErrorQuotaInvalidToken    = "InvalidPaginationTokenException"
+	ErrorQuotaIllegalArgument = "IllegalArgumentException"
+
 	// SSM Parameter Store error codes as the SSM API reference names them.
 	// See https://docs.aws.amazon.com/systems-manager/latest/APIReference/CommonErrors.html
 	// and the Errors section of each Parameter Store action.
@@ -850,6 +854,9 @@ var errorLookupByService = withNeutralValidationMessages(map[string]map[string]E
 	"rds": {
 		ErrorOperationNotSupported: {HTTPCode: 400, Message: "The specified RDS action is not supported in the RDS v1 API."},
 	},
+	"servicequotas": {
+		ErrorServiceException: {HTTPCode: 500, Message: "The request failed due to a service error."},
+	},
 	// SSM sends ParameterNotFound with an empty message.
 	"ssm": {
 		ErrorSSMParameterNotFound: {HTTPCode: 400, Message: ""},
@@ -866,7 +873,7 @@ var errorLookupByService = withNeutralValidationMessages(map[string]map[string]E
 // errors must not fall back to ErrorLookup's EC2 wording.
 var nonEC2Services = []string{
 	"iam", "sts", "elasticloadbalancing", "eks", "ecs", "ecr", "acm", "rds", "route53", "tagging", "spinifex",
-	"bedrock", "bedrock-runtime", "bedrock-agent", "bedrock-agent-runtime", "sqs", "ssm",
+	"bedrock", "bedrock-runtime", "bedrock-agent", "bedrock-agent-runtime", "sqs", "ssm", "servicequotas",
 }
 
 // withNeutralValidationMessages gives every non-EC2 service a service-neutral
@@ -1506,6 +1513,10 @@ var ErrorLookup = map[string]ErrorMessage{
 	ErrorRequestEntityTooLargeException:    {HTTPCode: 413, Message: "The request payload exceeded the Invoke request body JSON input quota."},
 	ErrorInvalidRequestContentException:    {HTTPCode: 400, Message: "The request body could not be parsed as JSON."},
 	ErrorPreconditionFailedException:       {HTTPCode: 412, Message: "The RevisionId provided does not match the latest RevisionId for the Lambda function or alias."},
+
+	ErrorQuotaNotFound:        {HTTPCode: 404, Message: "The request failed because the specified quota and service do not exist."},
+	ErrorQuotaInvalidToken:    {HTTPCode: 400, Message: "The pagination token is invalid."},
+	ErrorQuotaIllegalArgument: {HTTPCode: 400, Message: "The request includes an invalid or out-of-range value."},
 
 	// SSM Parameter Store. Statuses and messages are the SSM API reference's
 	// descriptions of each error.

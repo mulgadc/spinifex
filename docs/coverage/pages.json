@@ -287,6 +287,19 @@
         "request-payment": "Requester Pays shifts transfer charges to the caller, which needs AWS billing behind it."
       }
     },
+    "servicequotas": {
+      "slug": "servicequotas",
+      "name": "Service Quotas",
+      "title": "Service Quotas API Coverage",
+      "seoTitle": "AWS Service Quotas API Coverage on Spinifex — Spinifex Docs",
+      "description": "The AWS Service Quotas API operations Spinifex implements to read default and applied regional quotas for VPCs and EC2 Elastic IP addresses in your account.",
+      "tags": [
+        "aws",
+        "compatibility",
+        "coverage",
+        "servicequotas"
+      ]
+    },
     "ssm": {
       "slug": "ssm",
       "name": "SSM",

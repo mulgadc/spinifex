@@ -59,6 +59,7 @@ import (
 	ochrevector "github.com/mulgadc/spinifex/spinifex/domains/ochre/vector"
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
 	route53awsapi "github.com/mulgadc/spinifex/spinifex/domains/route53/awsapi"
+	quotasawsapi "github.com/mulgadc/spinifex/spinifex/domains/servicequotas/awsapi"
 	sqsworkerapi "github.com/mulgadc/spinifex/spinifex/domains/sqs/awsapi/worker"
 	sqsrelay "github.com/mulgadc/spinifex/spinifex/domains/sqs/relay"
 	sqsservicestate "github.com/mulgadc/spinifex/spinifex/domains/sqs/servicestate"
@@ -750,6 +751,7 @@ func launchService(config *config.ClusterConfig) error {
 		RegistryPort:   registryPort,
 		InstanceStatus: startInstanceStatus(janitorCtx, js),
 	})
+	serviceQuotasControlPlane := quotasawsapi.NewRegistration(quotasawsapi.Deps{Limits: serviceQuotaLimits(quotaSvc)})
 	// Composed after the quota service because ELBv2 enforces and reports the
 	// load balancer cap through it.
 	elbv2ControlPlane := elbv2awsapi.NewRegistration(elbv2awsapi.Deps{NATS: natsConn, Quota: quotaSvc})
@@ -869,7 +871,7 @@ func launchService(config *config.ClusterConfig) error {
 		Admission:    admission,
 		PublicRoutes: publicRoutes,
 		PreAuth:      []dispatch.PreAuth{stsawsapi.NewPreAuth(stsDeps)},
-	}, slices.Concat([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, ssmControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane}, migrationControlPlanes, []dispatch.Registration{ec2ControlPlane}, sqsControlPlane, lambdaTestRoutes(lambdaControlPlane))...)
+	}, slices.Concat([]dispatch.Registration{ecrControlPlane, acmControlPlane, route53ControlPlane, serviceQuotasControlPlane, ssmControlPlane, taggingControlPlane, elbv2ControlPlane, rdsControlPlane, iamControlPlane, stsControlPlane, operatorControlPlane, ecsControlPlane, eksControlPlane, bedrockControlPlane, sqsWorkerControlPlane}, migrationControlPlanes, []dispatch.Registration{ec2ControlPlane}, sqsControlPlane, lambdaTestRoutes(lambdaControlPlane))...)
 	if err != nil {
 		return fmt.Errorf("awsgw: %w", err)
 	}
@@ -963,6 +965,21 @@ func serveUntilStopped(server gatewayServer, stop <-chan os.Signal, deps migrati
 		slog.Warn("AWS migration exit not finished before the gateway stopped", "wait_ms", otelsetup.Millis(wait))
 	}
 	return nil
+}
+
+// serviceQuotaLimits reads the same resolved account limits that gate
+// CreateVpc and AllocateAddress. A failed read must not advertise a fallback.
+func serviceQuotaLimits(s *admissionquota.Service) func(context.Context, string) (*quotasawsapi.Limits, error) {
+	return func(ctx context.Context, accountID string) (*quotasawsapi.Limits, error) {
+		if s.Exempt(accountID) {
+			return nil, nil
+		}
+		_, limits, err := s.GetAccountQuota(ctx, accountID)
+		if err != nil {
+			return nil, err
+		}
+		return &quotasawsapi.Limits{VPCs: limits.VPCs, ElasticIPs: limits.EIPs}, nil
+	}
 }
 
 // runQuotaReconcile drives the per-account vCPU reconcile off changes to the

@@ -4051,6 +4051,84 @@
       }
     },
     {
+      "service": "servicequotas",
+      "api_version": "2019-06-24",
+      "opaque": false,
+      "note": "",
+      "operations": {
+        "modelled": [
+          "AssociateServiceQuotaTemplate",
+          "CreateSupportCase",
+          "DeleteServiceQuotaIncreaseRequestFromTemplate",
+          "DisassociateServiceQuotaTemplate",
+          "GetAWSDefaultServiceQuota",
+          "GetAssociationForServiceQuotaTemplate",
+          "GetAutoManagementConfiguration",
+          "GetQuotaUtilizationReport",
+          "GetRequestedServiceQuotaChange",
+          "GetServiceQuota",
+          "GetServiceQuotaIncreaseRequestFromTemplate",
+          "ListAWSDefaultServiceQuotas",
+          "ListRequestedServiceQuotaChangeHistory",
+          "ListRequestedServiceQuotaChangeHistoryByQuota",
+          "ListServiceQuotaIncreaseRequestsInTemplate",
+          "ListServiceQuotas",
+          "ListServices",
+          "ListTagsForResource",
+          "PutServiceQuotaIncreaseRequestIntoTemplate",
+          "RequestServiceQuotaIncrease",
+          "StartAutoManagement",
+          "StartQuotaUtilizationReport",
+          "StopAutoManagement",
+          "TagResource",
+          "UntagResource",
+          "UpdateAutoManagement"
+        ],
+        "registered": [
+          "GetAWSDefaultServiceQuota",
+          "GetServiceQuota",
+          "ListAWSDefaultServiceQuotas",
+          "ListServiceQuotas",
+          "ListServices"
+        ],
+        "implemented": [
+          "GetAWSDefaultServiceQuota",
+          "GetServiceQuota",
+          "ListAWSDefaultServiceQuotas",
+          "ListServiceQuotas",
+          "ListServices"
+        ],
+        "stubbed": [],
+        "unsupported": [],
+        "missing": [
+          "AssociateServiceQuotaTemplate",
+          "DeleteServiceQuotaIncreaseRequestFromTemplate",
+          "DisassociateServiceQuotaTemplate",
+          "GetAssociationForServiceQuotaTemplate",
+          "GetRequestedServiceQuotaChange",
+          "GetServiceQuotaIncreaseRequestFromTemplate",
+          "ListRequestedServiceQuotaChangeHistory",
+          "ListRequestedServiceQuotaChangeHistoryByQuota",
+          "ListServiceQuotaIncreaseRequestsInTemplate",
+          "ListTagsForResource",
+          "PutServiceQuotaIncreaseRequestIntoTemplate",
+          "RequestServiceQuotaIncrease",
+          "TagResource",
+          "UntagResource"
+        ],
+        "requires_sdk_v2": [
+          "CreateSupportCase",
+          "GetAutoManagementConfiguration",
+          "GetQuotaUtilizationReport",
+          "StartAutoManagement",
+          "StartQuotaUtilizationReport",
+          "StopAutoManagement",
+          "UpdateAutoManagement"
+        ],
+        "extra": []
+      }
+    },
+    {
       "service": "sqs",
       "api_version": "2012-11-05",
       "opaque": false,

@@ -811,6 +811,7 @@ func TestAWSGWServiceDNSNames(t *testing.T) {
 		"eks.us-east-1.spinifex.internal",
 		"acm.us-east-1.spinifex.internal",
 		"ssm.us-east-1.spinifex.internal",
+		"servicequotas.us-east-1.spinifex.internal",
 	}, got)
 
 	// SANs and DNS records must share one list so they can never drift.

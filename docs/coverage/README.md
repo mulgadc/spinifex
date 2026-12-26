@@ -17,7 +17,7 @@ tags:
 
 ## Overview
 
-The platform serves **466 operations** across the AWS APIs below. Every page names the operations its service implements from the pinned model, generated from the dispatch tables on each build rather than written by hand.
+The platform serves **471 operations** across the AWS APIs below. Every page names the operations its service implements from the pinned model, generated from the dispatch tables on each build rather than written by hand.
 
 | Service | Operations |
 |---|---:|
@@ -31,6 +31,7 @@ The platform serves **466 operations** across the AWS APIs below. Every page nam
 | [RDS](/coverage/rds) | 28 |
 | [Route 53](/coverage/route53) | 13 |
 | [S3](/coverage/s3) | 29 |
+| [Service Quotas](/coverage/servicequotas) | 5 |
 | [SSM](/coverage/ssm) | 13 |
 | [STS](/coverage/sts) | 5 |
-| **Total** | **466** |
+| **Total** | **471** |

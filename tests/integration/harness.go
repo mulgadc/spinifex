@@ -60,9 +60,10 @@ import (
 	ochreawsapi "github.com/mulgadc/spinifex/spinifex/domains/ochre/awsapi"
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
 	route53awsapi "github.com/mulgadc/spinifex/spinifex/domains/route53/awsapi"
-	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
+	quotasawsapi "github.com/mulgadc/spinifex/spinifex/domains/servicequotas/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
 	ssmawsapi "github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
+	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
 	"github.com/mulgadc/spinifex/spinifex/domains/tagging"
 	taggingawsapi "github.com/mulgadc/spinifex/spinifex/domains/tagging/awsapi"
@@ -261,6 +262,7 @@ func startGateway(t *testing.T, collector *conformanceCollector, extra []awsdisp
 	require.NoError(t, services.Register(stsawsapi.NewRegistration(stsDeps)))
 	ssmStore, err := ssm.Open(t.Context(), js, masterKey)
 	require.NoError(t, err)
+	require.NoError(t, services.Register(quotasawsapi.NewRegistration(quotasawsapi.Deps{})))
 	require.NoError(t, services.Register(ssmawsapi.NewRegistration(ssmawsapi.Deps{Parameters: ssmStore})))
 	require.NoError(t, services.Register(taggingawsapi.NewRegistration(taggingawsapi.Deps{Aggregator: tagging.NewAggregator()})))
 

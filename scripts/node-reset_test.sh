@@ -156,6 +156,59 @@ else
     expect "selects only ovs-monitor-ipsec's entries, once each" "$got" "ovs_cert_cacert ovs_cert_node2 ovs_certkey_node1 "
 fi
 
+echo "-- node-reset.sh wipe keep list"
+
+# The wipe as node-reset.sh runs it: regular files go, the keep list stays.
+sed -n '/^KEEP_TOP=()$/,/^}$/p' "$SCRIPT_DIR/node-reset.sh" > "$TMP/keep.sh"
+wiped="$TMP/wiped"
+mkdir -p "$wiped/state"
+: > "$wiped/.firstboot-done"
+: > "$wiped/nats-js-watchdog.sh"
+: > "$wiped/state/instance-state.json"
+if [ ! -s "$TMP/keep.sh" ]; then
+    fail "no keep_args function in node-reset.sh"
+else
+    bash -c '. "$1"; keep_args "$2"
+        find "$2" -mindepth 1 \( -type f -o -type s -o -type p \) ! \( "${KEEP_TOP[@]}" \) -delete' \
+        _ "$TMP/keep.sh" "$wiped"
+    # Without the marker, the next boot runs the install-time single-node setup
+    # on a node that the operator then forms into a cluster.
+    if [ -e "$wiped/.firstboot-done" ]; then pass "keeps the firstboot done marker"; else fail "deletes the firstboot done marker"; fi
+    if [ -e "$wiped/nats-js-watchdog.sh" ]; then pass "keeps a top-level helper script"; else fail "deletes a top-level helper script"; fi
+    if [ -e "$wiped/state/instance-state.json" ]; then fail "keeps cluster state"; else pass "deletes cluster state"; fi
+fi
+
+echo "-- node-reset.sh firstboot marker"
+
+sed -n '/^# --- BEGIN firstboot marker ---$/,/^# --- END firstboot marker ---$/p' \
+    "$SCRIPT_DIR/node-reset.sh" > "$TMP/marker.sh"
+# mark <unit path> <data dir> — runs the marker step with sudo as a no-op.
+mark() {
+    FIRSTBOOT_UNIT="$1" bash -c 'sudo() { "$@"; }; . "$1"; mark_firstboot_done "$2"' _ "$TMP/marker.sh" "$2"
+}
+if [ ! -s "$TMP/marker.sh" ]; then
+    fail "no firstboot marker block in node-reset.sh"
+else
+    : > "$TMP/firstboot.service"
+    mkdir -p "$TMP/iso-node" "$TMP/package-node"
+    mark "$TMP/firstboot.service" "$TMP/iso-node"
+    if [ -e "$TMP/iso-node/.firstboot-done" ]; then pass "writes a missing marker on an ISO node"; else fail "leaves an ISO node without a marker"; fi
+    mark "$TMP/no-such.service" "$TMP/package-node"
+    if [ -e "$TMP/package-node/.firstboot-done" ]; then fail "writes a marker on a node with no firstboot unit"; else pass "writes no marker without a firstboot unit"; fi
+fi
+
+# The marker step must run before anything stops, so a reset cut short by a
+# power loss has already disarmed the install-time setup.
+call=$(grep -n '^run mark_firstboot_done "\$DATA_DIR"$' "$SCRIPT_DIR/node-reset.sh" | head -1 | cut -d: -f1)
+stop=$(grep -n 'systemctl stop' "$SCRIPT_DIR/node-reset.sh" | head -1 | cut -d: -f1)
+if [ -z "$call" ]; then
+    fail "node-reset.sh never runs the marker step on the data directory"
+elif [ "$call" -lt "$stop" ]; then
+    pass "runs the marker step before the first service stop"
+else
+    fail "runs the marker step at line $call, after the first service stop at line $stop"
+fi
+
 if [ "$fails" -gt 0 ]; then
     echo "$fails failure(s)"
     exit 1

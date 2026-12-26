@@ -11,6 +11,9 @@
 # Options:
 #   --keep-data   Leave /var/lib/spinifex alone: volumes, S3 objects and
 #                 JetStream survive. For when only the control plane is suspect.
+#
+# An ISO node keeps its firstboot done marker, and gets one if it is missing,
+# so the install-time setup never runs again after a reset.
 #   --yes         Skip the confirmation prompt
 #   --dry-run     Print what would be removed and touch nothing
 #
@@ -37,7 +40,7 @@ while [[ $# -gt 0 ]]; do
         --yes | -y)  ASSUME_YES=true ;;
         --dry-run)   DRY_RUN=true ;;
         -h | --help)
-            sed -n '2,23p' "$0" | sed 's/^# \?//'
+            sed -n '2,25p' "$0" | sed 's/^# \?//'
             exit 0
             ;;
         *)
@@ -138,7 +141,7 @@ $KEEP_DATA || WIPE_DIRS+=("$DATA_DIR")
 KEEP_TOP=()
 keep_args() {
     KEEP_TOP=('(' -path "$1/*" ! -path "$1/*/*" '(' -name '*.sh' -o -name '*.env' ')' ')' \
-              -o -path "$1/firewall/custom.nft")
+              -o -path "$1/firewall/custom.nft" -o -path "$1/.firstboot-done")
 }
 
 # --- BEGIN at-stake counts ---
@@ -174,6 +177,18 @@ if ! $ASSUME_YES && ! $DRY_RUN; then
     read -r -p "Destroy this node's state? Type 'destroy' to continue: " reply || reply=""
     [ "$reply" = "destroy" ] || { log "aborted"; exit 1; }
 fi
+
+# --- BEGIN firstboot marker ---
+# Without this marker an ISO node re-runs its install-time single-node setup at
+# the next boot. Written before anything stops, so a reset cut short is safe too.
+FIRSTBOOT_UNIT=${FIRSTBOOT_UNIT:-/etc/systemd/system/spinifex-firstboot.service}
+mark_firstboot_done() {
+    [ -f "$FIRSTBOOT_UNIT" ] || return 0
+    sudo mkdir -p "$1"
+    sudo touch "$1/.firstboot-done"
+}
+# --- END firstboot marker ---
+run mark_firstboot_done "$DATA_DIR"
 
 log "stopping services"
 run sudo systemctl stop spinifex.target 2>/dev/null || true

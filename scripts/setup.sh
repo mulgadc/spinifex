@@ -2230,6 +2230,22 @@ run_migrations() {
         || fatal "Config migration failed. See errors above."
 }
 
+# An ISO node with no firstboot marker re-runs its install-time single-node setup
+# at the next boot. On a node already formed into a cluster, write the marker.
+mark_formed_firstboot_done() {
+    local unit=${FIRSTBOOT_UNIT:-/etc/systemd/system/spinifex-firstboot.service}
+    local toml=${FIRSTBOOT_TOML:-$SPINIFEX_TOML}
+    local marker=${FIRSTBOOT_MARKER:-/var/lib/spinifex/.firstboot-done}
+    local nodes
+    [ -f "$unit" ] || return 0
+    $SUDO test -e "$marker" && return 0
+    nodes=$($SUDO grep -cE '^[[:space:]]*\[[[:space:]]*nodes\.[^].#[:space:]]+[[:space:]]*\][[:space:]]*(#.*)?$' "$toml" 2>/dev/null || true)
+    [ "${nodes:-0}" -ge 2 ] || return 0
+    $SUDO mkdir -p "$(dirname "$marker")"
+    $SUDO touch "$marker"
+    info "  wrote $marker: this node is in a formed cluster of $nodes nodes"
+}
+
 # --- Install systemd units ---
 install_systemd() {
     stage "installing systemd units"
@@ -2277,6 +2293,7 @@ EOF
         info "Systemd units installed (ISO_BUILD=1, skipping daemon-reload/enable)"
         return
     fi
+    mark_formed_firstboot_done
     $SUDO systemctl daemon-reload
     $SUDO systemctl enable spinifex.target
     # The unit file alone does not self-activate (WantedBy=timers.target only

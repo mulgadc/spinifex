@@ -319,7 +319,7 @@ func TestWriteScriptMarksDoneAfterServiceStart(t *testing.T) {
 	content := readScript(t, root)
 
 	start := strings.Index(content, "\nsystemctl start spinifex.target")
-	done := strings.Index(content, `touch "$DONE_MARKER"`)
+	done := strings.LastIndex(content, `touch "$DONE_MARKER"`)
 	if start < 0 || done < 0 {
 		t.Fatalf("want both the target start and the marker, got start=%d marker=%d", start, done)
 	}

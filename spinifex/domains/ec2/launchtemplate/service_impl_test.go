@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/internal/testkit"
+	ec2tags "github.com/mulgadc/spinifex/spinifex/domains/ec2/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/stretchr/testify/assert"
@@ -56,6 +57,34 @@ func TestCreateLaunchTemplate_Basic(t *testing.T) {
 	assert.Equal(t, int64(1), aws.Int64Value(lt.LatestVersionNumber))
 	require.Len(t, lt.Tags, 1)
 	assert.Equal(t, "env", aws.StringValue(lt.Tags[0].Key))
+}
+
+func TestLaunchTemplateCreationTagsInDescribeTags(t *testing.T) {
+	_, nc, js := testutil.StartTestJetStream(t)
+	ctx := t.Context()
+	svc, err := NewLaunchTemplateServiceImplWithNATS(ctx, nil, nc)
+	require.NoError(t, err)
+	bucket, err := ec2tags.GetOrCreateTagsBucket(ctx, js)
+	require.NoError(t, err)
+	index := ec2tags.NewTagsServiceImplWithStore(nil, nil, bucket)
+	svc.SetCentralTagStore(index)
+
+	lt := createTemplate(t, svc, "tagged", "t3.micro")
+	filter := &ec2.DescribeTagsInput{Filters: []*ec2.Filter{{
+		Name: aws.String("resource-type"), Values: aws.StringSlice([]string{"launch-template"}),
+	}}}
+	got, err := index.DescribeTags(ctx, filter, testAccountID)
+	require.NoError(t, err)
+	require.Len(t, got.Tags, 1)
+	assert.Equal(t, lt.LaunchTemplateId, got.Tags[0].ResourceId)
+	assert.Equal(t, "env", aws.StringValue(got.Tags[0].Key))
+	assert.Equal(t, "test", aws.StringValue(got.Tags[0].Value))
+
+	_, err = svc.DeleteLaunchTemplate(ctx, &ec2.DeleteLaunchTemplateInput{LaunchTemplateId: lt.LaunchTemplateId}, testAccountID)
+	require.NoError(t, err)
+	got, err = index.DescribeTags(ctx, filter, testAccountID)
+	require.NoError(t, err)
+	assert.Empty(t, got.Tags)
 }
 
 func TestCreateLaunchTemplate_MissingData(t *testing.T) {

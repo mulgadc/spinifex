@@ -109,6 +109,11 @@ func NewTagsServiceImplWithStore(cfg *config.Config, store objectstore.ObjectSto
 // reports. An unrecognised prefix keeps emitting "unknown" so the filter's wire
 // behaviour is unchanged; authorization treats it as unresolvable instead.
 func describeTagsResourceType(resourceID string) string {
+	// Launch templates carry an explicit type in EC2 requests, but the
+	// central tag index has only the ID when GetResources needs the ARN.
+	if strings.HasPrefix(resourceID, "lt-") {
+		return string(arn.EC2LaunchTemplate)
+	}
 	kind, ok := arn.EC2TypeForID(resourceID)
 	if !ok {
 		return "unknown"

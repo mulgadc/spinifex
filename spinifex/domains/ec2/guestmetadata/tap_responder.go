@@ -294,10 +294,11 @@ func (m *tapResponderManager) ensureDNS(ctx context.Context, eniID, endpoint str
 		return
 	}
 	cur.dnsUDP, cur.dnsTCP = pc, ln
+	pinned := cur.eni
 	m.mu.Unlock()
 
-	go m.dnsFwd.serveUDP(pc)
-	go m.dnsFwd.serveTCP(ln)
+	go m.dnsFwd.serveUDP(pc, pinned)
+	go m.dnsFwd.serveTCP(ln, pinned)
 	slog.Info("IMDS: tap DNS shim serving", "eni_id", eniID, "endpoint", endpoint, "addr", pc.LocalAddr().String())
 }
 

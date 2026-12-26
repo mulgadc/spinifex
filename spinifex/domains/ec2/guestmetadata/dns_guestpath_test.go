@@ -111,7 +111,7 @@ func startGuestPath(t *testing.T, upstreams ...string) string {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pc.Close() })
-	go newDNSForwarder([]string{nsAddr}).serveUDP(pc)
+	go newDNSForwarder([]string{nsAddr}).serveUDP(pc, nil)
 	return pc.LocalAddr().String()
 }
 

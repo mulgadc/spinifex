@@ -1823,3 +1823,26 @@ func TestNATSPeersDialsAPeerWithoutANATSSectionOnItsNodeAddress(t *testing.T) {
 	assert.Equal(t, []string{"10.10.8.6:4333", "10.10.8.4:4333"}, c.NATSPeers("bottlebrush"))
 	assert.Equal(t, []string{"10.10.8.5:4333", "10.10.8.6:4222"}, c.NATSPeers("ironbark"))
 }
+
+func TestLoadConfig_VPCDDNSQueryLog(t *testing.T) {
+	resetViper(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "spinifex.toml")
+	toml := `
+node = "n1"
+
+[nodes.n1.vpcd]
+ovn_nb_addr = "tcp:127.0.0.1:6641"
+
+[nodes.n1.vpcd.dns_query_log]
+enabled = true
+
+[nodes.n2.vpcd]
+ovn_nb_addr = "tcp:127.0.0.1:6641"
+`
+	require.NoError(t, os.WriteFile(path, []byte(toml), 0600))
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	assert.True(t, cfg.Nodes["n1"].VPCD.DNSQueryLog.Enabled)
+	assert.False(t, cfg.Nodes["n2"].VPCD.DNSQueryLog.Enabled, "the query log is off unless a node turns it on")
+}

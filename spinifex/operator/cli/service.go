@@ -919,6 +919,8 @@ var vpcdStartCmd = &cobra.Command{
 			MgmtBridge:              nodeConfig.Daemon.MgmtBridge,
 			NodeTLSCert:             configRelativePath(cfgFile, nodeConfig.Daemon.TLSCert),
 			NodeTLSKey:              configRelativePath(cfgFile, nodeConfig.Daemon.TLSKey),
+			DNSQueryLog:             nodeConfig.VPCD.DNSQueryLog.Enabled,
+			Predastore:              nodeConfig.Predastore,
 		})
 		if err != nil {
 			return fmt.Errorf("create vpcd service: %w", err)

@@ -40,6 +40,7 @@ import (
 	"github.com/mulgadc/spinifex/spinifex/domains/network/topology"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
 	"github.com/mulgadc/spinifex/spinifex/foundation/telemetry"
+	"github.com/mulgadc/spinifex/spinifex/providers/objectstore"
 	hostcommand "github.com/mulgadc/spinifex/spinifex/runtime/host/command"
 	hostprocess "github.com/mulgadc/spinifex/spinifex/runtime/host/process"
 	"github.com/nats-io/nats.go"
@@ -98,6 +99,9 @@ var waitForFlowsHV = func(nbAddr string) error {
 var sudoCommand = hostcommand.SudoCommand
 
 var serviceName = "vpcd"
+
+// Compile-time check: the Predastore object store takes the DNS query log.
+var _ guestmetadata.QueryLogStore = (*objectstore.S3ObjectStore)(nil)
 
 // Compile-time check: host.GatewayClaimProber implements reconcile.GatewayClaimVerifier.
 var _ reconcile.GatewayClaimVerifier = (*host.GatewayClaimProber)(nil)
@@ -214,6 +218,10 @@ type Config struct {
 	// endpoint proxy presents to a gate's endpoint listener.
 	NodeTLSCert string
 	NodeTLSKey  string
+	// DNSQueryLog turns on the operator log of guest DNS queries, written to
+	// the system bucket with the Predastore settings below.
+	DNSQueryLog bool
+	Predastore  config.PredastoreConfig
 }
 
 // Service implements the Spinifex service interface for vpcd.
@@ -678,6 +686,18 @@ func launchService(cfg *Config) error {
 	if cfg.Cluster != nil {
 		imdsSvc.ServeBindRequests(cfg.Cluster.Node, host.IMDSEndpointName)
 	}
+	if qlog := newQueryLogger(cfg); qlog != nil {
+		imdsSvc.EnableQueryLog(qlog)
+		qlogDone := make(chan struct{})
+		go func() {
+			defer close(qlogDone)
+			qlog.Run(imdsCtx)
+		}()
+		defer func() {
+			cancelIMDS()
+			<-qlogDone
+		}()
+	}
 	endpoints, err := setupEndpointProxy(cfg, js, imdsSvc, lists)
 	if err != nil {
 		return err
@@ -961,6 +981,29 @@ func launchService(cfg *Config) error {
 	loopCancel()
 	<-loopDone
 	return nil
+}
+
+// newQueryLogger returns the DNS query logger, or nil when it is off or the
+// node has no DNS shim to log.
+func newQueryLogger(cfg *Config) *guestmetadata.QueryLogger {
+	if !cfg.DNSQueryLog {
+		return nil
+	}
+	if len(cfg.ResolverNameservers) == 0 {
+		slog.Warn("vpcd: DNS query log is enabled but the VPC DNS shim is off; nothing is logged")
+		return nil
+	}
+	node := ""
+	if cfg.Cluster != nil {
+		node = cfg.Cluster.Node
+	}
+	if node == "" {
+		node, _ = os.Hostname()
+	}
+	p := cfg.Predastore
+	store := objectstore.NewS3ObjectStoreFromConfig(p.Host, p.Region, p.AccessKey, p.SecretKey)
+	slog.Info("vpcd: DNS query log enabled", "node", node)
+	return guestmetadata.NewQueryLogger(store, node, cfg.Region)
 }
 
 // resolverDNSServer returns the OVN dhcp_options dns_server advertised to

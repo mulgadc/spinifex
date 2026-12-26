@@ -107,6 +107,37 @@ external_interface = "br-wan"                 # WAN Linux bridge name
 | `ovn_nb_addr` / `ovn_sb_addr` | OVN Northbound / Southbound DB endpoint(s). The NB and SB databases run clustered via OVSDB RAFT across the first three nodes (client ports 6641/6642, RAFT ports 6643/6644). Each node's config lists all three quorum endpoints so the loss of one DB node does not stall the control plane. A single `tcp:IP:6641` string remains valid for single-node dev. |
 | `external_interface` | Linux bridge that owns the WAN uplink on this node (e.g. `br-wan`). The physical NIC is enslaved to this bridge — not configured here. vpcd expects the bridge name `br-wan`. |
 
+### DNS query log: nodes.NAME.vpcd.dns_query_log
+
+vpcd can record each guest DNS query to the VPC resolver (`169.254.169.253`) in an operator security log. The setting is off by default, and an upgrade does not turn it on. Set it on each node:
+
+```toml
+[nodes.spx1.vpcd.dns_query_log]
+enabled = true
+```
+
+The setting has an effect only when the node serves the VPC DNS shim, which needs northstar in the cluster.
+
+vpcd writes the records with the system credentials from `[nodes.NAME.predastore]` to the private system bucket `predastore`. No tenant can own or read this bucket. Each object is gzipped NDJSON, under this key:
+
+```text
+dns-querylogs/system/YYYY/MM/DD/HH/<node>-<unix>-<run>-<seq>.log.gz
+```
+
+The time in the key is UTC, and it is the time of the first record in the object. `<run>` is a random 16-digit hex value that vpcd makes each time it starts, so a restart never writes over an object from an earlier run. An object keeps its key when vpcd tries the write again. vpcd writes an object 60 seconds after its first record, or sooner when the compressed object reaches 4 MiB.
+
+Each line is one query, in the AWS Route 53 Resolver query log format. `query_timestamp` is the time that the shim received the query. The fields are `version`, `account_id`, `region`, `vpc_id`, `query_timestamp`, `query_name`, `query_type`, `query_class`, `rcode`, `answers`, `srcaddr`, `srcport`, `transport` (`UDP` or `TCP`) and `srcids.instance`. Spinifex adds `srcids.eni`, the ID of the guest's network interface. AWS does not have this field.
+
+Logging never delays an answer. Records that vpcd cannot keep are counted, not hidden:
+
+- A queue holds 8192 records. When it is full, vpcd drops new records.
+- A TCP connection can have at most 256 queries that wait for an answer. vpcd forwards each query past this limit, but it does not log the query and adds 1 to `tcp_untracked`.
+- When a write to the bucket fails, vpcd keeps the object and tries again 60 seconds later. It keeps at most two objects that wait. When a third write fails, it drops the oldest object.
+- When vpcd stops, it tries for 5 seconds to write the objects that wait. It counts each object that it cannot write in `dropped_batches`.
+- Every 5 minutes vpcd logs a `DNS query log` line with the counters `records`, `dropped`, `tcp_untracked`, `batches`, `failed_puts`, `dropped_batches` and `waiting_batches`.
+
+Spinifex does not delete old records. To limit retention, remove old objects under `dns-querylogs/` yourself.
+
 ## Pool Selection Logic
 
 When an instance needs a public IP:

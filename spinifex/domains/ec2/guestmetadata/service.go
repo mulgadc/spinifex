@@ -244,6 +244,14 @@ func (s *IMDSServiceImpl) EnableEndpointProxy(p *EndpointProxy) {
 	s.tapResp.enableEndpointProxy(p)
 }
 
+// EnableQueryLog makes the DNS shim offer each answered query to l. Call it
+// before Run; it has no effect when the shim is off.
+func (s *IMDSServiceImpl) EnableQueryLog(l *QueryLogger) {
+	if l != nil && s.tapResp.dnsFwd != nil {
+		s.tapResp.dnsFwd.qlog = l
+	}
+}
+
 // Run starts the per-tap reconcile loop and the token-sweep ticker, then blocks
 // until ctx is done. Initial failures are non-fatal; vpcd readiness must not be
 // gated on IMDS.

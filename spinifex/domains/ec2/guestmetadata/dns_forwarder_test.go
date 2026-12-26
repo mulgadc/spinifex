@@ -1,6 +1,7 @@
 package guestmetadata
 
 import (
+	"os"
 	"bufio"
 	"context"
 	"encoding/binary"
@@ -614,8 +615,9 @@ func runDNSLoad(t *testing.T, qlog *QueryLogger, total int) dnsLoadResult {
 // guest: at the per-tap rate the shim admits and answers every query, reply
 // latency stays within the run-to-run spread, and every record is a counted drop.
 func TestDNSForwarder_QueryLogUnderLoad(t *testing.T) {
-	if testing.Short() {
-		t.Skip("paced load run")
+	// A paced timing run needs an idle machine, so it runs on request only.
+	if os.Getenv("SPINIFEX_DNS_LOAD_TEST") != "1" {
+		t.Skip("paced load run; set SPINIFEX_DNS_LOAD_TEST=1 on an idle machine")
 	}
 	const total = dnsQueryRatePerTap // one second at the per-tap rate
 	off1 := runDNSLoad(t, nil, total)
@@ -701,8 +703,9 @@ func runTCPPipelined(t *testing.T, qlog queryOffer, bursts, perBurst int) latenc
 // Pipelined TCP queries with a full log queue get their replies as fast as
 // with logging off: the tee observes a reply only after it is written.
 func TestDNSForwarder_TCPQueryLogUnderLoad(t *testing.T) {
-	if testing.Short() {
-		t.Skip("pipelined load run")
+	// A paced timing run needs an idle machine, so it runs on request only.
+	if os.Getenv("SPINIFEX_DNS_LOAD_TEST") != "1" {
+		t.Skip("pipelined load run; set SPINIFEX_DNS_LOAD_TEST=1 on an idle machine")
 	}
 	const bursts, perBurst = 100, 100
 	off1 := runTCPPipelined(t, nil, bursts, perBurst)

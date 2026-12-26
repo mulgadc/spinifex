@@ -178,6 +178,25 @@ else
     if [ -e "$wiped/state/instance-state.json" ]; then fail "keeps cluster state"; else pass "deletes cluster state"; fi
 fi
 
+echo "-- node-reset.sh firstboot marker"
+
+sed -n '/^# --- BEGIN firstboot marker ---$/,/^# --- END firstboot marker ---$/p' \
+    "$SCRIPT_DIR/node-reset.sh" > "$TMP/marker.sh"
+# mark <unit path> <data dir> — runs the marker step with sudo as a no-op.
+mark() {
+    FIRSTBOOT_UNIT="$1" bash -c 'sudo() { "$@"; }; . "$1"; mark_firstboot_done "$2"' _ "$TMP/marker.sh" "$2"
+}
+if [ ! -s "$TMP/marker.sh" ]; then
+    fail "no firstboot marker block in node-reset.sh"
+else
+    : > "$TMP/firstboot.service"
+    mkdir -p "$TMP/iso-node" "$TMP/package-node"
+    mark "$TMP/firstboot.service" "$TMP/iso-node"
+    if [ -e "$TMP/iso-node/.firstboot-done" ]; then pass "writes a missing marker on an ISO node"; else fail "leaves an ISO node without a marker"; fi
+    mark "$TMP/no-such.service" "$TMP/package-node"
+    if [ -e "$TMP/package-node/.firstboot-done" ]; then fail "writes a marker on a node with no firstboot unit"; else pass "writes no marker without a firstboot unit"; fi
+fi
+
 if [ "$fails" -gt 0 ]; then
     echo "$fails failure(s)"
     exit 1

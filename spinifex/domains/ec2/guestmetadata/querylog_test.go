@@ -278,10 +278,27 @@ func TestQueryLogger_RetriesFailedBatchWithNoNewQueries(t *testing.T) {
 	l.tick(ctx)
 	assert.Empty(t, store.keys())
 	require.False(t, l.nextDeadline().IsZero(), "a failed batch keeps the timer armed")
+	require.Len(t, l.waiting, 1)
+	key := l.waiting[0].key
 
 	*cur = l.nextDeadline()
 	l.tick(ctx)
-	assert.Len(t, store.keys(), 1, "the batch is written on the next tick with no new queries")
+	assert.Equal(t, []string{key}, store.keys(), "the batch is written on the next tick with no new queries, under its first key")
+}
+
+// A batch that the final flush cannot write is counted as lost, not hidden.
+func TestQueryLogger_ShutdownCountsUndeliveredBatches(t *testing.T) {
+	t.Parallel()
+	store := &fakeQLogStore{fail: func(int) bool { return true }}
+	l := NewQueryLogger(store, "node1", "us-east-1")
+	l.Offer(testRecordInput(t, "a.example."))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	l.Run(ctx)
+	st := l.Stats()
+	assert.Equal(t, uint64(1), st.DroppedBatches)
+	assert.Equal(t, uint64(1), st.FailedPuts)
+	assert.Zero(t, st.WaitingBatches)
 }
 
 // The Run loop arms its timer for a failed batch: a store that fails once
@@ -336,7 +353,8 @@ func TestQueryLogger_ObjectIsGzipNDJSONUnderKey(t *testing.T) {
 	put := store.puts[0]
 	assert.Equal(t, "predastore", aws.StringValue(put.Bucket))
 	assert.Equal(t, "gzip", aws.StringValue(put.ContentEncoding))
-	assert.Regexp(t, `^dns-querylogs/system/2026/12/26/03/node1-1798254245-1\.log\.gz$`, aws.StringValue(put.Key))
+	assert.Regexp(t, `^dns-querylogs/system/2026/12/26/03/node1-1798254245-[0-9a-f]{16}-1\.log\.gz$`, aws.StringValue(put.Key))
+	assert.Contains(t, aws.StringValue(put.Key), "-"+l.run+"-")
 
 	zr, err := gzip.NewReader(bytes.NewReader(store.bodies[0]))
 	require.NoError(t, err)
@@ -349,6 +367,23 @@ func TestQueryLogger_ObjectIsGzipNDJSONUnderKey(t *testing.T) {
 	}
 	require.NoError(t, sc.Err())
 	assert.Equal(t, []string{"a.example.", "b.example."}, names)
+}
+
+// Two loggers, as before and after a vpcd restart, never write the same key
+// for a first batch in the same second.
+func TestQueryLogger_KeysDifferAcrossRestart(t *testing.T) {
+	t.Parallel()
+	store := &fakeQLogStore{}
+	ctx := context.Background()
+	for range 2 {
+		l, cur := manualLogger(store)
+		l.accept(ctx, testRecordInput(t, "a.example."))
+		*cur = l.nextDeadline()
+		l.tick(ctx)
+	}
+	keys := store.keys()
+	require.Len(t, keys, 2)
+	assert.NotEqual(t, keys[0], keys[1])
 }
 
 func countLines(t *testing.T, gz []byte) int {
@@ -365,9 +400,12 @@ type recordingOffer struct{ got chan queryRecordInput }
 
 func (r *recordingOffer) Offer(in queryRecordInput) { r.got <- in }
 
+func (r *recordingOffer) SkipQuery() {}
+
 func TestDNSForwarder_UDPOffersAnsweredQuery(t *testing.T) {
 	t.Parallel()
-	backend := fakeUDPUpstream(t, markedResponse('Q'))
+	const answerDelay = 300 * time.Millisecond
+	backend := fakeUDPUpstream(t, delayed(answerDelay, markedResponse('Q')))
 	f := newDNSForwarder([]string{backend})
 	rec := &recordingOffer{got: make(chan queryRecordInput, 1)}
 	f.qlog = rec
@@ -377,8 +415,10 @@ func TestDNSForwarder_UDPOffersAnsweredQuery(t *testing.T) {
 	go f.serveUDP(pc, testQLogENI)
 	defer func() { _ = pc.Close() }()
 
+	sent := time.Now()
 	resp := udpQuery(t, pc.LocalAddr().String(), testDNSQuery)
 	in := <-rec.got
+	assert.WithinRange(t, in.at, sent, sent.Add(answerDelay/2), "query_timestamp is when the shim received the query, not the answer time")
 	assert.Equal(t, testDNSQuery, in.query)
 	assert.Equal(t, resp, in.resp)
 	assert.Same(t, testQLogENI, in.eni)
@@ -403,7 +443,9 @@ func TestDNSForwarder_TCPLogsEachQueryOnOneConnection(t *testing.T) {
 	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	const answerDelay = 300 * time.Millisecond
 	srv := &dns.Server{Listener: ln, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(answerDelay)
 		m := new(dns.Msg)
 		m.SetReply(r)
 		ip := map[string]string{"one.example.": "192.0.2.1", "two.example.": "192.0.2.2"}[r.Question[0].Name]
@@ -435,6 +477,7 @@ func TestDNSForwarder_TCPLogsEachQueryOnOneConnection(t *testing.T) {
 		stream = append(stream, q...)
 	}
 	// Split mid-frame so the tee must join reads into whole messages.
+	sent := time.Now()
 	_, err = conn.Write(stream[:5])
 	require.NoError(t, err)
 	_, err = conn.Write(stream[5:])
@@ -451,6 +494,7 @@ func TestDNSForwarder_TCPLogsEachQueryOnOneConnection(t *testing.T) {
 	for range 2 {
 		in := <-rec.got
 		assert.Equal(t, queryLogTransportTCP, in.transport)
+		assert.WithinRange(t, in.at, sent, sent.Add(answerDelay/2), "query_timestamp is when the query frame completed")
 		r := buildQueryLogRecord(in, "us-east-1")
 		assert.Equal(t, "TCP", r.Transport)
 		require.Len(t, r.Answers, 1)
@@ -463,19 +507,20 @@ func TestDNSFrameReader_CapsPendingQueries(t *testing.T) {
 	t.Parallel()
 	f := newDNSForwarder(nil)
 	f.maxInFlight = 2
-	rec := &recordingOffer{got: make(chan queryRecordInput, 4)}
-	f.qlog = rec
+	qlog := NewQueryLogger(&fakeQLogStore{}, "node1", "us-east-1")
+	f.qlog = qlog
 	tee := newTCPQueryTee(f, testQLogENI, nil)
-	for _, id := range []uint16{1, 2, 3} {
+	for _, id := range []uint16{1, 2, 3, 4} {
 		q, _ := queryAndAnswer(t, id, "a.example.", dns.RcodeSuccess)
 		tee.query(q)
 	}
 	assert.Len(t, tee.pending, 2)
+	assert.Equal(t, uint64(2), qlog.Stats().TCPUntracked, "each query past the cap is counted")
 	_, r3 := queryAndAnswer(t, 3, "a.example.", dns.RcodeSuccess)
 	tee.answer(r3)
-	assert.Empty(t, rec.got, "a query past the cap is not tracked")
+	assert.Empty(t, qlog.ch, "a query past the cap has no record")
 	_, r1 := queryAndAnswer(t, 1, "a.example.", dns.RcodeSuccess)
 	tee.answer(r1)
-	assert.Len(t, rec.got, 1)
+	assert.Len(t, qlog.ch, 1)
 	assert.Len(t, tee.pending, 1)
 }

@@ -162,6 +162,10 @@ func (f *dnsForwarder) serveUDP(pc net.PacketConn, eni *eniFacts) {
 			slog.Debug("IMDS: DNS shim UDP in-flight cap reached, dropping", "client", addr.String())
 			continue
 		}
+		var at time.Time
+		if f.qlog != nil {
+			at = f.now()
+		}
 		query := make([]byte, n)
 		copy(query, buf[:n])
 		go func() {
@@ -178,7 +182,7 @@ func (f *dnsForwarder) serveUDP(pc net.PacketConn, eni *eniFacts) {
 				slog.Debug("IMDS: DNS shim UDP reply write failed", "client", addr.String(), "err", err)
 			}
 			if f.qlog != nil {
-				f.qlog.Offer(queryRecordInput{at: f.now(), query: query, resp: resp, eni: eni, src: addr, transport: queryLogTransportUDP})
+				f.qlog.Offer(queryRecordInput{at: at, query: query, resp: resp, eni: eni, src: addr, transport: queryLogTransportUDP})
 			}
 		}()
 	}
@@ -373,23 +377,36 @@ func (f *dnsForwarder) proxyTCP(client net.Conn, eni *eniFacts) {
 
 	// Closing both conns on first-direction exit (via the defers) unblocks the
 	// other copy, so neither goroutine outlives the session.
-	var fromClient io.Reader = client
-	var fromUpstream io.Reader = upstream
+	var toUpstream io.Writer = upstream
+	var toClient io.Writer = client
 	if f.qlog != nil {
 		tee := newTCPQueryTee(f, eni, client.RemoteAddr())
-		fromClient = io.TeeReader(client, &dnsFrameReader{onMessage: tee.query})
-		fromUpstream = io.TeeReader(upstream, &dnsFrameReader{onMessage: tee.answer})
+		toUpstream = &writeThenFrame{w: upstream, frames: dnsFrameReader{onMessage: tee.query}}
+		toClient = &writeThenFrame{w: client, frames: dnsFrameReader{onMessage: tee.answer}}
 	}
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(upstream, fromClient)
+		_, _ = io.Copy(toUpstream, client)
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(client, fromUpstream)
+		_, _ = io.Copy(toClient, upstream)
 		done <- struct{}{}
 	}()
 	<-done
+}
+
+// writeThenFrame writes each chunk to w first and only then reads it for
+// complete DNS messages, so logging never delays the bytes it observes.
+type writeThenFrame struct {
+	w      io.Writer
+	frames dnsFrameReader
+}
+
+func (t *writeThenFrame) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	_, _ = t.frames.Write(p[:n])
+	return n, err
 }
 
 // dnsFrameReader takes a copy of a TCP DNS byte stream and calls onMessage
@@ -418,29 +435,41 @@ func (r *dnsFrameReader) Write(p []byte) (int, error) {
 }
 
 // tcpQueryTee pairs each TCP query with its answer by DNS ID on one session.
-// At most maxPending queries wait for an answer; more are not logged.
+// At most maxPending queries wait for an answer; the logger counts the rest.
 type tcpQueryTee struct {
 	f          *dnsForwarder
 	eni        *eniFacts
 	src        net.Addr
 	maxPending int
 	mu         sync.Mutex
-	pending    map[uint16][]byte
+	pending    map[uint16]pendingTCPQuery
+}
+
+// pendingTCPQuery is a TCP query waiting for its answer, with its receive time.
+type pendingTCPQuery struct {
+	msg []byte
+	at  time.Time
 }
 
 func newTCPQueryTee(f *dnsForwarder, eni *eniFacts, src net.Addr) *tcpQueryTee {
-	return &tcpQueryTee{f: f, eni: eni, src: src, maxPending: f.maxInFlight, pending: make(map[uint16][]byte)}
+	return &tcpQueryTee{f: f, eni: eni, src: src, maxPending: f.maxInFlight, pending: make(map[uint16]pendingTCPQuery)}
 }
 
 func (t *tcpQueryTee) query(msg []byte) {
 	if len(msg) < 12 {
 		return
 	}
+	at := t.f.now()
 	id := binary.BigEndian.Uint16(msg)
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if _, ok := t.pending[id]; ok || len(t.pending) < t.maxPending {
-		t.pending[id] = msg
+	_, dup := t.pending[id]
+	track := dup || len(t.pending) < t.maxPending
+	if track {
+		t.pending[id] = pendingTCPQuery{msg: msg, at: at}
+	}
+	t.mu.Unlock()
+	if !track {
+		t.f.qlog.SkipQuery()
 	}
 }
 
@@ -450,11 +479,11 @@ func (t *tcpQueryTee) answer(msg []byte) {
 	}
 	id := binary.BigEndian.Uint16(msg)
 	t.mu.Lock()
-	query, ok := t.pending[id]
+	q, ok := t.pending[id]
 	delete(t.pending, id)
 	t.mu.Unlock()
 	if ok {
-		t.f.qlog.Offer(queryRecordInput{at: t.f.now(), query: query, resp: msg, eni: t.eni, src: t.src, transport: queryLogTransportTCP})
+		t.f.qlog.Offer(queryRecordInput{at: q.at, query: q.msg, resp: msg, eni: t.eni, src: t.src, transport: queryLogTransportTCP})
 	}
 }
 

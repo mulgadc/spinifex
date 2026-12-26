@@ -1,6 +1,7 @@
 package guestmetadata
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -496,16 +498,44 @@ func udpQuery(t *testing.T, addr string, query []byte) []byte {
 	return buf[:n]
 }
 
-// dnsLoadResult is one paced run against the shim.
+// latencies are reply latencies of one run, sorted.
+type latencies []time.Duration
+
+func (l latencies) pct(p int) time.Duration {
+	if len(l) == 0 {
+		return 0
+	}
+	return l[min(len(l)*p/100, len(l)-1)]
+}
+
+// assertWithinNoise bounds the logging-on percentile by the larger of two
+// logging-off runs plus their spread and a floor for timer resolution.
+func assertWithinNoise(t *testing.T, what string, off1, off2, on, floor time.Duration) {
+	t.Helper()
+	hi, lo := max(off1, off2), min(off1, off2)
+	bound := hi + (hi - lo) + floor
+	assert.LessOrEqualf(t, on, bound, "%s with logging on (%s) exceeds logging off %s/%s plus spread and %s floor", what, on, off1, off2, floor)
+}
+
+// saturatedQueryLogger returns a logger whose queue is full and never drains.
+func saturatedQueryLogger() *QueryLogger {
+	l := NewQueryLogger(&fakeQLogStore{}, "node1", "us-east-1")
+	for range queryLogQueueSize {
+		l.Offer(queryRecordInput{})
+	}
+	l.dropped.Store(0)
+	return l
+}
+
+// dnsLoadResult is one paced UDP run against the shim.
 type dnsLoadResult struct {
 	sent, admitted, replies int
-	admissionDrops          int
-	p50, p99                time.Duration
-	logDrops, logQueued     uint64
+	rate                    float64 // queries per second actually sent
+	lat                     latencies
 }
 
 // runDNSLoad sends total queries at the per-tap rate through a shim on
-// loopback and measures reply latency and admission drops.
+// loopback and measures the send rate, admissions and reply latency.
 func runDNSLoad(t *testing.T, qlog *QueryLogger, total int) dnsLoadResult {
 	t.Helper()
 	var admitted atomic.Int32
@@ -528,6 +558,7 @@ func runDNSLoad(t *testing.T, qlog *QueryLogger, total int) dnsLoadResult {
 
 	sentAt := make([]atomic.Int64, total)
 	gotAt := make([]atomic.Int64, total)
+	var replies atomic.Int32
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
@@ -543,69 +574,148 @@ func runDNSLoad(t *testing.T, qlog *QueryLogger, total int) dnsLoadResult {
 			}
 			if id := int(binary.BigEndian.Uint16(buf[:n])); id < total {
 				gotAt[id].Store(time.Now().UnixNano())
+				if replies.Add(1) == int32(total) {
+					return
+				}
 			}
 		}
 	}()
 
-	// Pace at the configured rate in 1 ms steps.
-	perStep := f.rate / 1000
+	// Pace to the configured rate: each 1 ms tick catches up to the schedule.
 	tick := time.NewTicker(time.Millisecond)
 	q := make([]byte, len(testDNSQuery))
 	copy(q, testDNSQuery)
+	start := time.Now()
 	for i := 0; i < total; {
 		<-tick.C
-		for j := 0; j < perStep && i < total; j, i = j+1, i+1 {
+		due := min(total, int(time.Since(start).Seconds()*float64(f.rate))+1)
+		for ; i < due; i++ {
 			binary.BigEndian.PutUint16(q, uint16(i))
 			sentAt[i].Store(time.Now().UnixNano())
 			_, _ = client.Write(q)
 		}
 	}
+	elapsed := time.Since(start)
 	tick.Stop()
 	<-readDone
 
-	var lat []time.Duration
+	res := dnsLoadResult{sent: total, admitted: int(admitted.Load()), rate: float64(total) / elapsed.Seconds()}
 	for i := range total {
 		if g := gotAt[i].Load(); g != 0 {
-			lat = append(lat, time.Duration(g-sentAt[i].Load()))
+			res.lat = append(res.lat, time.Duration(g-sentAt[i].Load()))
 		}
 	}
-	slices.Sort(lat)
-	res := dnsLoadResult{sent: total, admitted: int(admitted.Load()), replies: len(lat)}
-	res.admissionDrops = total - res.admitted
-	if len(lat) > 0 {
-		res.p50 = lat[len(lat)/2]
-		res.p99 = lat[len(lat)*99/100]
-	}
-	if qlog != nil {
-		// Each admitted query is offered once after its reply is written.
-		require.Eventually(t, func() bool {
-			return qlog.dropped.Load()+uint64(len(qlog.ch)) == uint64(res.admitted)
-		}, 5*time.Second, 10*time.Millisecond)
-		res.logDrops, res.logQueued = qlog.dropped.Load(), uint64(len(qlog.ch))
-	}
+	slices.Sort(res.lat)
+	res.replies = len(res.lat)
 	return res
 }
 
-// Logging on, with a queue that never drains, must not cost the guest: at the
-// per-tap rate the shim admits and answers as it does with logging off, and
-// every record past the queue size is counted as a log drop.
+// Logging on, with a queue that is full and never drains, must not cost the
+// guest: at the per-tap rate the shim admits and answers every query, reply
+// latency stays within the run-to-run spread, and every record is a counted drop.
 func TestDNSForwarder_QueryLogUnderLoad(t *testing.T) {
 	if testing.Short() {
 		t.Skip("paced load run")
 	}
 	const total = dnsQueryRatePerTap // one second at the per-tap rate
-	off := runDNSLoad(t, nil, total)
-	qlog := NewQueryLogger(&fakeQLogStore{}, "node1", "us-east-1") // Run never starts: the queue saturates
+	off1 := runDNSLoad(t, nil, total)
+	off2 := runDNSLoad(t, nil, total)
+	qlog := saturatedQueryLogger()
 	on := runDNSLoad(t, qlog, total)
+	require.Eventually(t, func() bool { return qlog.dropped.Load() >= uint64(on.admitted) }, 5*time.Second, 10*time.Millisecond)
 
-	t.Logf("logging off: sent=%d admitted=%d replies=%d admission_drops=%d p50=%s p99=%s",
-		off.sent, off.admitted, off.replies, off.admissionDrops, off.p50, off.p99)
-	t.Logf("logging on:  sent=%d admitted=%d replies=%d admission_drops=%d p50=%s p99=%s log_queued=%d log_drops=%d",
-		on.sent, on.admitted, on.replies, on.admissionDrops, on.p50, on.p99, on.logQueued, on.logDrops)
+	for name, r := range map[string]dnsLoadResult{"off#1": off1, "off#2": off2, "on": on} {
+		t.Logf("logging %-5s rate=%.0f/s sent=%d admitted=%d replies=%d p50=%s p99=%s",
+			name, r.rate, r.sent, r.admitted, r.replies, r.lat.pct(50), r.lat.pct(99))
+		assert.GreaterOrEqualf(t, r.rate, 0.9*dnsQueryRatePerTap, "%s run must reach the per-tap rate", name)
+		assert.Equalf(t, total, r.admitted, "%s run: the shim must admit every query", name)
+		assert.Equalf(t, total, r.replies, "%s run: every query must be answered", name)
+	}
+	t.Logf("log queue=%d log drops=%d", len(qlog.ch), qlog.dropped.Load())
+	assert.Equal(t, uint64(on.admitted), qlog.dropped.Load(), "the queue overflows: every record is a counted drop")
+	assertWithinNoise(t, "UDP p50", off1.lat.pct(50), off2.lat.pct(50), on.lat.pct(50), time.Millisecond)
+	assertWithinNoise(t, "UDP p99", off1.lat.pct(99), off2.lat.pct(99), on.lat.pct(99), 10*time.Millisecond)
+}
 
-	noise := total / 100
-	assert.LessOrEqual(t, on.admissionDrops, off.admissionDrops+noise, "logging must not raise admission drops")
-	assert.Equal(t, uint64(min(on.admitted, queryLogQueueSize)), on.logQueued, "the queue fills to its size")
-	assert.Equal(t, uint64(max(on.admitted-queryLogQueueSize, 0)), on.logDrops, "every record past the queue size is a counted drop")
-	assert.LessOrEqual(t, on.p99, 3*off.p99+20*time.Millisecond, "logging must not raise reply latency beyond noise")
+// runTCPPipelined sends bursts of pipelined queries on one TCP session and
+// returns the latency of each reply.
+func runTCPPipelined(t *testing.T, qlog queryOffer, bursts, perBurst int) latencies {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &dns.Server{Listener: ln, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		rr, _ := dns.NewRR(r.Question[0].Name + " 60 IN A 192.0.2.1")
+		m.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(m)
+	}), MaxTCPQueries: -1}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+
+	f := newDNSForwarder([]string{ln.Addr().String()})
+	f.qlog = qlog
+	shimLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go f.serveTCP(shimLn, &eniFacts{eniID: "eni-load"})
+	defer func() { _ = shimLn.Close() }()
+	conn, err := net.Dial("tcp", shimLn.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(30*time.Second)))
+	rd := bufio.NewReader(conn)
+
+	var lat latencies
+	sentAt := make([]time.Time, perBurst)
+	for range bursts {
+		var stream []byte
+		for i := range perBurst {
+			m := new(dns.Msg)
+			m.SetQuestion("q.example.", dns.TypeA)
+			m.Id = uint16(i)
+			b, err := m.Pack()
+			require.NoError(t, err)
+			stream = binary.BigEndian.AppendUint16(stream, uint16(len(b)))
+			stream = append(stream, b...)
+		}
+		now := time.Now()
+		for i := range sentAt {
+			sentAt[i] = now
+		}
+		_, err := conn.Write(stream)
+		require.NoError(t, err)
+		for range perBurst {
+			var hdr [2]byte
+			_, err := io.ReadFull(rd, hdr[:])
+			require.NoError(t, err)
+			msg := make([]byte, binary.BigEndian.Uint16(hdr[:]))
+			_, err = io.ReadFull(rd, msg)
+			require.NoError(t, err)
+			lat = append(lat, time.Since(sentAt[binary.BigEndian.Uint16(msg)]))
+		}
+	}
+	slices.Sort(lat)
+	return lat
+}
+
+// Pipelined TCP queries with a full log queue get their replies as fast as
+// with logging off: the tee observes a reply only after it is written.
+func TestDNSForwarder_TCPQueryLogUnderLoad(t *testing.T) {
+	if testing.Short() {
+		t.Skip("pipelined load run")
+	}
+	const bursts, perBurst = 100, 100
+	off1 := runTCPPipelined(t, nil, bursts, perBurst)
+	off2 := runTCPPipelined(t, nil, bursts, perBurst)
+	qlog := saturatedQueryLogger()
+	on := runTCPPipelined(t, qlog, bursts, perBurst)
+	require.Eventually(t, func() bool { return qlog.dropped.Load() == bursts*perBurst }, 5*time.Second, 10*time.Millisecond,
+		"every pipelined query is paired with its reply and offered to the full queue")
+	assert.Zero(t, qlog.untracked.Load(), "a burst below the pending limit is fully tracked")
+
+	for name, l := range map[string]latencies{"off#1": off1, "off#2": off2, "on": on} {
+		t.Logf("TCP logging %-5s replies=%d p50=%s p99=%s", name, len(l), l.pct(50), l.pct(99))
+	}
+	assertWithinNoise(t, "TCP p50", off1.pct(50), off2.pct(50), on.pct(50), time.Millisecond)
+	assertWithinNoise(t, "TCP p99", off1.pct(99), off2.pct(99), on.pct(99), 10*time.Millisecond)
 }

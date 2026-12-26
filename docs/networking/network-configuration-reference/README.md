@@ -121,18 +121,20 @@ The setting has an effect only when the node serves the VPC DNS shim, which need
 vpcd writes the records with the system credentials from `[nodes.NAME.predastore]` to the private system bucket `predastore`. No tenant can own or read this bucket. Each object is gzipped NDJSON, under this key:
 
 ```text
-dns-querylogs/system/YYYY/MM/DD/HH/<node>-<unix>-<seq>.log.gz
+dns-querylogs/system/YYYY/MM/DD/HH/<node>-<unix>-<run>-<seq>.log.gz
 ```
 
-The time in the key is UTC, and it is the time of the first record in the object. vpcd writes an object 60 seconds after its first record, or sooner when the compressed object reaches 4 MiB.
+The time in the key is UTC, and it is the time of the first record in the object. `<run>` is a random 16-digit hex value that vpcd makes each time it starts, so a restart never writes over an object from an earlier run. An object keeps its key when vpcd tries the write again. vpcd writes an object 60 seconds after its first record, or sooner when the compressed object reaches 4 MiB.
 
-Each line is one query, in the AWS Route 53 Resolver query log format: `version`, `account_id`, `region`, `vpc_id`, `query_timestamp`, `query_name`, `query_type`, `query_class`, `rcode`, `answers`, `srcaddr`, `srcport`, `transport` (`UDP` or `TCP`) and `srcids.instance`. Spinifex adds `srcids.eni`, the ID of the guest's network interface. AWS does not have this field.
+Each line is one query, in the AWS Route 53 Resolver query log format. `query_timestamp` is the time that the shim received the query. The fields are `version`, `account_id`, `region`, `vpc_id`, `query_timestamp`, `query_name`, `query_type`, `query_class`, `rcode`, `answers`, `srcaddr`, `srcport`, `transport` (`UDP` or `TCP`) and `srcids.instance`. Spinifex adds `srcids.eni`, the ID of the guest's network interface. AWS does not have this field.
 
 Logging never delays an answer. Records that vpcd cannot keep are counted, not hidden:
 
 - A queue holds 8192 records. When it is full, vpcd drops new records.
+- A TCP connection can have at most 256 queries that wait for an answer. vpcd forwards each query past this limit, but it does not log the query and adds 1 to `tcp_untracked`.
 - When a write to the bucket fails, vpcd keeps the object and tries again 60 seconds later. It keeps at most two objects that wait. When a third write fails, it drops the oldest object.
-- Every 5 minutes vpcd logs a `DNS query log` line with the counters `records`, `dropped`, `batches`, `failed_puts`, `dropped_batches` and `waiting_batches`.
+- When vpcd stops, it tries for 5 seconds to write the objects that wait. It counts each object that it cannot write in `dropped_batches`.
+- Every 5 minutes vpcd logs a `DNS query log` line with the counters `records`, `dropped`, `tcp_untracked`, `batches`, `failed_puts`, `dropped_batches` and `waiting_batches`.
 
 Spinifex does not delete old records. To limit retention, remove old objects under `dns-querylogs/` yourself.
 

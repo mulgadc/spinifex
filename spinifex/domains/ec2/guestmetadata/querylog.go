@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -42,8 +44,10 @@ type QueryLogStore interface {
 }
 
 // queryOffer receives one answered guest query. Offer must never block.
+// SkipQuery counts a query the shim could not pair with its answer.
 type queryOffer interface {
 	Offer(in queryRecordInput)
+	SkipQuery()
 }
 
 var _ queryOffer = (*QueryLogger)(nil)
@@ -168,6 +172,7 @@ type QueryLogger struct {
 	statsEvery time.Duration
 
 	dropped        atomic.Uint64
+	untracked      atomic.Uint64
 	records        atomic.Uint64
 	batches        atomic.Uint64
 	failedPuts     atomic.Uint64
@@ -179,6 +184,8 @@ type QueryLogger struct {
 	waiting  []*queryLogBatch
 	deadline time.Time
 	seq      uint64
+	// run makes keys unique across logger restarts in the same second.
+	run string
 }
 
 // NewQueryLogger returns a logger that writes under node's key prefix with
@@ -193,7 +200,47 @@ func NewQueryLogger(store QueryLogStore, node, region string) *QueryLogger {
 		maxBytes:   queryLogMaxBatchBytes,
 		flushEvery: queryLogFlushEvery,
 		statsEvery: queryLogStatsEvery,
+		run:        newQueryLogRunID(),
 	}
+}
+
+// newQueryLogRunID returns 8 random bytes as hex.
+func newQueryLogRunID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// QueryLogStats are the logger's loss and delivery counters since start.
+type QueryLogStats struct {
+	Records        uint64
+	Dropped        uint64
+	TCPUntracked   uint64
+	Batches        uint64
+	FailedPuts     uint64
+	DroppedBatches uint64
+	WaitingBatches int
+}
+
+// Stats returns the current counters.
+func (l *QueryLogger) Stats() QueryLogStats {
+	l.mu.Lock()
+	waiting := len(l.waiting)
+	l.mu.Unlock()
+	return QueryLogStats{
+		Records:        l.records.Load(),
+		Dropped:        l.dropped.Load(),
+		TCPUntracked:   l.untracked.Load(),
+		Batches:        l.batches.Load(),
+		FailedPuts:     l.failedPuts.Load(),
+		DroppedBatches: l.droppedBatches.Load(),
+		WaitingBatches: waiting,
+	}
+}
+
+// SkipQuery counts a TCP query past the pending limit of its session.
+func (l *QueryLogger) SkipQuery() {
+	l.untracked.Add(1)
 }
 
 // Offer queues one answered query. A full queue drops it and counts the drop.
@@ -291,7 +338,7 @@ func (l *QueryLogger) flush(ctx context.Context, now time.Time) {
 		_ = b.gz.Close()
 		l.seq++
 		t := b.first.UTC()
-		b.key = fmt.Sprintf("%s%s/%s-%d-%d.log.gz", queryLogPrefix, t.Format("2006/01/02/15"), l.node, t.Unix(), l.seq)
+		b.key = fmt.Sprintf("%s%s/%s-%d-%s-%d.log.gz", queryLogPrefix, t.Format("2006/01/02/15"), l.node, t.Unix(), l.run, l.seq)
 		l.waiting = append(l.waiting, b)
 	}
 	waiting := l.waiting
@@ -353,19 +400,26 @@ func (l *QueryLogger) shutdown() {
 		}
 	}
 	l.flush(ctx, l.now())
+	l.mu.Lock()
+	lost := l.waiting
+	l.waiting = nil
+	l.mu.Unlock()
+	for _, b := range lost {
+		slog.Warn("DNS query log batch lost at shutdown", "key", b.key)
+	}
+	l.droppedBatches.Add(uint64(len(lost)))
 	l.logStats()
 }
 
 // logStats reports the counters, so loss is visible to the operator.
 func (l *QueryLogger) logStats() {
-	l.mu.Lock()
-	waiting := len(l.waiting)
-	l.mu.Unlock()
+	st := l.Stats()
 	slog.Info("DNS query log",
-		"records", l.records.Load(),
-		"dropped", l.dropped.Load(),
-		"batches", l.batches.Load(),
-		"failed_puts", l.failedPuts.Load(),
-		"dropped_batches", l.droppedBatches.Load(),
-		"waiting_batches", waiting)
+		"records", st.Records,
+		"dropped", st.Dropped,
+		"tcp_untracked", st.TCPUntracked,
+		"batches", st.Batches,
+		"failed_puts", st.FailedPuts,
+		"dropped_batches", st.DroppedBatches,
+		"waiting_batches", st.WaitingBatches)
 }

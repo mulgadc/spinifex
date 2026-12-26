@@ -60,11 +60,10 @@ import (
 	ochreawsapi "github.com/mulgadc/spinifex/spinifex/domains/ochre/awsapi"
 	rdsawsapi "github.com/mulgadc/spinifex/spinifex/domains/rds/awsapi"
 	route53awsapi "github.com/mulgadc/spinifex/spinifex/domains/route53/awsapi"
-	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	"github.com/mulgadc/spinifex/spinifex/domains/ssm"
 	ssmawsapi "github.com/mulgadc/spinifex/spinifex/domains/ssm/awsapi"
+	stsdomain "github.com/mulgadc/spinifex/spinifex/domains/sts"
 	stsawsapi "github.com/mulgadc/spinifex/spinifex/domains/sts/awsapi"
-	"github.com/mulgadc/spinifex/spinifex/domains/tagging"
 	taggingawsapi "github.com/mulgadc/spinifex/spinifex/domains/tagging/awsapi"
 	awsdispatch "github.com/mulgadc/spinifex/spinifex/ingress/aws/dispatch"
 	"github.com/mulgadc/spinifex/spinifex/ingress/aws/pipeline"
@@ -239,8 +238,7 @@ func startGateway(t *testing.T, collector *conformanceCollector, extra []awsdisp
 	})))
 	require.NoError(t, services.Register(acmawsapi.NewRegistration(acmawsapi.Deps{NATS: nc})))
 	require.NoError(t, services.Register(route53awsapi.NewRegistration(route53awsapi.Deps{NATS: nc})))
-	// Composed as awsgw composes them. The harness has no quota service, and
-	// Tagging has no resource listers because no integration test aggregates.
+	// The harness has no load balancer quota service.
 	require.NoError(t, services.Register(elbv2awsapi.NewRegistration(elbv2awsapi.Deps{NATS: nc})))
 	require.NoError(t, services.Register(rdsawsapi.NewRegistration(rdsawsapi.Deps{NATS: nc})))
 	// Ochre model access is deny-by-default, so without a grant store every
@@ -262,7 +260,9 @@ func startGateway(t *testing.T, collector *conformanceCollector, extra []awsdisp
 	ssmStore, err := ssm.Open(t.Context(), js, masterKey)
 	require.NoError(t, err)
 	require.NoError(t, services.Register(ssmawsapi.NewRegistration(ssmawsapi.Deps{Parameters: ssmStore})))
-	require.NoError(t, services.Register(taggingawsapi.NewRegistration(taggingawsapi.Deps{Aggregator: tagging.NewAggregator()})))
+	require.NoError(t, services.Register(taggingawsapi.NewRegistration(taggingawsapi.Deps{
+		Aggregator: awsgw.NewTaggingAggregator(nc, testRegion, ssmStore),
+	})))
 
 	cfg := gwfix.WithDeps(&pipeline.Config{
 		DisableLogging: true,

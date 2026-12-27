@@ -286,7 +286,7 @@ jobs:
           cache: gobuild-${{ github.job }}
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v9.3.0
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: v2.14.0
           working-directory: spinifex

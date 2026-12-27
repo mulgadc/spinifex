@@ -15,34 +15,34 @@ workflows:
         - 'docker/setup-buildx-action@v4.4.1'
     '.github/workflows/e2e-baremetal.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/e2e-cloudvendor-nightly.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/upload-artifact@v7.0.2'
         - 'hashicorp/setup-terraform@v4.0.1'
     '.github/workflows/e2e-cloudvendor-vultr.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/upload-artifact@v7.0.2'
         - 'hashicorp/setup-terraform@v4.0.1'
     '.github/workflows/e2e-ddil.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/e2e-nightly.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/e2e-stress-test.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/e2e.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/setup-go@v7.1.0'
         - 'actions/upload-artifact@v7.0.2'
@@ -55,7 +55,7 @@ workflows:
         - 'actions/setup-go@v7.1.0'
     '.github/workflows/perf-3node.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/setup-go@v7.1.0'
         - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/publish-system-ami.yml':
@@ -65,16 +65,16 @@ workflows:
     '.github/workflows/release.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/setup-go@v7.0.0'
         - 'actions/upload-artifact@v7.0.2'
         - 'docker/setup-buildx-action@v4.4.1'
-        - 'softprops/action-gh-release@v3.0.5'
+        - 'softprops/action-gh-release@v3.1.0'
     '.github/workflows/segscan-oracle.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
-        - 'actions/create-github-app-token@v3.4.0'
+        - 'actions/create-github-app-token@v3.5.0'
         - 'actions/setup-go@v7.0.0'
     '.github/workflows/spinifex.yml':
         - 'actions/cache@v6.1.0'
@@ -83,7 +83,7 @@ workflows:
         - 'actions/setup-go@v7.0.0'
         - 'actions/setup-go@v7.1.0'
         - 'actions/upload-artifact@v7.0.2'
-        - 'golangci/golangci-lint-action@v9.3.0'
+        - 'golangci/golangci-lint-action@v10.0.0'
     '.github/workflows/ui.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v7.2.0'
@@ -100,9 +100,9 @@ dependencies:
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
-    'actions/create-github-app-token@v3.4.0':
-        ref: 'v3.4.0'
-        commit: 'sha1-f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc'
+    'actions/create-github-app-token@v3.5.0':
+        ref: 'v3.5.0'
+        commit: 'sha1-acaece7d8da19e4b5d04e168913c70a76932682e'
         owner_id: 44036562
         repo_id: 642580244
     'actions/download-artifact@v8.0.2':
@@ -135,9 +135,9 @@ dependencies:
         commit: 'sha1-f87e5991a6d7451dcb8d9637bfbc97413f497069'
         owner_id: 5429470
         repo_id: 288485773
-    'golangci/golangci-lint-action@v9.3.0':
-        ref: 'v9.3.0'
-        commit: 'sha1-ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a'
+    'golangci/golangci-lint-action@v10.0.0':
+        ref: 'v10.0.0'
+        commit: 'sha1-7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6'
         owner_id: 35628013
         repo_id: 232539879
     'hashicorp/setup-terraform@v4.0.1':
@@ -150,8 +150,8 @@ dependencies:
         commit: 'sha1-73e46992e05b19abd31f2f3c20e0e7370d762115'
         owner_id: 21320719
         repo_id: 262289747
-    'softprops/action-gh-release@v3.0.5':
-        ref: 'v3.0.5'
-        commit: 'sha1-88b783939ccdbabad21b9a37510aed7fad5f2e60'
+    'softprops/action-gh-release@v3.1.0':
+        ref: 'v3.1.0'
+        commit: 'sha1-b8fc24e13ab96efed5a0dd7ec0e96411a26065e3'
         owner_id: 2242
         repo_id: 204253808

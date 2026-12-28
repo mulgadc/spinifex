@@ -388,7 +388,7 @@ func TestIAMPolicyCRUD(t *testing.T) {
 
 	awsScope, err := iamCli.ListPolicies(&iam.ListPoliciesInput{Scope: aws.String("AWS")})
 	require.NoError(t, err, "list-policies scope AWS")
-	require.Empty(t, awsScope.Policies)
+	require.Len(t, awsScope.Policies, 10, "expected the 10 shipped AWS-managed policies")
 }
 
 // TestIAMPolicyAttachmentEnforcement proves AttachUserPolicy idempotency,

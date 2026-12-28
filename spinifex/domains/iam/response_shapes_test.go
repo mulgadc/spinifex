@@ -138,7 +138,7 @@ func TestPolicyShapes_PerAction(t *testing.T) {
 	assert.Equal(t, int64(0), aws.Int64Value(got.Policy.PermissionsBoundaryUsageCount))
 	assert.Equal(t, *created.Policy.CreateDate, aws.TimeValue(got.Policy.UpdateDate))
 
-	listed, err := svc.ListPolicies(testAccountID, &iam.ListPoliciesInput{})
+	listed, err := svc.ListPolicies(testAccountID, &iam.ListPoliciesInput{Scope: aws.String("Local")})
 	require.NoError(t, err)
 	require.Len(t, listed.Policies, 1)
 	assert.Nil(t, listed.Policies[0].Tags, "ListPolicies omits Tags")

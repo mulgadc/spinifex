@@ -218,6 +218,15 @@ func (s *IAMServiceImpl) DeletePolicyVersion(accountID string, input *iam.Delete
 }
 
 func (s *IAMServiceImpl) GetPolicyVersion(accountID string, input *iam.GetPolicyVersionInput) (*iam.GetPolicyVersionOutput, error) {
+	if policy, ok := builtinManagedPolicy(*input.PolicyArn); ok {
+		if *input.VersionId != policy.DefaultVersion {
+			return nil, errors.New(awserrors.ErrorIAMNoSuchEntity)
+		}
+		version := builtinManagedPolicyVersion(policy)
+		out := policyVersionToSDK(version, true)
+		out.Document = aws.String(version.Document)
+		return &iam.GetPolicyVersionOutput{PolicyVersion: out}, nil
+	}
 	ctx := context.Background()
 	policy, err := s.getPolicyByARN(ctx, accountID, *input.PolicyArn)
 	if err != nil {
@@ -237,6 +246,12 @@ func (s *IAMServiceImpl) GetPolicyVersion(accountID string, input *iam.GetPolicy
 // ListPolicyVersions returns every version newest first, without documents, as
 // AWS does. Returns the whole list; the gateway pages it.
 func (s *IAMServiceImpl) ListPolicyVersions(accountID string, input *iam.ListPolicyVersionsInput) (*iam.ListPolicyVersionsOutput, error) {
+	if policy, ok := builtinManagedPolicy(*input.PolicyArn); ok {
+		return &iam.ListPolicyVersionsOutput{
+			Versions:    []*iam.PolicyVersion{policyVersionToSDK(builtinManagedPolicyVersion(policy), true)},
+			IsTruncated: aws.Bool(false),
+		}, nil
+	}
 	ctx := context.Background()
 	policy, err := s.getPolicyByARN(ctx, accountID, *input.PolicyArn)
 	if err != nil {

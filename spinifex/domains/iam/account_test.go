@@ -193,11 +193,11 @@ func TestAccountScopedPolicies(t *testing.T) {
 	assert.Contains(t, *p2.Policy.Arn, acc2.AccountID)
 
 	// Listing in each account should be independent
-	list1, err := svc.ListPolicies(acc1.AccountID, &iam.ListPoliciesInput{})
+	list1, err := svc.ListPolicies(acc1.AccountID, &iam.ListPoliciesInput{Scope: aws.String("Local")})
 	require.NoError(t, err)
 	assert.Len(t, list1.Policies, 1)
 
-	list2, err := svc.ListPolicies(acc2.AccountID, &iam.ListPoliciesInput{})
+	list2, err := svc.ListPolicies(acc2.AccountID, &iam.ListPoliciesInput{Scope: aws.String("Local")})
 	require.NoError(t, err)
 	assert.Len(t, list2.Policies, 1)
 }

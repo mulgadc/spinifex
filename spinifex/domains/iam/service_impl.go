@@ -1626,13 +1626,11 @@ func (s *IAMServiceImpl) ListPolicies(accountID string, input *iam.ListPoliciesI
 	}
 	keys, err := kvstore.Keys(ctx, s.policiesBucket)
 	if err != nil {
-		if errors.Is(err, jetstream.ErrNoKeysFound) {
-			return &iam.ListPoliciesOutput{
-				Policies:    []*iam.Policy{},
-				IsTruncated: aws.Bool(false),
-			}, nil
+		if !errors.Is(err, jetstream.ErrNoKeysFound) {
+			return nil, fmt.Errorf("list policy keys: %w", err)
 		}
-		return nil, fmt.Errorf("list policy keys: %w", err)
+		// No customer policies: AWS-managed policies may still match.
+		keys = nil
 	}
 
 	attachCounts, err := s.buildAttachmentCounts(ctx, accountID)
@@ -1685,6 +1683,24 @@ func (s *IAMServiceImpl) ListPolicies(accountID string, input *iam.ListPoliciesI
 			continue
 		}
 		policies = append(policies, out)
+	}
+
+	// AWS-managed policies Spinifex ships are not stored in KV, but AWS
+	// lists them alongside customer policies (Scope AWS or All).
+	if scope != iam.PolicyScopeTypeLocal {
+		for _, policy := range builtinManagedPolicies() {
+			if !strings.HasPrefix(policy.Path, pathPrefix) || !policyInScope(policy.ARN, scope) {
+				continue
+			}
+			if onlyAttached && attachCounts[policy.ARN] == 0 {
+				continue
+			}
+			out := policyToSDK(policy, attachCounts[policy.ARN])
+			if usageFilter == iam.PolicyUsageTypePermissionsBoundary && aws.Int64Value(out.PermissionsBoundaryUsageCount) == 0 {
+				continue
+			}
+			policies = append(policies, out)
+		}
 	}
 
 	return &iam.ListPoliciesOutput{

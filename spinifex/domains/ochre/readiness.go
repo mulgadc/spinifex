@@ -29,10 +29,10 @@ const defaultStartupTimeout = 15 * time.Minute
 const readinessPollInterval = 2 * time.Second
 
 // readinessPath returns the route a member's engine answers readiness on:
-// vLLM (familyMeta) serves OpenAI /v1/models; TEI has no such route, so every
-// other family is probed on /health. Mirrors engineForFamily's selection.
-func readinessPath(family string) string {
-	if family == FamilyMeta {
+// vLLM serves OpenAI /v1/models; TEI has no such route, so every other engine
+// is probed on /health.
+func readinessPath(engine string) string {
+	if engine == engineVLLM {
 		return "/v1/models"
 	}
 	return "/health"

@@ -21,24 +21,13 @@ func memberEnvPath(modelID string) string {
 
 var memberInstanceNameReplacer = strings.NewReplacer(":", "_", "/", "_", ".", "_")
 
-// engineForFamily selects which serving engine a family runs under: familyMeta
-// always runs vLLM, every other family (familyTEI included) runs TEI. Mirrors
-// the invoke-side family dispatch, so a family unknown there is
-// unknown here too rather than silently defaulting to one engine.
-func engineForFamily(family string) string {
-	if family == FamilyMeta {
-		return "vllm"
-	}
-	return "tei"
-}
-
 // bundleMemberUserData is one member's own write_files entry within a
 // bundle's userData: its engine, model id, extra engine args, the device its
 // cloned weights volume landed on, and the port it serves on.
 type bundleMemberUserData struct {
 	ModelID       string
-	Family        string
-	VLLMArgs      []string
+	Engine        string
+	EngineArgs    []string
 	WeightsDevice string
 	Port          int
 }
@@ -62,9 +51,9 @@ func buildBundleUserData(in bundleUserDataInput) string {
 	for _, m := range in.Members {
 		body := strings.Join([]string{
 			"BEDROCK_GROUP_ID=" + in.GroupID,
-			"BEDROCK_ENGINE=" + engineForFamily(m.Family),
+			"BEDROCK_ENGINE=" + m.Engine,
 			"BEDROCK_MODEL_ID=" + m.ModelID,
-			"BEDROCK_ARGS=" + strings.Join(m.VLLMArgs, " "),
+			"BEDROCK_ARGS=" + strings.Join(m.EngineArgs, " "),
 			"BEDROCK_WEIGHTS_DEVICE=" + m.WeightsDevice,
 			fmt.Sprintf("BEDROCK_SERVE_PORT=%d", m.Port),
 		}, "\n")

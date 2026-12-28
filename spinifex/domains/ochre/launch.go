@@ -111,13 +111,14 @@ type LaunchDeps struct {
 }
 
 // LaunchMemberInput describes one model the shared VM must serve: its own
-// family (selecting the serving engine) and any extra engine args. The
+// family, the engine that serves it and any extra engine args. The
 // launcher assigns its port and weights device deterministically — the
 // caller never has to pick around a collision.
 type LaunchMemberInput struct {
-	ModelID  string
-	Family   string
-	VLLMArgs []string
+	ModelID    string
+	Family     string
+	Engine     string
+	EngineArgs []string
 }
 
 // LaunchInput describes the serving VM to launch: the bundle's group id (used
@@ -146,13 +147,14 @@ type LaunchInput struct {
 }
 
 // LaunchMemberOutput is one member's own address within the bundle's shared
-// VM: its assigned port, the weights volume cloned for it, and the family
-// (engine) it serves under, so a caller can pick that engine's own readiness
+// VM: its assigned port, the weights volume cloned for it, its family, and
+// the engine it serves under, so a caller can pick that engine's own readiness
 // route without a second catalog lookup.
 type LaunchMemberOutput struct {
 	Port            int
 	WeightsVolumeID string
 	Family          string
+	Engine          string
 }
 
 // LaunchOutput reports the serving VM a launch produced: its instance, ENI and private IP, and
@@ -189,7 +191,7 @@ func (o *LaunchOutput) MemberReadinessTargets() map[string]readinessTarget {
 	for modelID, m := range o.Members {
 		out[modelID] = readinessTarget{
 			BaseURL: "http://" + net.JoinHostPort(o.PrivateIP, strconv.Itoa(m.Port)),
-			Path:    readinessPath(m.Family),
+			Path:    readinessPath(m.Engine),
 		}
 	}
 	return out
@@ -201,7 +203,7 @@ func (o *LaunchOutput) MemberReadinessTargets() map[string]readinessTarget {
 const teiBasePort = 8001
 
 // assignMemberPorts assigns each member a deterministic serving port: the
-// vLLM (familyMeta) member always takes vllmServePort, since that is the
+// vLLM member always takes vllmServePort, since that is the
 // well-known port real inference traffic already dials; every other member
 // takes the next port from teiBasePort up, in the order given. A bundle never
 // carries more than one vLLM member — LookupCoServeGroup's catalog data
@@ -210,7 +212,7 @@ func assignMemberPorts(members []LaunchMemberInput) map[string]int {
 	ports := make(map[string]int, len(members))
 	next := teiBasePort
 	for _, m := range members {
-		if m.Family == FamilyMeta {
+		if m.Engine == engineVLLM {
 			ports[m.ModelID] = vllmServePort
 			continue
 		}
@@ -327,7 +329,7 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 		device := nthWeightsDevice(i)
 		devices[m.ModelID] = device
 
-		member := LaunchMemberOutput{Port: ports[m.ModelID], Family: m.Family}
+		member := LaunchMemberOutput{Port: ports[m.ModelID], Family: m.Family, Engine: m.Engine}
 		acked := ""
 		ack := func(ctx context.Context, volumeID string) error {
 			member.WeightsVolumeID = volumeID
@@ -356,7 +358,7 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 			if delErr != nil && !awserrors.IsNotFound(delErr) {
 				slog.WarnContext(ctx, "bedrock: rollback delete of orphaned weights volume failed",
 					"model", m.ModelID, "volumeId", weightsVolumeID, "err", delErr)
-				unreleased[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: weightsVolumeID, Family: m.Family}
+				unreleased[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: weightsVolumeID, Family: m.Family, Engine: m.Engine}
 				return fmt.Errorf("delete weights volume %s: %w", weightsVolumeID, delErr)
 			}
 			return nil
@@ -364,8 +366,8 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 
 		userDataMembers = append(userDataMembers, bundleMemberUserData{
 			ModelID:       m.ModelID,
-			Family:        m.Family,
-			VLLMArgs:      m.VLLMArgs,
+			Engine:        m.Engine,
+			EngineArgs:    m.EngineArgs,
 			WeightsDevice: device,
 			Port:          ports[m.ModelID],
 		})
@@ -379,8 +381,8 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	memberOut := make(map[string]LaunchMemberOutput, len(in.Members))
 	primaryModelID := in.Members[0].ModelID
 	for _, m := range in.Members {
-		memberOut[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: volumeIDs[m.ModelID], Family: m.Family}
-		if m.Family == FamilyMeta {
+		memberOut[m.ModelID] = LaunchMemberOutput{Port: ports[m.ModelID], WeightsVolumeID: volumeIDs[m.ModelID], Family: m.Family, Engine: m.Engine}
+		if m.Engine == engineVLLM {
 			primaryModelID = m.ModelID
 		}
 	}

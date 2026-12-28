@@ -131,13 +131,32 @@ func (r EndpointRecord) LastActive() time.Time {
 
 // MemberEndpoint is one co-served model's own address within a bundle's
 // shared VM: the port it listens on at the record's PrivateIP, the weights
-// volume cloned for it, and the family (engine) it serves under. Field order
+// volume cloned for it, its family, and the engine it serves under. Field order
 // mirrors LaunchMemberOutput so runLaunch's MemberEndpoint(m) conversion
 // between the two stays a plain type conversion.
 type MemberEndpoint struct {
 	Port            int    `json:"port"`
 	WeightsVolumeID string `json:"weights_volume_id,omitempty"`
 	Family          string `json:"family,omitempty"`
+	Engine          string `json:"engine,omitempty"`
+}
+
+// servingEngine returns the engine m serves under. A record predating the
+// Engine field resolves it from the family.
+func (m MemberEndpoint) servingEngine() string {
+	if m.Engine != "" {
+		return m.Engine
+	}
+	return engineForFamily(m.Family)
+}
+
+// engineForFamily returns the engine a family ran under before records named
+// their own: familyMeta ran vLLM, every other family ran TEI.
+func engineForFamily(family string) string {
+	if family == familyMeta {
+		return engineVLLM
+	}
+	return engineTEI
 }
 
 // MemberBaseURL returns modelID's own base address within this bundle:

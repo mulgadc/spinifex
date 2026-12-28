@@ -3,6 +3,7 @@ package iam
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,27 @@ func createTestRole(t *testing.T, svc *IAMServiceImpl, name string) *iam.Role {
 // ============================================================================
 // Role CRUD Tests
 // ============================================================================
+
+func TestAttachRolePolicy_Quota(t *testing.T) {
+	t.Parallel()
+	svc := setupTestIAMService(t)
+	createTestRole(t, svc, "quotarole")
+
+	for i := range maxAttachedPoliciesPerRole {
+		p := createTestPolicy(t, svc, fmt.Sprintf("RoleQuotaPolicy%d", i))
+		_, err := svc.AttachRolePolicy(testAccountID, &iam.AttachRolePolicyInput{
+			RoleName: aws.String("quotarole"), PolicyArn: p.Arn,
+		})
+		require.NoError(t, err)
+	}
+
+	extra := createTestPolicy(t, svc, "RoleQuotaPolicyExtra")
+	_, err := svc.AttachRolePolicy(testAccountID, &iam.AttachRolePolicyInput{
+		RoleName: aws.String("quotarole"), PolicyArn: extra.Arn,
+	})
+	requireIAMError(t, err, awserrors.ErrorIAMLimitExceeded,
+		"Cannot exceed quota for PoliciesPerRole: 20")
+}
 
 func TestCreateRole(t *testing.T) {
 	t.Parallel()

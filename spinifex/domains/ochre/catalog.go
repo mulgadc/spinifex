@@ -70,9 +70,9 @@ type catalogEntry struct {
 	ResponseStreamingSupported bool
 	InferenceTypesSupported    []string
 	CustomizationsSupported    []string
-	MinVRAMMiB                 int      // self-host only; 0 for provider entries
-	InstanceType               string   // self-host only; system-instance type a launcher boots
-	EngineArgs                 []string // self-host only; extra server args this model's engine needs
+	MinVRAMMiB                 int                 // self-host only; 0 for provider entries
+	InstanceType               string              // self-host only; system-instance type a launcher boots
+	EngineArgs                 map[Engine][]string // self-host only; extra server args for each engine that can run this model
 	// MaxConcurrency is the per-gateway self-host admission capacity. For vLLM
 	// it equals --max-num-seqs (or vLLM's default); for TEI it is
 	// teiMaxConcurrentRequests / teiMaxClientBatchSize, as each input holds a permit.
@@ -117,9 +117,11 @@ var catalog = []catalogEntry{
 		// MinVRAMMiB is the admission-gate floor; --gpu-memory-utilization
 		// caps vLLM's own pool to roughly the same figure (8188 MiB * 0.6 ≈
 		// 4913 MiB) so the two stay consistent rather than drifting apart.
-		MinVRAMMiB:     5120,
-		InstanceType:   "g5.xlarge",
-		EngineArgs:     []string{"--dtype=bfloat16", "--max-model-len=8192", "--gpu-memory-utilization=0.6"},
+		MinVRAMMiB:   5120,
+		InstanceType: "g5.xlarge",
+		EngineArgs: map[Engine][]string{
+			engineVLLM: {"--dtype=bfloat16", "--max-model-len=8192", "--gpu-memory-utilization=0.6"},
+		},
 		MaxConcurrency: 256,
 	},
 	{
@@ -139,9 +141,15 @@ var catalog = []catalogEntry{
 		// free several hundred MiB, and max-model-len is half the 1B entry's.
 		MinVRAMMiB:   7168,
 		InstanceType: "g5.xlarge",
-		EngineArgs: []string{
-			"--dtype=bfloat16", "--max-model-len=4096", "--gpu-memory-utilization=0.92",
-			"--max-num-seqs=8", "--enforce-eager",
+		EngineArgs: map[Engine][]string{
+			engineVLLM: {
+				"--dtype=bfloat16", "--max-model-len=4096", "--gpu-memory-utilization=0.92",
+				"--max-num-seqs=8", "--enforce-eager",
+			},
+			engineSGLang: {
+				"--dtype=bfloat16", "--context-length=4096", "--mem-fraction-static=0.85",
+				"--max-running-requests=8", "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
+			},
 		},
 		MaxConcurrency: 8,
 	},
@@ -166,7 +174,7 @@ var catalog = []catalogEntry{
 		InstanceType:               "g5.xlarge",
 		// Mean pooling stated explicitly: the flat weights layout omits
 		// 1_Pooling/config.json, so TEI would otherwise default to CLS.
-		EngineArgs:          append([]string{"--pooling", "mean"}, teiEmbeddingArgs...),
+		EngineArgs:          map[Engine][]string{engineTEI: append([]string{"--pooling", "mean"}, teiEmbeddingArgs...)},
 		MaxConcurrency:      teiEmbeddingMaxConcurrency,
 		EmbeddingDimensions: 768,
 	},
@@ -187,7 +195,7 @@ var catalog = []catalogEntry{
 		// alternative embedder to nomic.
 		MinVRAMMiB:          512,
 		InstanceType:        "g5.xlarge",
-		EngineArgs:          teiEmbeddingArgs,
+		EngineArgs:          map[Engine][]string{engineTEI: teiEmbeddingArgs},
 		MaxConcurrency:      teiEmbeddingMaxConcurrency,
 		EmbeddingDimensions: 768,
 	},
@@ -442,9 +450,9 @@ func LookupCoServeGroup(modelID string) (spec CoServeGroupSpec, found, selfHost 
 
 	members := make([]CoServeMember, 0, len(groupEntries))
 	for _, e := range groupEntries {
-		args := e.EngineArgs
+		args := e.EngineArgs[e.Engine]
 		if share := e.Engine.describe().shareGPUMemory; share != nil && len(groupEntries) > 1 {
-			args = share(e.EngineArgs, e.MinVRAMMiB, total)
+			args = share(args, e.MinVRAMMiB, total)
 		}
 		members = append(members, CoServeMember{
 			ModelID:    e.ModelID,
@@ -493,7 +501,7 @@ func LookupServingSpec(modelID string) (spec ServingSpec, found, selfHost bool) 
 		ModelID:        entry.ModelID,
 		MinVRAMMiB:     entry.MinVRAMMiB,
 		InstanceType:   entry.InstanceType,
-		EngineArgs:     entry.EngineArgs,
+		EngineArgs:     entry.EngineArgs[entry.Engine],
 		HFRepo:         entry.HFRepo,
 		HFRevision:     entry.HFRevision,
 		MaxConcurrency: entry.MaxConcurrency,

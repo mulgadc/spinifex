@@ -238,7 +238,11 @@ func LaunchServingVM(ctx context.Context, deps LaunchDeps, in LaunchInput) (out 
 	}
 	region, az := deps.Config.Region, deps.Config.AZ
 
-	amiID, err := resolveServingAMI(ctx, deps.Image)
+	imageRole, err := servingImageRole(in.Members)
+	if err != nil {
+		return nil, err
+	}
+	amiID, err := resolveServingAMI(ctx, deps.Image, imageRole)
 	if err != nil {
 		return nil, err
 	}

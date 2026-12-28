@@ -15,9 +15,11 @@ import (
 // than through the fixed single-image fakeAMIResolver launch tests use.
 type stubImageDescriber struct {
 	images []*ec2.Image
+	input  *ec2.DescribeImagesInput
 }
 
-func (s stubImageDescriber) DescribeImages(_ context.Context, _ *ec2.DescribeImagesInput, _ string) (*ec2.DescribeImagesOutput, error) {
+func (s *stubImageDescriber) DescribeImages(_ context.Context, input *ec2.DescribeImagesInput, _ string) (*ec2.DescribeImagesOutput, error) {
+	s.input = input
 	return &ec2.DescribeImagesOutput{Images: s.images}, nil
 }
 
@@ -85,7 +87,7 @@ func TestResolveServingAMI(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotID, err := resolveServingAMI(context.Background(), stubImageDescriber{images: tt.images})
+			gotID, err := resolveServingAMI(context.Background(), &stubImageDescriber{images: tt.images}, "vllm-serving")
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.Empty(t, gotID)
@@ -93,6 +95,45 @@ func TestResolveServingAMI(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantID, gotID)
+		})
+	}
+}
+
+func TestResolveServingAMI_FiltersOnTheRole(t *testing.T) {
+	stub := &stubImageDescriber{}
+	_, err := resolveServingAMI(t.Context(), stub, "sglang-serving")
+	require.ErrorIs(t, err, ErrServingAMINotFound)
+	assert.ErrorContains(t, err, "sglang-serving")
+
+	filters := map[string][]string{}
+	for _, f := range stub.input.Filters {
+		filters[aws.StringValue(f.Name)] = aws.StringValueSlice(f.Values)
+	}
+	assert.Equal(t, []string{"sglang-serving"}, filters["tag:"+servingAMIRoleTag])
+}
+
+func TestServingImageRole(t *testing.T) {
+	tests := []struct {
+		name    string
+		engines []Engine
+		want    string
+		wantErr bool
+	}{
+		{"vllm alone", []Engine{engineVLLM}, "vllm-serving", false},
+		{"tei alone", []Engine{engineTEI}, "vllm-serving", false},
+		{"vllm with tei", []Engine{engineTEI, engineVLLM, engineTEI}, "vllm-serving", false},
+		{"sglang alone", []Engine{engineSGLang}, "sglang-serving", false},
+		{"sglang with tei", []Engine{engineSGLang, engineTEI}, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var members []LaunchMemberInput
+			for _, e := range tt.engines {
+				members = append(members, LaunchMemberInput{Engine: e})
+			}
+			got, err := servingImageRole(members)
+			assert.Equal(t, tt.wantErr, err != nil)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

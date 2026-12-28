@@ -1,10 +1,10 @@
 #!/bin/sh
 # Self-contained POSIX test for bedrock-serve (mkosi.extra/usr/local/sbin/
-# bedrock-serve): the env-file wait, engine dispatch (vllm vs tei), the
+# bedrock-serve): the env-file wait, engine dispatch (vllm, sglang or tei), the
 # ordinal-indexed weights-device resolution across a multi-member bundle (the
 # three tiers: named device, by-id-sorted-by-target, ext4-scan), the bounded
 # waits' timeouts, and the final read-only mount + exec. No root and no real
-# block devices: blkid, mount and both engines' entrypoints are stubbed on
+# block devices: blkid, mount and the engines' entrypoints are stubbed on
 # PATH, and every path the script touches is redirected into a temp dir via
 # its env knobs. Not shipped into the image -- it sits beside the profile,
 # not under mkosi.extra/.
@@ -58,6 +58,12 @@ echo "vllm $*" >> "${VLLM_CALLS}"
 exit 0
 EOF
 
+cat > "${STUBBIN}/sglang" <<'EOF'
+#!/bin/sh
+echo "sglang $*" >> "${SGLANG_CALLS}"
+exit 0
+EOF
+
 # tei-router-stub: stands in for text-embeddings-router, which the wrapper
 # now execs directly on BEDROCK_SERVE_PORT for a tei-engine member -- no
 # front-door in between. Records its argv (model id/path, port, extra args).
@@ -84,8 +90,9 @@ MOUNTS_FILE="${WORK}/mounts"
 FS_TABLE="${WORK}/fs.table"
 MOUNT_CALLS="${WORK}/mount.calls"
 VLLM_CALLS="${WORK}/vllm.calls"
+SGLANG_CALLS="${WORK}/sglang.calls"
 TEI_CALLS="${WORK}/tei.calls"
-export FS_TABLE MOUNT_CALLS VLLM_CALLS TEI_CALLS MOUNTS_FILE
+export FS_TABLE MOUNT_CALLS VLLM_CALLS SGLANG_CALLS TEI_CALLS MOUNTS_FILE
 
 write_env() {
     # write_env <instance> <engine> <device> [extra-args]: lay down the
@@ -116,6 +123,7 @@ reset_state() {
     : > "${FS_TABLE}"
     : > "${MOUNT_CALLS}"
     : > "${VLLM_CALLS}"
+    : > "${SGLANG_CALLS}"
     : > "${TEI_CALLS}"
     add_disk vda
 }
@@ -128,6 +136,7 @@ run() {
         BEDROCK_ENV_WAIT="${BEDROCK_ENV_WAIT:-2}" \
         BEDROCK_WEIGHTS_MOUNT="${WEIGHTS_ROOT}/$1" \
         BEDROCK_VLLM_VENV_BIN="${STUBBIN}" \
+        BEDROCK_SGLANG_VENV_BIN="${STUBBIN}" \
         BEDROCK_TEI_BIN="${STUBBIN}/tei-router-stub" \
         BEDROCK_DEVICE_WAIT="${BEDROCK_DEVICE_WAIT:-2}" \
         BEDROCK_SYS_BLOCK="${SYS_BLOCK}" \
@@ -293,6 +302,16 @@ write_env m1 vllm "${DEV_DIR}/sdf" "--dtype=bfloat16 --max-model-len=4096"
 if run_ok "m1"; then
     grep -q -- "--dtype=bfloat16 --max-model-len=4096" "${VLLM_CALLS}" \
         && pass "extra-args: BEDROCK_ARGS flags reached vllm serve" || fail "extra-args: flags missing"
+fi
+
+# --- Case 11a: sglang engine listens on every interface with metrics on ---
+reset_state
+add_disk sdf
+write_env m1 sglang "${DEV_DIR}/sdf" "--dtype=bfloat16 --context-length=4096"
+if run_ok "m1"; then
+    grep -qx -- "sglang serve --model-path ${WEIGHTS_ROOT}/m1 --host 0.0.0.0 --port 8000 --served-model-name test-model-m1 --enable-metrics --dtype=bfloat16 --context-length=4096" "${SGLANG_CALLS}" \
+        && pass "sglang: exec'd with mount point, host, port, model name, metrics and extra args" || fail "sglang: not invoked correctly: $(cat "${SGLANG_CALLS}")"
+    [ -s "${VLLM_CALLS}" ] && fail "sglang: vllm was invoked for an sglang member" || pass "sglang: vllm never invoked"
 fi
 
 # --- Case 11b: BEDROCK_ARGS reaches TEI the same way, each flag its own arg ---

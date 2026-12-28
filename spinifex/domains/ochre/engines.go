@@ -13,6 +13,7 @@ const (
 // engineDescription is what the platform needs to know about an engine to
 // launch it, tell when it is ready and measure its load.
 type engineDescription struct {
+	imageRole     string
 	readinessPath string
 	// generative marks the engine that answers prompts. Its member is the one
 	// a bundle's EndpointRecord addresses.
@@ -40,6 +41,7 @@ type loadMetricNames struct {
 
 var engines = map[Engine]engineDescription{
 	engineVLLM: {
+		imageRole:     "vllm-serving",
 		readinessPath: "/v1/models",
 		generative:    true,
 		servePort:     vllmServePort,
@@ -51,6 +53,7 @@ var engines = map[Engine]engineDescription{
 		shareGPUMemory: scaleVLLMGPUMemoryUtilization,
 	},
 	engineSGLang: {
+		imageRole:     "sglang-serving",
 		readinessPath: "/health",
 		generative:    true,
 		servePort:     30000,
@@ -61,6 +64,7 @@ var engines = map[Engine]engineDescription{
 		},
 	},
 	engineTEI: {
+		imageRole:     "vllm-serving",
 		readinessPath: "/health",
 	},
 }

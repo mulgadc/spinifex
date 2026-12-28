@@ -202,7 +202,7 @@ func TestCatalog_SelfHostEntryCarriesServingSpec(t *testing.T) {
 	require.True(t, ok)
 	assert.Positive(t, entry.MinVRAMMiB)
 	assert.NotEmpty(t, entry.InstanceType)
-	assert.NotEmpty(t, entry.EngineArgs)
+	assert.NotEmpty(t, entry.EngineArgs[entry.Engine])
 }
 
 // TestLookupServingSpec_SelfHostEntry covers 'ochre weights stage's happy
@@ -321,7 +321,7 @@ func TestLookupCoServeGroup_StandaloneModel(t *testing.T) {
 	require.Len(t, spec.Members, 1)
 	assert.Equal(t, selfHostTestModel3B, spec.Members[0].ModelID)
 	entry, _ := lookupCatalogEntry(selfHostTestModel3B)
-	assert.Equal(t, entry.EngineArgs, spec.Members[0].EngineArgs,
+	assert.Equal(t, entry.EngineArgs[entry.Engine], spec.Members[0].EngineArgs,
 		"a standalone model's EngineArgs must be untouched by bundle scaling")
 }
 

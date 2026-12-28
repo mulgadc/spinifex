@@ -2,7 +2,7 @@
 # bedrock-serve — wrapper for bedrock-serve@.service, one instance per bundle
 # member. Waits for its own member's cloud-init handoff, resolves and mounts
 # its own cloned weights volume read-only, then execs the member's engine
-# (vLLM or TEI) against it. A standalone model is the one-member case of this
+# (vLLM, SGLang or TEI) against it. A standalone model is the one-member case of this
 # same shape: it gets one instance, on vllmServePort, exactly as before.
 #
 # Handoff contract, written by the Bedrock launcher (buildBundleUserData) as
@@ -11,13 +11,13 @@
 #
 #   /etc/conf.d/bedrock-bundle/<instance>.env   0600  KEY=value shell fragment:
 #       BEDROCK_GROUP_ID=<bundle group id, informational>
-#       BEDROCK_ENGINE=<vllm|tei>
+#       BEDROCK_ENGINE=<vllm|sglang|tei>
 #       BEDROCK_MODEL_ID=<Bedrock model id>
 #       BEDROCK_ARGS=<extra engine flags, space-separated>
 #       BEDROCK_WEIGHTS_DEVICE=<device the launcher attached this member's
 #                                volume at: /dev/sdf, /dev/sdg, ...>
-#       BEDROCK_SERVE_PORT=<listen port: 8000 for the vllm member, 8001+ for
-#                            every tei member>
+#       BEDROCK_SERVE_PORT=<listen port: 8000 for the vllm member, 30000 for
+#                            the sglang member, 8001+ for every tei member>
 #
 # ExecStart in bedrock-serve@.service passes only the systemd instance
 # specifier %i (this script's $1) and contains no $VAR -- this script sources
@@ -38,6 +38,7 @@ ENV_WAIT_SECS="${BEDROCK_ENV_WAIT:-60}"
 WEIGHTS_MOUNT="${BEDROCK_WEIGHTS_MOUNT:-/var/lib/bedrock/${INSTANCE}/weights}"
 
 VLLM_VENV_BIN="${BEDROCK_VLLM_VENV_BIN:-/opt/vllm/venv/bin}"
+SGLANG_VENV_BIN="${BEDROCK_SGLANG_VENV_BIN:-/opt/sglang/venv/bin}"
 TEI_BIN="${BEDROCK_TEI_BIN:-/opt/tei/bin/text-embeddings-router}"
 TEI_LIB_DIR="${BEDROCK_TEI_LIB_DIR:-/opt/tei/cuda-lib64}"
 
@@ -91,7 +92,7 @@ try_load_env() {
     [ -n "${_raw_port}" ] || return 1
 
     case "${_raw_engine}" in
-        vllm|tei) ;;
+        vllm|sglang|tei) ;;
         *)
             echo "[bedrock-serve:${INSTANCE}] ERROR: bootstrap handoff has an unknown BEDROCK_ENGINE: ${_raw_engine}" >&2
             return 2
@@ -351,6 +352,16 @@ case "${BEDROCK_ENGINE}" in
         exec "${VLLM_VENV_BIN}/vllm" serve "${WEIGHTS_MOUNT}" \
             --port "${BEDROCK_SERVE_PORT}" \
             --served-model-name "${BEDROCK_MODEL_ID}" \
+            ${BEDROCK_ARGS}
+        ;;
+    sglang)
+        # shellcheck disable=SC2086
+        exec "${SGLANG_VENV_BIN}/sglang" serve \
+            --model-path "${WEIGHTS_MOUNT}" \
+            --host 0.0.0.0 \
+            --port "${BEDROCK_SERVE_PORT}" \
+            --served-model-name "${BEDROCK_MODEL_ID}" \
+            --enable-metrics \
             ${BEDROCK_ARGS}
         ;;
     tei)

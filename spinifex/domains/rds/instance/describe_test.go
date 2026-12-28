@@ -7,8 +7,10 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/rds"
+	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/dns"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -22,6 +24,22 @@ func seedCreated(t *testing.T, h *createHarness, id string) DBInstanceRecord {
 	_, err := h.svc.CreateDBInstance(t.Context(), input, testAccountID)
 	require.NoError(t, err)
 	return h.record(t, id)
+}
+
+func TestCountDBInstancesRejectsRepeatedMarker(t *testing.T) {
+	t.Parallel()
+	_, nc := testutil.StartTestNATS(t)
+	sub, err := nc.Subscribe(SubjectDescribeDBInstances, func(msg *nats.Msg) {
+		_ = msg.Respond([]byte(`{"Marker":"same"}`))
+	})
+	require.NoError(t, err)
+	// Bound the test even if the repeated-marker guard regresses.
+	require.NoError(t, sub.AutoUnsubscribe(2))
+	require.NoError(t, nc.Flush())
+
+	_, err = NewNATSService(nc).CountDBInstances(t.Context(), testAccountID)
+	require.Error(t, err)
+	require.True(t, awserrors.IsErrorCode(err, awserrors.ErrorInternalError))
 }
 
 func TestDescribeDBInstances_ListsEveryInstanceSorted(t *testing.T) {

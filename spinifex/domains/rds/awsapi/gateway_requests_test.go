@@ -311,7 +311,8 @@ var rdsAccountLevelActions = map[string]string{
 	"CreateDBSubnetGroup":    "the subnet group does not exist until this call makes it",
 	"CreateDBParameterGroup": "the parameter group does not exist until this call makes it",
 
-	// Describes that filter rather than address one resource.
+	// Describes that address no single resource.
+	"DescribeAccountAttributes":          "reports the caller's account quotas",
 	"DescribeDBInstances":                "filters the account's instances",
 	"DescribeDBSnapshots":                "filters the account's snapshots",
 	"DescribeDBInstanceAutomatedBackups": "filters the account's automated backups",

@@ -144,6 +144,22 @@ func TestPutAccountQuotaWithoutBucket(t *testing.T) {
 	require.Error(t, svc.PutAccountQuota(t.Context(), "000000000002", Overrides{VCPUs: ptr(32)}, "operator"))
 }
 
+func TestRDSInstanceLimit(t *testing.T) {
+	t.Parallel()
+	svc, _ := newOverrideService(t)
+	ctx := t.Context()
+	const tenant, other = "000000000002", "000000000003"
+	for _, limit := range []int{8, 0, Unlimited} {
+		require.NoError(t, svc.PutAccountQuota(ctx, tenant, Overrides{RDSInstances: ptr(limit)}, "operator"))
+		got, err := svc.RDSInstanceLimit(ctx, tenant)
+		require.NoError(t, err)
+		require.Equal(t, limit, got)
+	}
+	got, err := svc.RDSInstanceLimit(ctx, other)
+	require.NoError(t, err)
+	require.Equal(t, baseLimits().RDSInstances, got)
+}
+
 // The cap DescribeAccountLimits reports follows the account's stored override
 // and falls back to the configured baseline for an account without one.
 func TestLoadBalancerLimit_FollowsPerAccountOverride(t *testing.T) {

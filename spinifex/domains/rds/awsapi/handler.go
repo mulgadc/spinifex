@@ -31,6 +31,9 @@ type Env struct {
 	// function so this package stays free of the quota dependency; nil skips
 	// the check, which is what a gateway with quotas disabled supplies.
 	QuotaCheck func(ctx context.Context, accountID string, want int) error
+
+	// InstanceLimit reads the effective DB-instance cap for DescribeAccountAttributes.
+	InstanceLimit func(ctx context.Context, accountID string) (int, error)
 }
 
 // Handler is one entry in the RDS action table: it decodes the query params q, runs the action
@@ -90,6 +93,9 @@ type actionDef struct {
 // The whole namespace is registered from day one, so an action outside v1 stays
 // distinct from an unknown one.
 var actions = map[string]actionDef{
+	// Account quotas have no individual DB resource to authorize.
+	"DescribeAccountAttributes": {handler: typedEnv(DescribeAccountAttributes)},
+
 	// Instance lifecycle.
 	"CreateDBInstance":    {handler: typedEnv(CreateDBInstance)},
 	"DescribeDBInstances": {handler: typed(DescribeDBInstances)},

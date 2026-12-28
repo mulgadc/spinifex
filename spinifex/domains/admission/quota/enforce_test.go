@@ -10,8 +10,11 @@ import (
 	"github.com/aws/aws-sdk-go/service/rds"
 	"github.com/mulgadc/spinifex/internal/testkit"
 	"github.com/mulgadc/spinifex/spinifex/domains/admission/quota"
+	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/errors"
+	natsmsg "github.com/mulgadc/spinifex/spinifex/foundation/messaging/nats"
 	"github.com/nats-io/nats.go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,6 +119,35 @@ func TestEnforceRDSInstances(t *testing.T) {
 
 	require.NoError(t, svc.EnforceRDSInstances(t.Context(), nc, "000000000002", 1))
 	require.Error(t, svc.EnforceRDSInstances(t.Context(), nc, "000000000002", 2))
+}
+
+// At the 101-instance cap, using just the first DescribeDBInstances page
+// would report one free slot and allow a create that exceeds the quota.
+func TestEnforceRDSInstancesCountsPastFirstPage(t *testing.T) {
+	t.Parallel()
+	const account = "000000000002"
+	_, nc := testutil.StartTestNATS(t)
+	first, err := json.Marshal(rds.DescribeDBInstancesOutput{
+		DBInstances: make([]*rds.DBInstance, 100), Marker: aws.String("next"),
+	})
+	require.NoError(t, err)
+	sub, err := nc.Subscribe(rdsinstance.SubjectDescribeDBInstances, func(msg *nats.Msg) {
+		assert.Equal(t, account, natsmsg.AccountIDFromMsg(msg))
+		var in rds.DescribeDBInstancesInput
+		assert.NoError(t, json.Unmarshal(msg.Data, &in))
+		if in.Marker == nil {
+			_ = msg.Respond(first)
+			return
+		}
+		assert.Equal(t, "next", *in.Marker)
+		_ = msg.Respond([]byte(`{"DBInstances":[{}]}`))
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	require.NoError(t, nc.Flush())
+
+	svc := enforceService(quota.Limits{Enabled: true, RDSInstances: 101})
+	require.EqualError(t, svc.EnforceRDSInstances(t.Context(), nc, account, 1), awserrors.ErrorResourceLimitExceeded)
 }
 
 // The volume count and the capacity sum are separate caps, and either alone

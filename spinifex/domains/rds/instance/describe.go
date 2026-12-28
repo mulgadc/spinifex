@@ -15,6 +15,34 @@ import (
 // The prefix AWS gives a DB instance's immutable resource ID.
 const dbiResourceIDPrefix = "db"
 
+// DefaultDBInstanceLimit is the DBInstances maximum observed in ap-southeast-2.
+// DescribeAccountAttributes uses it when account quotas are disabled or exempt.
+const DefaultDBInstanceLimit = 40
+
+// CountDBInstances follows every page so usage and create admission agree
+// even when an account has more than the default 100 instances per page.
+func (s *NATSService) CountDBInstances(ctx context.Context, accountID string) (int, error) {
+	var input rds.DescribeDBInstancesInput
+	seen := make(map[string]bool)
+	count := 0
+	for {
+		page, err := s.DescribeDBInstances(ctx, &input, accountID)
+		if err != nil {
+			return 0, err
+		}
+		count += len(page.DBInstances)
+		marker := aws.StringValue(page.Marker)
+		if marker == "" {
+			return count, nil
+		}
+		if seen[marker] {
+			return 0, awserrors.Errorf(awserrors.ErrorInternalError, "DescribeDBInstances repeated a pagination marker")
+		}
+		seen[marker] = true
+		input.Marker = page.Marker
+	}
+}
+
 // DescribeDBInstances errors on named DB instances that do not exist, matching AWS: a client polling a
 // create would otherwise read an empty list as "gone" rather than "not ready".
 func (s *Service) DescribeDBInstances(ctx context.Context, input *rds.DescribeDBInstancesInput, accountID string) (*rds.DescribeDBInstancesOutput, error) {

@@ -161,6 +161,7 @@ func TestResourceARN_ScopesSnapshotActionsToSourceAndTarget(t *testing.T) {
 // addresses, so both are evaluated against "*".
 func TestResourceARN_UnscopedActions(t *testing.T) {
 	unscoped := []string{
+		"DescribeAccountAttributes",
 		"CreateDBInstance", "DescribeDBInstances", "DescribeDBSnapshots",
 		"DescribeDBInstanceAutomatedBackups",
 		"CreateDBSubnetGroup", "DescribeDBSubnetGroups",

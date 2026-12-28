@@ -16,9 +16,10 @@ import (
 // ServiceName is the SigV4 credential-scope service RDS clients sign for.
 const ServiceName = "rds"
 
-// Quota is the account DB-instance cap a create consults.
+// Quota enforces and reports the caller's DB-instance cap.
 type Quota interface {
 	EnforceRDSInstances(ctx context.Context, nc *nats.Conn, accountID string, want int) error
+	RDSInstanceLimit(ctx context.Context, accountID string) (int, error)
 }
 
 // InstanceTypes is the EC2 fact the class catalog needs: the instance types
@@ -113,6 +114,7 @@ func (d Deps) dispatch(w http.ResponseWriter, inv dispatch.Invocation) error {
 		env.QuotaCheck = func(ctx context.Context, accountID string, want int) error {
 			return d.Quota.EnforceRDSInstances(ctx, d.NATS, accountID, want)
 		}
+		env.InstanceLimit = d.Quota.RDSInstanceLimit
 	}
 	requestID := uuid.NewV4().String()
 	xmlOutput, err := Dispatch(r.Context(), action, requestID, queryArgs, d.NATS, caller, env)

@@ -7,7 +7,6 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/aws/aws-sdk-go/service/elbv2"
-	"github.com/aws/aws-sdk-go/service/rds"
 	ec2eipapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/eip"
 	ec2vpcapi "github.com/mulgadc/spinifex/spinifex/domains/ec2/awsapi/vpc"
 	elbv2awsapi "github.com/mulgadc/spinifex/spinifex/domains/elbv2/awsapi"
@@ -104,7 +103,7 @@ func (s *Service) EnforceRDSInstances(ctx context.Context, natsConn *nats.Conn, 
 	if s.Exempt(accountID) {
 		return nil
 	}
-	out, err := rdsinstance.NewNATSService(natsConn).DescribeDBInstances(ctx, &rds.DescribeDBInstancesInput{}, accountID)
+	count, err := rdsinstance.NewNATSService(natsConn).CountDBInstances(ctx, accountID)
 	if err != nil {
 		return err
 	}
@@ -112,7 +111,25 @@ func (s *Service) EnforceRDSInstances(ctx context.Context, natsConn *nats.Conn, 
 	if err != nil {
 		return err
 	}
-	return exceeds(len(out.DBInstances), want, limits.RDSInstances)
+	return exceeds(count, want, limits.RDSInstances)
+}
+
+// RDSInstanceLimit reports the caller's DB-instance cap, including a zero override.
+func (s *Service) RDSInstanceLimit(ctx context.Context, accountID string) (int, error) {
+	if s.Exempt(accountID) {
+		return rdsinstance.DefaultDBInstanceLimit, nil
+	}
+	// Report a failed read instead of presenting the admission fallback as
+	// the account's actual limit.
+	_, limits, err := s.GetAccountQuota(ctx, accountID)
+	if err != nil {
+		if awserrors.IsErrorCode(err, awserrors.ErrorBlocked) {
+			return 0, err
+		}
+		slog.ErrorContext(ctx, "DescribeAccountAttributes: failed to read account quota", "accountID", accountID, "err", err)
+		return 0, errors.New(awserrors.ErrorInternalError)
+	}
+	return limits.RDSInstances, nil
 }
 
 // LoadBalancerLimit is the load balancer cap DescribeAccountLimits reports.

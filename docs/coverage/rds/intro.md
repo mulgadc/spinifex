@@ -1,3 +1,10 @@
+### DB instance quota
+
+`DescribeAccountAttributes` reports only `DBInstances`. `Used` counts the caller's DB instances across all pages.
+`Max` reflects the same configured limit and account override that `CreateDBInstance` checks.
+An explicit zero prevents new instances. An unlimited override omits `Max`.
+When quotas are disabled or the account is exempt, the response shows 40 for AWS compatibility. Spinifex does not enforce that fallback.
+
 ### TLS is required on MariaDB
 
 MariaDB requires encrypted connections by default (`require_secure_transport=1`), but AWS leaves this off.

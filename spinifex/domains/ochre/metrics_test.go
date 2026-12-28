@@ -13,7 +13,7 @@ import (
 // vLLM emits one line per served model, so a server hosting two models emits
 // two of every series. Idleness is a property of the whole endpoint, so the
 // parser must sum them rather than take the last one it saw.
-func TestParseVLLMMetrics_SumsAcrossLabelSets(t *testing.T) {
+func TestParseLoadMetrics_SumsAcrossLabelSets(t *testing.T) {
 	body := `# HELP vllm:num_requests_running Number of requests currently running.
 # TYPE vllm:num_requests_running gauge
 vllm:num_requests_running{model_name="a"} 2.0
@@ -23,7 +23,7 @@ vllm:num_requests_waiting{model_name="b"} 0.0
 vllm:request_success_total{finished_reason="stop",model_name="a"} 7.0
 vllm:request_success_total{finished_reason="length",model_name="a"} 5.0
 `
-	m, err := parseVLLMMetrics(strings.NewReader(body))
+	m, err := parseLoadMetrics(strings.NewReader(body), *engineVLLM.describe().loadMetrics)
 	require.NoError(t, err)
 	assert.InDelta(t, 5.0, m.running, 0)
 	assert.InDelta(t, 1.0, m.waiting, 0)
@@ -31,9 +31,9 @@ vllm:request_success_total{finished_reason="length",model_name="a"} 5.0
 	assert.Equal(t, 6, m.inFlight())
 }
 
-func TestParseVLLMMetrics_UnlabelledSeries(t *testing.T) {
+func TestParseLoadMetrics_UnlabelledSeries(t *testing.T) {
 	body := "vllm:num_requests_running 0.0\nvllm:num_requests_waiting 0.0\nvllm:request_success_total 4\n"
-	m, err := parseVLLMMetrics(strings.NewReader(body))
+	m, err := parseLoadMetrics(strings.NewReader(body), *engineVLLM.describe().loadMetrics)
 	require.NoError(t, err)
 	assert.Zero(t, m.inFlight())
 	assert.InDelta(t, 4.0, m.successTotal, 0)
@@ -42,7 +42,7 @@ func TestParseVLLMMetrics_UnlabelledSeries(t *testing.T) {
 // One unparseable line must not discard the rest of the scrape: the
 // alternative is that a single odd series makes a healthy endpoint look
 // unreachable and eventually gets it relaunched.
-func TestParseVLLMMetrics_SkipsUnparseableLines(t *testing.T) {
+func TestParseLoadMetrics_SkipsUnparseableLines(t *testing.T) {
 	body := `# a comment
 
 vllm:num_requests_running{model_name="a" 1.0
@@ -50,7 +50,7 @@ vllm:num_requests_waiting{model_name="a"} not-a-number
 python_gc_objects_collected_total{generation="0"} 143.0
 vllm:num_requests_running{model_name="b"} 4.0
 `
-	m, err := parseVLLMMetrics(strings.NewReader(body))
+	m, err := parseLoadMetrics(strings.NewReader(body), *engineVLLM.describe().loadMetrics)
 	require.NoError(t, err)
 	assert.InDelta(t, 4.0, m.running, 0, "the well-formed line must still be counted")
 	assert.Zero(t, m.waiting)
@@ -58,8 +58,8 @@ vllm:num_requests_running{model_name="b"} 4.0
 
 // A 200 carrying none of the three series is something other than the vLLM
 // server we expected, which is a failed scrape, not an idle endpoint.
-func TestParseVLLMMetrics_NoKnownSeriesIsError(t *testing.T) {
-	_, err := parseVLLMMetrics(strings.NewReader("go_goroutines 12\n"))
+func TestParseLoadMetrics_NoKnownSeriesIsError(t *testing.T) {
+	_, err := parseLoadMetrics(strings.NewReader("go_goroutines 12\n"), *engineVLLM.describe().loadMetrics)
 	require.Error(t, err)
 }
 
@@ -70,7 +70,7 @@ func TestScrapeMetrics_ReadsLiveEndpoint(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m, err := scrapeMetrics(t.Context(), srv.Client(), srv.URL)
+	m, err := scrapeMetrics(t.Context(), srv.Client(), srv.URL, *engineVLLM.describe().loadMetrics)
 	require.NoError(t, err)
 	assert.Equal(t, 3, m.inFlight())
 	assert.InDelta(t, 9.0, m.successTotal, 0)
@@ -82,7 +82,7 @@ func TestScrapeMetrics_Non200IsFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := scrapeMetrics(t.Context(), srv.Client(), srv.URL)
+	_, err := scrapeMetrics(t.Context(), srv.Client(), srv.URL, *engineVLLM.describe().loadMetrics)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "503")
 }

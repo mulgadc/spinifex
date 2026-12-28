@@ -17,7 +17,7 @@ import (
 // way engineTagKey/engineVersionTagKey identify an RDS engine build. There is
 // only one serving runtime today (vLLM), so no version filter is needed —
 // every self-host catalog entry boots the same guest OS/runtime and differs
-// only by the weights volume it is handed and its VLLMArgs.
+// only by the weights volume it is handed and its EngineArgs.
 const servingAMIRoleTag = "spinifex:bedrock-role"
 
 // ErrServingAMINotFound is returned when no vllm-serving AMI is registered.

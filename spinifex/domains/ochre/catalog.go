@@ -39,7 +39,7 @@ const (
 // catalogEntry is one static catalog record. Model IDs mirror AWS exactly so
 // existing SDK code and configs are drop-in.
 //
-// MinVRAMMiB, InstanceType and VLLMArgs are the in-tree serving spec for
+// MinVRAMMiB, InstanceType and EngineArgs are the in-tree serving spec for
 // self-host entries; the actual staged weights artifact is deployment-local
 // state resolved from KV instead (see WeightsResolver).
 //
@@ -61,6 +61,7 @@ type catalogEntry struct {
 	ProviderName               string
 	Provider                   string // "self-host" or "provider:<vendor>"
 	Family                     string // self-host only; selects the invoke adapter (see familyMeta, familyTEI)
+	Engine                     Engine // self-host only; the server process that runs the model (see engines)
 	CoServeGroup               string // self-host only; shared co-serve group id, empty = standalone
 	HFRepo                     string // self-host only; canonical Hugging Face repo 'weights pull' defaults to
 	HFRevision                 string // self-host only; pinned HF commit/tag 'weights pull' defaults to, empty = main
@@ -71,7 +72,7 @@ type catalogEntry struct {
 	CustomizationsSupported    []string
 	MinVRAMMiB                 int      // self-host only; 0 for provider entries
 	InstanceType               string   // self-host only; system-instance type a launcher boots
-	VLLMArgs                   []string // self-host only; extra vLLM server args this model needs
+	EngineArgs                 []string // self-host only; extra server args this model's engine needs
 	// MaxConcurrency is the per-gateway self-host admission capacity. For vLLM
 	// it equals --max-num-seqs (or vLLM's default); for TEI it is
 	// teiMaxConcurrentRequests / teiMaxClientBatchSize, as each input holds a permit.
@@ -106,6 +107,7 @@ var catalog = []catalogEntry{
 		ProviderName:               "Meta",
 		Provider:                   tierSelfHost,
 		Family:                     familyMeta,
+		Engine:                     engineVLLM,
 		CoServeGroup:               coServeGroupOchreDemo,
 		HFRepo:                     "meta-llama/Llama-3.2-1B-Instruct",
 		InputModalities:            []string{"TEXT"},
@@ -117,7 +119,7 @@ var catalog = []catalogEntry{
 		// 4913 MiB) so the two stay consistent rather than drifting apart.
 		MinVRAMMiB:     5120,
 		InstanceType:   "g5.xlarge",
-		VLLMArgs:       []string{"--dtype=bfloat16", "--max-model-len=8192", "--gpu-memory-utilization=0.6"},
+		EngineArgs:     []string{"--dtype=bfloat16", "--max-model-len=8192", "--gpu-memory-utilization=0.6"},
 		MaxConcurrency: 256,
 	},
 	{
@@ -126,6 +128,7 @@ var catalog = []catalogEntry{
 		ProviderName:               "Meta",
 		Provider:                   tierSelfHost,
 		Family:                     familyMeta,
+		Engine:                     engineVLLM,
 		HFRepo:                     "meta-llama/Llama-3.2-3B-Instruct",
 		InputModalities:            []string{"TEXT"},
 		OutputModalities:           []string{"TEXT"},
@@ -136,7 +139,7 @@ var catalog = []catalogEntry{
 		// free several hundred MiB, and max-model-len is half the 1B entry's.
 		MinVRAMMiB:   7168,
 		InstanceType: "g5.xlarge",
-		VLLMArgs: []string{
+		EngineArgs: []string{
 			"--dtype=bfloat16", "--max-model-len=4096", "--gpu-memory-utilization=0.92",
 			"--max-num-seqs=8", "--enforce-eager",
 		},
@@ -148,6 +151,7 @@ var catalog = []catalogEntry{
 		ProviderName: "Nomic AI",
 		Provider:     tierSelfHost,
 		Family:       familyTEI,
+		Engine:       engineTEI,
 		CoServeGroup: coServeGroupOchreDemo,
 		HFRepo:       "nomic-ai/nomic-embed-text-v1.5",
 		// Pin a pre-v5 revision: current main's config.json carries both
@@ -162,7 +166,7 @@ var catalog = []catalogEntry{
 		InstanceType:               "g5.xlarge",
 		// Mean pooling stated explicitly: the flat weights layout omits
 		// 1_Pooling/config.json, so TEI would otherwise default to CLS.
-		VLLMArgs:            append([]string{"--pooling", "mean"}, teiEmbeddingArgs...),
+		EngineArgs:          append([]string{"--pooling", "mean"}, teiEmbeddingArgs...),
 		MaxConcurrency:      teiEmbeddingMaxConcurrency,
 		EmbeddingDimensions: 768,
 	},
@@ -172,6 +176,7 @@ var catalog = []catalogEntry{
 		ProviderName:               "BAAI",
 		Provider:                   tierSelfHost,
 		Family:                     familyTEI,
+		Engine:                     engineTEI,
 		CoServeGroup:               "",
 		HFRepo:                     "BAAI/bge-base-en-v1.5",
 		InputModalities:            []string{"TEXT"},
@@ -182,7 +187,7 @@ var catalog = []catalogEntry{
 		// alternative embedder to nomic.
 		MinVRAMMiB:          512,
 		InstanceType:        "g5.xlarge",
-		VLLMArgs:            teiEmbeddingArgs,
+		EngineArgs:          teiEmbeddingArgs,
 		MaxConcurrency:      teiEmbeddingMaxConcurrency,
 		EmbeddingDimensions: 768,
 	},
@@ -192,6 +197,7 @@ var catalog = []catalogEntry{
 		ProviderName:               "BAAI",
 		Provider:                   tierSelfHost,
 		Family:                     familyTEI,
+		Engine:                     engineTEI,
 		CoServeGroup:               coServeGroupOchreDemo,
 		HFRepo:                     "BAAI/bge-reranker-v2-m3",
 		InputModalities:            []string{"TEXT"},
@@ -342,8 +348,7 @@ func CoServeGroupVRAMMiB(modelID string) (totalMinVRAMMiB int, members []string,
 }
 
 // FamilyMeta and FamilyTEI are the exported aliases of familyMeta/familyTEI,
-// for callers outside this package that dispatch on a co-serve member's own
-// family (the launcher's engine choice, the userData port assignment).
+// for callers outside this package that name a co-serve member's own family.
 const (
 	FamilyMeta = familyMeta
 	FamilyTEI  = familyTEI
@@ -354,15 +359,16 @@ const (
 // server default.
 const defaultVLLMGPUMemoryUtilization = 0.9
 
-// CoServeMember is one model co-served on a bundle's shared VM. VLLMArgs is
+// CoServeMember is one model co-served on a bundle's shared VM. EngineArgs is
 // the member's own launch args, already bundle-scaled for a vLLM member (see
 // scaleVLLMGPUMemoryUtilization) — the launcher uses it as-is, it does not
 // re-derive the group's VRAM split.
 type CoServeMember struct {
 	ModelID    string
 	Family     string
+	Engine     Engine
 	MinVRAMMiB int
-	VLLMArgs   []string
+	EngineArgs []string
 }
 
 // CoServeGroupSpec is modelID's resolved co-serve group: every member sharing
@@ -404,7 +410,7 @@ func scaleVLLMGPUMemoryUtilization(args []string, memberMinVRAMMiB, totalMinVRAM
 
 // LookupCoServeGroup resolves modelID to the co-serve group it launches with.
 // A standalone self-host entry (no CoServeGroup) resolves to a bundle of one
-// carrying its own VLLMArgs unchanged, so the launch path needs no special
+// carrying its own EngineArgs unchanged, so the launch path needs no special
 // case for today's single-model behaviour. found and selfHost mirror
 // LookupServingSpec: found is false for an unknown model id; selfHost is
 // false for a known provider entry.
@@ -436,15 +442,16 @@ func LookupCoServeGroup(modelID string) (spec CoServeGroupSpec, found, selfHost 
 
 	members := make([]CoServeMember, 0, len(groupEntries))
 	for _, e := range groupEntries {
-		args := e.VLLMArgs
-		if e.Family == familyMeta && len(groupEntries) > 1 {
-			args = scaleVLLMGPUMemoryUtilization(e.VLLMArgs, e.MinVRAMMiB, total)
+		args := e.EngineArgs
+		if share := e.Engine.describe().shareGPUMemory; share != nil && len(groupEntries) > 1 {
+			args = share(e.EngineArgs, e.MinVRAMMiB, total)
 		}
 		members = append(members, CoServeMember{
 			ModelID:    e.ModelID,
 			Family:     e.Family,
+			Engine:     e.Engine,
 			MinVRAMMiB: e.MinVRAMMiB,
-			VLLMArgs:   args,
+			EngineArgs: args,
 		})
 	}
 
@@ -464,7 +471,7 @@ type ServingSpec struct {
 	ModelID        string
 	MinVRAMMiB     int
 	InstanceType   string
-	VLLMArgs       []string
+	EngineArgs     []string
 	HFRepo         string
 	HFRevision     string
 	MaxConcurrency int
@@ -486,7 +493,7 @@ func LookupServingSpec(modelID string) (spec ServingSpec, found, selfHost bool) 
 		ModelID:        entry.ModelID,
 		MinVRAMMiB:     entry.MinVRAMMiB,
 		InstanceType:   entry.InstanceType,
-		VLLMArgs:       entry.VLLMArgs,
+		EngineArgs:     entry.EngineArgs,
 		HFRepo:         entry.HFRepo,
 		HFRevision:     entry.HFRevision,
 		MaxConcurrency: entry.MaxConcurrency,

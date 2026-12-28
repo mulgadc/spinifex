@@ -31,6 +31,7 @@ var testCaller = Caller{AccountID: testAccountID, PrincipalType: "user"}
 // from the table under test, so a dropped or renamed action fails here instead
 // of silently redefining the namespace.
 var v1Actions = []string{
+	"DescribeAccountAttributes",
 	"CreateDBInstance",
 	"DescribeDBInstances",
 	"ModifyDBInstance",
@@ -148,6 +149,7 @@ func TestDispatch_OversizedListIsMalformedQueryString(t *testing.T) {
 // The customer actions this phase implements forward to the daemon, so they are
 // dispatched against a stub responder rather than a nil connection.
 var liveActions = []string{
+	"DescribeAccountAttributes",
 	"CreateDBInstance", "DescribeDBInstances", "ModifyDBInstance",
 	"RebootDBInstance", "StartDBInstance", "StopDBInstance", "DeleteDBInstance",
 	"DescribeEvents",

@@ -19,7 +19,14 @@ tags:
 
 ## Overview
 
-Spinifex implements **28 operations** in the RDS `2014-10-31` API model.
+Spinifex implements **29 operations** in the RDS `2014-10-31` API model.
+
+### DB instance quota
+
+`DescribeAccountAttributes` reports only `DBInstances`. `Used` counts the caller's DB instances across all pages.
+`Max` reflects the same configured limit and account override that `CreateDBInstance` checks.
+An explicit zero prevents new instances. An unlimited override omits `Max`.
+When quotas are disabled or the account is exempt, the response shows 40 for AWS compatibility. Spinifex does not enforce that fallback.
 
 ### TLS is required on MariaDB
 
@@ -72,6 +79,7 @@ These parameters are rejected with `InvalidParameterValue`, so that a feature th
 | `DeleteDBParameterGroup` |
 | `DeleteDBSnapshot` |
 | `DeleteDBSubnetGroup` |
+| `DescribeAccountAttributes` |
 | `DescribeDBEngineVersions` |
 | `DescribeDBInstanceAutomatedBackups` |
 | `DescribeDBInstances` |

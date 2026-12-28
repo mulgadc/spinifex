@@ -3,6 +3,7 @@ package awsapi
 import (
 	"context"
 
+	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/rds"
 	rdsinstance "github.com/mulgadc/spinifex/spinifex/domains/rds/instance"
 	"github.com/nats-io/nats.go"
@@ -18,6 +19,29 @@ func CreateDBInstance(ctx context.Context, input *rds.CreateDBInstanceInput, nc 
 		}
 	}
 	return rdsinstance.NewNATSService(nc).CreateDBInstance(ctx, input, caller.AccountID)
+}
+
+// DescribeAccountAttributes reports DBInstances, the RDS quota Spinifex enforces.
+func DescribeAccountAttributes(ctx context.Context, _ *rds.DescribeAccountAttributesInput, nc *nats.Conn, caller Caller, env Env) (any, error) {
+	limit := rdsinstance.DefaultDBInstanceLimit
+	if env.InstanceLimit != nil {
+		var err error
+		limit, err = env.InstanceLimit(ctx, caller.AccountID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	used, err := rdsinstance.NewNATSService(nc).CountDBInstances(ctx, caller.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	q := &rds.AccountQuota{AccountQuotaName: aws.String("DBInstances"), Used: aws.Int64(int64(used))}
+	// As in ELBv2, omit the optional maximum for an explicitly unlimited
+	// account. A zero limit still prohibits creating any instances.
+	if limit >= 0 {
+		q.Max = aws.Int64(int64(limit))
+	}
+	return &rds.DescribeAccountAttributesOutput{AccountQuotas: []*rds.AccountQuota{q}}, nil
 }
 
 // DescribeDBInstances implements the RDS DescribeDBInstances action for the caller's account.

@@ -122,7 +122,7 @@ type embeddingsProvider struct {
 
 	// warmups holds baseURL -> *warmupProbe for the subset of resolved
 	// endpoints NewEmbedder was told to warm-up-gate (the static
-	// OCHRE_VLLM_ENDPOINTS bypass -- see NewEmbedder). A baseURL absent from
+	// OCHRE_ENGINE_ENDPOINTS bypass -- see NewEmbedder). A baseURL absent from
 	// this map is never gated: the daemon's dynamic endpoint registry
 	// already confirms readiness itself before handing back a base URL, so
 	// gating there would just add a redundant, possibly stale, delay.
@@ -153,7 +153,7 @@ func newEmbeddingsProvider(endpointResolver EndpointResolver) *embeddingsProvide
 // outside this package (e.g. the daemon's Ochre vector store wiring) that
 // need an Embedder without reaching into this package's unexported types.
 // warmupBaseURLs lists resolved base URLs that bypass the daemon's own
-// readiness lifecycle -- in practice the OCHRE_VLLM_ENDPOINTS static pin for
+// readiness lifecycle -- in practice the OCHRE_ENGINE_ENDPOINTS static pin for
 // the embedding model -- and so need their own background /health warm-up
 // probe before Embed dials them. Omit it (the zero-arg call) to keep today's
 // behaviour: no gating at all.

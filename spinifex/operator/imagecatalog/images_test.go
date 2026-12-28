@@ -19,7 +19,7 @@ import (
 
 // resolveServingAMI filters purely on these two tags and never on the image
 // name, so a typo in either hides the serving image from Ochre and every
-// endpoint launch dies at "bedrock: no vllm-serving AMI found".
+// endpoint launch dies at "bedrock: no serving AMI found".
 //
 // The entry is withheld while its artifact is unpublished, so the contract is
 // checked where the definition lives rather than dropped along with it.

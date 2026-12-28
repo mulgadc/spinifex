@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/ec2"
 	"github.com/mulgadc/spinifex/spinifex/domains/ec2/systeminstance"
 	"github.com/mulgadc/spinifex/spinifex/foundation/aws/tags"
 	"github.com/mulgadc/spinifex/spinifex/foundation/state/kvstore"
@@ -25,9 +26,9 @@ func bundleLaunchInput() LaunchInput {
 		AcknowledgeWeights: acceptWeights,
 		WeightsParent:      "test-parent",
 		Members: []LaunchMemberInput{
-			{ModelID: "nomic-embed-text-v1.5", Family: FamilyTEI},
-			{ModelID: testModelID, Family: FamilyMeta, VLLMArgs: []string{"--dtype=bfloat16", "--gpu-memory-utilization=0.45"}},
-			{ModelID: "bge-reranker-v2-m3", Family: FamilyTEI},
+			{ModelID: "nomic-embed-text-v1.5", Family: FamilyTEI, Engine: engineTEI},
+			{ModelID: testModelID, Family: FamilyMeta, Engine: engineVLLM, EngineArgs: []string{"--dtype=bfloat16", "--gpu-memory-utilization=0.45"}},
+			{ModelID: "bge-reranker-v2-m3", Family: FamilyTEI, Engine: engineTEI},
 		},
 	}
 }
@@ -273,6 +274,9 @@ func TestLaunchServingVM_BundleAssignsDeterministicPortsAndDistinctDevices(t *te
 
 	require.Len(t, out.Members, 3)
 	assert.Equal(t, vllmServePort, out.Members[testModelID].Port, "the vLLM member must take the well-known port")
+	assert.Equal(t, engineVLLM, out.Members[testModelID].Engine)
+	assert.Equal(t, engineTEI, out.Members["nomic-embed-text-v1.5"].Engine)
+	assert.Equal(t, engineTEI, out.Members["bge-reranker-v2-m3"].Engine)
 	assert.Equal(t, testModelID, out.PrimaryModelID)
 
 	teiPorts := map[int]bool{}
@@ -384,4 +388,35 @@ func TestLaunchServingVM_RollbackKeepsResourcesWhenTerminateRefused(t *testing.T
 			assert.Empty(t, h.volumes.deleted)
 		})
 	}
+}
+
+func TestLaunchServingVM_BootsTheEnginesImage(t *testing.T) {
+	for engine, role := range map[Engine]string{engineVLLM: "vllm-serving", engineSGLang: "sglang-serving"} {
+		t.Run(string(engine), func(t *testing.T) {
+			images := &stubImageDescriber{images: []*ec2.Image{image("ami-serving", "2026-01-01T00:00:00.000Z")}}
+			h := newLaunchHarness()
+			deps := h.deps()
+			deps.Image = images
+			in := testLaunchInput()
+			in.Members[0].Engine = engine
+
+			_, err := LaunchServingVM(t.Context(), deps, in)
+			require.NoError(t, err)
+			assert.Contains(t, images.input.Filters, &ec2.Filter{
+				Name: aws.String("tag:" + servingAMIRoleTag), Values: aws.StringSlice([]string{role}),
+			})
+			assert.Equal(t, "ami-serving", h.launcher.lastInput().ImageID)
+			assert.Contains(t, h.launcher.lastInput().UserData, "BEDROCK_ENGINE="+string(engine))
+		})
+	}
+}
+
+func TestLaunchServingVM_RefusesEnginesFromDifferentImages(t *testing.T) {
+	h := newLaunchHarness()
+	in := bundleLaunchInput()
+	in.Members[1].Engine = engineSGLang
+
+	_, err := LaunchServingVM(t.Context(), h.deps(), in)
+	require.ErrorContains(t, err, "no single serving AMI")
+	assert.Nil(t, h.launcher.lastInput())
 }

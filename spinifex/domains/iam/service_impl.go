@@ -1535,7 +1535,7 @@ func (s *IAMServiceImpl) CreatePolicy(accountID string, input *iam.CreatePolicyI
 	path := "/"
 	if input.Path != nil {
 		path = *input.Path
-		if err := validatePath(path); err != nil {
+		if err := validatePolicyPath(path); err != nil {
 			return nil, err
 		}
 	}
@@ -2593,11 +2593,41 @@ func validatePermissionsBoundary(boundary *string) error {
 		"PermissionsBoundary is not supported in this release; omit it and scope the identity with its attached policies instead")
 }
 
+// The Path shapes AWS accepts. Identity paths (users, roles, groups, instance
+// profiles) must fit the IAM model pattern, any ASCII character from ! (0x21)
+// through ~ (0x7E) between the slashes, slashes included. AWS then refuses,
+// with a second message, every character outside letters, digits, slashes
+// and + = , . @ _ -. Policy paths allow only segments of that character set
+// joined by single slashes.
+var (
+	identityPathModelPattern = regexp.MustCompile(`^(/|/[\x21-\x7E]+/)$`)
+	identityPathPattern      = regexp.MustCompile(`^[A-Za-z0-9+=,.@_/-]+$`)
+	policyPathPattern        = regexp.MustCompile(`^((/[A-Za-z0-9.,+@=_-]+)*)/$`)
+)
+
+const (
+	pathShapeMessage             = "The specified value for path is invalid. It must begin and end with / and contain only alphanumeric characters and/or / characters."
+	identityPathCharacterMessage = "The specified value for path is invalid. It must begin and end with / and must be alphanumeric, including the following common characters: equal (=), comma (,), period (.), at (@), and hyphen (-)"
+)
+
 func validatePath(path string) error {
-	if !strings.HasPrefix(path, "/") || !strings.HasSuffix(path, "/") {
-		return awserrors.Errorf(awserrors.ErrorValidationError,
-			"The specified value for path is invalid. It must begin and end with / and contain only alphanumeric characters and/or / characters.")
+	if !identityPathModelPattern.MatchString(path) {
+		return awserrors.Errorf(awserrors.ErrorValidationError, pathShapeMessage)
 	}
+	if !identityPathPattern.MatchString(path) {
+		return awserrors.Errorf(awserrors.ErrorValidationError, identityPathCharacterMessage)
+	}
+	return validatePathLength(path)
+}
+
+func validatePolicyPath(path string) error {
+	if !policyPathPattern.MatchString(path) {
+		return awserrors.Errorf(awserrors.ErrorValidationError, pathShapeMessage)
+	}
+	return validatePathLength(path)
+}
+
+func validatePathLength(path string) error {
 	if len(path) > 512 {
 		return lengthViolation("path", "less than or equal to 512")
 	}

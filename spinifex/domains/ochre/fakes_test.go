@@ -531,7 +531,7 @@ func testLaunchInput() LaunchInput {
 		AcknowledgeWeights: acceptWeights,
 		WeightsParent:      "test-parent",
 		Members: []LaunchMemberInput{
-			{ModelID: testModelID, Family: FamilyMeta, VLLMArgs: []string{"--dtype=bfloat16"}},
+			{ModelID: testModelID, Family: FamilyMeta, Engine: engineVLLM, EngineArgs: []string{"--dtype=bfloat16"}},
 		},
 	}
 }

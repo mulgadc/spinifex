@@ -87,18 +87,9 @@ func TestWaitReady_TEIProbesHealthNotModels(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := waitReady(ctx, ts.Client(), readinessTarget{BaseURL: ts.URL, Path: readinessPath(FamilyTEI)}, 10*time.Millisecond)
+	err := waitReady(ctx, ts.Client(), readinessTarget{BaseURL: ts.URL, Path: engineTEI.describe().readinessPath}, 10*time.Millisecond)
 	require.NoError(t, err)
 	assert.Equal(t, "/health", gotPath)
-}
-
-func TestReadinessPath(t *testing.T) {
-	t.Parallel()
-	assert.Equal(t, "/v1/models", readinessPath(FamilyMeta))
-	assert.Equal(t, "/health", readinessPath(FamilyTEI))
-	// An unrecognised family is treated the same as TEI (every non-vLLM
-	// engine, mirroring engineForFamily's own default), not as vLLM.
-	assert.Equal(t, "/health", readinessPath("some-future-family"))
 }
 
 func TestWaitReadyAll_MixedEnginesProbeTheirOwnRoute(t *testing.T) {
@@ -116,8 +107,8 @@ func TestWaitReadyAll_MixedEnginesProbeTheirOwnRoute(t *testing.T) {
 	defer teiTS.Close()
 
 	targets := map[string]readinessTarget{
-		"vllm-model": {BaseURL: vllmTS.URL, Path: readinessPath(FamilyMeta)},
-		"tei-model":  {BaseURL: teiTS.URL, Path: readinessPath(FamilyTEI)},
+		"vllm-model": {BaseURL: vllmTS.URL, Path: engineVLLM.describe().readinessPath},
+		"tei-model":  {BaseURL: teiTS.URL, Path: engineTEI.describe().readinessPath},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
